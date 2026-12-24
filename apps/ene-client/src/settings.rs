@@ -1,485 +1,393 @@
-//! `設定 — ene`: the four-chapter settings studio.
+//! The settings window: its pages, and how a page changes something.
 //!
-//! The window owns one [`Settings`] value: the host configuration it mirrors,
-//! the open editor form (anchored to the row it belongs to), the single shared
-//! dropdown state and the chapter it is showing.
+//! A page reads what it shows from the [`Desk`] each time it is drawn and asks
+//! whoever keeps it to change it, so the window holds nothing but which page is
+//! open. What takes more than a switch or a choice is filled in on a
+//! [`sheet`].
 
-mod action_menu;
-mod administration;
-mod chapters;
-mod character_template;
-mod characters;
-mod companion_form;
+mod approvals;
 mod companions;
-mod connection_row;
 mod connections;
-mod credentials;
+mod controls;
 mod declared;
+mod device;
 mod fields;
-mod forms;
-mod local_models;
-mod plugins_section;
-mod policy;
-mod provider_form;
-mod remote;
-mod role_editor;
-mod roles;
-mod save;
-mod setup;
+mod host;
+mod models;
+mod plugins;
+mod sheet;
 mod voice;
-mod widgets;
-
-pub(crate) use chapters::Chapter;
-pub(crate) use connections::ConnectionPage;
-use connections::is_mcp;
-pub(in crate::settings) use fields::{FieldInput, FieldSpec};
-use fields::{line_input, multiline_input};
-use gpui::base::StyledExt;
-pub(crate) use policy::rule_label;
-pub(crate) use provider_form::local_connection;
-pub(crate) use setup::SetupStep;
 
 use crate::{
-    network::Action,
-    ui::{
-        dropdown::{Choice, Picker},
-        icons::Icon,
-        theme::Theme,
-        widgets::Tone,
-    },
-    window::{Confirmation, Window, value},
+    desktop::Desk,
+    host::{Answer, Host},
+    network::Clients,
+    preferences::Preferences,
+    state::follow,
+    ui::icons::Icon,
 };
-use ene_rpc::{self as w, model_selection::Role};
-use gpui::component::input::{Input, InputState};
-use gpui::component::scroll::ScrollableElement as _;
-use gpui::prelude::FluentBuilder as _;
+use anyhow::Result;
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Subscription, Window as GpuiWindow, div, px,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, IntoElement,
+    ParentElement as _, Pixels, Render, SharedString, Styled as _, Window, WindowBounds,
+    WindowOptions,
+    base::StyledExt as _,
+    component::{
+        TitleBar, WindowExt as _,
+        group_box::GroupBoxVariant,
+        notification::Notification,
+        setting::{
+            SelectIndex, SettingGroup, SettingItem, SettingPage, SettingSection, SettingsState,
+        },
+    },
+    div, point, px, size,
 };
 
-const REMOTE_ENDPOINT: &str = "https://ene.example.com/rpc";
-const REMOTE_TOKEN: &str = "Owner Bearer トークン";
-
-/// Which editor form is open; the target row decides where it is drawn.
+/// The pages of the settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Form {
-    Provider,
-    Companion,
-    Credential,
-    Role,
-    Policy,
-    Rule,
-    Plugin,
-    ClientPlugin,
-    PluginSettings,
-    Package,
+pub(crate) enum Page {
+    Companions,
+    Providers,
+    Models,
+    McpServers,
+    Agents,
+    HostPlugins,
+    Approvals,
+    Device,
+    Voice,
+    DevicePlugins,
+    Host,
 }
 
-/// Collapsible panels that are not full editor forms.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Panels {
-    detail: Option<forms::Detail>,
-    pub(super) capabilities: bool,
-    pub(super) remote_host: bool,
-}
+impl Page {
+    /// The pages about what the host keeps, for every device that uses it.
+    const OF_HOST: [Self; 7] = [
+        Self::Companions,
+        Self::Providers,
+        Self::Models,
+        Self::McpServers,
+        Self::Agents,
+        Self::HostPlugins,
+        Self::Approvals,
+    ];
+    /// The pages about this device alone.
+    const OF_DEVICE: [Self; 4] = [Self::Device, Self::Voice, Self::DevicePlugins, Self::Host];
 
-/// What one studio render borrows from the window, bundled to keep the entry
-/// point inside the argument limit.
-#[derive(Clone, Copy)]
-pub(crate) struct Studio<'a> {
-    pub(crate) companion_id: &'a str,
-    pub(crate) local: &'a crate::Local,
-    pub(crate) watch_available: bool,
-    pub(crate) managed: bool,
-    pub(crate) pod_visible: bool,
-    pub(crate) connected: bool,
-}
+    /// Where the sidebar lists the page.
+    fn index(self) -> Option<usize> {
+        let mut listed = Self::OF_HOST.iter().chain(&Self::OF_DEVICE);
+        listed.position(|page| *page == self)
+    }
 
-impl Studio<'_> {
-    /// Whether this device is the one currently holding the conversation.
-    pub(crate) fn active(self, snapshot: &w::Snapshot) -> bool {
-        snapshot.activations.iter().any(|entry| {
-            entry.companion_id == self.companion_id && entry.device_id == self.local.id
+    /// Turns the window with these `pages` to this one.
+    fn show(self, pages: &Entity<SettingsState>, cx: &mut App) {
+        let index = SelectIndex {
+            page_ix: self.index().unwrap_or_default(),
+            group_ix: None,
+        };
+        pages.update(cx, |pages, cx| pages.set_selected_index(index, cx));
+    }
+
+    fn draw(self, cx: &App) -> SettingPage {
+        let (title, icon, description) = match self {
+            Self::Companions => (
+                "コンパニオン",
+                Icon::BookUser,
+                "一緒に過ごすコンパニオンの性格・姿・声を決めます。",
+            ),
+            Self::Providers => (
+                "モデルの提供元",
+                Icon::Plug,
+                "対話や読み上げのモデルを借りる先を登録します。",
+            ),
+            Self::Models => (
+                "モデル割り当て",
+                Icon::SlidersVertical,
+                "どの用途をどのモデルに任せるかを決めます。",
+            ),
+            Self::McpServers => (
+                "MCP サーバー",
+                Icon::Plug,
+                "コンパニオンに外部のツールを使わせます。",
+            ),
+            Self::Agents => (
+                "外部エージェント",
+                Icon::Sparkles,
+                "作業を任せられるエージェントを登録します。",
+            ),
+            Self::HostPlugins => (
+                "ホストのプラグイン",
+                Icon::Download,
+                "ホストで動き、どの端末からも使えるプラグインです。",
+            ),
+            Self::Approvals => (
+                "操作の確認",
+                Icon::Shield,
+                "コンパニオンが何をする前に確認するかを決めます。",
+            ),
+            Self::Device => (
+                "この端末",
+                Icon::Settings,
+                "見守り、読み上げ、コンパニオンに使わせる機能を決めます。",
+            ),
+            Self::Voice => (
+                "音声",
+                Icon::Mic,
+                "マイクの使い方と、発話の聞き取り方を決めます。",
+            ),
+            Self::DevicePlugins => (
+                "端末のプラグイン",
+                Icon::Download,
+                "この端末だけで動くプラグインです。",
+            ),
+            Self::Host => (
+                "ホスト",
+                Icon::Lock,
+                "コンパニオンと会話を預かるホストを選びます。",
+            ),
+        };
+        let page = SettingPage::new(title)
+            .icon(icon)
+            .description(description)
+            .resettable(false);
+        if Self::OF_HOST.contains(&self) && !host(cx).connected() {
+            return page.group(note("ホストにつながると表示されます。"));
+        }
+        page.groups(match self {
+            Self::Companions => companions::groups(cx),
+            Self::Providers => connections::providers(cx),
+            Self::Models => models::groups(cx),
+            Self::McpServers => connections::mcp_servers(cx),
+            Self::Agents => connections::agents(cx),
+            Self::HostPlugins => plugins::of_host(cx),
+            Self::Approvals => approvals::groups(cx),
+            Self::Device => device::groups(cx),
+            Self::Voice => voice::groups(cx),
+            Self::DevicePlugins => plugins::of_device(cx),
+            Self::Host => host::groups(cx),
         })
     }
 }
 
-/// The models one connection listed for one role.
-pub(crate) type ListedModels = Vec<w::ModelInfo>;
-
-pub(crate) struct Settings {
-    pub(crate) data: w::Settings,
-    pub(crate) presets: Vec<w::ProviderPreset>,
-    pub(crate) models: BTreeMap<(String, i32), ListedModels>,
-    /// The voices the companion's speech model speaks in.
-    pub(crate) voices: w::VoiceCatalog,
-    pub(crate) mcp_tools: Vec<String>,
-    /// The saved remote HTTPS endpoint, when one is configured.
-    pub(crate) remote_current: Option<String>,
-    pub(crate) voice: voice::VoiceTest,
-    pub(super) panels: Panels,
-    pub(super) chapter: Chapter,
-    connection_page: ConnectionPage,
-    expanded_connection: Option<String>,
-    provider_advanced: bool,
-    pub(crate) pending_connection_write: Option<String>,
-    /// The open form and the saved row it edits, empty while creating one.
-    pub(super) editor: Option<(Form, String)>,
-    pub(super) form_error: Option<&'static str>,
-    pub(in crate::settings) fields: Vec<(SharedString, FieldInput)>,
-    /// Watchers that redraw the studio when a form input changes.
-    ///
-    /// The inputs are entities of their own, so without these the open body
-    /// would keep whatever it derived from their values when the form opened.
-    _field_watchers: Vec<Subscription>,
-    /// The saved secrets the open plugin form deletes when it is saved, by key.
-    pub(super) plugin_cleared: BTreeSet<String>,
-    pub(super) connection: w::Connection,
-    pub(super) companion: w::Companion,
-    pub(super) role: Role,
-    pub(super) rule_effect: w::RuleEffect,
-    pub(super) export_profile: bool,
-    pub(super) export_avatar: bool,
-    pub(super) export_voice: bool,
-    pub(super) remote_endpoint: Entity<InputState>,
-    pub(super) remote_token: Entity<InputState>,
+/// A group that only says something.
+fn note(text: &'static str) -> SettingGroup {
+    SettingGroup::new().item(SettingItem::render(move |_, _, _| {
+        div().text_sm().child(text)
+    }))
 }
 
-impl Settings {
-    pub(crate) fn replace_data(&mut self, settings: w::Settings) {
-        self.models.retain(|(id, _), _| {
-            let old = self.data.connections.iter().find(|c| &c.id == id);
-            let new = settings.connections.iter().find(|c| &c.id == id);
-            old.zip(new).is_some_and(|(a, b)| a.revision == b.revision)
-        });
-        // A plugin form compares its fields with the saved settings by position,
-        // so it closes when the answer changes them.
-        if let Some((Form::PluginSettings, id)) = &self.editor {
-            let saved = |plugins: &[w::Plugin]| {
-                let plugin = plugins.iter().find(|plugin| &plugin.id == id);
-                plugin.map(|plugin| plugin.settings.clone())
-            };
-            if saved(&self.data.plugins) != saved(&settings.plugins) {
-                self.close_form();
-            }
-        }
-        self.data = settings;
-    }
+/// The settings window, from when it is asked for until it closes.
+pub(crate) enum Open {
+    /// It is on its way and shows this page then.
+    Opening(Page),
+    There {
+        window: AnyWindowHandle,
+        pages: Entity<SettingsState>,
+    },
+}
 
-    pub(crate) fn receive_models(
-        &mut self,
-        id: String,
-        role: w::model_selection::Role,
-        list: w::ModelList,
-    ) {
-        if list.connection_revision == 0
-            || self
-                .data
-                .connections
-                .iter()
-                .any(|c| c.id == id && c.revision == list.connection_revision)
-        {
-            self.models.insert((id, role as i32), list.models);
+impl Open {
+    pub(crate) fn window(&self) -> Option<AnyWindowHandle> {
+        match self {
+            Self::Opening(_) => None,
+            Self::There { window, .. } => Some(*window),
         }
     }
+}
 
-    pub(crate) fn new(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Self {
+/// Shows `page`, in the window that is open or in a new one.
+pub(crate) fn open(page: Page, cx: &mut App) {
+    // Whoever asks may be drawing or changing the window that is to show it.
+    cx.defer(move |cx| match &mut cx.global_mut::<Desk>().settings {
+        Some(Open::There { window, pages }) => {
+            let (window, pages) = (*window, pages.clone());
+            page.show(&pages, cx);
+            let _closed = window.update(cx, |_, window, _| window.activate_window());
+        }
+        Some(Open::Opening(wanted)) => *wanted = page,
+        settings @ None => {
+            *settings = Some(Open::Opening(page));
+            show(cx);
+        }
+    });
+}
+
+/// Opens the window, which then shows the page that was asked for last.
+fn show(cx: &mut App) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds(cx))),
+        window_min_size: Some(size(px(680.), px(480.))),
+        app_id: Some("ene-client".into()),
+        ..TitleBar::window_options()
+    };
+    let opening = gpui::open_window(options, cx, |window, cx| {
+        window.set_window_title("設定 — ene");
+        let studio = cx.new(|cx| Studio::new(window, cx));
+        let pages = studio.read(cx).pages.clone();
+        let there = Open::There {
+            window: window.window_handle(),
+            pages: pages.clone(),
+        };
+        let asked = cx.global_mut::<Desk>().settings.replace(there);
+        if let Some(Open::Opening(page)) = asked {
+            page.show(&pages, cx);
+        }
+        studio
+    });
+    cx.spawn(async move |cx| {
+        if let Err(error) = opening.await {
+            tracing::error!(%error, "the settings window could not be opened");
+            cx.update(|cx| cx.global_mut::<Desk>().settings = None);
+        }
+    })
+    .detach();
+}
+
+/// Opens on the left, so the avatar in the middle of the screen stays in view.
+fn bounds(cx: &App) -> Bounds<Pixels> {
+    let wanted = size(px(900.), px(740.));
+    let Some(display) = cx.primary_display() else {
+        return Bounds::centered(None, wanted, cx);
+    };
+    let screen = display.bounds();
+    let margin = px(48.);
+    let fitting = size(
+        wanted.width.min(screen.size.width - margin * 2.),
+        wanted.height.min(screen.size.height - margin * 2.),
+    );
+    Bounds::new(
+        point(screen.left() + margin, screen.top() + margin),
+        fitting,
+    )
+}
+
+struct Studio {
+    pages: Entity<SettingsState>,
+}
+
+impl Studio {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // What is read from an entity is drawn again when it changes; the rest
+        // of the desk says so through its channels.
+        let desk = Desk::of(cx);
+        follow(desk.preferences.watch(), cx);
+        follow(desk.ears.status(), cx);
+        follow(desk.remote.watch(), cx);
+        follow(desk.plugins.rows.clone(), cx);
+        follow(desk.plugins.fetching.clone(), cx);
         Self {
-            data: w::Settings::default(),
-            presets: Vec::new(),
-            models: BTreeMap::new(),
-            voices: w::VoiceCatalog::default(),
-            mcp_tools: Vec::new(),
-            remote_current: None,
-            voice: voice::VoiceTest::new(window, cx),
-            panels: Panels::default(),
-            chapter: Chapter::default(),
-            connection_page: ConnectionPage::default(),
-            expanded_connection: None,
-            provider_advanced: false,
-            pending_connection_write: None,
-            editor: None,
-            form_error: None,
-            fields: Vec::new(),
-            _field_watchers: Vec::new(),
-            plugin_cleared: BTreeSet::new(),
-            connection: w::Connection::default(),
-            companion: w::Companion::default(),
-            role: Role::Dialogue,
-            rule_effect: w::RuleEffect::Allow,
-            export_profile: true,
-            export_avatar: true,
-            export_voice: true,
-            remote_endpoint: line_input(window, cx, REMOTE_ENDPOINT.into(), "", false),
-            remote_token: line_input(window, cx, REMOTE_TOKEN.into(), "", true),
+            pages: cx.new(|cx| SettingsState::new(window, cx)),
         }
     }
+}
 
-    /// Rebinds every input to the settings window so typing and focus land in
-    /// the studio rather than the pod.
-    pub(crate) fn bind_window(
-        &mut self,
-        window: &mut GpuiWindow,
-        cx: &mut Context<Window>,
-        config: &Path,
-    ) {
-        self.voice.rebind(window, cx);
-        self.close_form();
-        self.remote_current = crate::network::remote_endpoint(config);
-        self.rebind_remote(window, cx);
-    }
-
-    /// Rebuilds the two remote-host inputs for the window that will draw them.
-    fn rebind_remote(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
-        self.remote_endpoint = line_input(
-            window,
-            cx,
-            REMOTE_ENDPOINT.into(),
-            self.remote_current.clone().unwrap_or_default(),
-            false,
-        );
-        self.remote_token = line_input(window, cx, REMOTE_TOKEN.into(), "", true);
-    }
-
-    pub(crate) fn remote_inputs(&self) -> [Entity<InputState>; 2] {
-        [self.remote_endpoint.clone(), self.remote_token.clone()]
-    }
-
-    pub(crate) fn set_field_value(
-        &self,
-        index: usize,
-        text: String,
-        window: &mut GpuiWindow,
-        cx: &mut Context<Window>,
-    ) {
-        if let Some((_, input)) = self.fields.get(index) {
-            input.set(text, window, cx);
-        }
-    }
-
-    pub(super) fn probe_result(
-        &self,
-        connection: &w::Connection,
-    ) -> Option<w::probe_result::Status> {
-        self.data
-            .last_checks
-            .iter()
-            .find(|probe| {
-                probe.connection_id == connection.id
-                    && probe.connection_revision == connection.revision
-            })?
-            .status
-            .as_known()
-    }
-
-    pub(crate) fn offers(&self, connection: &w::Connection, role: Role) -> bool {
-        role_editor::available(&self.presets, connection, role)
-    }
-
-    pub(crate) fn show_connections(&mut self, page: ConnectionPage) {
-        self.set_chapter(Chapter::Connections);
-        self.connection_page = page;
-    }
-
-    pub(crate) fn set_chapter(&mut self, chapter: Chapter) {
-        self.chapter = chapter;
-        self.expanded_connection = None;
-        self.close_form();
-        self.panels = Panels::default();
-    }
-
-    pub(in crate::settings) fn open(
-        &mut self,
-        form: Form,
-        target: String,
-        specs: impl IntoIterator<Item = FieldSpec>,
-        window: &mut GpuiWindow,
-        cx: &mut Context<Window>,
-    ) {
-        self.clear_editor_results();
-        self.provider_advanced = false;
-        self.panels.detail = None;
-        self.editor = Some((form, target));
-        self.form_error = None;
-        self.plugin_cleared.clear();
-        self.fields = specs
-            .into_iter()
-            .map(|spec| {
-                let input = if spec.rows > 1 {
-                    FieldInput::Multi(multiline_input(
-                        window,
-                        cx,
-                        spec.label.clone(),
-                        spec.value,
-                        spec.rows,
-                    ))
-                } else {
-                    FieldInput::Line(line_input(
-                        window,
-                        cx,
-                        spec.label.clone(),
-                        spec.value,
-                        spec.masked,
-                    ))
-                };
-                (spec.label, input)
-            })
-            .collect();
-        self._field_watchers = fields::watch(&self.fields, cx);
-    }
-
-    /// The watchers that redraw the studio when an input of the open form
-    /// changes, so a body can watch a control of its own too.
-    pub(in crate::settings) fn field_watchers(&mut self) -> &mut Vec<Subscription> {
-        &mut self._field_watchers
-    }
-
-    pub(crate) fn finish_connection_write(&mut self, key: &str, saved_id: Option<String>) {
-        if self.pending_connection_write.as_deref() != Some(key) {
-            return;
-        }
-        self.pending_connection_write = None;
-        if let Some(id) = saved_id {
-            self.close_form();
-            self.expanded_connection = Some(id);
-        }
-    }
-
-    pub(super) fn close_form(&mut self) {
-        self.clear_editor_results();
-        self.pending_connection_write = None;
-        self.editor = None;
-        self.form_error = None;
-        self.fields.clear();
-        self._field_watchers.clear();
-        self.plugin_cleared.clear();
-    }
-
-    pub(crate) fn disconnect(&mut self) {
-        self.data = w::Settings::default();
-        self.presets.clear();
-        self.close_form();
-        self.expanded_connection = None;
-    }
-
-    pub(crate) fn clear_editor_results(&mut self) {
-        self.mcp_tools.clear();
-    }
-
-    /// The kind of editor the studio is showing, if any.
-    pub(super) fn open_form(&self) -> Option<Form> {
-        self.editor.as_ref().map(|(form, _)| *form)
-    }
-
-    /// True when the open form edits the row `target` of the given kind.
-    pub(super) fn editing(&self, form: Form, target: &str) -> bool {
-        self.editor
-            .as_ref()
-            .is_some_and(|(open, row)| *open == form && row == target)
-    }
-
-    /// The saved row the open form edits, empty while creating one.
-    pub(super) fn target(&self) -> &str {
-        self.editor.as_ref().map_or("", |(_, row)| row.as_str())
-    }
-
-    /// True when the open form creates a new item of this kind.
-    pub(super) fn creating(&self, form: Form) -> bool {
-        self.editor
-            .as_ref()
-            .is_some_and(|(open, row)| *open == form && row.is_empty())
-    }
-
-    /// Speaker identifiers offered by the voice picker.
-    pub(in crate::settings) fn speaker_choices(&self) -> Vec<Choice> {
-        self.voices
-            .voices
-            .iter()
-            .map(|voice| Choice {
-                value: voice.id.clone(),
-                label: format!("{}（{}）", voice.group, voice.label),
-                detail: Some(format!("ID: {}", voice.id)),
-            })
-            .collect()
-    }
-
-    /// The models a connection listed for the role being edited.
-    pub(in crate::settings) fn listed(&self, connection: &str) -> &[w::ModelInfo] {
-        self.models
-            .get(&(connection.to_owned(), self.role as i32))
-            .map_or(&[], Vec::as_slice)
-    }
-
-    pub(crate) fn render(
-        &self,
-        cx: &mut Context<Window>,
-        voice: &crate::sound::VoiceDiagnostics,
-        snapshot: &w::Snapshot,
-        studio: Studio<'_>,
-    ) -> impl IntoElement {
-        let theme = Theme::strawberry_milk();
-        let switcher = cx.entity();
-        let sidebar = widgets::sidebar(self.chapter, &theme, move |chapter| {
-            let switcher = switcher.clone();
-            Box::new(move |_, cx| {
-                switcher.update(cx, |window, cx| {
-                    window.switch_chapter(chapter);
-                    cx.notify();
-                });
-            })
-        });
-        let body = match self.chapter {
-            Chapter::Companions => {
-                companions::render(self, snapshot, studio.companion_id, cx).into_any_element()
-            }
-            Chapter::Connections => connections::render(self, snapshot, studio, cx),
-            Chapter::Device => {
-                administration::device_chapter(self, voice, snapshot, studio, cx).into_any_element()
-            }
+impl Render for Studio {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let section = |heading, pages: &[Page]| {
+            let section = SettingSection::new(heading);
+            pages
+                .iter()
+                .fold(section, |section, page| section.page(page.draw(cx)))
         };
         div()
             .size_full()
             .v_flex()
-            .bg(theme.bg_surface)
-            .text_color(theme.ink)
-            .child(widgets::titlebar(&theme))
+            .child(TitleBar::new().child("設定 — ene"))
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_row()
-                    .child(sidebar)
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .when(self.chapter == Chapter::Connections, |pane| {
-                                pane.child(connections::navigation(self, &theme, cx))
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .px(px(24.))
-                                    .py(px(18.))
-                                    .child(body)
-                                    .overflow_y_scrollbar()
-                                    .id(gpui::SharedString::from(format!(
-                                        "settings-{}-{:?}",
-                                        self.chapter.key(),
-                                        self.connection_page
-                                    ))),
-                            ),
-                    ),
+                div().flex_1().min_h_0().child(
+                    gpui::component::setting::Settings::new("settings")
+                        .state(&self.pages)
+                        .with_group_variant(GroupBoxVariant::Outline)
+                        .section(section("ホスト", &Page::OF_HOST))
+                        .section(section("この端末", &Page::OF_DEVICE)),
+                ),
             )
+    }
+}
+
+fn host(cx: &App) -> &Host {
+    Desk::of(cx).host.read(cx)
+}
+
+/// Has the host do something. What changed comes back as an event, so whatever
+/// it answers is dropped.
+fn order<F, T, E>(cx: &App, order: impl FnOnce(Clients) -> F) -> Answer<()>
+where
+    F: Future<Output = Result<T, E>> + Send + 'static,
+    E: Into<anyhow::Error>,
+{
+    host(cx).ask(|clients| {
+        let done = order(clients);
+        async move { done.await.map(drop).map_err(Into::into) }
+    })
+}
+
+/// Has the host do something, and says so here when it did not.
+fn tell<F, T, E>(cx: &App, order: impl FnOnce(Clients) -> F)
+where
+    F: Future<Output = Result<T, E>> + Send + 'static,
+    E: Into<anyhow::Error>,
+{
+    heed(self::order(cx, order), cx);
+}
+
+/// Says here why something was not done, if it was not.
+fn heed(done: Answer<()>, cx: &App) {
+    cx.spawn(async move |cx| {
+        if let Err(reason) = done.await {
+            cx.update(|cx| complain(reason, cx));
+        }
+    })
+    .detach();
+}
+
+/// Changes what this device remembers.
+fn prefer(cx: &mut App, edit: impl FnOnce(&mut Preferences)) {
+    if let Err(error) = Desk::of(cx).preferences.change(edit) {
+        tracing::warn!(%error, "the preferences could not be saved");
+        complain("設定を保存できませんでした。", cx);
+    }
+}
+
+/// Says in the settings window why something was not done.
+fn complain(reason: impl Into<SharedString>, cx: &mut App) {
+    let note = Notification::error(reason);
+    over(cx, |window, cx| window.push_notification(note, cx));
+}
+
+/// Shows something over the settings window, if it is still open.
+fn over(cx: &mut App, show: impl FnOnce(&mut Window, &mut App) + 'static) {
+    // The window may be handling the click that led here.
+    cx.defer(move |cx| {
+        let window = Desk::of(cx).settings.as_ref().and_then(Open::window);
+        if let Some(window) = window {
+            let _closed = window.update(cx, |_, window, cx| show(window, cx));
+        }
+    });
+}
+
+/// A window for the tests of the editors.
+#[cfg(test)]
+mod testing {
+    use super::{
+        sheet::{Editor, Sheet},
+        *,
+    };
+    use gpui::{TestAppContext, VisualTestContext};
+
+    /// Shows `editor` on a sheet in a window of its own.
+    pub(super) fn sheet<E: Editor>(
+        cx: &mut TestAppContext,
+        editor: E,
+    ) -> (Entity<Sheet<E>>, &mut VisualTestContext) {
+        cx.update(gpui::component::init);
+        let opening = cx.update(|cx| {
+            gpui::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| Sheet::new(editor, cx))
+            })
+        });
+        let opened = cx.foreground_executor().block_test(opening);
+        let (window, sheet) = opened.unwrap();
+        (sheet, VisualTestContext::from_window(window, cx).into_mut())
     }
 }

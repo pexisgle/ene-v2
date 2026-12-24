@@ -7,10 +7,8 @@
 #   resting : その場で休む姿勢か。true ならジェスチャー扱いせず、
 #             ループ再生中は次の待機姿勢として残る（既定 false）
 #   perch   : body.perch で座る姿勢として選べるか（既定 false）
-#   aliases : name 以外に受け付ける別名
 #
 # [roles] はアプリの状態ごとに自動で再生するモーションの name。
-# ファイル名（拡張子なし）でも指定できるのは旧来の呼び方との互換のため。
 
 [roles]
 idle = "idle"
@@ -145,7 +143,6 @@ file = "perch-idle.vrma"
 loop = true
 resting = true
 perch = true
-aliases = ["sit"]
 
 [[motion]]
 name = "sit_swing_legs"

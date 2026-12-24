@@ -1,5 +1,6 @@
 //! Boundary rules that clippy cannot express. Test modules sit at the end of a
 //! file, so everything from the first `#[cfg(test)]` on is not checked.
+
 use anyhow::{Result, ensure};
 use ignore::WalkBuilder;
 use regex::Regex;
@@ -40,6 +41,8 @@ fn the_workspace_holds_its_boundaries() -> Result<()> {
     let store = Path::new("apps/ene-host/src/store.rs");
     ensure!(root.join(store).is_file(), "missing {}", store.display());
     let module = Regex::new(r"\bcrate::([a-z_][a-z0-9_]*)")?;
+    // A record is only named by the module that keeps all of them.
+    let records = Regex::new(r"(?i)\b(?:FROM|INTO|UPDATE)\s+records\b")?;
     let mut failures = Vec::new();
     let walker = WalkBuilder::new(root.join("apps"))
         .add(root.join("crates"))
@@ -64,7 +67,10 @@ fn the_workspace_holds_its_boundaries() -> Result<()> {
         let text = std::fs::read_to_string(entry.path())?;
         for (index, line) in production(&text).lines().enumerate() {
             let code = line.split_once("//").map_or(line, |(code, _)| code);
-            for (_, pattern, reason) in rules.iter().filter(|(scope, ..)| path.starts_with(scope)) {
+            // A module is its own file and the folder of the same name.
+            let named = path.with_extension("");
+            for (_, pattern, reason) in rules.iter().filter(|(scope, ..)| named.starts_with(scope))
+            {
                 if pattern.is_match(code) {
                     failures.push(format!(
                         "{}:{}: {reason}: {}",
@@ -81,6 +87,14 @@ fn the_workspace_holds_its_boundaries() -> Result<()> {
             {
                 failures.push(format!(
                     "{}:{}: store can import only crate::error: {}",
+                    path.display(),
+                    index + 1,
+                    line.trim()
+                ));
+            }
+            if path != store && records.is_match(code) {
+                failures.push(format!(
+                    "{}:{}: only store may name the records table: {}",
                     path.display(),
                     index + 1,
                     line.trim()

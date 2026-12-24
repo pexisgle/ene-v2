@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Serve a disposable OpenAI-compatible model for ene-host verification."""
 
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from threading import Thread
 
 
 MODEL = "fixture"
@@ -10,6 +12,9 @@ REPLY = "apricot"
 
 
 class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
     def respond(self, content_type, body):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
@@ -52,10 +57,17 @@ class Handler(BaseHTTPRequestHandler):
             self.respond_json(dict(completion, object="chat.completion", choices=[choice]))
 
 
-if __name__ == "__main__":
+@contextmanager
+def serve():
+    """The address of a fixture that answers until the block ends."""
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        print(f"http://127.0.0.1:{server.server_port}/v1", flush=True)
+        Thread(target=server.serve_forever, daemon=True).start()
         try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
+            yield f"http://127.0.0.1:{server.server_port}/v1"
+        finally:
+            server.shutdown()
+
+
+if __name__ == "__main__":
+    with serve() as endpoint:
+        input(f"{endpoint}\nEnter stops it: ")

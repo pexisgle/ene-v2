@@ -1,3 +1,5 @@
+//! One render pipeline per way a material is drawn.
+
 use super::Graphics;
 use crate::asset::{Material, Vertex};
 use gltf::material::AlphaMode;
@@ -9,7 +11,8 @@ pub(super) struct Key {
     outline: bool,
     blend: bool,
     depth: bool,
-    double_sided: bool,
+    /// The side of its triangles that is not drawn.
+    cull: Option<Face>,
 }
 
 impl Key {
@@ -18,7 +21,11 @@ impl Key {
             outline,
             blend: material.alpha == AlphaMode::Blend,
             depth: material.depth_write,
-            double_sided: !outline && material.double_sided,
+            cull: if outline {
+                Some(Face::Front)
+            } else {
+                (!material.double_sided).then_some(Face::Back)
+            },
         }
     }
 }
@@ -87,13 +94,7 @@ fn pipeline(gpu: &Graphics, format: TextureFormat, key: Key) -> RenderPipeline {
                 compilation_options: Default::default(),
             }),
             primitive: PrimitiveState {
-                cull_mode: if key.outline {
-                    Some(Face::Front)
-                } else if key.double_sided {
-                    None
-                } else {
-                    Some(Face::Back)
-                },
+                cull_mode: key.cull,
                 ..Default::default()
             },
             depth_stencil: Some(DepthStencilState {

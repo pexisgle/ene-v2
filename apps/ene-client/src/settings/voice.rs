@@ -1,394 +1,183 @@
-//! The voice card of `この端末`: the microphone, its level, a recording test
-//! and a speech probe.
+//! `音声`: the microphone, how speech is told apart, and a test of the voice.
 
-use super::*;
-use crate::sound::{VadPause, VadPreset, VadSensitivity, VoiceDiagnostics};
-use crate::ui::widgets::{ButtonStyle, StatusTone};
+use super::{controls::choice, host, prefer, tell};
+use crate::{
+    desktop::Desk,
+    sound::{Hold, Judge, Mode, Pause, Recognition, Sensitivity, VoiceStatus},
+    ui::{TagVariant, pill},
+};
+use ene_rpc as w;
+use gpui::{
+    App, Axis, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
+    base::StyledExt as _,
+    component::{
+        Disableable as _,
+        button::Button,
+        input::{Input, InputState},
+        progress::Progress,
+        setting::{SettingField, SettingGroup, SettingItem},
+    },
+    div, px,
+};
 
-const DEFAULT_PHRASE: &str = "こんにちは。音声をテストしています。";
-const PHRASE_PLACEHOLDER: &str = "読み上げテストの文章を入力";
-/// The detection presets, in the order the pickers list them.
-const SENSITIVITIES: [(&str, VadSensitivity); 3] = [
-    ("低（ノイズ耐性）", VadSensitivity::Low),
-    ("標準", VadSensitivity::Normal),
-    ("高（小さい声）", VadSensitivity::High),
+const SENSITIVITIES: &[(&str, Sensitivity)] = &[
+    ("低（ノイズ耐性）", Sensitivity::Low),
+    ("標準", Sensitivity::Normal),
+    ("高（小さい声）", Sensitivity::High),
 ];
-const PAUSES: [(&str, VadPause); 3] = [
-    ("短め（約0.45秒）", VadPause::Short),
-    ("標準（約0.65秒）", VadPause::Normal),
-    ("長め（約1.0秒）", VadPause::Long),
+const PAUSES: &[(&str, Pause)] = &[
+    ("短め", Pause::Short),
+    ("標準", Pause::Normal),
+    ("長め", Pause::Long),
 ];
+const MODES: &[(&str, Mode)] = &[
+    ("自動検出", Mode::Automatic),
+    ("押して話す", Mode::PushToTalk),
+    ("ミュート", Mode::Muted),
+];
+const PHRASE: &str = "こんにちは。音声をテストしています。";
 
-pub(crate) struct VoiceTest {
-    phrase: Entity<InputState>,
-    pub(crate) recording: bool,
-    /// Whether auto detection was on before the diagnostic test turned it off.
-    restore_auto: bool,
-}
-
-impl VoiceTest {
-    pub(super) fn new(window: &mut GpuiWindow, cx: &mut Context<Window>) -> Self {
-        Self {
-            phrase: line_input(window, cx, PHRASE_PLACEHOLDER.into(), DEFAULT_PHRASE, false),
-            recording: false,
-            restore_auto: false,
-        }
-    }
-
-    /// Remembers whether the test has to hand auto detection back.
-    pub(crate) fn start_test(&mut self, auto: bool) {
-        self.restore_auto = auto;
-    }
-
-    /// Ends the test, reporting whether auto detection has to be restored.
-    pub(crate) fn stop_test(&mut self) -> bool {
-        std::mem::take(&mut self.restore_auto)
-    }
-
-    pub(super) fn rebind(&mut self, window: &mut GpuiWindow, cx: &mut Context<Window>) {
-        let current = self.phrase.read(cx).value();
-        let text = if current.is_empty() {
-            DEFAULT_PHRASE.into()
-        } else {
-            current
-        };
-        self.phrase = line_input(window, cx, PHRASE_PLACEHOLDER.into(), text, false);
-    }
-
-    /// The microphone check and the speech probe of `この端末`.
-    pub(super) fn card(
-        &self,
-        voice: &VoiceDiagnostics,
-        vad: VadPreset,
-        theme: &Theme,
-        cx: &Context<Window>,
-    ) -> AnyElement {
-        let phrase = self.phrase.clone();
-        let level = voice.input_level.min(100) as f32;
-        div()
-            .w_full()
-            .v_flex()
-            .gap(px(4.))
-            .child(widgets::section_heading("音声", None, theme))
-            .child(
-                widgets::card(theme)
-                    .child(mic_row(voice, theme, cx))
-                    .child(engine_row(voice, theme))
-                    .child(widgets::row_frame(
-                        true,
-                        "入力レベル",
-                        None,
-                        meter(level, theme),
-                        theme,
-                    ))
-                    .child(mode_row(voice, self.recording, theme, cx))
-                    .child(preset_row(
-                        PresetRow {
-                            id: "voice-sensitivity",
-                            title: "検出感度",
-                            labels: SENSITIVITIES.map(|(label, _)| label),
-                            selected: endpoint_index(&SENSITIVITIES, &vad.sensitivity),
-                        },
-                        theme,
-                        cx,
-                        move |window, index, cx| {
-                            if let Some((_, sensitivity)) = SENSITIVITIES.get(index) {
-                                window.set_vad_sensitivity(*sensitivity, cx);
-                            }
-                        },
-                    ))
-                    .child(preset_row(
-                        PresetRow {
-                            id: "voice-pause",
-                            title: "発話終了待ち",
-                            labels: PAUSES.map(|(label, _)| label),
-                            selected: endpoint_index(&PAUSES, &vad.pause),
-                        },
-                        theme,
-                        cx,
-                        move |window, index, cx| {
-                            if let Some((_, pause)) = PAUSES.get(index) {
-                                window.set_vad_pause(*pause, cx);
-                            }
-                        },
-                    ))
-                    .child(aec_row(vad.aec_enabled, theme, cx))
-                    .child(widgets::row_frame(
-                        true,
-                        "読み上げ",
-                        None,
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_flex()
-                            .gap(px(8.))
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.phrase)))
-                            .child(widgets::action_button(
-                                "test-voice",
-                                "読み上げ",
-                                ButtonStyle::new(Tone::Primary).icon(Icon::Volume2),
-                                cx,
-                                move |window, _, cx| {
-                                    window.test_speech(value(&phrase, cx), cx);
-                                },
-                            ))
-                            .into_any_element(),
-                        theme,
-                    )),
-            )
-            .into_any_element()
-    }
-}
-
-/// One picker row of the detection presets.
-#[derive(Clone, Copy)]
-struct PresetRow {
-    id: &'static str,
-    title: &'static str,
-    labels: [&'static str; 3],
-    /// The index of the current choice.
-    selected: usize,
-}
-
-fn endpoint_index<T: PartialEq>(choices: &[(&'static str, T)], value: &T) -> usize {
-    choices
-        .iter()
-        .position(|(_, choice)| choice == value)
-        .unwrap_or(1)
-}
-
-/// One detection preset row: a picker over `labels` that reports its index.
-fn preset_row(
-    row: PresetRow,
-    theme: &Theme,
-    cx: &Context<Window>,
-    on_select: impl Fn(&mut Window, usize, &mut Context<Window>) + 'static,
-) -> AnyElement {
-    let PresetRow {
-        id,
-        title,
-        labels,
-        selected,
-    } = row;
-    let choices = labels
-        .iter()
-        .map(|label| Choice::plain((*label).to_owned()))
-        .collect();
-    let current = labels
-        .get(selected)
-        .copied()
-        .unwrap_or(labels[1])
-        .to_owned();
-    let select = widgets::deferred_value(cx, move |window, value: &String, _, cx| {
-        if let Some(index) = labels.iter().position(|label| label == value) {
-            on_select(window, index, cx);
-        }
-    });
-    widgets::row_frame(
-        true,
-        title,
-        None,
-        div()
-            .w(px(180.))
-            .child(Picker {
-                id: id.into(),
-                selected: current,
-                placeholder: title,
-                choices,
-                on_select: select,
-            })
-            .into_any_element(),
-        theme,
-    )
-    .into_any_element()
-}
-
-/// The echo canceller switch, so a reply never opens the gate as speech.
-fn aec_row(on: bool, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let tone = if on {
-        StatusTone::Ok.pill("有効", theme)
-    } else {
-        StatusTone::Neutral.pill("オフ", theme)
-    };
-    widgets::row_frame(
-        true,
-        "エコーキャンセル (AEC3)",
-        Some(tone),
-        crate::ui::widgets::toggle_switch(
-            "voice-aec",
-            on,
-            true,
-            theme,
-            widgets::deferred(cx, move |window, _, cx| {
-                window.set_vad_aec(!on, cx);
-            }),
-        ),
-        theme,
-    )
-    .into_any_element()
-}
-
-/// The engine badge: which detector and turn detector are actually serving.
-fn engine_row(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
-    let label = if voice.engine_label.is_empty() {
-        "Earshot VAD（モデル準備中...）"
-    } else {
-        voice.engine_label.as_str()
-    };
-    let tone = if label.contains("未取得") {
-        StatusTone::Danger
-    } else if label.contains("Silero") {
-        StatusTone::Ok
-    } else {
-        StatusTone::Neutral
-    };
-    widgets::row_frame(
-        true,
-        "検出エンジン",
-        None,
-        div()
-            .flex_1()
-            .min_w_0()
-            .h_flex()
-            .gap(px(8.))
-            .child(tone.pill(label.to_owned(), theme))
-            .into_any_element(),
-        theme,
-    )
-    .into_any_element()
-}
-
-/// The microphone state, its error and the mute toggle.
-fn mic_row(voice: &VoiceDiagnostics, theme: &Theme, cx: &Context<Window>) -> AnyElement {
-    let muted = voice.muted;
-    widgets::row_frame(
-        false,
-        "マイク",
-        None,
-        div()
-            .h_flex()
-            .gap(px(8.))
-            .child(mic_pill(voice, theme))
-            .when(voice.mic_error.is_some(), |row| {
-                row.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(theme.danger_fg)
-                        .child(voice.mic_status()),
-                )
-            })
-            .child(widgets::action_button(
-                "voice-mic-toggle",
-                if muted {
-                    "ミュート解除"
-                } else {
-                    "ミュート"
-                },
-                ButtonStyle::new(Tone::Ghost).icon(if muted { Icon::Mic } else { Icon::MicOff }),
-                cx,
-                |window, _, cx| window.toggle_microphone_mute(cx),
+pub(super) fn groups(_: &App) -> Vec<SettingGroup> {
+    vec![
+        SettingGroup::new()
+            .title("マイク")
+            .item(microphone())
+            .item(SettingItem::new("入力レベル", SettingField::render(level)))
+            .item(choice(
+                "話しかけ方",
+                MODES,
+                |cx| Desk::of(cx).ears.mode(),
+                |mode, cx| Desk::of(cx).ears.set_mode(mode),
             ))
-            .into_any_element(),
-        theme,
-    )
+            .item(test()),
+        SettingGroup::new()
+            .title("聞き取り")
+            .item(choice(
+                "検出感度",
+                SENSITIVITIES,
+                |cx| Desk::of(cx).preferences.get().detection.sensitivity,
+                |sensitivity, cx| prefer(cx, |next| next.detection.sensitivity = sensitivity),
+            ))
+            .item(choice(
+                "話し終わりを待つ長さ",
+                PAUSES,
+                |cx| Desk::of(cx).preferences.get().detection.pause,
+                |pause, cx| prefer(cx, |next| next.detection.pause = pause),
+            ))
+            .item(SettingItem::new(
+                "話し終わりの判定",
+                SettingField::render(|_, _, cx| judge(cx)),
+            )),
+        SettingGroup::new().title("読み上げ").item(phrase()),
+    ]
 }
 
-/// The detection mode, the live detection state and the manual microphone test.
-fn mode_row(
-    voice: &VoiceDiagnostics,
-    recording: bool,
-    theme: &Theme,
-    cx: &Context<Window>,
-) -> AnyElement {
-    let modes = ["自動検出", "押して話す"];
-    let select = widgets::deferred_value(cx, move |window, value: &String, _, cx| {
-        window.set_auto_mic(value == modes[0], cx);
+fn microphone() -> SettingItem {
+    let field = SettingField::render(|_, _, cx| {
+        let voice = Desk::of(cx).ears.now();
+        let (tone, label): (_, SharedString) = match &voice.hearing.failure {
+            Some(reason) => (TagVariant::Danger, reason.clone().into()),
+            None if voice.hearing.listens() => (TagVariant::Success, "使用中".into()),
+            None => (TagVariant::Secondary, "未使用".into()),
+        };
+        pill(tone, label)
     });
-    let mut controls = div()
-        .h_flex()
-        .flex_wrap()
-        .gap(px(8.))
-        .child(
-            div().w(px(135.)).child(Picker {
-                id: "voice-input-mode".into(),
-                selected: if voice.auto_vad { modes[0] } else { modes[1] }.to_owned(),
-                placeholder: "入力モード",
-                choices: modes
-                    .into_iter()
-                    .map(|mode| Choice::plain(mode.to_owned()))
-                    .collect(),
-                on_select: select,
-            }),
-        )
-        .child(widgets::action_button(
-            "test-mic",
-            if recording {
-                "録音を停止して再生"
-            } else {
-                "マイクをテスト"
-            },
-            ButtonStyle::new(if recording { Tone::Mint } else { Tone::Soft }).icon(Icon::Mic),
-            cx,
-            |window, _, cx| window.toggle_voice_test(cx),
-        ));
-    if let Some(pill) = detection_pill(voice, theme) {
-        controls = controls.child(pill);
-    }
-    widgets::row_frame(true, "入力モード", None, controls.into_any_element(), theme)
+    SettingItem::new("マイク", field)
 }
 
-/// What the detector and the recognizer are doing right now, if anything.
-fn detection_pill(voice: &VoiceDiagnostics, theme: &Theme) -> Option<AnyElement> {
-    if voice.gate_open {
-        return Some(StatusTone::Ok.pill("発話検出中", theme));
-    }
-    if !voice.auto_vad && voice.stt_status.is_empty() {
-        return None;
-    }
-    let label = if voice.stt_status.is_empty() {
-        "待機中"
-    } else {
-        voice.stt_status.as_str()
-    };
-    let tone = if label.contains("できません") {
-        StatusTone::Danger
-    } else {
-        StatusTone::Neutral
-    };
-    Some(tone.pill(label.to_owned(), theme))
-}
-
-fn mic_pill(voice: &VoiceDiagnostics, theme: &Theme) -> AnyElement {
-    if voice.mic_error.is_some() {
-        return StatusTone::Danger.pill("デバイスエラー", theme);
-    }
-    if voice.muted {
-        return StatusTone::Warn.pill("ミュート中", theme);
-    }
-    if voice.mic_ready {
-        StatusTone::Ok.pill("準備完了", theme)
-    } else {
-        StatusTone::Idle.pill("未接続", theme)
-    }
-}
-
-fn meter(level: f32, theme: &Theme) -> AnyElement {
+fn level(
+    _: &gpui::component::setting::RenderOptions,
+    _: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement + use<> {
+    let heard = Desk::of(cx).ears.now().hearing.level;
     div()
-        .w_full()
-        .h(px(8.))
-        .rounded_full()
-        .bg(theme.bg_blush)
-        .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .w(gpui::relative((level / 100.).clamp(0., 1.)))
-                .rounded_full()
-                .bg(if level > 1.0 {
-                    theme.mint
-                } else {
-                    theme.ink_placeholder
-                }),
-        )
-        .into_any_element()
+        .w(px(180.))
+        .child(Progress::new("microphone-level").value(heard as f32))
+}
+
+/// Records while it is pressed in, and plays what it heard.
+fn test() -> SettingItem {
+    let field = SettingField::render(|_, _, cx| {
+        let ears = &Desk::of(cx).ears;
+        let recording = ears.holds(Hold::Test);
+        let doing = doing(&ears.now());
+        div()
+            .h_flex()
+            .gap_2()
+            .children(doing.map(|(tone, label)| pill(tone, label)))
+            .child(
+                Button::new("microphone-test")
+                    .label(if recording {
+                        "録音を止めて再生"
+                    } else {
+                        "録音する"
+                    })
+                    .on_click(move |_, _, cx| {
+                        let ears = &Desk::of(cx).ears;
+                        if recording {
+                            ears.release(Hold::Test);
+                        } else {
+                            ears.press(Hold::Test);
+                        }
+                    }),
+            )
+    });
+    SettingItem::new("マイクのテスト", field)
+}
+
+/// What the detector and the recognizer are doing, if anything.
+fn doing(voice: &VoiceStatus) -> Option<(TagVariant, &'static str)> {
+    Some(match voice.recognition {
+        Recognition::Failed(reason) => (TagVariant::Danger, reason),
+        _ if voice.hearing.speech => (TagVariant::Success, "発話検出中"),
+        Recognition::Recording => (TagVariant::Info, "録音中"),
+        Recognition::Sending => (TagVariant::Info, "送信中"),
+        Recognition::Recognizing => (TagVariant::Info, "認識中"),
+        Recognition::Idle if voice.hearing.listens() => (TagVariant::Info, "待機中"),
+        Recognition::Idle => return None,
+    })
+}
+
+/// What tells that a pause ends what is said: the model that the desktop
+/// downloads, or the length of the pause.
+fn judge(cx: &App) -> impl IntoElement + use<> {
+    let (tone, label) = match Desk::of(cx).ears.now().hearing.judge {
+        Judge::Preparing => (TagVariant::Info, "無音の長さ（モデルを準備中）"),
+        Judge::Silence => (TagVariant::Warning, "無音の長さ（モデル未取得）"),
+        Judge::Model => (TagVariant::Success, "Smart Turn"),
+    };
+    pill(tone, label)
+}
+
+/// A sentence for the first companion on this device to say.
+fn phrase() -> SettingItem {
+    let field = SettingField::render(|_, window, cx| {
+        let phrase = window.use_keyed_state("voice-phrase", cx, |window, cx| {
+            InputState::new(window, cx).default_value(PHRASE)
+        });
+        let text = phrase.read(cx).value();
+        let speaker = host(cx).here().next().map(|companion| companion.id.clone());
+        let missing = text.trim().is_empty() || speaker.is_none();
+        div()
+            .h_flex()
+            .gap_2()
+            .child(Input::new(&phrase).aria_label("読み上げる文").w(px(260.)))
+            .child(
+                Button::new("voice-test")
+                    .label("読み上げる")
+                    .disabled(missing)
+                    .on_click(move |_, _, cx| {
+                        let request = w::SpeakRequest {
+                            companion_id: speaker.clone().unwrap_or_default(),
+                            text: text.to_string(),
+                            ..Default::default()
+                        };
+                        tell(cx, async move |clients| clients.voice.speak(request).await);
+                    }),
+            )
+    });
+    SettingItem::new("読み上げのテスト", field)
+        .description("この端末にいるコンパニオンの声で読み上げます。")
+        .layout(Axis::Vertical)
 }

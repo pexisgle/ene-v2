@@ -1,3 +1,5 @@
+//! Identifiers short and plain enough for a path, a header or a log.
+
 use std::{borrow::Borrow, fmt};
 
 #[derive(Debug)]

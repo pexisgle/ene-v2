@@ -1,33 +1,29 @@
 //! The servers Rig reaches: the providers it knows natively, and any server on
 //! OpenAI's protocol, the host's own engines among them.
 
-use super::{
-    Hearing, SampleStream, SpeechParams, await_gate, buffered, language_of, transcription_wav,
-};
+use super::{SampleStream, hearing, speaking};
 use crate::{
-    error::{denied, invalid},
-    model::{Model, adapters::is_compatible, provider_error, text_setting},
-    voice::Tuning,
-    voice::voicevox::SynthGate,
+    error::{invalid, status_error},
+    local::catalog::Spec,
+    model::{Settings, adapters::COMPATIBLE, provider_error, server::Server},
+    settings::Values,
+    voice::{Pcm, Voice, wav},
 };
-use anyhow::{Context as _, Result, ensure};
-use ene_rpc::{Connection, VoiceCatalog};
-use futures_util::StreamExt as _;
+use anyhow::Result;
+use ene_rpc::{ModelProvider, SettingField};
+use futures_util::{StreamExt as _, stream::once};
 use rig_core::{
     audio_generation::AudioGenerationRequestBuilder,
     catalog::{Catalog, ModelFacts},
     completion::{CompletionRequest, CompletionResponse},
-    http_client::HttpClientExt as _,
     providers::{
         gemini::GeminiConfig,
         openai::{OpenAIConfig, Route},
         registry::{ProviderConfig, ProviderId},
     },
 };
-use serde_json::json;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
 /// Rig needs a key to build a request; the connection's HTTP client replaces it
 /// with the real credential.
@@ -42,56 +38,91 @@ const GEMINI_VOICE: &str = "Kore";
 /// What a provider that serves no such role is refused with.
 const NOT_COMPATIBLE: &str = "role requires an OpenAI-compatible provider";
 
+#[derive(Clone)]
 pub(crate) struct Rig {
+    server: Server,
     config: ProviderConfig,
     /// The catalog entry a native provider's models are filed under; a server on
     /// OpenAI's protocol has none.
-    provider: Option<ProviderId>,
-    /// The dialect one of the host's own engines hears in; `None` for the OpenAI
-    /// route Rig speaks itself.
-    hearing: Option<Hearing>,
-    /// Whether its models are listed only for a key it accepts, as OpenRouter's are.
-    keyed: bool,
+    vendor: Option<ProviderId>,
+    /// The path its models are listed only for a key it accepts, as OpenRouter's
+    /// are.
+    key_check: Option<&'static str>,
+    /// The host's own model behind the server, when it is one: the dialect its
+    /// engine hears in, and the wording its embedding model expects.
+    local: Option<&'static Spec>,
+    speech: Speech,
+}
+
+/// How a server on OpenAI's protocol speaks.
+#[derive(Clone, Default)]
+struct Speech {
+    /// What a voice may say to it.
+    voice: Vec<SettingField>,
+    /// Whether it is told a whole utterance as it is written.
+    streamed: bool,
 }
 
 impl Rig {
-    /// A provider Rig speaks natively, on the connection's own endpoint.
-    pub(crate) fn native(vendor: &'static str, keyed: bool, base: &str) -> Result<Self> {
+    /// A provider Rig speaks natively, on the server's own address.
+    pub(crate) fn native(
+        server: Server,
+        vendor: &'static str,
+        key_check: Option<&'static str>,
+        voice: Vec<SettingField>,
+    ) -> Result<Self> {
         let provider = ProviderId::catalog(vendor);
         let config = provider
             .and_then(|provider| provider.config(PLACEHOLDER_KEY))
             .ok_or_else(|| invalid("unknown provider adapter"))?
-            .with_base_url(base);
+            .with_base_url(server.base());
         Ok(Self {
+            server,
             config,
-            provider,
-            hearing: None,
-            keyed,
+            vendor: provider,
+            key_check,
+            local: None,
+            speech: Speech {
+                voice,
+                streamed: false,
+            },
         })
     }
 
-    /// A server on OpenAI's protocol, heard the way `hearing` says.
+    /// A server on OpenAI's protocol.
     pub(crate) fn compatible(
-        connection: &Connection,
-        base: &str,
-        hearing: Option<Hearing>,
-    ) -> Result<Self> {
+        server: Server,
+        provider: &ModelProvider,
+        local: Option<&'static Spec>,
+        voice: Vec<SettingField>,
+    ) -> Self {
+        let declared = COMPATIBLE.settings();
+        let says = Values::of(&declared, &provider.settings);
+        let route = match says.choice("api") {
+            Some("responses") => Route::Responses,
+            _ => Route::Chat,
+        };
         let config = ProviderConfig::OpenAi(
             OpenAIConfig::new(PLACEHOLDER_KEY)
-                .with_base_url(base)
-                .with_route(route(connection)?),
+                .with_base_url(server.base())
+                .with_route(route),
         );
-        Ok(Self {
+        Self {
+            server,
             config,
-            provider: None,
-            hearing,
-            keyed: false,
-        })
+            vendor: None,
+            key_check: None,
+            local,
+            speech: Speech {
+                voice,
+                streamed: says.choice("speech") == Some("stream"),
+            },
+        }
     }
 
     /// Sakura's own quirks: Chat Completions only, and an embedding reply that
     /// carries no usage and takes no width.
-    pub(crate) fn sakura(base: &str) -> Self {
+    pub(crate) fn sakura(server: Server) -> Self {
         use rig_core::providers::openai::wire::{Dialect, DimensionsField, Quirks};
         let mut quirks = Quirks::openai();
         quirks.completion_route = Route::Chat;
@@ -106,618 +137,230 @@ impl Rig {
         Self {
             config: ProviderConfig::OpenAi(
                 OpenAIConfig::with_key(&dialect, PLACEHOLDER_KEY)
-                    .with_base_url(base)
+                    .with_base_url(server.base())
                     .with_route(Route::Chat),
             ),
-            provider: None,
-            hearing: None,
-            keyed: false,
+            server,
+            vendor: None,
+            key_check: None,
+            local: None,
+            speech: Speech::default(),
         }
     }
 
-    pub(super) fn name(&self) -> &'static str {
-        match self.hearing {
-            Some(Hearing::Llama | Hearing::Whisper | Hearing::Speech) => "local",
-            _ if matches!(self.config, ProviderConfig::Gemini(_)) => "gemini",
-            _ => "openai",
-        }
+    /// The server its models are reached at.
+    pub(in crate::model) fn server(&self) -> &Server {
+        &self.server
     }
 
     pub(super) async fn reply(
         &self,
-        model: &Model,
+        id: &str,
         request: &CompletionRequest,
-        progress: Option<&mpsc::Sender<Option<String>>>,
+        written: Option<&mpsc::UnboundedSender<String>>,
     ) -> Result<CompletionResponse> {
-        let facts = self.provider.map_or_else(ModelFacts::default, |provider| {
-            Catalog::builtin().facts(provider, &model.selection.model)
+        let facts = self.vendor.map_or_else(ModelFacts::default, |vendor| {
+            Catalog::builtin().facts(vendor, id)
         });
-        let completion =
-            self.config
-                .completion_model(&model.selection.model, model.http.clone(), facts);
-        let Some(progress) = progress else {
+        let completion = self
+            .config
+            .completion_model(id, self.server.client(), facts);
+        let Some(written) = written else {
             return completion
                 .call(request.clone())
                 .await
                 .map_err(provider_error);
         };
         let mut stream = completion.stream(request.clone()).map_err(provider_error)?;
-        let mut text = String::new();
-        let mut last_flush = std::time::Instant::now();
         while let Some(item) = stream.next().await {
             if let rig_core::streaming::Item::Event(rig_core::streaming::StreamEvent::Text {
-                text: delta,
+                text,
                 ..
             }) = item.map_err(provider_error)?
             {
-                text.push_str(&delta);
-                if crate::model::response::flush_due(&text, &delta, last_flush.elapsed()) {
-                    let _closed = progress.send(Some(std::mem::take(&mut text))).await;
-                    last_flush = std::time::Instant::now();
-                }
+                // Every text the server sent reaches the listener as it arrives,
+                // untimed: nothing on this path may slow the model down.
+                let _closed = written.send(text);
             }
-        }
-        if !text.is_empty() {
-            let _closed = progress.send(Some(text)).await;
         }
         stream.finish().await.map_err(provider_error)
     }
 
     pub(super) async fn embed(
         &self,
-        model: &Model,
+        id: &str,
         mut inputs: Vec<String>,
         query: bool,
         pinned: Option<usize>,
-        cancel: &CancellationToken,
     ) -> Result<Vec<Vec<f64>>> {
-        let (query_prefix, document_prefix) = self
-            .hearing
-            .map_or(("", ""), |hearing| hearing.prefixes(&model.selection.model));
-        let prefix = if query { query_prefix } else { document_prefix };
-        inputs
-            .iter_mut()
-            .for_each(|input| input.insert_str(0, prefix));
+        let prefix = match (query, self.local) {
+            (true, Some(spec)) => spec.query_prefix,
+            (false, Some(spec)) => spec.document_prefix,
+            _ => "",
+        };
+        for input in &mut inputs {
+            input.insert_str(0, prefix);
+        }
+        let client = self.server.client();
         let embedding = match &self.config {
-            ProviderConfig::Gemini(config) => config
-                .clone()
-                .connect(model.http.clone())
-                .embedding(&model.selection.model, pinned)
-                .erase(),
-            ProviderConfig::OpenAi(config) => config
-                .clone()
-                .connect(model.http.clone())
-                .embedding(&model.selection.model, pinned)
-                .erase(),
+            ProviderConfig::Gemini(config) => {
+                config.clone().connect(client).embedding(id, pinned).erase()
+            }
+            ProviderConfig::OpenAi(config) => {
+                config.clone().connect(client).embedding(id, pinned).erase()
+            }
             ProviderConfig::Anthropic(_) => return Err(invalid(NOT_COMPATIBLE)),
         };
-        let vectors = tokio::select! {
-            () = cancel.cancelled() => anyhow::bail!("embedding cancelled"),
-            reply = embedding.call(inputs) => reply.map_err(provider_error)?,
-        };
+        let vectors = embedding.call(inputs).await.map_err(provider_error)?;
         Ok(vectors.embeddings.into_iter().map(|v| v.vec).collect())
     }
 
     pub(super) fn samples<'a>(
         &'a self,
-        model: &'a Model,
+        id: &'a str,
+        settings: &'a Settings,
         text: &'a str,
-        params: SpeechParams<'a>,
-        gate: Option<SynthGate>,
-        cancel: &'a CancellationToken,
+        voice: &'a Voice,
     ) -> SampleStream<'a> {
         match &self.config {
             // Gemini answers a sentence whole, in a voice it names itself.
-            ProviderConfig::Gemini(config) => buffered(
-                gate,
-                cancel,
-                gemini_speech(config, model, params.voice, text, cancel),
-            ),
-            ProviderConfig::OpenAi(_) => speech_stream(model, text, params, gate, cancel),
-            ProviderConfig::Anthropic(_) => Box::pin(futures_util::stream::once(async {
-                Err(invalid(NOT_COMPATIBLE))
-            })),
+            ProviderConfig::Gemini(config) => {
+                Box::pin(once(gemini_speech(config, &self.server, id, voice, text)))
+            }
+            ProviderConfig::OpenAi(_) => {
+                let request = speaking::request(id, settings, voice, &self.speech.voice);
+                wav::stream(speaking::say(&self.server, request, text))
+            }
+            ProviderConfig::Anthropic(_) => Box::pin(once(async { Err(invalid(NOT_COMPATIBLE)) })),
         }
+    }
+
+    pub(super) fn converses(&self) -> bool {
+        self.speech.streamed
+    }
+
+    pub(super) fn converse<'a>(
+        &'a self,
+        id: &str,
+        settings: &Settings,
+        sentences: mpsc::UnboundedReceiver<String>,
+        voice: &Voice,
+    ) -> SampleStream<'a> {
+        let request = speaking::request(id, settings, voice, &self.speech.voice);
+        speaking::converse(&self.server, request, sentences)
     }
 
     pub(super) async fn transcribe(
         &self,
-        model: &Model,
-        pcm: &[u8],
-        cancel: &CancellationToken,
+        id: &str,
+        settings: &Settings,
+        wav: Vec<u8>,
     ) -> Result<String> {
-        let Some(hearing) = self.hearing else {
+        let Some(spec) = self.local else {
+            let client = self.server.client();
             let transcriber = match &self.config {
-                ProviderConfig::Gemini(config) => config
-                    .clone()
-                    .connect(model.http.clone())
-                    .transcription(&model.selection.model)
-                    .erase(),
-                ProviderConfig::OpenAi(config) => config
-                    .clone()
-                    .connect(model.http.clone())
-                    .transcription(&model.selection.model)
-                    .erase(),
+                ProviderConfig::Gemini(config) => {
+                    config.clone().connect(client).transcription(id).erase()
+                }
+                ProviderConfig::OpenAi(config) => {
+                    config.clone().connect(client).transcription(id).erase()
+                }
                 ProviderConfig::Anthropic(_) => return Err(invalid(NOT_COMPATIBLE)),
             };
-            let wav = transcription_wav(pcm)?;
             let mut request = rig_core::transcription::TranscriptionRequestBuilder::new(wav)
                 .filename(Some("input.wav".into()));
-            if let Some(language) = language_of(model) {
-                request = request.language(language);
+            if let Some(language) = settings.language.as_deref() {
+                request = request.language(language.to_owned());
             }
-            let reply = tokio::select! {
-                () = cancel.cancelled() => return Err(denied("transcription cancelled")),
-                reply = transcriber.call(request.build()) => reply.map_err(provider_error)?,
-            };
+            let reply = transcriber
+                .call(request.build())
+                .await
+                .map_err(provider_error)?;
             return Ok(reply.text);
         };
-        super::hearing::hear(model, hearing, pcm, cancel).await
+        hearing::hear(spec.engine, &self.server, id, settings, wav).await
     }
 
-    pub(super) fn voices(&self) -> VoiceCatalog {
-        match &self.config {
-            ProviderConfig::Gemini(_) => VoiceCatalog {
-                custom_voice: true,
-                ..Default::default()
-            },
-            _ => VoiceCatalog {
-                custom_voice: true,
-                speed: true,
-                settings: vec![text_setting("instructions", "話し方の指示", "")],
-                ..Default::default()
-            },
+    pub(super) async fn models(&self) -> Result<Vec<String>> {
+        if let Some(path) = self.key_check {
+            let request = http::Request::get(format!("{}{path}", self.server.base()))
+                .body(bytes::Bytes::new())?;
+            tokio::time::timeout(KEY_TIMEOUT, self.server.send(request))
+                .await
+                .map_err(|_| status_error(None))??;
         }
-    }
-
-    pub(super) async fn models(&self, model: &Model) -> Result<Vec<String>> {
-        if self.keyed {
-            let request = http::Request::get(format!("{}/key", model.endpoint));
-            let answer = tokio::time::timeout(
-                KEY_TIMEOUT,
-                model.http.send(request.body(bytes::Bytes::new())?),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or(crate::error::status_error(None))?;
-            if !answer.status().is_success() {
-                return Err(crate::error::status_error(Some(answer.status())).into());
-            }
-        }
+        let client = self.server.client();
         let list = match &self.config {
-            ProviderConfig::Gemini(config) => {
-                config
-                    .clone()
-                    .connect(model.http.clone())
-                    .list_models()
-                    .await
-            }
-            ProviderConfig::OpenAi(config) => {
-                config
-                    .clone()
-                    .connect(model.http.clone())
-                    .list_models()
-                    .await
-            }
-            ProviderConfig::Anthropic(config) => {
-                config
-                    .clone()
-                    .connect(model.http.clone())
-                    .list_models()
-                    .await
-            }
+            ProviderConfig::Gemini(config) => config.clone().connect(client).list_models().await,
+            ProviderConfig::OpenAi(config) => config.clone().connect(client).list_models().await,
+            ProviderConfig::Anthropic(config) => config.clone().connect(client).list_models().await,
         }
         .map_err(provider_error)?;
         Ok(list.data.into_iter().map(|model| model.id).collect())
     }
 }
 
-/// Gemini's buffered speech, decoded off the async runtime.
+/// One sentence from Gemini, which answers it whole.
 async fn gemini_speech(
     config: &GeminiConfig,
-    model: &Model,
-    voice: &str,
+    server: &Server,
+    id: &str,
+    voice: &Voice,
     text: &str,
-    cancel: &CancellationToken,
-) -> Result<(Vec<u8>, u32)> {
-    let provider = config.clone().connect(model.http.clone());
-    let voice = if voice.trim().is_empty() {
-        GEMINI_VOICE
-    } else {
-        voice.trim()
-    };
-    let request = AudioGenerationRequestBuilder::new(text, voice).build();
-    let generation = provider
-        .audio_generation(&model.selection.model)
-        .call(request);
-    let response = tokio::select! {
-        () = cancel.cancelled() => return Err(denied("speech cancelled")),
-        result = generation => result.map_err(provider_error)?,
-    };
-    // A long clip would otherwise stall every other speech and transcription task
-    // on the worker.
-    tokio::task::spawn_blocking(move || crate::voice::wav::decode_wav(&response.audio))
+) -> Result<Pcm> {
+    let provider = config.clone().connect(server.client());
+    let request = AudioGenerationRequestBuilder::new(text, voice.speaker_or(GEMINI_VOICE)).build();
+    let response = provider
+        .audio_generation(id)
+        .call(request)
         .await
-        .context("audio decoding task failed")?
-}
-
-pub(crate) fn route(connection: &Connection) -> Result<Route> {
-    let options = connection.options_json.trim();
-    if !is_compatible(&connection.adapter) || options.is_empty() {
-        return Ok(Route::Chat);
-    }
-    let options: serde_json::Value = serde_json::from_str(options)
-        .map_err(|_| crate::error::reject(ene_rpc::ErrorReason::OptionsNotObject))?;
-    match options.get("api") {
-        None => Ok(Route::Chat),
-        Some(serde_json::Value::String(api)) if api == "chat" => Ok(Route::Chat),
-        Some(serde_json::Value::String(api)) if api == "responses" => Ok(Route::Responses),
-        Some(_) => Err(invalid(
-            r#"provider option "api" must be "chat" or "responses""#,
-        )),
-    }
-}
-
-fn speech_stream<'a>(
-    model: &'a Model,
-    text: &'a str,
-    params: SpeechParams<'a>,
-    gate: Option<SynthGate>,
-    cancel: &'a CancellationToken,
-) -> SampleStream<'a> {
-    Box::pin(async_stream::try_stream! {
-        await_gate(gate, cancel).await?;
-        let request = speech_request(model, text, params.voice, params.tuning)?;
-        let response = speech_response(model, request, cancel).await?;
-        let mut body = response.into_body();
-        let mut buffer: Vec<u8> = Vec::new();
-        let mut rate = None;
-        let mut total = 0;
-        let mut chunk = next_chunk(&mut body, cancel).await?;
-        loop {
-            let end = chunk.is_none();
-            if let Some(bytes) = chunk {
-                buffer.extend_from_slice(&bytes);
-            } else if rate.is_none() && !buffer.starts_with(b"RIFF") {
-                rate = Some(crate::voice::WIRE_RATE);
-            }
-            if rate.is_none() {
-                rate = framing(&mut buffer)?;
-            }
-            if let Some(sample_rate) = rate {
-                let pcm = crate::voice::wav::take_aligned(&mut buffer);
-                if !pcm.is_empty() {
-                    total += pcm.len();
-                    if total > crate::voice::MAX_AUDIO {
-                        Err(anyhow::anyhow!("speech exceeds audio budget"))?;
-                    }
-                    yield (pcm, sample_rate);
-                }
-            }
-            if end {
-                break;
-            }
-            chunk = next_chunk(&mut body, cancel).await?;
-        }
-        if !buffer.is_empty() {
-            Err(anyhow::anyhow!(
-                "the speech server's audio ended inside a sample"
-            ))?;
-        }
-        if rate.is_none() {
-            Err(anyhow::anyhow!("the speech server returned no audio"))?;
-        }
-    })
-}
-
-fn speech_request(
-    model: &Model,
-    text: &str,
-    voice: &str,
-    tuning: &Tuning,
-) -> Result<http::Request<bytes::Bytes>> {
-    let voice = if voice.trim().is_empty() {
-        "alloy"
-    } else {
-        voice.trim()
-    };
-    let mut body = serde_json::Map::new();
-    body.insert("model".into(), json!(model.selection.model));
-    body.insert("input".into(), json!(text));
-    body.insert("voice".into(), json!(voice));
-    body.insert("response_format".into(), json!("pcm"));
-    body.insert("speed".into(), json!(tuning.speed));
-    // An engine's own switches, such as OpenAI's `instructions`, ride along as they
-    // are, unless they would redefine the request; the guide keys are ene's own.
-    for (key, value) in model.params.extra_body.iter().chain(&tuning.params) {
-        if !matches!(
-            key.as_str(),
-            "model" | "input" | "voice" | "response_format" | "speech_guide" | "speech_markup"
-        ) {
-            body.insert(key.clone(), value.clone());
-        }
-    }
-    let url = format!("{}/audio/speech", model.endpoint.trim_end_matches('/'));
-    let body = serde_json::to_vec(&serde_json::Value::Object(body))?;
-    Ok(http::Request::post(url)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(bytes::Bytes::from(body))?)
-}
-
-async fn speech_response(
-    model: &Model,
-    request: http::Request<bytes::Bytes>,
-    cancel: &CancellationToken,
-) -> Result<rig_core::http_client::StreamingResponse> {
-    let answer = tokio::select! {
-        () = cancel.cancelled() => Err(denied("speech cancelled"))?,
-        answer = model.http.send_streaming(request) => answer,
-    };
-    // The transport's own message can quote the request, which carries the
-    // character's words, so only the failure itself reaches the log.
-    let response = answer.map_err(|_| anyhow::anyhow!("the speech server is unreachable"))?;
-    let status = response.status();
-    ensure!(
-        status.is_success(),
-        "the speech server refused the request: {status}"
-    );
-    Ok(response)
-}
-
-async fn next_chunk(
-    chunks: &mut rig_core::http_client::BoxedStream,
-    cancel: &CancellationToken,
-) -> Result<Option<bytes::Bytes>> {
-    tokio::select! {
-        () = cancel.cancelled() => Err(denied("speech cancelled")),
-        chunk = chunks.next() => chunk.transpose().map_err(|_| {
-            anyhow::anyhow!("the speech server's audio stopped early")
-        }),
-    }
-}
-
-fn framing(buffer: &mut Vec<u8>) -> Result<Option<u32>> {
-    const TAG: usize = 4;
-    if buffer.len() < TAG {
-        let pcm = !b"RIFF".starts_with(buffer);
-        return Ok(pcm.then_some(crate::voice::WIRE_RATE));
-    }
-    if !buffer.starts_with(b"RIFF") {
-        return Ok(Some(crate::voice::WIRE_RATE));
-    }
-    let Some(header) = crate::voice::wav::parse_wav_header(buffer)? else {
-        return Ok(None);
-    };
-    buffer.drain(..header.data_offset);
-    Ok(Some(header.sample_rate))
+        .map_err(provider_error)?;
+    wav::decode_wav(&response.audio)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::voice::{Tuning, WIRE_RATE, voicevox::SynthHints};
-    use axum::{Json, Router, body::Body, extract::State, response::IntoResponse, routing::post};
-    use bytes::Bytes;
-    use serde_json::{Value, json};
+    use crate::testing::{answers, connection_to, models, provider, selection, serve};
+    use anyhow::Result;
+    use axum::{
+        Router,
+        http::{StatusCode, Uri},
+    };
+    use ene_rpc::{ModelProvider, model_selection::Role};
+    use parking_lot::Mutex;
     use std::sync::Arc;
-    use tokio::sync::Notify;
 
-    fn connection(adapter: &str, endpoint: &str, options: &str) -> Connection {
-        Connection {
-            id: "fixture".into(),
-            revision: 1,
-            adapter: adapter.into(),
-            endpoint: endpoint.into(),
-            options_json: options.into(),
-            kind: ene_rpc::ProviderKind::Model.into(),
-            enabled: true,
-            ..Default::default()
-        }
-    }
-
-    /// The synthesis model one fixture server speaks through, at `endpoint`.
-    async fn model(state: &std::path::Path, endpoint: &str, params: &str) -> Result<Model> {
-        let db = crate::store::open(state).await?;
-        let models = crate::model::Models::new(db, state.to_owned())?;
-        let connection = connection("openai-compatible", endpoint, "");
-        let selection = ene_rpc::ModelSelection {
-            role: ene_rpc::model_selection::Role::Synthesis.into(),
-            connection_id: connection.id.clone(),
-            model: "fixture".into(),
-            params_json: params.into(),
-            ..Default::default()
-        };
-        models.model(selection, connection).await
-    }
-
-    async fn serve(
-        router: Router,
-    ) -> Result<(
-        String,
-        tokio_util::task::AbortOnDropHandle<std::io::Result<()>>,
-    )> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = format!("http://{}", listener.local_addr()?);
-        let served = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            axum::serve(listener, router).await
-        }));
-        Ok((endpoint, served))
-    }
-
-    /// The speaker every fixture sentence is spoken with.
-    fn params(tuning: &Tuning) -> SpeechParams<'_> {
-        SpeechParams {
-            voice: "fixture-voice",
-            tuning,
-            hints: SynthHints::default(),
-        }
-    }
-
-    #[test]
-    fn a_compatible_server_names_its_api_and_the_others_fix_their_own() {
-        let local = "http://127.0.0.1:18765/v1";
-        for (adapter, options, wanted) in [
-            ("openai-compatible", "", Route::Chat),
-            ("openai-compatible", r#"{"api":"chat"}"#, Route::Chat),
+    /// A compatible server is asked over the completion API its settings name,
+    /// and Sakura over its own.
+    #[tokio::test]
+    async fn a_model_is_asked_over_the_api_its_connection_names() -> Result<()> {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&asked);
+        let router = Router::new().fallback(async move |uri: Uri| {
+            record.lock().push(uri.path().to_owned());
+            StatusCode::BAD_REQUEST
+        });
+        let (_serving, base) = serve(router).await?;
+        let models = models().await?;
+        for (adapter, settings, path) in [
+            ("openai-compatible", &[][..], "/v1/chat/completions"),
             (
                 "openai-compatible",
-                r#"{"api":"responses"}"#,
-                Route::Responses,
+                &[("api", "responses")],
+                "/v1/responses",
             ),
-            // Sakura fixes its own API, whatever the options say.
-            ("sakura", r#"{"api":"responses"}"#, Route::Chat),
+            ("sakura", &[], "/v1/chat/completions"),
         ] {
-            let connection = connection(adapter, local, options);
-            assert_eq!(
-                route(&connection).unwrap_or(Route::Chat),
-                wanted,
-                "{options}"
-            );
+            let provider = ModelProvider {
+                settings: answers(settings),
+                ..provider(adapter, &format!("{base}/v1"))
+            };
+            let connection = connection_to("fixture", provider);
+            let selection = selection(Role::Dialogue, &connection.id, "fixture");
+            let model = models.model(selection, connection).await?;
+            assert!(model.text("system", "hi").await.is_err());
+            assert_eq!(asked.lock().last().map(String::as_str), Some(path));
         }
-        let unknown = connection("openai-compatible", local, r#"{"api":"soap"}"#);
-        assert!(route(&unknown).is_err());
-    }
-
-    #[test]
-    fn a_framing_waits_for_the_bytes_that_decide_it() {
-        let wav = crate::voice::wav::encode_wav(16_000, &[1, 0, 2, 0]).expect("wav");
-        assert_eq!(framing(&mut b"RIF".to_vec()).unwrap(), None);
-        assert_eq!(framing(&mut wav[..20].to_vec()).unwrap(), None);
-        // A WAV answers its own rate, and its header is the caller's to skip.
-        let mut whole = wav.clone();
-        assert_eq!(framing(&mut whole).unwrap(), Some(16_000));
-        assert_eq!(whole, wav[44..]);
-        // Anything else is raw PCM at the wire rate, left as it is.
-        assert_eq!(framing(&mut wav[44..].to_vec()).unwrap(), Some(WIRE_RATE));
-    }
-
-    /// A speech server that only sends its last piece once the first arrived.
-    #[derive(Default)]
-    struct Gate {
-        released: Notify,
-    }
-
-    async fn gated_speech(State(gate): State<Arc<Gate>>) -> impl IntoResponse {
-        let stream = async_stream::stream! {
-            yield Ok::<_, std::io::Error>(Bytes::from_static(&[1, 0, 2]));
-            gate.released.notified().await;
-            yield Ok(Bytes::from_static(&[0, 3, 0]));
-        };
-        Body::from_stream(stream)
-    }
-
-    #[tokio::test]
-    async fn a_streamed_answer_arrives_before_the_server_has_finished_it() -> Result<()> {
-        let gate = Arc::new(Gate::default());
-        let router = Router::new()
-            .route("/v1/audio/speech", post(gated_speech))
-            .with_state(Arc::clone(&gate));
-        let (endpoint, _served) = serve(router).await?;
-        let root = tempfile::tempdir()?;
-        let engine = model(root.path(), &format!("{endpoint}/v1"), "").await?;
-        let cancel = CancellationToken::new();
-        let tuning = Tuning::default();
-        let mut parts = Box::pin(engine.protocol.samples(
-            &engine,
-            "The speaker fixture is long enough",
-            params(&tuning),
-            None,
-            &cancel,
-        ));
-        // The first piece is what the server had already sent: two samples, while the
-        // odd byte of the third waits for the rest of its sample.
-        let first = tokio::time::timeout(Duration::from_millis(800), parts.next())
-            .await?
-            .context("the stream ended early")??;
-        assert_eq!(first, (vec![1, 0], WIRE_RATE));
-        // The fixture sends the rest only because that first piece arrived.
-        gate.released.notify_one();
-        let second = tokio::time::timeout(Duration::from_secs(5), parts.next())
-            .await?
-            .context("the stream ended early")??;
-        assert_eq!(second, (vec![2, 0, 3, 0], WIRE_RATE));
-        let rest = tokio::time::timeout(Duration::from_secs(5), parts.next())
-            .await
-            .context("the stream did not end")?;
-        assert!(rest.is_none(), "{rest:?}");
-        Ok(())
-    }
-
-    /// One sentence's samples, read as the whole clip they make up.
-    async fn sentence(model: &Model, text: &str, tuning: &Tuning) -> Result<Vec<u8>> {
-        let cancel = CancellationToken::new();
-        let mut parts =
-            Box::pin(
-                model
-                    .protocol
-                    .samples(model, text, params(tuning), None, &cancel),
-            );
-        let mut pcm = Vec::new();
-        while let Some(part) = parts.next().await {
-            pcm.extend(part?.0);
-        }
-        Ok(pcm)
-    }
-
-    /// What every fixture speaker was asked with.
-    #[derive(Default)]
-    struct Recorded(parking_lot::Mutex<Vec<Value>>);
-
-    async fn recorded_speech(
-        State(recorded): State<Arc<Recorded>>,
-        Json(request): Json<Value>,
-    ) -> impl IntoResponse {
-        recorded.0.lock().push(request);
-        (
-            [("content-type", "application/octet-stream")],
-            vec![1_u8, 0],
-        )
-    }
-
-    #[tokio::test]
-    async fn an_engines_own_switches_ride_along_without_redefining_the_request() -> Result<()> {
-        let recorded = Arc::new(Recorded::default());
-        let router = Router::new()
-            .route("/v1/audio/speech", post(recorded_speech))
-            .with_state(Arc::clone(&recorded));
-        let (endpoint, _served) = serve(router).await?;
-        let root = tempfile::tempdir()?;
-        let options = json!({
-            "extra_body": {
-                "num_steps": 10,
-                "cfg_scale": 1.5,
-                "model": "wrong",
-                "input": "wrong",
-                "voice": "wrong",
-                "response_format": "wav",
-                "irodori": {"mode": "fast"},
-            },
-        });
-        let engine = model(root.path(), &format!("{endpoint}/v1"), &options.to_string()).await?;
-        let tuning = Tuning {
-            speed: 1.25,
-            params: serde_json::from_value(json!({"instructions": "gentle", "num_steps": 12}))?,
-        };
-        let answer = sentence(&engine, "The style fixture is long enough", &tuning).await?;
-        assert_eq!(answer, vec![1, 0]);
-        let body = recorded.0.lock().remove(0);
-        // The reserved fields are the request's own.
-        assert_eq!(body["model"], "fixture");
-        assert_eq!(body["input"], "The style fixture is long enough");
-        assert_eq!(body["voice"], "fixture-voice");
-        assert_eq!(body["response_format"], "pcm");
-        assert_eq!(body["speed"], 1.25);
-        // The voice's own settings ride along, over the model's.
-        assert_eq!(body["instructions"], "gentle");
-        assert_eq!(body["irodori"]["mode"], "fast");
-        assert_eq!(body["num_steps"], 12);
-        assert_eq!(body["cfg_scale"], 1.5);
-        // A voice without instructions, and no example, asks for none at all.
-        let plain = Tuning::default();
-        sentence(&engine, "The plain fixture is long enough", &plain).await?;
-        let body = recorded.0.lock().remove(0);
-        assert!(body.get("instructions").is_none(), "{body}");
         Ok(())
     }
 }

@@ -30,20 +30,17 @@ Source: "..\..\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recurses
 ; Bundled desktop plugins sit beside the executable. The person turns them on in
 ; the settings, and only then is anything downloaded.
 Source: "..\..\plugins\computer-use\*"; DestDir: "{app}\plugins\computer-use"; Flags: ignoreversion recursesubdirs
-; Bundled host plugins sit beside the host executable; their binaries are
-; installed next to it, as a bare command name is looked for there first.
-Source: "..\..\host-plugins\web-search\*"; DestDir: "{app}\host-plugins\web-search"; Flags: ignoreversion recursesubdirs
+; Bundled host plugins sit beside the host executable. A folder holds what the
+; host reads: the program its plugin.json names is installed next to the host,
+; as a bare command name is looked for there first.
+Source: "..\..\host-plugins\web-search\plugin.json"; DestDir: "{app}\host-plugins\web-search"; Flags: ignoreversion
 
+; These folders hold only what a release ships, so an update starts them afresh
+; and keeps nothing of the release before.
 [InstallDelete]
-Type: files; Name: "{app}\ene-desktop.exe"
-Type: files; Name: "{app}\ene-avatar.exe"
-; Earlier releases shipped Wasm provider plugins here; the folder now holds the
-; bundled desktop plugins, which are copied in again below.
+Type: filesandordirs; Name: "{app}\assets"
 Type: filesandordirs; Name: "{app}\plugins"
-Type: files; Name: "{app}\ene-bundled-files.txt"
-; The default character moved to assets\characters\ene and motions to assets\motions.
-Type: files; Name: "{app}\assets\ENE.vrm"
-Type: filesandordirs; Name: "{app}\assets\vrma"
+Type: filesandordirs; Name: "{app}\host-plugins"
 
 [Icons]
 Name: "{autoprograms}\ene"; Filename: "{app}\ene-client.exe"; WorkingDir: "{app}"

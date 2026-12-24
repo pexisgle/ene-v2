@@ -3,6 +3,8 @@
 //!
 //! [`ene_core::net::safe_http_url`] checks the URL a caller supplies; this
 //! resolver applies the same address rules to whatever the name resolves to.
+
+use anyhow::Result;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::net::SocketAddr;
 
@@ -32,6 +34,25 @@ fn filter(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// The body of an answer, read whole, up to `limit` bytes.
+pub(crate) async fn bounded_body(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<bytes::Bytes> {
+    use http_body_util::{BodyExt as _, LengthLimitError, Limited};
+    let body = Limited::new(reqwest::Body::from(response), limit)
+        .collect()
+        .await
+        .map_err(|e| {
+            if e.is::<LengthLimitError>() {
+                anyhow::anyhow!("response body exceeds limit")
+            } else {
+                anyhow::anyhow!("response body could not be read")
+            }
+        })?;
+    Ok(body.to_bytes())
+}
+
 /// A client builder with the transport guards every outbound host client
 /// shares: no redirects, no proxy, and resolved addresses checked.
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
@@ -44,6 +65,21 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A body read whole may reach the limit it was given but never exceed it.
+    #[tokio::test]
+    async fn a_bounded_body_may_reach_the_limit_but_never_exceed_it() -> Result<()> {
+        let response = || {
+            let chunks = ["ab", "cd"]
+                .map(|text| Ok::<_, std::io::Error>(bytes::Bytes::from_static(text.as_bytes())));
+            reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(
+                futures_util::stream::iter(chunks),
+            )))
+        };
+        assert_eq!(bounded_body(response(), 4).await?, "abcd");
+        assert!(bounded_body(response(), 3).await.is_err());
+        Ok(())
+    }
 
     #[test]
     fn metadata_addresses_are_dropped_from_a_resolution() {

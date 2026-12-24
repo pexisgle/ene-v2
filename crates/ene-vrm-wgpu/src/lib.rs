@@ -6,20 +6,24 @@
 //! caller.
 //!
 //! The types in this module are the interface a host shares with the
-//! renderer: [`CharacterConfig`] says what to draw, [`Output`] describes the
-//! region it is drawn into, and [`Placement`] projects the animated mesh
-//! through that region. [`FrameOutput`] carries what the renderer reports
-//! back about a character.
+//! renderer: [`Output`] describes a region characters are drawn into, [`Place`]
+//! and [`Placement`] where in it one stands, and [`Motion`] and [`Attachment`]
+//! what it does and wears. A [`Character`](character::Character) is told these
+//! and read for what became of them.
 
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 #![forbid(unsafe_code)]
 
-pub mod asset;
+mod asset;
 pub mod character;
 pub mod gpu;
+#[cfg(test)]
+mod testing;
 
 use crate::asset::Bounds;
 use glam::{Vec2, Vec3};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// A logical-pixel rectangle, used for the pixels a character occupies.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,7 +45,6 @@ impl Rect {
 /// [`Output::units_per_logical_pixel`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Output {
-    pub key: u64,
     pub name: String,
     pub origin: Vec2,
     pub size: Vec2,
@@ -87,6 +90,25 @@ impl Output {
     }
 }
 
+/// Where a character stands.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Place {
+    /// The output it stands on, or the first one when none has this name.
+    pub output: Option<String>,
+    /// Foot position in logical pixels from the output's top-left corner, or
+    /// `None` for where the output puts characters by itself.
+    pub position: Option<[f32; 2]>,
+}
+
+impl Place {
+    pub fn on<'a>(&self, outputs: &'a [Output]) -> Option<&'a Output> {
+        outputs
+            .iter()
+            .find(|output| self.output.as_deref() == Some(output.name.as_str()))
+            .or(outputs.first())
+    }
+}
+
 /// Where and how large one character is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
@@ -96,20 +118,21 @@ pub struct Placement {
 }
 
 impl Placement {
-    pub fn new(config: &CharacterConfig, outputs: &[Output], depth: f32) -> Option<Self> {
-        let output = pick_output(config, outputs)?;
-        let origin = config.position.map_or_else(
+    /// At a `size` of 100, 1 m is drawn as 320 logical pixels.
+    pub fn new(place: &Place, size: f32, outputs: &[Output], depth: f32) -> Option<Self> {
+        let output = place.on(outputs)?;
+        let origin = place.position.map_or_else(
             || output.origin + output.size * output.avatar_anchor,
             |position| output.desktop_position(Vec2::from_array(position)),
         );
         Some(Self {
             origin,
-            scale: 3.2 * config.size_percent * output.units_per_logical_pixel,
+            scale: 3.2 * size * output.units_per_logical_pixel,
             depth,
         })
     }
 
-    pub fn project(self, point: Vec3) -> Vec2 {
+    pub(crate) fn project(self, point: Vec3) -> Vec2 {
         self.origin + Vec2::new(point.x, -point.y) * self.scale
     }
 
@@ -121,58 +144,26 @@ impl Placement {
     }
 }
 
-/// The output `config` names, or the first one when it names none that exists.
-pub fn pick_output<'a>(config: &CharacterConfig, outputs: &'a [Output]) -> Option<&'a Output> {
-    outputs
-        .iter()
-        .find(|output| config.monitor.as_deref() == Some(output.name.as_str()))
-        .or(outputs.first())
-}
-
-/// What a character should load and how it is drawn.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CharacterConfig {
-    pub model: String,
-    pub motion: Option<String>,
-    pub playing: bool,
+/// A motion clip and how a character plays it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Motion {
+    pub path: PathBuf,
     pub looping: bool,
     /// The motion keeps the character at rest rather than gesturing.
     pub resting: bool,
-    pub monitor: Option<String>,
-    /// Foot position in logical pixels from the monitor's top-left corner.
-    pub position: Option<[f32; 2]>,
-    /// 100 draws 1 m as 320 logical pixels.
-    pub size_percent: f32,
 }
 
-impl Default for CharacterConfig {
-    fn default() -> Self {
-        Self {
-            model: String::new(),
-            motion: None,
-            playing: true,
-            looping: true,
-            resting: false,
-            monitor: None,
-            position: None,
-            size_percent: 100.,
-        }
-    }
-}
-
-impl CharacterConfig {
-    pub fn for_model(model: impl Into<String>) -> Self {
-        Self {
-            model: model.into(),
-            ..Self::default()
-        }
-    }
+/// Something shown with a character.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Attachment {
+    Prop(PropConfig),
+    Emitter(EmitterConfig),
 }
 
 /// A static glTF model shown with a character, such as a hat on its head.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PropConfig {
-    pub model: String,
+    pub model: PathBuf,
     /// A VRM humanoid bone such as `head`; `None` follows the character's root.
     pub bone: Option<String>,
     /// Meters, in the bone's space.
@@ -191,15 +182,13 @@ impl PropConfig {
     }
 
     pub fn valid(&self) -> bool {
-        self.scale.is_finite()
-            && self.scale > 0.
+        // No range holds what is not a number, or without end.
+        self.scale > 0.
             && self.scale <= 100.
-            && self
-                .offset
+            && [self.offset, self.rotation, self.spin]
                 .iter()
-                .chain(&self.rotation)
-                .chain(&self.spin)
-                .all(|v| v.is_finite() && v.abs() <= 1e4)
+                .flatten()
+                .all(|v| v.abs() <= 1e4)
     }
 }
 
@@ -229,7 +218,7 @@ pub struct EmitterConfig {
     /// Color at birth and at death.
     pub color: [[f32; 4]; 2],
     /// WGSL that defines `fn shade(p: Particle) -> vec4f`, returning
-    /// premultiplied color; `None` draws soft round dots.
+    /// straight-alpha color; `None` draws soft round dots.
     pub shader: Option<String>,
 }
 
@@ -254,72 +243,22 @@ impl Default for EmitterConfig {
 
 impl EmitterConfig {
     pub fn valid(&self) -> bool {
-        let finite =
-            |values: &[f32], limit: f32| values.iter().all(|v| v.is_finite() && v.abs() <= limit);
-        finite(&self.offset, 1e4)
-            && finite(&self.direction, 1e4)
-            && finite(&self.gravity, 1e3)
-            && finite(&[self.speed], 1e3)
+        let within = |values: &[f32], limit: f32| values.iter().all(|v| v.abs() <= limit);
+        within(&self.offset, 1e4)
+            && within(&self.direction, 1e4)
+            && within(&self.gravity, 1e3)
+            && within(&[self.speed], 1e3)
             && (0.0..=1000.).contains(&self.rate)
             && (0.0..=180.).contains(&self.spread)
             && (0.01..=30.).contains(&self.lifetime)
             && self.burst as usize <= character::MAX_PARTICLES
-            && self
-                .size
-                .iter()
-                .all(|v| v.is_finite() && (0.0..=10.).contains(v))
-            && self
-                .color
-                .iter()
-                .flatten()
-                .all(|v| v.is_finite() && (0.0..=1.).contains(v))
+            && self.size.iter().all(|v| (0.0..=10.).contains(v))
+            && self.color.iter().flatten().all(|v| (0.0..=1.).contains(v))
             && self
                 .shader
                 .as_ref()
                 .is_none_or(|shader| shader.len() <= 16 * 1024)
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AvatarStatus {
-    Loading,
-    Ready,
-    Suspended,
-    Error,
-}
-
-/// The part of a character a click can land on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TouchRegion {
-    Head,
-    Body,
-}
-
-/// What the renderer reports about one character.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AvatarEvent {
-    State {
-        character: String,
-        status: AvatarStatus,
-        expressions: Vec<String>,
-    },
-    Finished {
-        character: String,
-        /// The motion request that began this playback, when there was one.
-        request_id: Option<u64>,
-    },
-    Head {
-        character: String,
-        position: [i32; 2],
-    },
-}
-
-/// One entry of the output a character frame produced.
-#[derive(Debug)]
-pub enum FrameOutput {
-    Ready,
-    Reply { id: u64, accepted: bool },
-    Event(AvatarEvent),
 }
 
 #[cfg(test)]
@@ -329,7 +268,6 @@ mod tests {
     #[test]
     fn a_placement_projects_world_space_onto_the_output() {
         let output = Output {
-            key: 0,
             name: "primary".into(),
             origin: Vec2::new(0., 0.),
             size: Vec2::new(1920., 1080.),
@@ -337,12 +275,11 @@ mod tests {
             units_per_logical_pixel: 1.,
             buffer_scale: 2.,
         };
-        let config = CharacterConfig {
-            monitor: Some("primary".into()),
+        let mut place = Place {
+            output: Some("primary".into()),
             position: Some([100., 200.]),
-            ..CharacterConfig::for_model("avatar.vrm")
         };
-        let placement = Placement::new(&config, std::slice::from_ref(&output), 0.5);
+        let placement = Placement::new(&place, 100., std::slice::from_ref(&output), 0.5);
         assert_eq!(
             placement,
             Some(Placement {
@@ -357,10 +294,9 @@ mod tests {
             Some(Vec2::new(420., -120.))
         );
         assert_eq!(output.buffer_size(), Some([3840, 2160]));
-        let mut config = config;
-        config.position = None;
+        place.position = None;
         assert_eq!(
-            Placement::new(&config, &[output], 0.).map(|placement| placement.origin),
+            Placement::new(&place, 100., &[output], 0.).map(|placement| placement.origin),
             Some(Vec2::new(1440., 864.))
         );
     }

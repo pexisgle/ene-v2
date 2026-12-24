@@ -31,20 +31,14 @@ ene の目的と共通の言葉を押さえたいときは、まず次の 2 つ�
 | ドキュメント | 内容 |
 | --- | --- |
 | [全体アーキテクチャ](architecture.md) | ホストとクライアントの責務、プロセス境界、採用技術 |
-| [根本概念アーキテクチャ（仮決定）](design/core-concepts.md) | `Presence`×`Node`・`Tool`×`Expression`・目 (`Stimulus`/`Attention`)・3 層性格 (`Profile`/`Growth`/`Mind`) と統合記憶・ホスト/キャラ設定境界 |
+| [根本概念アーキテクチャ（構想）](design/core-concepts.md) | まだ実装していない将来の構想。`Presence`×`Node`・`Tool`×`Expression`・目 (`Stimulus`/`Attention`)・3 層性格 (`Profile`/`Growth`/`Mind`) と統合記憶・ホスト/キャラ設定境界 |
 | [ホスト API](api.md) | ホストとクライアント間の通信仕様 |
 | [心と記憶](design/mind.md) | 人格設定、記憶、心の状態、記憶の整理、会話の圧縮、スキル記憶の設計 |
-| [作業実行の設計](design/work.md) | 作業セッション、実行ターン、スケジュール、操作の確認制御、ホスト接続保護の設計 |
-| [クライアント設計](design/client.md) | 端末能力、知覚、身体表現、音声対話、デスクトップクライアントの統合設計 |
-| [設定の API を作り直す変更計画](design/settings-service.md) | `SettingsService` の作り直し、許可の範囲、外部との接続、プラグインの追加、履歴の消去（未実装） |
-| [画面操作をクライアントプラグインにする変更計画](design/computer-use.md) | 画面操作の特別扱いの廃止、cua-driver と computer-use-linux の導入、クライアントプラグインの MCP 対応（未実装） |
-| [音声入力と割り込みを作り直す変更計画](design/voice-input.md) | 音声入力 API の簡素化、割り込みの判定、話を聞きながらの返答準備（未実装） |
-| [ローカル推論ランタイム](design/local-models.md) | llama.cpp / whisper.cpp の管理ダウンロード、ハードウェアに応じた推奨、更新と実行 |
-| [モデルプロバイダを統一する変更計画](design/model-providers.md) | クラウド・ローカル推論・VOICEVOX の扱いと設定項目の統一（未実装） |
-| [抽象化設計の実装着手計画](design/implementation-plan.md) | 仮決定の設計書 4 本の実装状況、既知の問題、段階計画と段階 1（ツールと承認）の着手準備 |
-| [モデルプロバイダの抽象化設計（仮決定）](design/provider-abstraction.md) | `ProviderRegistry`・役割ごとの trait・3 層スキーマ設定・`SentenceStreamAdapter`・プラグイン JSON-RPC 拡張の設計 |
-| [ツール・Node・承認エンジンの抽象化設計（仮決定）](design/tool-and-approval-abstraction.md) | Node モデル・`ToolSource` / `ToolRegistry` / `ToolExecutor`・`PermissionIntent` による 4 ステージ承認・`ene-workspace` / `ene-mcp` 共通化 |
-| [エージェントループ・Work Harness の抽象化設計（仮決定）](design/harness-abstraction.md) | 頭 (`DialogueEngine` / Quick Reply Fast-Loop / Prompt Cache) と手 (`WorkManager` / `HarnessRegistry` / `WorkHarness` / 2 軸割り当て) の設計 |
+| [作業実行の設計](design/work.md) | 作業セッション、実行ターン、スケジュール、操作の確認制御、ツールの表、ホスト接続保護の設計 |
+| [クライアント設計](design/client.md) | 端末能力、知覚、音声対話、デスクトップの状態の持ち主・アバター・対話ポッドの設計 |
+| [画面操作の設計](design/computer-use.md) | 使うツールと外したツール、Wayland、AI に自分の承認をさせない規則 |
+| [ローカル推論ランタイム](design/local-models.md) | ホストが動かすエンジンとモデルの入手、ハードウェアに応じた推奨、更新と実行 |
+| [モデルとプロバイダー](design/models.md) | 役割へのモデルの割り当て、3 つの話し方、設定の 3 層、モデルについて分かることの決め方 |
 | [プラグイン拡張](design/plugins.md) | 拡張領域、プロバイダーのプラグイン化、フック整合性、隔離とプライバシー保護の設計 |
 
 ## 調査資料

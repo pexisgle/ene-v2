@@ -1,3 +1,5 @@
+//! A motion, retargeted to the bones and expressions of any character.
+
 use super::{
     Gltf, Humanoid, MOTION_FILE_BYTES, NodeRef, Rig, Transform, ensure_extension, extension,
     version,
@@ -20,7 +22,7 @@ pub(crate) struct Pose {
 }
 
 impl Pose {
-    pub fn mix(&mut self, next: Self, amount: f32) {
+    pub(crate) fn mix(&mut self, next: Self, amount: f32) {
         for (name, rotation) in &mut self.rotations {
             *rotation = rotation.slerp(
                 next.rotations.get(name).copied().unwrap_or(Quat::IDENTITY),
@@ -48,7 +50,7 @@ impl Pose {
         }
     }
 
-    pub fn local(&self, rig: &Rig, output: &mut Vec<Transform>) {
+    pub(crate) fn local(&self, rig: &Rig, output: &mut Vec<Transform>) {
         output.clone_from(&rig.local);
         for (name, &rotation) in &self.rotations {
             if let Some(node) = rig.bone(name) {
@@ -91,6 +93,13 @@ enum Target {
     Gaze,
 }
 
+impl Target {
+    /// Whether its keyframes are rotations.
+    fn turns(&self) -> bool {
+        matches!(self, Self::Bone(..) | Self::Gaze)
+    }
+}
+
 struct Channel {
     target: Target,
     times: Vec<f32>,
@@ -104,8 +113,8 @@ pub(crate) struct Clip {
 }
 
 impl Clip {
-    pub fn load(path: &Path) -> Result<Self> {
-        ensure_extension(path, "vrma")?;
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        ensure_extension(path, &["vrma"])?;
         let gltf = Gltf::load(path, MOTION_FILE_BYTES)?;
         let motion: Motion = extension(
             gltf.doc.extension_value("VRMC_vrm_animation"),
@@ -172,7 +181,7 @@ impl Clip {
         Ok(clip)
     }
 
-    pub fn sample(&self, time: f32) -> Pose {
+    pub(crate) fn sample(&self, time: f32) -> Pose {
         let mut pose = Pose::default();
         for channel in &self.channels {
             let value = channel.sample(time);
@@ -204,6 +213,16 @@ impl Clip {
     }
 }
 
+/// How many values one keyframe has. A spline's are the tangent it is entered
+/// with, the value itself, and the tangent it is left with.
+fn stride(interpolation: Interpolation) -> usize {
+    if interpolation == Interpolation::CubicSpline {
+        3
+    } else {
+        1
+    }
+}
+
 impl Channel {
     fn read(gltf: &Gltf, channel: &gltf::animation::Channel<'_>, target: Target) -> Result<Self> {
         let interpolation = channel.sampler().interpolation();
@@ -219,11 +238,7 @@ impl Channel {
                 .collect(),
             _ => anyhow::bail!("unexpected VRMA keyframe property"),
         };
-        let stride = if interpolation == Interpolation::CubicSpline {
-            3
-        } else {
-            1
-        };
+        let stride = stride(interpolation);
         ensure!(
             !times.is_empty()
                 && times.iter().all(|t| t.is_finite() && *t >= 0.)
@@ -234,7 +249,7 @@ impl Channel {
             values.len() == times.len() * stride && values.iter().all(|value| value.is_finite()),
             "invalid VRMA keyframe values"
         );
-        if matches!(target, Target::Bone(..) | Target::Gaze) {
+        if target.turns() {
             ensure!(
                 values
                     .iter()
@@ -255,11 +270,7 @@ impl Channel {
     fn sample(&self, time: f32) -> Vec4 {
         let right = self.times.partition_point(|&key| key <= time);
         let left = right.saturating_sub(1);
-        let stride = if self.interpolation == Interpolation::CubicSpline {
-            3
-        } else {
-            1
-        };
+        let stride = stride(self.interpolation);
         let start = self.values[left * stride + stride / 2];
         if right == 0 || right == self.times.len() || self.interpolation == Interpolation::Step {
             return start;
@@ -274,15 +285,13 @@ impl Channel {
                 + self.values[left * 3 + 2] * (interval * (t3 - 2. * t2 + t))
                 + end * (-2. * t3 + 3. * t2)
                 + self.values[right * 3] * (interval * (t3 - t2));
-            return if matches!(self.target, Target::Bone(..) | Target::Gaze)
-                && result.length_squared() <= f32::EPSILON
-            {
+            return if self.target.turns() && result.length_squared() <= f32::EPSILON {
                 start
             } else {
                 result
             };
         }
-        if matches!(self.target, Target::Bone(..) | Target::Gaze) {
+        if self.target.turns() {
             return Quat::from_vec4(start)
                 .normalize()
                 .slerp(Quat::from_vec4(end).normalize(), t)

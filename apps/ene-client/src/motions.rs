@@ -4,29 +4,21 @@
 //! or rests in place, which postures a perch offers and what plays in each
 //! app state are data here, so adding or retuning a motion needs no code.
 
-use crate::overlay::renderer::normalize_path;
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
+use ene_vrm_wgpu::Motion;
 use serde::Deserialize;
 use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
+    collections::{HashMap, HashSet},
+    path::Path,
 };
 
 /// The folder below the assets folder that holds the catalog and its clips.
 pub(crate) const DIR: &str = "motions";
 const MANIFEST: &str = "motions.toml";
 
-/// A motion resolved to a file the renderer can load.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Clip {
-    pub(crate) path: String,
-    pub(crate) looping: bool,
-    /// The character stays at rest rather than gesturing.
-    pub(crate) resting: bool,
-}
-
 /// The app states that play a motion of their own.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Role {
     Idle,
     Drag,
@@ -37,32 +29,28 @@ pub(crate) enum Role {
     Tap,
 }
 
+/// The installed motions, in the order the file lists them.
 #[derive(Debug, Default)]
 pub(crate) struct Catalog {
-    dir: PathBuf,
-    roles: Roles,
-    motions: Vec<Entry>,
+    roles: HashMap<Role, String>,
+    motions: Vec<Named>,
+}
+
+#[derive(Debug)]
+struct Named {
+    name: String,
+    motion: Motion,
+    /// Whether a perch may sit in it.
+    perch: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     #[serde(default)]
-    roles: Roles,
+    roles: HashMap<Role, String>,
     #[serde(default)]
     motion: Vec<Entry>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Roles {
-    idle: Option<String>,
-    drag: Option<String>,
-    listening: Option<String>,
-    thinking: Option<String>,
-    offline: Option<String>,
-    head_pat: Option<String>,
-    tap: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,140 +64,88 @@ struct Entry {
     resting: bool,
     #[serde(default)]
     perch: bool,
-    #[serde(default)]
-    aliases: Vec<String>,
 }
 
 impl Catalog {
     /// Reads the catalog below `assets`. Without one no motion is offered.
     pub(crate) fn load(assets: &Path) -> Self {
         let dir = assets.join(DIR);
-        let text = match std::fs::read_to_string(dir.join(MANIFEST)) {
-            Ok(text) => text,
-            Err(error) => {
-                tracing::debug!(%error, "no motion catalog");
-                return Self {
-                    dir,
-                    ..Self::default()
-                };
-            }
-        };
-        Self::parse(dir.clone(), &text).unwrap_or_else(|error| {
-            tracing::warn!(%error, "the motion catalog is invalid");
-            Self {
-                dir,
-                ..Self::default()
-            }
-        })
-    }
-
-    fn parse(dir: PathBuf, text: &str) -> Result<Self> {
-        let manifest: Manifest = toml::from_str(&text.replace("\r\n", "\n"))?;
-        let mut seen = HashSet::new();
-        for entry in &manifest.motion {
-            for name in std::iter::once(&entry.name).chain(&entry.aliases) {
-                ensure!(
-                    !name.is_empty()
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
-                    "motion names use a-z, 0-9 and '_'"
-                );
-                ensure!(seen.insert(name.as_str()), "duplicate motion name {name}");
-            }
-            ensure!(
-                relative_vrma(&entry.file),
-                "motion {} must name a .vrma file inside the motions folder",
-                entry.name
-            );
-        }
-        Ok(Self {
-            dir,
+        let manifest = std::fs::read_to_string(dir.join(MANIFEST))
+            .context("the file cannot be read")
+            .and_then(|text| parse(&text));
+        let manifest = manifest.unwrap_or_else(|error| {
+            tracing::warn!("no motion can be played: {error:#}");
+            Manifest::default()
+        });
+        let installed = manifest.motion.into_iter().filter_map(|entry| {
+            let path = dir.join(entry.file);
+            path.is_file().then_some(Named {
+                name: entry.name,
+                motion: Motion {
+                    path,
+                    looping: entry.looping,
+                    resting: entry.resting,
+                },
+                perch: entry.perch,
+            })
+        });
+        Self {
             roles: manifest.roles,
-            motions: manifest.motion,
-        })
+            motions: installed.collect(),
+        }
     }
 
-    /// Looks a motion up by name or alias.
-    fn entry(&self, name: &str) -> Option<&Entry> {
-        let key = normalize(name);
-        self.motions
-            .iter()
-            .find(|entry| entry.name == key || entry.aliases.contains(&key))
+    /// The motion a name refers to, however the caller writes its case and
+    /// hyphens.
+    pub(crate) fn motion(&self, name: &str) -> Option<&Motion> {
+        let name = name.trim().to_ascii_lowercase().replace('-', "_");
+        let named = self.motions.iter().find(|named| named.name == name);
+        named.map(|named| &named.motion)
     }
 
-    /// The installed clip a motion name refers to.
-    pub(crate) fn clip(&self, name: &str) -> Option<Clip> {
-        self.entry(name).and_then(|entry| self.resolve(entry))
+    /// What an app state plays.
+    pub(crate) fn role(&self, role: Role) -> Option<&Motion> {
+        self.motion(self.roles.get(&role)?)
     }
 
-    fn resolve(&self, entry: &Entry) -> Option<Clip> {
-        Some(Clip {
-            path: normalize_path(&self.dir.join(&entry.file))?,
-            looping: entry.looping,
-            resting: entry.resting,
-        })
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.motions.iter().map(|named| named.name.as_str())
     }
 
-    /// The installed motions, in catalog order.
-    pub(crate) fn names(&self) -> Vec<String> {
-        self.installed(|_| true)
-    }
-
-    /// The installed postures a perch may sit in, in catalog order.
-    pub(crate) fn postures(&self) -> Vec<String> {
-        self.installed(|entry| entry.perch)
-    }
-
-    /// Whether `name` is a posture a perch may sit in.
-    pub(crate) fn is_posture(&self, name: &str) -> bool {
-        self.motions
-            .iter()
-            .any(|entry| entry.perch && entry.name == name)
-    }
-
-    fn installed(&self, filter: impl Fn(&Entry) -> bool) -> Vec<String> {
-        self.motions
-            .iter()
-            .filter(|entry| filter(entry) && self.resolve(entry).is_some())
-            .map(|entry| entry.name.clone())
-            .collect()
-    }
-
-    /// The clip an app state plays, if the catalog names an installed one.
-    pub(crate) fn role(&self, role: Role) -> Option<Clip> {
-        let roles = &self.roles;
-        let name = match role {
-            Role::Idle => &roles.idle,
-            Role::Drag => &roles.drag,
-            Role::Listening => &roles.listening,
-            Role::Thinking => &roles.thinking,
-            Role::Offline => &roles.offline,
-            Role::HeadPat => &roles.head_pat,
-            Role::Tap => &roles.tap,
-        };
-        self.clip(name.as_deref()?)
+    /// The names a perch may sit in.
+    pub(crate) fn postures(&self) -> impl Iterator<Item = &str> {
+        let postures = self.motions.iter().filter(|named| named.perch);
+        postures.map(|named| named.name.as_str())
     }
 }
 
-fn normalize(name: &str) -> String {
-    name.trim().to_ascii_lowercase().replace('-', "_")
-}
-
-/// Whether `file` is a `.vrma` below the motions folder on every platform.
-fn relative_vrma(file: &str) -> bool {
-    !file.contains(':')
-        && file
-            .split(['/', '\\'])
-            .all(|segment| !matches!(segment, "" | "." | ".."))
-        && file.rsplit_once('.').is_some_and(|(stem, extension)| {
-            !stem.is_empty() && extension.eq_ignore_ascii_case("vrma")
-        })
+fn parse(text: &str) -> Result<Manifest> {
+    let manifest: Manifest = toml::from_str(text)?;
+    let mut seen = HashSet::new();
+    for entry in &manifest.motion {
+        let name = entry.name.as_str();
+        ensure!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+            "motion names use a-z, 0-9 and '_'"
+        );
+        ensure!(seen.insert(name), "duplicate motion name {name}");
+    }
+    for (role, name) in &manifest.roles {
+        ensure!(
+            seen.contains(name.as_str()),
+            "{role:?} plays {name}, which is not a motion"
+        );
+    }
+    Ok(manifest)
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub(crate) mod testing {
     use super::*;
+    use std::path::PathBuf;
 
     /// This repository's catalog.
     pub(crate) fn repository() -> PathBuf {
@@ -228,13 +164,23 @@ pub(crate) mod tests {
         }
         Ok(root)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{testing::*, *};
 
     #[test]
     fn the_shipped_catalog_names_an_installed_clip_for_every_motion_and_role() {
         let catalog = Catalog::load(&repository());
-        let names = catalog.names();
-        assert_eq!(names.len(), catalog.motions.len());
-        assert!(names.contains(&"wave".to_owned()));
+        let text =
+            std::fs::read_to_string(repository().join(DIR).join(MANIFEST)).expect("the file");
+        let listed = parse(&text).expect("a valid catalog").motion;
+        assert!(
+            catalog
+                .names()
+                .eq(listed.iter().map(|entry| entry.name.as_str()))
+        );
         for role in [
             Role::Idle,
             Role::Drag,
@@ -246,15 +192,19 @@ pub(crate) mod tests {
         ] {
             assert!(catalog.role(role).is_some(), "{role:?}");
         }
-        assert_eq!(catalog.postures(), ["idle", "sit_idle", "sit_swing_legs"]);
+        assert!(
+            catalog
+                .postures()
+                .eq(["idle", "sit_idle", "sit_swing_legs"])
+        );
     }
 
     #[test]
     fn looping_and_resting_come_from_the_catalog() {
         let catalog = Catalog::load(&repository());
         let flags = |name| {
-            let clip = catalog.clip(name).expect(name);
-            (clip.looping, clip.resting)
+            let motion = catalog.motion(name).expect(name);
+            (motion.looping, motion.resting)
         };
         assert_eq!(flags("sit_idle"), (true, true));
         assert_eq!(flags("drag_held"), (true, false));
@@ -263,27 +213,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn names_and_aliases_resolve_to_the_same_clip() {
+    fn a_name_is_found_however_it_is_written() {
         let catalog = Catalog::load(&repository());
-        let sit = catalog.clip("sit_idle");
+        let sit = catalog.motion("sit_idle");
         assert!(sit.is_some());
-        for name in ["sit", "SIT-IDLE"] {
-            assert_eq!(catalog.clip(name), sit, "{name}");
-        }
-        assert_eq!(catalog.clip("../motions/perch-idle"), None);
-        assert_eq!(catalog.clip("missing"), None);
+        assert_eq!(catalog.motion(" SIT-IDLE "), sit);
+        assert_eq!(catalog.motion("../motions/perch-idle"), None);
+        assert_eq!(catalog.motion("missing"), None);
     }
 
     #[test]
-    fn unsafe_files_and_duplicate_names_are_rejected() {
-        let parse = |body: &str| Catalog::parse(PathBuf::new(), body);
-        for file in ["../x.vrma", "/x.vrma", "C:/x.vrma", "x.vrm", ".vrma"] {
-            let text = format!("[[motion]]\nname = \"x\"\nfile = \"{file}\"\n");
-            assert!(parse(&text).is_err(), "{file}");
-        }
+    fn duplicate_names_and_unknown_roles_are_rejected() {
         let duplicate = "[[motion]]\nname = \"x\"\nfile = \"a.vrma\"\n\
-                         [[motion]]\nname = \"y\"\nfile = \"b.vrma\"\naliases = [\"x\"]\n";
+                         [[motion]]\nname = \"x\"\nfile = \"b.vrma\"\n";
         assert!(parse(duplicate).is_err());
+        assert!(parse("[roles]\nidle = \"missing\"\n").is_err());
+        assert!(parse("[roles]\ndancing = \"x\"\n").is_err());
         assert!(parse("[[motion]]\nname = \"Wave\"\nfile = \"a.vrma\"\n").is_err());
     }
 }

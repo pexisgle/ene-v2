@@ -1,284 +1,150 @@
-use ene_core::reasoning::Effort;
-use ene_rpc::{Connection, ReasoningEffort};
+//! What the host knows about a model before it calls it: the definition of one it
+//! runs itself, and for the others the rows it ships with, under the ones it
+//! downloaded from models.dev.
+
+use crate::local::catalog::{Spec, Use};
 use rig_core::{
-    catalog::{Catalog, ModelSpec},
-    completion,
+    catalog::{Catalog, ModelSpec, ReasoningSupport},
+    completion::Effort,
     providers::registry::ProviderId,
 };
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// What the host knows about one model before it calls it.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ModelMetadata {
-    pub(crate) context_window: u32,
-    /// Where [`Self::context_window`] came from.
-    pub(crate) context_source: super::context::Source,
-    pub(crate) max_output_tokens: u32,
-    pub(crate) image_input: bool,
-    pub(crate) embedding_dimensions: u32,
-    /// Whether the model reasons; `None` when the catalog does not know it.
-    pub(crate) reasoning_supported: Option<bool>,
+/// What is known about a model before it is asked anything. The default is what
+/// is assumed of one nobody describes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Facts {
+    /// The context window it holds.
+    pub(crate) window: Option<u32>,
+    /// The most tokens one request may carry, when that is less than the window.
+    pub(crate) input: Option<u32>,
+    /// The most tokens one reply may take.
+    pub(crate) output: Option<u32>,
+    /// Whether it reads pictures.
+    pub(crate) pictures: bool,
+    /// How deep it may be told to reason.
+    pub(crate) reasoning: ReasoningSupport,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct ModelCatalog(Arc<parking_lot::RwLock<Option<Catalog>>>);
+impl Default for Facts {
+    fn default() -> Self {
+        Self {
+            window: None,
+            input: None,
+            output: None,
+            pictures: false,
+            // What a model that reasons takes, whoever provides it. One that does
+            // not ignores being told.
+            reasoning: ReasoningSupport::Listed {
+                levels: vec![Effort::Low, Effort::Medium, Effort::High],
+                budget: None,
+                can_disable: false,
+                default: None,
+            },
+        }
+    }
+}
+
+impl From<&Spec> for Facts {
+    fn from(spec: &Spec) -> Self {
+        Self {
+            window: Some(spec.context),
+            pictures: spec.serves(Use::Vision),
+            reasoning: ReasoningSupport::Listed {
+                levels: Vec::new(),
+                budget: None,
+                can_disable: true,
+                default: None,
+            },
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&ModelSpec> for Facts {
+    fn from(spec: &ModelSpec) -> Self {
+        Self {
+            window: spec.context_window.filter(|window| *window > 0),
+            input: spec.max_input_tokens,
+            output: spec.output_limit(),
+            pictures: spec.input.image,
+            reasoning: match &spec.reasoning {
+                ReasoningSupport::Unknown { .. } => Self::default().reasoning,
+                known => known.clone(),
+            },
+        }
+    }
+}
+
+/// The public models the host knows, one row per provider that serves each.
+pub(crate) struct ModelCatalog(parking_lot::RwLock<Catalog>);
+
+impl Default for ModelCatalog {
+    fn default() -> Self {
+        Self(parking_lot::RwLock::new(Catalog::builtin().clone()))
+    }
+}
 
 impl ModelCatalog {
-    pub(crate) async fn refresh(&self, http: reqwest::Client, cancel: CancellationToken) {
-        loop {
-            let wait = tokio::select! {
-                () = cancel.cancelled() => return,
-                catalog = download(&http) => match catalog {
+    /// Keeps the host's catalog in step with models.dev until the host stops.
+    pub(crate) async fn refresh(&self, http: &reqwest::Client, stop: CancellationToken) {
+        let follow = async {
+            loop {
+                let wait = match download(http).await {
                     Ok(catalog) => {
-                        *self.0.write() = Some(catalog);
-                        Duration::from_secs(21_600)
+                        self.hold(catalog);
+                        Duration::from_hours(6)
                     }
-                    Err(_) => Duration::from_secs(300),
-                },
-            };
-            tokio::select! {
-                () = cancel.cancelled() => return,
-                () = tokio::time::sleep(wait) => {}
+                    Err(_) => Duration::from_mins(5),
+                };
+                tokio::time::sleep(wait).await;
             }
-        }
-    }
-
-    pub(super) fn spec(&self, connection: &Connection, model: &str) -> Option<Arc<ModelSpec>> {
-        let vendor = vendor(connection)?;
-        let provider = ProviderId::catalog(vendor)?;
-        let fetched = self.0.read();
-        let builtin = Catalog::builtin().get(provider, model);
-        let remote = fetched
-            .as_ref()
-            .and_then(|catalog| catalog.get(provider, model));
-        remote.or(builtin).map(|result| result.shared())
-    }
-
-    pub(crate) fn context(&self, connection: &Connection, model: &str) -> Option<u32> {
-        self.spec(connection, model)
-            .and_then(|spec| spec.input_limit())
-    }
-
-    /// The context window the catalog's row for `model` names, when a vendor
-    /// maps the connection at all.
-    pub(crate) fn context_window(&self, connection: &Connection, model: &str) -> Option<u32> {
-        self.spec(connection, model)
-            .and_then(|spec| spec.context_window)
-            .filter(|window| *window > 0)
-    }
-
-    /// What the catalog knows about its model ids across every provider it
-    /// lists, for a model no vendor can be asked about by name.
-    pub(crate) fn index(&self) -> ModelIndex {
-        let fetched = self.0.read();
-        ModelIndex::of(fetched.as_ref().unwrap_or_else(|| Catalog::builtin()))
-    }
-
-    /// Holds `catalog` as what the host downloaded, so a test reads the rows it
-    /// names instead of whatever models.dev serves.
-    #[cfg(test)]
-    pub(crate) fn hold(&self, catalog: Catalog) {
-        *self.0.write() = Some(catalog);
-    }
-
-    /// What the catalog knows about one model, with the answer the person gave
-    /// about pictures applied.
-    pub(crate) fn metadata(
-        &self,
-        connection: &Connection,
-        model: &str,
-        manual: Option<bool>,
-        known: &ModelIndex,
-    ) -> ModelMetadata {
-        let mut result = ModelMetadata::default();
-        let spec = self.spec(connection, model);
-        if let Some(spec) = &spec {
-            result.context_window = spec.context_window.unwrap_or_default();
-            result.max_output_tokens = spec.max_output_tokens.unwrap_or_default();
-            result.reasoning_supported = Some(spec.reasoning.supported());
-        }
-        // Pictures are settled in one order: the person's answer, which wins
-        // either way, then the row of the connection's vendor, then what the
-        // model id alone is known to read, and otherwise it reads none.
-        result.image_input = manual
-            .or(spec.map(|spec| spec.input.image))
-            .or(known.images(model))
-            .unwrap_or(false);
-        result
-    }
-
-    /// The window a dialogue turn's history is fitted to before its prompt is
-    /// sent, decided without asking the connection's server anything: the
-    /// person's number, the catalog's row for the vendor, what the model id is
-    /// known to hold elsewhere, then the default small enough to be safe.
-    pub(crate) fn history_window(
-        &self,
-        connection: &Connection,
-        model: &str,
-        manual: Option<u32>,
-    ) -> u32 {
-        manual
-            .or_else(|| self.context_window(connection, model))
-            .or_else(|| self.index().window(model))
-            .unwrap_or(super::context::DEFAULT_CONTEXT_WINDOW)
-    }
-
-    /// The reasoning effort levels `model` accepts on `connection`.
-    ///
-    /// A model the catalog does not list is answered from its adapter's
-    /// fallback levels, so a selection is never refused for a model the host
-    /// cannot look up.
-    pub(crate) fn reasoning_levels(
-        &self,
-        connection: &Connection,
-        model: &str,
-    ) -> Vec<ReasoningEffort> {
-        let spec = self.spec(connection, model);
-        let supported = spec.as_ref().map(|spec| spec.reasoning.supported());
-        let listed = spec.as_ref().and_then(|spec| {
-            let mut levels: Vec<Effort> = spec
-                .reasoning
-                .levels()?
-                .iter()
-                .filter_map(|effort| effort_of(*effort))
-                .collect();
-            // rig's catalog efforts never name Off, so a model it says can turn
-            // its reasoning off offers Off below the levels it lists.
-            if spec.reasoning.can_disable() == Some(true) {
-                levels.insert(0, Effort::Off);
-            }
-            Some(levels)
-        });
-        let fallback = super::adapters::Adapter::parse(&connection.adapter)
-            .and_then(super::adapters::Adapter::fallback_levels);
-        ene_core::reasoning::levels(fallback, supported, listed.as_deref())
-            .into_iter()
-            .map(effort_rpc)
-            .collect()
-    }
-}
-
-/// The portable effort one of rig's catalog efforts names.
-fn effort_of(effort: completion::Effort) -> Option<Effort> {
-    match effort {
-        completion::Effort::Minimal => Some(Effort::Minimal),
-        completion::Effort::Low => Some(Effort::Low),
-        completion::Effort::Medium => Some(Effort::Medium),
-        completion::Effort::High => Some(Effort::High),
-        completion::Effort::XHigh => Some(Effort::XHigh),
-        completion::Effort::Max => Some(Effort::Max),
-        _ => None,
-    }
-}
-
-/// The contract's effort for one the host reasons about.
-fn effort_rpc(effort: Effort) -> ReasoningEffort {
-    match effort {
-        Effort::Off => ReasoningEffort::Off,
-        Effort::Minimal => ReasoningEffort::Minimal,
-        Effort::Low => ReasoningEffort::Low,
-        Effort::Medium => ReasoningEffort::Medium,
-        Effort::High => ReasoningEffort::High,
-        Effort::XHigh => ReasoningEffort::Xhigh,
-        Effort::Max => ReasoningEffort::Max,
-    }
-}
-
-/// What the catalog knows about its model ids, gathered across every provider
-/// it lists.
-///
-/// A gateway serves model ids the catalog files under someone else's vendor, so
-/// a model reached on one is looked up by id alone: the id without a `vendor/`
-/// prefix, in any case, and every row of that model votes whichever prefix its
-/// provider writes. Several providers may list the same id with different
-/// windows; the smallest is taken, because a prompt sized for the smaller one
-/// still fits the larger. They may also disagree on pictures, because a
-/// reseller can strip them; the id is taken to read them when at least half of
-/// its rows say so, so that no single row decides.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ModelIndex {
-    /// What every id without its `vendor/` prefix is known to be.
-    bare: HashMap<String, Known>,
-}
-
-/// What the rows of the catalog say about one id.
-#[derive(Clone, Copy, Debug, Default)]
-struct Known {
-    /// The smallest window a row names, when one does.
-    window: Option<u32>,
-    /// How many rows there are for the id, and how many read pictures.
-    rows: u32,
-    pictures: u32,
-}
-
-impl Known {
-    /// Adds one row's answer to what the rows so far say.
-    fn add(&mut self, window: Option<u32>, pictures: bool) {
-        self.window = match (self.window, window) {
-            (Some(known), Some(window)) => Some(known.min(window)),
-            (known, window) => known.or(window),
         };
-        self.rows += 1;
-        self.pictures += u32::from(pictures);
+        stop.run_until_cancelled(follow).await;
     }
-}
 
-impl ModelIndex {
-    fn of(catalog: &Catalog) -> Self {
-        let mut index = Self::default();
-        for spec in catalog.iter() {
-            let window = spec.context_window.filter(|window| *window > 0);
-            index
-                .bare
-                .entry(bare(&spec.id))
-                .or_default()
-                .add(window, spec.input.image);
+    /// Replaces the rows with those of `catalog`.
+    pub(crate) fn hold(&self, catalog: Catalog) {
+        *self.0.write() = catalog;
+    }
+
+    /// What is known about `model` as `vendor` serves it.
+    ///
+    /// A connection no vendor maps, such as a gateway, serves models the catalog
+    /// files under someone else, so there every row of the model speaks: the
+    /// smallest window fits them all, and the model reads pictures when at least
+    /// half of the rows say so, because a reseller can strip them.
+    pub(crate) fn facts(&self, vendor: Option<&str>, model: &str) -> Facts {
+        let catalog = self.0.read();
+        let row = vendor
+            .and_then(ProviderId::catalog)
+            .and_then(|vendor| catalog.get(vendor, model));
+        if let Some(row) = row {
+            return row.spec.into();
         }
-        index
-    }
-
-    /// The window the catalog knows for `model`, by the id without its
-    /// `vendor/` prefix.
-    pub(crate) fn window(&self, model: &str) -> Option<u32> {
-        self.known(model).and_then(|known| known.window)
-    }
-
-    /// Whether the catalog knows `model` reads pictures, by the id without its
-    /// `vendor/` prefix; `None` when it lists no such id.
-    pub(crate) fn images(&self, model: &str) -> Option<bool> {
-        self.known(model)
-            .map(|known| known.pictures * 2 >= known.rows)
-    }
-
-    fn known(&self, model: &str) -> Option<&Known> {
-        self.bare.get(&bare(model))
+        let is_it = |row: &&ModelSpec| bare(&row.id).eq_ignore_ascii_case(bare(model));
+        let rows: Vec<Facts> = catalog.iter().filter(is_it).map(Facts::from).collect();
+        let least = |said: fn(&Facts) -> Option<u32>| rows.iter().filter_map(said).min();
+        let reading = rows.iter().filter(|row| row.pictures).count();
+        Facts {
+            window: least(|row| row.window),
+            input: least(|row| row.input),
+            output: least(|row| row.output),
+            pictures: reading > 0 && reading * 2 >= rows.len(),
+            // How it reasons is told the way each vendor takes it, so no row
+            // speaks for another's.
+            ..Facts::default()
+        }
     }
 }
 
-/// An id without the vendor its provider prefixes it with, in lowercase.
-fn bare(id: &str) -> String {
-    id.rsplit_once('/')
-        .map_or(id, |(_, name)| name)
-        .to_ascii_lowercase()
+/// An id without the vendor a gateway prefixes it with.
+fn bare(id: &str) -> &str {
+    id.rsplit_once('/').map_or(id, |(_, name)| name)
 }
 
-pub(super) fn vendor(connection: &Connection) -> Option<&'static str> {
-    use super::adapters::Adapter;
-    let adapter = Adapter::parse(&connection.adapter);
-    let host = url::Url::parse(&connection.endpoint).ok()?;
-    Some(
-        match (adapter.map(|adapter| adapter.name), host.host_str()?) {
-            (Some("openrouter"), "openrouter.ai") => "openrouter",
-            (Some("anthropic"), "api.anthropic.com") => "anthropic",
-            (Some("gemini"), "generativelanguage.googleapis.com") => "google",
-            (Some("openai"), _) | (_, "api.openai.com") => "openai",
-            (_, "api.ai.sakura.ad.jp") => "sakura",
-            _ => return None,
-        },
-    )
-}
-
+/// The catalog models.dev serves today, laid over the host's own rows.
 async fn download(http: &reqwest::Client) -> anyhow::Result<Catalog> {
     let response = http
         .get("https://models.dev/api.json")
@@ -286,345 +152,109 @@ async fn download(http: &reqwest::Client) -> anyhow::Result<Catalog> {
         .send()
         .await?
         .error_for_status()?;
-    let bytes = crate::model::bounded_body(response, 16 * 1024 * 1024).await?;
-    let (catalog, _) = Catalog::from_models_dev(std::str::from_utf8(&bytes)?)?;
-    anyhow::ensure!(catalog.iter().next().is_some(), "empty model catalog");
-    Ok(catalog)
+    let bytes = crate::net::bounded_body(response, 16 * 1024 * 1024).await?;
+    let (fetched, _) = Catalog::from_models_dev(std::str::from_utf8(&bytes)?)?;
+    anyhow::ensure!(fetched.iter().next().is_some(), "empty model catalog");
+    Ok(Catalog::builtin().with_models_dev(&fetched))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig_core::catalog::ReasoningSupport;
 
-    /// A catalog holding one OpenAI model that reasons exactly as described.
-    fn catalog_with(model: &str, reasoning: ReasoningSupport) -> ModelCatalog {
-        let provider = ProviderId::catalog("openai").expect("a known vendor");
+    /// The built-in rows with `rows` laid over them.
+    fn catalog(rows: impl IntoIterator<Item = ModelSpec>) -> ModelCatalog {
         let mut catalog = Catalog::builtin().clone();
-        catalog.insert(ModelSpec::new(provider, model).with_reasoning(reasoning));
-        ModelCatalog(Arc::new(parking_lot::RwLock::new(Some(catalog))))
+        rows.into_iter().for_each(|row| catalog.insert(row));
+        ModelCatalog(parking_lot::RwLock::new(catalog))
     }
 
-    fn connection() -> Connection {
-        Connection {
-            adapter: "openai".into(),
-            endpoint: "https://api.openai.com/v1".into(),
-            ..Default::default()
-        }
+    /// The row of `model` as `vendor` serves it. A vendor is declared, so that of
+    /// a reseller this build has no preset for is filed like any other.
+    fn row(vendor: &str, model: &str, window: u32, pictures: bool) -> ModelSpec {
+        let vendor = ProviderId::declare(vendor).expect("a vendor");
+        let mut row = ModelSpec::new(vendor, model).with_context_window(window);
+        row.input.image = pictures;
+        row
     }
 
-    fn listed(levels: Vec<completion::Effort>, can_disable: bool) -> ReasoningSupport {
-        ReasoningSupport::Listed {
-            levels,
-            budget: None,
-            can_disable,
-            default: None,
-        }
-    }
-
-    /// A model the catalog lets turn its reasoning off offers Off below the
-    /// levels it lists, and one that cannot offers only its levels.
+    /// What a row says of its model's reasoning stands, and a row that does not
+    /// say leaves what any model takes.
     #[test]
-    fn reasoning_off_is_offered_only_by_a_model_that_can_disable_it() {
-        let model = "test-reasoner";
-        let levels = || vec![completion::Effort::Low, completion::Effort::High];
-        assert_eq!(
-            catalog_with(model, listed(levels(), true)).reasoning_levels(&connection(), model),
-            [
-                ReasoningEffort::Off,
-                ReasoningEffort::Low,
-                ReasoningEffort::High
-            ]
-        );
-        assert_eq!(
-            catalog_with(model, listed(levels(), false)).reasoning_levels(&connection(), model),
-            [ReasoningEffort::Low, ReasoningEffort::High]
-        );
-        // A level the catalog lists stays in the order the catalog gives it.
-        assert_eq!(
-            catalog_with(
-                model,
-                listed(
-                    vec![completion::Effort::Minimal, completion::Effort::Max],
-                    true
-                )
-            )
-            .reasoning_levels(&connection(), model),
-            [
-                ReasoningEffort::Off,
-                ReasoningEffort::Minimal,
-                ReasoningEffort::Max
-            ]
-        );
-    }
-
-    /// A catalog whose rows are the given `(vendor, id, window, pictures)`
-    /// quadruples. The vendor is declared, so a row of a reseller this build
-    /// has no preset for is filed like any other.
-    fn index_of(rows: &[(&str, &str, u32, bool)]) -> ModelIndex {
-        let mut catalog = Catalog::builtin().clone();
-        for (vendor, id, window, pictures) in rows {
-            let provider = ProviderId::declare(vendor).expect("a vendor");
-            let mut spec = ModelSpec::new(provider, *id).with_context_window(*window);
-            spec.input.image = *pictures;
-            catalog.insert(spec);
-        }
-        ModelIndex::of(&catalog)
-    }
-
-    /// A model reached on a gateway is sized by whichever provider the catalog
-    /// files its id under, whatever case it is spelled in.
-    #[test]
-    fn a_model_id_is_found_across_providers_in_any_case() {
-        let windows = index_of(&[
-            ("openrouter", "acme/work-model", 200_000, false),
-            ("openai", "work-model", 128_000, false),
-        ]);
-        assert_eq!(windows.window("work-model"), Some(128_000));
-        assert_eq!(windows.window("WORK-MODEL"), Some(128_000));
-        // The prefixed spelling is the same model, so it takes the same rows.
-        assert_eq!(windows.window("acme/work-model"), Some(128_000));
-        assert_eq!(windows.window("nobody/knows-this"), None);
-    }
-
-    /// A model id a gateway prefixes is found without its prefix, and every row
-    /// of that model votes whatever prefix its provider writes, so the smallest
-    /// window wins for the id.
-    #[test]
-    fn a_prefixed_id_is_found_without_its_prefix_and_the_smallest_window_wins() {
-        let windows = index_of(&[
+    fn a_row_says_how_deep_its_model_reasons() {
+        for (said, known) in [
+            (ReasoningSupport::None, ReasoningSupport::None),
             (
-                "openrouter",
-                "deepseek/deepseek-v4.1-flash-1017",
-                163_840,
-                false,
+                ReasoningSupport::Unknown { default: None },
+                Facts::default().reasoning,
             ),
-            (
-                "together",
-                "deepseek/deepseek-v4.1-flash-1017",
-                65_536,
-                false,
-            ),
-            ("groq", "deepseek-v4.1-flash-1017", 131_072, false),
-            ("deepseek", "someone/solo-model", 32_768, false),
-        ]);
-        // The full id across its providers: the smallest of the three.
-        assert_eq!(
-            windows.window("deepseek/deepseek-v4.1-flash-1017"),
-            Some(65_536)
-        );
-        // An id a provider lists itself is one row of the same model, not an
-        // answer of its own.
-        assert_eq!(windows.window("deepseek-v4.1-flash-1017"), Some(65_536));
-        // An id only ever listed with a prefix is still found without it.
-        assert_eq!(windows.window("solo-model"), Some(32_768));
-        assert_eq!(windows.window("someone/solo-model"), Some(32_768));
+        ] {
+            let row = row("openai", "reasoner", 8_192, false).with_reasoning(said);
+            let facts = catalog([row]).facts(Some("openai"), "reasoner");
+            assert_eq!(facts.reasoning, known);
+        }
     }
 
-    /// One row writing a model's id bare and two others prefixing it, as the
-    /// real catalog lists `deepseek-v4.1-flash-1017`: the lone text-only row
-    /// cannot decide that the model reads no pictures.
+    /// A gateway's model is found by its id, with or without a vendor's prefix and
+    /// in any case, and the smallest window of its rows fits them all.
+    #[test]
+    fn a_model_on_a_gateway_is_what_all_its_rows_say() {
+        let catalog = catalog([
+            row("openrouter", "deepseek/flash-1017", 163_840, false),
+            row("together", "deepseek/flash-1017", 65_536, false),
+            row("groq", "flash-1017", 131_072, false),
+            row("deepseek", "someone/solo", 32_768, false),
+        ]);
+        for (model, window) in [
+            ("deepseek/flash-1017", 65_536),
+            ("flash-1017", 65_536),
+            ("FLASH-1017", 65_536),
+            ("solo", 32_768),
+        ] {
+            assert_eq!(catalog.facts(None, model).window, Some(window), "{model}");
+        }
+        assert_eq!(catalog.facts(None, "nobody/knows-this"), Facts::default());
+    }
+
+    /// One reseller that strips pictures does not decide for the model: it reads
+    /// them when at least half of its rows say so.
     #[test]
     fn no_single_row_decides_whether_a_model_reads_pictures() {
-        let index = index_of(&[
-            ("azure", "deepseek-v4.1-flash-1017", 1_000_000, false),
-            (
-                "openrouter",
-                "deepseek/deepseek-v4.1-flash-1017",
-                1_048_576,
-                true,
-            ),
-            (
-                "together",
-                "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-                1_048_576,
-                true,
-            ),
-        ]);
-        assert_eq!(index.images("deepseek-v4.1-flash-1017"), Some(true));
-        assert_eq!(
-            index.images("deepseek/deepseek-v4.1-flash-1017"),
-            Some(true)
-        );
-        assert_eq!(index.window("deepseek-v4.1-flash-1017"), Some(1_000_000));
-    }
-
-    /// An id reads pictures when at least half of its rows say so, so that one
-    /// reseller stripping them cannot decide for the model, and a row that
-    /// names no window still votes.
-    #[test]
-    fn an_id_reads_pictures_when_at_least_half_of_its_rows_say_so() {
-        let index = index_of(&[
-            ("openrouter", "acme/vision-model", 0, true),
-            ("together", "acme/vision-model", 0, true),
-            ("groq", "acme/vision-model", 0, false),
-            ("openai", "acme/text-model", 0, true),
-            ("anthropic", "acme/text-model", 0, false),
-            ("groq", "acme/text-model", 0, false),
-            ("deepseek", "someone/split-model", 0, true),
-            ("together", "someone/split-model", 0, false),
-        ]);
-        // Two of three rows read pictures.
-        assert_eq!(index.images("acme/vision-model"), Some(true));
-        // Found without a `vendor/` prefix and in any case, as its window is.
-        assert_eq!(index.images("vision-model"), Some(true));
-        assert_eq!(index.images("VISION-MODEL"), Some(true));
-        // One of three rows does not.
-        assert_eq!(index.images("acme/text-model"), Some(false));
-        assert_eq!(index.images("TEXT-MODEL"), Some(false));
-        // Half of the rows is enough.
-        assert_eq!(index.images("split-model"), Some(true));
-        // An id the catalog does not list has no answer at all.
-        assert_eq!(index.images("nobody/knows-this"), None);
-    }
-
-    /// One catalog holding the given `(vendor, id, pictures)` rows, and the
-    /// index it is read by.
-    fn pictured(rows: &[(&str, &str, bool)]) -> (ModelCatalog, ModelIndex) {
-        let mut catalog = Catalog::builtin().clone();
-        for (vendor, id, pictures) in rows {
-            let provider = ProviderId::catalog(vendor).expect("a known vendor");
-            let mut spec = ModelSpec::new(provider, *id).with_context_window(128_000);
-            spec.input.image = *pictures;
-            catalog.insert(spec);
+        let vendors = ["openrouter", "together", "groq"];
+        for (reading, answer) in [
+            (&[true, true, false][..], true),
+            (&[true, false], true),
+            (&[true, false, false], false),
+            (&[false], false),
+        ] {
+            let rows = vendors.iter().zip(reading);
+            let rows = rows.map(|(vendor, reads)| row(vendor, "acme/model", 0, *reads));
+            let facts = catalog(rows).facts(None, "model");
+            assert_eq!(facts.pictures, answer, "{reading:?}");
         }
-        let index = ModelIndex::of(&catalog);
-        let catalog = ModelCatalog(Arc::new(parking_lot::RwLock::new(Some(catalog))));
-        (catalog, index)
     }
 
-    /// What the host settles on for one model, as its callers read it.
-    fn reads(
-        catalog: &ModelCatalog,
-        index: &ModelIndex,
-        connection: &Connection,
-        model: &str,
-        manual: Option<bool>,
-    ) -> bool {
-        catalog
-            .metadata(connection, model, manual, index)
-            .image_input
-    }
-
-    /// Pictures are settled in one order: the person's answer, which wins
-    /// either way, then the row of the connection's vendor, then what the id
-    /// alone is known to read, and otherwise the model reads none.
+    /// The vendor's own row speaks for a model on its own connection.
     #[test]
-    fn pictures_are_settled_by_the_person_then_the_rows_vendor_then_the_id() {
-        let (catalog, index) = pictured(&[
-            ("openai", "fixture-vision", true),
-            ("openai", "fixture-text", false),
-            ("openrouter", "acme/elsewhere-vision", true),
-            ("openrouter", "acme/elsewhere-text", false),
+    fn a_vendors_row_answers_before_the_others_do() {
+        let catalog = catalog([
+            row("openai", "fixture", 128_000, true),
+            row("openrouter", "openai/fixture", 64_000, false),
+            row("together", "openai/fixture", 64_000, false),
         ]);
-        let gateway = Connection {
-            adapter: "openai-compatible".into(),
-            endpoint: "https://harbor.example/v1".into(),
-            ..Default::default()
-        };
-        // A gateway maps no vendor, so only the id alone can answer.
-        assert!(reads(
-            &catalog,
-            &index,
-            &gateway,
-            "acme/elsewhere-vision",
-            None
-        ));
-        assert!(reads(&catalog, &index, &gateway, "ELSEWHERE-VISION", None));
-        assert!(!reads(
-            &catalog,
-            &index,
-            &gateway,
-            "acme/elsewhere-text",
-            None
-        ));
-        assert!(!reads(
-            &catalog,
-            &index,
-            &gateway,
-            "acme/unknown-model",
-            None
-        ));
-        // The vendor's own row answers for the models it lists.
-        assert!(reads(
-            &catalog,
-            &index,
-            &connection(),
-            "fixture-vision",
-            None
-        ));
-        assert!(!reads(
-            &catalog,
-            &index,
-            &connection(),
-            "fixture-text",
-            None
-        ));
-        // The person's answer wins either way, against the row and against the
-        // id alike.
-        assert!(!reads(
-            &catalog,
-            &index,
-            &connection(),
-            "fixture-vision",
-            Some(false)
-        ));
-        assert!(reads(
-            &catalog,
-            &index,
-            &connection(),
-            "fixture-text",
-            Some(true)
-        ));
-        assert!(!reads(
-            &catalog,
-            &index,
-            &gateway,
-            "acme/elsewhere-vision",
-            Some(false)
-        ));
-        assert!(reads(
-            &catalog,
-            &index,
-            &gateway,
-            "acme/unknown-model",
-            Some(true)
-        ));
+        let own = catalog.facts(Some("openai"), "fixture");
+        assert_eq!((own.window, own.pictures), (Some(128_000), true));
+        let gateway = catalog.facts(None, "fixture");
+        assert_eq!((gateway.window, gateway.pictures), (Some(64_000), false));
     }
 
-    /// A turn's history is sized without asking anything: the person's number,
-    /// the vendor's row, the id alone, then the default.
+    /// The eye the host runs itself is given what it is there to see.
     #[test]
-    fn a_history_budget_is_sized_from_what_the_host_already_knows() {
-        let (catalog, _) = pictured(&[
-            ("openai", "fixture-window", true),
-            ("openrouter", "acme/elsewhere-window", true),
-        ]);
-        let gateway = Connection {
-            adapter: "openai-compatible".into(),
-            endpoint: "https://harbor.example/v1".into(),
-            ..Default::default()
-        };
-        // The person's number wins over everything.
-        assert_eq!(
-            catalog.history_window(&gateway, "acme/elsewhere-window", Some(32_768)),
-            32_768
-        );
-        // Then the row of a vendor the connection maps.
-        assert_eq!(
-            catalog.history_window(&connection(), "fixture-window", None),
-            128_000
-        );
-        // Then what the id alone is known to hold, which is what a gateway
-        // needs: its own row does not exist.
-        assert_eq!(
-            catalog.history_window(&gateway, "acme/elsewhere-window", None),
-            128_000
-        );
-        // Nothing knowing it leaves the default standing.
-        assert_eq!(
-            catalog.history_window(&gateway, "acme/unknown-window", None),
-            super::super::context::DEFAULT_CONTEXT_WINDOW
-        );
+    fn a_model_of_the_hosts_own_is_what_its_definition_says() {
+        for spec in crate::local::catalog::MODELS {
+            let facts = Facts::from(spec);
+            assert_eq!(facts.window, Some(spec.context));
+            assert_eq!(facts.pictures, spec.serves(Use::Vision), "{spec:?}");
+        }
     }
 }

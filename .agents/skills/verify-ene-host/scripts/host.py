@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and supervise a disposable ene-host. Enter restart or quit in its terminal."""
+"""Build a disposable ene-host, and drive it or keep it open to be driven."""
 
 import argparse
 from contextlib import contextmanager
@@ -7,67 +7,43 @@ from http.client import HTTPException
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 import time
 
-from connect import SNAPSHOT, connection, open_call
+from connect import Host, Refused
+from journeys import JOURNEYS, snapshot
+from model_fixture import serve
 
 
 REPO = Path(__file__).resolve().parents[4]
-ROOT = REPO / "target/verify-ene-host"
+RUNS = REPO / "target/verify-ene-host"
 EXE = "ene-host.exe" if os.name == "nt" else "ene-host"
 
 
-def doctor(scratch):
-    expected = (scratch / "version.txt").read_text().strip()
-    target = connection(scratch / "runtime/connection.json")
-    with open_call(target, SNAPSHOT, b"{}", timeout=2) as response:
-        if response.status != 200:
-            raise RuntimeError(f"authenticated snapshot returned HTTP {response.status}")
-        snapshot = json.load(response)
-    if snapshot.get("hostVersion") != expected or not snapshot.get("cursor", {}).get("epoch"):
-        raise RuntimeError("snapshot lacks a valid cursor or differs from the built host version")
-    with open_call(target, SNAPSHOT, b"{}", timeout=2, authenticated=False) as response:
-        if response.status != 401:
-            raise RuntimeError(f"snapshot without the owner token returned HTTP {response.status}")
-    return f"READY ene-host {expected} http://{target[0]}:{target[1]}{target[2]}"
+def build(directory):
+    """Builds the host, and answers a copy of it: Windows locks a running image."""
+    command = ["cargo", "build", "--locked", "-p", "ene-host", "--message-format=json"]
+    built = subprocess.run(command, cwd=REPO, check=True, stdout=subprocess.PIPE)
+    artifacts = [json.loads(line) for line in built.stdout.splitlines()]
+    binary = next(one["executable"] for one in reversed(artifacts) if one.get("executable"))
+    return Path(shutil.copy2(binary, directory / EXE))
 
 
 @contextmanager
-def host(scratch, log, env):
-    with subprocess.Popen(
-        [
-            str(scratch / EXE),
-            "--state-dir", str(scratch / "state"),
-            "--runtime-dir", str(scratch / "runtime"),
-            "--bind", "127.0.0.1:0",
-            "--exit-on-stdin-eof",
-        ],
-        cwd=REPO,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=log,
-        stderr=subprocess.STDOUT,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        start_new_session=os.name != "nt",
-    ) as process:
+def running(binary, scratch, log):
+    """The host on its scratch state, from ready until it has stopped."""
+    # Nothing of the person's own host may reach this one.
+    env = {name: value for name, value in os.environ.items() if not name.startswith("ENE_")}
+    command = [
+        *(binary, "--state-dir", scratch / "state", "--runtime-dir", scratch / "runtime"),
+        *("--credentials", "memory", "--exit-on-stdin-eof"),
+    ]
+    streams = {"stdin": subprocess.PIPE, "stdout": log, "stderr": subprocess.STDOUT}
+    with subprocess.Popen(command, cwd=REPO, env=env, **streams) as process:
         try:
-            deadline = time.monotonic() + 30
-            failure = "discovery unavailable"
-            while process.poll() is None and time.monotonic() < deadline:
-                try:
-                    ready = doctor(scratch)
-                except (OSError, ValueError, HTTPException, KeyError, RuntimeError) as error:
-                    failure = str(error)
-                    time.sleep(0.1)
-                    continue
-                print(f"{ready} (PID {process.pid})", flush=True)
-                break
-            else:
-                raise RuntimeError(f"host did not become ready (exit: {process.poll()}): {failure}")
+            ready(process, scratch)
             yield
         finally:
             process.stdin.close()
@@ -75,77 +51,74 @@ def host(scratch, log, env):
                 process.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.wait()
-                raise RuntimeError("host did not exit after closing stdin")
-        if process.returncode:
-            raise RuntimeError(f"host exited with status {process.returncode}")
+                raise
+    if process.returncode:
+        raise RuntimeError(f"the host exited with status {process.returncode}")
 
 
-def run(root, directory):
-    directory.mkdir(parents=True)
-    evidence = directory / "evidence"
-    evidence.mkdir()
-    scratch = directory / "scratch"
-    scratch.mkdir()
-    print(f"Run directory: {directory}", flush=True)
-    print(f"Evidence: {evidence}", flush=True)
-    build_dir = REPO / "target"
-    # Strip app overrides so a scratch run cannot inherit a workspace, device grant, or service.
-    env = {key: value for key, value in os.environ.items() if not key.startswith("ENE_")}
-    env.pop("RUST_LOG", None)
-    try:
-        subprocess.run(
-            ["cargo", "build", "--locked", "-p", "ene-host", "--target-dir", str(build_dir)],
-            cwd=REPO,
-            check=True,
-        )
-        # Windows locks the running image. Launch a copy so another run can rebuild.
-        binary = shutil.copy2(build_dir / "debug" / EXE, scratch / EXE)
-        shutil.copytree(build_dir / "debug" / "plugins", scratch / "plugins")
-        version = subprocess.check_output([binary, "--version"], text=True, env=env)
-        (scratch / "version.txt").write_text(version.split()[-1] + "\n")
+def ready(process, scratch):
+    """Waits until the host answers its owner."""
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            snapshot(Host(scratch / "runtime/connection.json", timeout=2))
+            return
+        except (OSError, ValueError, HTTPException, Refused) as error:
+            if process.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(f"the host did not become ready: {error}") from error
+            time.sleep(0.1)
+
+
+def check(binary, scratch, evidence):
+    """Takes every journey, across one restart."""
+    with serve() as endpoint, (evidence / "calls.jsonl").open("w", encoding="utf-8") as calls:
+        host = Host(scratch / "runtime/connection.json", timeout=60, log=calls)
+        journeys = [(journey.__name__, journey(host, endpoint)) for journey in JOURNEYS]
         with (evidence / "host.log").open("ab") as log:
-            while True:
-                command = None
-                with host(scratch, log, env):
-                    print("Enter restart or quit. EOF also stops the run.", flush=True)
-                    for line in sys.stdin:
-                        command = line.strip()
-                        if command in ("restart", "quit"):
-                            break
-                        print("Enter restart or quit.", flush=True)
-                if command != "restart":
-                    return
-    finally:
-        if scratch.resolve() != directory / "scratch" or not directory.is_relative_to(root):
-            raise RuntimeError(f"scratch path changed; refusing to remove it: {scratch}")
-        shutil.rmtree(scratch)
-        print(f"Stopped. Evidence remains in {evidence}", flush=True)
+            for half in ("driven", "kept over a restart"):
+                with running(binary, scratch, log):
+                    for name, journey in journeys:
+                        try:
+                            next(journey, None)
+                        except (AssertionError, Refused, KeyError) as error:
+                            raise RuntimeError(f"{name}: {error}") from error
+                        print(f"{name}: {half}", flush=True)
+
+
+def keep(binary, scratch, evidence):
+    """Keeps the host open for a desktop or for `connect.py`."""
+    with (evidence / "host.log").open("ab") as log:
+        command = "restart"
+        while command == "restart":
+            with running(binary, scratch, log):
+                print(f"READY {scratch / 'runtime/connection.json'}", flush=True)
+                command = input("restart or quit: ").strip()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "doctor"))
-    parser.add_argument("run_id", help="new run name for run, existing run name for doctor")
+    parser.add_argument("command", choices=("check", "run"))
+    parser.add_argument("name", help="a new name for this run")
     args = parser.parse_args()
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}", args.run_id):
-        parser.error("run_id must be 1–48 letters, digits, underscores or hyphens")
-    root = ROOT.resolve()
-    directory = root / "runs" / args.run_id
-    if not directory.resolve().is_relative_to(REPO) or directory.resolve() != directory:
-        parser.error("verification run directory must be inside the checkout without redirects")
+    directory = RUNS / args.name
+    if directory.parent != RUNS or directory.exists():
+        parser.error("the name must be one unused folder name")
+    evidence, scratch = directory / "evidence", directory / "scratch"
+    evidence.mkdir(parents=True)
+    scratch.mkdir()
     try:
-        if args.command == "run":
-            run(root, directory)
-        else:
-            print(doctor(directory / "scratch"))
-    except KeyboardInterrupt:
-        return 130
-    except (OSError, ValueError, HTTPException, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
-        print(f"{args.command}: {error}", file=sys.stderr)
-        return 1
-    return 0
+        drive = check if args.command == "check" else keep
+        drive(build(scratch), scratch, evidence)
+    except (EOFError, KeyboardInterrupt):
+        pass
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(f"{error}\nThe calls and the host's log are in {evidence}")
+    finally:
+        shutil.rmtree(scratch)
+    print(f"Evidence: {evidence}")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # A Windows console is not UTF-8 unless it is told so.
+    sys.stdout.reconfigure(encoding="utf-8")
+    main()

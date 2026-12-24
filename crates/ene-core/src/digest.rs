@@ -1,3 +1,5 @@
+//! One digest for equal values.
+
 use anyhow::Result;
 use serde::Serialize;
 use sha2::{Digest, Sha256};

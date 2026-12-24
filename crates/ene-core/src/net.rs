@@ -1,3 +1,5 @@
+//! Which addresses may be reached.
+
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 const ALIBABA_METADATA: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
@@ -65,7 +67,7 @@ pub fn service_url(text: &str) -> Option<url::Url> {
 
 #[cfg(test)]
 mod tests {
-    use super::{safe_http_url, service_url};
+    use super::*;
 
     fn safe(text: &str) -> bool {
         url::Url::parse(text).is_ok_and(|url| safe_http_url(&url))
@@ -103,7 +105,6 @@ mod tests {
 
     #[test]
     fn resolved_addresses_follow_the_same_rules() {
-        use super::allowed_ip;
         for ip in ["93.184.216.34", "127.0.0.1", "10.0.0.5", "::1"] {
             assert!(allowed_ip(ip.parse().unwrap()), "{ip}");
         }

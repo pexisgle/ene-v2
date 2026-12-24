@@ -2,19 +2,13 @@
 
 use crate::{
     motions::Catalog,
-    overlay::{core::avatar::Command, renderer::Status},
+    overlay::{Cue, Shown},
 };
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use ene_rpc as w;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, ops::RangeInclusive, path::Path};
+use std::collections::BTreeSet;
 
-const YAW: RangeInclusive<f64> = -90.0..=90.0;
-const PITCH: RangeInclusive<f64> = -60.0..=60.0;
-/// The host advertises a capability only while its schema stays under this size.
-const SCHEMA_LIMIT: usize = 8_000;
-/// The most presets one capability may name.
-const PRESET_LIMIT: usize = 128;
 /// The heading the body's capabilities are listed under.
 const SOURCE: &str = "本体";
 
@@ -36,7 +30,6 @@ fn capability(name: &str, title: &str, description: &str, schema: &Value) -> w::
     }
 }
 
-/// The gaze capability, declared only when a renderer can honour it.
 fn look_at_capability() -> w::Capability {
     capability(
         "body.look_at",
@@ -49,11 +42,11 @@ fn look_at_capability() -> w::Capability {
             "type": "object",
             "properties": {
                 "yaw_deg": {
-                    "type": "number", "minimum": YAW.start(), "maximum": YAW.end(),
+                    "type": "number", "minimum": Cue::YAW.start(), "maximum": Cue::YAW.end(),
                     "description": "Horizontal gaze angle in degrees (+left, -right).",
                 },
                 "pitch_deg": {
-                    "type": "number", "minimum": PITCH.start(), "maximum": PITCH.end(),
+                    "type": "number", "minimum": Cue::PITCH.start(), "maximum": Cue::PITCH.end(),
                     "description": "Vertical gaze angle in degrees (+up, -down).",
                 },
                 "reset": {
@@ -68,12 +61,7 @@ fn look_at_capability() -> w::Capability {
 
 /// The perch capability: a logical screen position with an optional posture.
 fn perch_capability(catalog: &Catalog) -> w::Capability {
-    let postures: Vec<_> = catalog
-        .postures()
-        .into_iter()
-        .map(Some)
-        .chain([None])
-        .collect();
+    let postures: Vec<_> = catalog.postures().map(Some).chain([None]).collect();
     capability(
         "body.perch",
         "アバターの位置と姿勢を変える",
@@ -98,145 +86,103 @@ fn perch_capability(catalog: &Catalog) -> w::Capability {
     )
 }
 
-/// Resolves built-in operations completely before the renderer receives a command.
-pub(crate) fn commands(
-    capability: &str,
-    character: &str,
-    args: &Value,
-    assets: &Path,
-) -> Result<Option<Vec<Command>>> {
-    let name = || args["name"].as_str().context("gesture name missing");
+/// What the avatar does for one of these capabilities, in order. Nothing is
+/// done unless all of it can be.
+pub(crate) fn cues(capability: &str, args: &Value, motions: &Catalog) -> Result<Vec<Cue>> {
+    let name = || args["name"].as_str().context("name missing");
     let number = |key: &str| {
-        args[key]
-            .as_f64()
-            .filter(|value| (*value as f32).is_finite())
+        let number = args[key].as_f64().map(|number| number as f32);
+        number
+            .filter(|number| number.is_finite())
             .with_context(|| format!("{key} must be a finite number"))
     };
-    let motion = |catalog: &Catalog, name| {
-        let clip = catalog.clip(name).context("motion asset not found")?;
-        Ok::<_, anyhow::Error>(Command::Motion {
-            character: character.into(),
-            motion: Some(clip.path),
-            looping: clip.looping,
-            resting: clip.resting,
-        })
+    let motion = |name| {
+        let motion = motions.motion(name).context("there is no such motion")?;
+        Ok::<_, anyhow::Error>(Cue::Motion(motion.clone()))
     };
-    let command = match capability {
-        "body.motion" => motion(&Catalog::load(assets), name()?)?,
-        "body.expression" => {
-            let name = name()?;
-            Command::Expression {
-                character: character.into(),
-                name: (name != "neutral").then(|| name.to_owned()),
-            }
-        }
-        "body.look_at" => {
-            let (yaw_deg, pitch_deg) = if args["reset"].as_bool() == Some(true) {
-                (None, None)
-            } else {
-                // The host validates the declared schema, which bounds both angles.
-                let (yaw, pitch) = (number("yaw_deg")?, number("pitch_deg")?);
-                (Some(yaw as f32), Some(pitch as f32))
-            };
-            Command::LookAt {
-                character: character.into(),
-                yaw_deg,
-                pitch_deg,
-            }
-        }
+    Ok(match capability {
+        "body.motion" => vec![motion(name()?)?],
+        "body.expression" => vec![Cue::Expression(Some(name()?.to_owned()))],
+        "body.look_at" if args["reset"].as_bool() == Some(true) => vec![Cue::LookAt(None)],
+        "body.look_at" => vec![Cue::look_at(number("yaw_deg")?, number("pitch_deg")?)?],
         "body.perch" => {
-            let place = Command::Place {
-                character: character.into(),
-                monitor: args["monitor"].as_str().map(str::to_owned),
-                position: [number("x")? as f32, number("y")? as f32],
-                follow_foreground: args["follow_window"].as_bool().unwrap_or_default(),
-            };
-            let posture = args["posture"]
-                .as_str()
-                .map(|name| {
-                    let catalog = Catalog::load(assets);
-                    ensure!(catalog.is_posture(name), "unsupported perch posture");
-                    motion(&catalog, name)
-                })
-                .transpose()?;
-            return Ok(Some(std::iter::once(place).chain(posture).collect()));
+            let mut cues = vec![Cue::Place {
+                output: args["monitor"].as_str().map(str::to_owned),
+                position: [number("x")?, number("y")?],
+            }];
+            if args["follow_window"].as_bool() == Some(true) {
+                cues.push(Cue::Sit);
+            }
+            if let Some(name) = args["posture"].as_str() {
+                let offered = motions.postures().any(|posture| posture == name);
+                ensure!(offered, "unsupported perch posture");
+                cues.push(motion(name)?);
+            }
+            cues
         }
-        _ => return Ok(None),
-    };
-    Ok(Some(vec![command]))
+        _ => bail!("capability unsupported"),
+    })
 }
 
-pub(crate) fn capabilities(assets: &Path, status: &Status) -> Vec<w::Capability> {
-    let catalog = Catalog::load(assets);
-    let motions = within_limits(catalog.names());
+/// What the avatars that are `shown` can do.
+pub(crate) fn capabilities(motions: &Catalog, shown: &Shown) -> Vec<w::Capability> {
+    let names: Vec<_> = motions.names().map(str::to_owned).collect();
     let mut values = vec![
         preset(
             "body.expression",
             "アバターの表情を変える",
             "Set the facial expression preset on the companion avatar.",
-            expressions(status),
+            expressions(shown),
         ),
         look_at_capability(),
-        perch_capability(&catalog),
+        perch_capability(motions),
     ];
-    if !motions.is_empty() {
+    if !names.is_empty() {
         values.push(preset(
             "body.motion",
             "アバターのモーションを再生する",
             "Play a full-body VRM animation preset on the companion avatar.",
-            motions,
+            names,
         ));
     }
     values
 }
 
-fn expressions(status: &Status) -> Vec<String> {
-    const LEGACY: &[&str] = &["neutral", "happy", "angry", "sad", "relaxed", "surprised"];
-    let available: BTreeSet<_> = status
-        .expressions
+/// Every expression one of the loaded avatars has, the standard ones first. The
+/// host's schema is one for the whole device.
+fn expressions(shown: &Shown) -> Vec<String> {
+    const STANDARD: [&str; 6] = ["neutral", "happy", "angry", "sad", "relaxed", "surprised"];
+    let available: BTreeSet<_> = shown
         .values()
         .flatten()
         .map(String::as_str)
-        .filter(|name| !name.trim().is_empty() && name.len() <= 64)
+        .filter(|name| !name.trim().is_empty())
         .collect();
-    let mut supported: Vec<_> = LEGACY
+    let standard = STANDARD
+        .into_iter()
+        .filter(|name| *name == "neutral" || available.contains(name));
+    let own = available
         .iter()
         .copied()
-        .filter(|name| *name == "neutral" || available.contains(name))
-        .map(str::to_owned)
-        .collect();
-    // The host's schema is device-wide, so advertise presets used by any avatar.
-    // Keep every available legacy preset ahead of custom names within the RPC size limits.
-    let mut schema_size = preset_schema(&supported).to_string().len();
-    for name in available.into_iter().filter(|name| !LEGACY.contains(name)) {
-        if supported.len() == PRESET_LIMIT {
-            break;
-        }
-        // One separator follows the existing entries, including `neutral`.
-        let size = json!(name).to_string().len() + 1;
-        if schema_size + size <= SCHEMA_LIMIT {
-            schema_size += size;
-            supported.push(name.to_owned());
-        }
-    }
-    supported.sort_unstable();
-    supported
+        .filter(|name| !STANDARD.contains(name));
+    standard.chain(own).map(str::to_owned).collect()
 }
 
-/// Keeps the leading presets that fit the host's preset and schema limits, so
-/// a long catalog drops its tail instead of the whole capability.
-fn within_limits(names: Vec<String>) -> Vec<String> {
-    let mut kept = Vec::new();
-    let mut schema_size = preset_schema(&[]).to_string().len();
-    for name in names.into_iter().take(PRESET_LIMIT) {
-        let size = json!(name).to_string().len() + 1;
-        if schema_size + size > SCHEMA_LIMIT {
-            break;
-        }
-        schema_size += size;
-        kept.push(name);
-    }
-    kept
+/// The names one capability has room for. The first ones given are kept, so a
+/// long list loses its tail instead of the whole capability.
+fn fitting(names: Vec<String>) -> Vec<String> {
+    let mut room = w::Capability::MAX_SCHEMA - preset_schema(&[]).to_string().len();
+    names
+        .into_iter()
+        .filter(|name| {
+            // The name as JSON, and the comma after it.
+            let size = json!(name).to_string().len() + 1;
+            let fits = name.len() <= w::Capability::MAX_PRESET && size <= room;
+            room -= if fits { size } else { 0 };
+            fits
+        })
+        .take(w::Capability::MAX_PRESETS)
+        .collect()
 }
 
 /// The schema of a capability that takes one named preset.
@@ -249,8 +195,9 @@ fn preset_schema(presets: &[String]) -> Value {
     })
 }
 
-/// Builds a capability that takes one named preset.
-fn preset(name: &str, title: &str, description: &str, presets: Vec<String>) -> w::Capability {
+/// Builds a capability that takes one of `names`, the most important first.
+fn preset(name: &str, title: &str, description: &str, names: Vec<String>) -> w::Capability {
+    let presets = fitting(names);
     let mut capability = capability(name, title, description, &preset_schema(&presets));
     capability.presets = presets;
     capability
@@ -259,25 +206,28 @@ fn preset(name: &str, title: &str, description: &str, presets: Vec<String>) -> w
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motions::testing::installed;
+
+    fn shown<const N: usize>(faces: [(&str, &[&str]); N]) -> Shown {
+        let faces = faces.into_iter();
+        faces
+            .map(|(id, names)| (id.into(), names.iter().map(|name| (*name).into()).collect()))
+            .collect()
+    }
 
     #[test]
     fn every_advertised_schema_is_a_valid_object_schema() -> Result<()> {
-        let root = crate::motions::tests::installed(&["idle-breath.vrma", "perch-idle.vrma"])?;
-        let mut status = Status::default();
-        status
-            .expressions
-            .insert("ene".into(), vec!["happy".into()]);
-        let capabilities = capabilities(root.path(), &status);
-        assert!(
-            capabilities
-                .iter()
-                .any(|capability| capability.name == "body.motion")
-        );
+        let root = installed(&["idle-breath.vrma", "perch-idle.vrma"])?;
+        let motions = Catalog::load(root.path());
+        let capabilities = capabilities(&motions, &shown([("ene", &["happy"])]));
+        let offers = |name: &str| capabilities.iter().any(|offered| offered.name == name);
+        assert!(offers("body.motion"));
         for capability in capabilities {
             let schema: Value =
                 serde_json::from_str(&capability.schema_json).context("schema JSON")?;
             assert_eq!(schema["type"], "object", "{}", capability.name);
             assert_eq!(schema["additionalProperties"], false, "{}", capability.name);
+            // Not every provider takes one of these around an object.
             for combinator in ["anyOf", "oneOf", "allOf", "enum", "const", "not"] {
                 assert!(schema.get(combinator).is_none(), "{}", capability.name);
             }
@@ -288,76 +238,48 @@ mod tests {
 
     #[test]
     fn gaze_requires_both_angles_or_a_reset() -> Result<()> {
-        let assets = Path::new("");
-        let name = "body.look_at";
-        assert!(commands(name, "ene", &json!({"yaw_deg": 30}), assets).is_err());
-        let schema: Value = serde_json::from_str(&look_at_capability().schema_json)?;
-        let schema = jsonschema::validator_for(&schema).expect("valid schema");
-        assert!(!schema.is_valid(&json!({"yaw_deg": 91, "pitch_deg": 0})));
-        assert!(!schema.is_valid(&json!({"yaw_deg": 0, "pitch_deg": -61})));
-        assert!(schema.is_valid(&json!({"yaw_deg": 90, "pitch_deg": -60})));
-        for (input, yaw, pitch) in [
-            (
-                json!({"yaw_deg": 90, "pitch_deg": -60}),
-                Some(90.0),
-                Some(-60.0),
-            ),
-            (json!({"reset": true}), None, None),
-        ] {
-            let plan = commands(name, "ene", &input, assets)?.expect("built-in command");
-            assert!(
-                matches!(plan.as_slice(), [Command::LookAt { yaw_deg, pitch_deg, .. }] if *yaw_deg == yaw && *pitch_deg == pitch)
-            );
-        }
+        let look = |args: Value| cues("body.look_at", &args, &Catalog::default());
+        assert!(look(json!({"yaw_deg": 30})).is_err());
+        assert!(look(json!({"yaw_deg": 91, "pitch_deg": 0})).is_err());
+        assert!(look(json!({"yaw_deg": 0, "pitch_deg": -61})).is_err());
+        let there = Cue::LookAt(Some([90., -60.]));
+        assert_eq!(look(json!({"yaw_deg": 90, "pitch_deg": -60}))?, [there]);
+        assert_eq!(look(json!({"reset": true}))?, [Cue::LookAt(None)]);
         Ok(())
     }
 
     #[test]
-    fn perch_advertises_available_postures_and_plans_them_before_placement() -> Result<()> {
-        let root = crate::motions::tests::installed(&["perch-idle.vrma", "welcome-back.vrma"])?;
-        let capability = perch_capability(&Catalog::load(root.path()));
-        let schema: Value = serde_json::from_str(&capability.schema_json)?;
-        assert_eq!(
-            schema["properties"]["posture"]["enum"],
-            json!(["sit_idle", null])
-        );
+    fn a_perch_offers_the_installed_postures_and_sits_after_it_stands_there() -> Result<()> {
+        let root = installed(&["perch-idle.vrma", "welcome-back.vrma"])?;
+        let motions = Catalog::load(root.path());
+        let schema: Value = serde_json::from_str(&perch_capability(&motions).schema_json)?;
+        let offered = &schema["properties"]["posture"]["enum"];
+        assert_eq!(*offered, json!(["sit_idle", null]));
         let perch = |posture| {
-            commands(
-                &capability.name,
-                "ene",
-                &json!({"x": 10, "y": 20, "posture": posture}),
-                root.path(),
-            )
+            let args = json!({"x": 10, "y": 20, "follow_window": true, "posture": posture});
+            cues("body.perch", &args, &motions)
         };
         assert!(perch("sit_swing_legs").is_err());
         // An installed motion that is not a posture cannot be sat in.
         assert!(perch("wave").is_err());
-        let plan = perch("sit_idle")?.expect("built-in command");
-        assert!(matches!(
-            plan.as_slice(),
-            [
-                Command::Place { .. },
-                Command::Motion {
-                    looping: true,
-                    resting: true,
-                    ..
-                }
-            ]
-        ));
+        let there = Cue::Place {
+            output: None,
+            position: [10., 20.],
+        };
+        let sitting = motions.motion("sit_idle").context("sit_idle")?.clone();
+        assert_eq!(perch("sit_idle")?, [there, Cue::Sit, Cue::Motion(sitting)]);
         Ok(())
     }
 
     #[test]
-    fn a_motion_plays_the_catalog_clip_with_its_flags() -> Result<()> {
-        let root = crate::motions::tests::installed(&["welcome-back.vrma"])?;
-        let plan = commands("body.motion", "ene", &json!({"name": "wave"}), root.path())?
-            .expect("built-in command");
-        assert!(matches!(
-            plan.as_slice(),
-            [Command::Motion { motion: Some(path), looping: false, resting: false, .. }]
-                if path.ends_with("welcome-back.vrma")
-        ));
-        assert!(commands("body.motion", "ene", &json!({"name": "clap"}), root.path()).is_err());
+    fn a_motion_is_played_as_the_catalog_says() -> Result<()> {
+        let root = installed(&["welcome-back.vrma"])?;
+        let motions = Catalog::load(root.path());
+        let play = |name| cues("body.motion", &json!({"name": name}), &motions);
+        let wave = motions.motion("wave").context("wave")?.clone();
+        assert!(wave.path.ends_with("welcome-back.vrma"));
+        assert_eq!(play("wave")?, [Cue::Motion(wave)]);
+        assert!(play("clap").is_err());
         Ok(())
     }
 
@@ -366,22 +288,17 @@ mod tests {
         let names: Vec<_> = (0..300)
             .map(|n| format!("motion_{n:03}_{}", "x".repeat(40)))
             .collect();
-        let kept = within_limits(names.clone());
-        assert!(!kept.is_empty() && kept.len() <= PRESET_LIMIT);
-        assert_eq!(kept[..], names[..kept.len()]);
-        assert!(preset_schema(&kept).to_string().len() <= SCHEMA_LIMIT);
+        let motion = preset("body.motion", "", "", names.clone());
+        assert!(motion.is_valid() && !motion.presets.is_empty());
+        assert_eq!(motion.presets[..], names[..motion.presets.len()]);
     }
 
     #[test]
     fn different_models_keep_their_individual_facial_presets() {
-        let mut status = Status::default();
-        status.expressions.extend([
-            ("a".into(), vec!["happy".into(), "angry".into()]),
-            ("b".into(), vec!["happy".into(), "relaxed".into()]),
-        ]);
+        let shown = shown([("a", &["happy", "angry"]), ("b", &["happy", "relaxed"])]);
         assert_eq!(
-            expressions(&status),
-            ["angry", "happy", "neutral", "relaxed"]
+            expressions(&shown),
+            ["neutral", "happy", "angry", "relaxed"]
         );
     }
 
@@ -391,16 +308,9 @@ mod tests {
             .map(|n| format!("{n:03}{}", "\"".repeat(60)))
             .collect();
         names.extend(["angry".into(), "surprised".into()]);
-        let mut status = Status::default();
-        status.expressions.insert("companion".into(), names);
-        let capability = preset(
-            "body.expression",
-            "アバターの表情を変える",
-            "",
-            expressions(&status),
-        );
-        assert!(capability.presets.len() <= 128);
-        assert!(capability.schema_json.len() <= 8_000);
+        let shown = Shown::from([("companion".into(), names)]);
+        let capability = preset("body.expression", "", "", expressions(&shown));
+        assert!(capability.is_valid());
         for name in ["angry", "neutral", "surprised"] {
             assert!(capability.presets.iter().any(|preset| preset == name));
         }

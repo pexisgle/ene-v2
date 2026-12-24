@@ -1,105 +1,91 @@
-use super::{MemoryRow, insert, validate_fact};
+//! One change to what a companion remembers, whoever asked for it.
+
+use super::{MemoryRow, insert, stated};
 use crate::{
-    actor::{Actor, id},
+    actor::Actor,
     error::{invalid, missing},
     store,
 };
-use anyhow::Result;
-use ene_rpc::{self as w, memory_change::Operation, memory_change_result::Status};
+use anyhow::{Result, ensure};
+use ene_rpc::{self as w, memory_change::Change};
 use sqlx::SqliteConnection;
 
-pub(crate) async fn change_memory(
-    actor: &mut Actor,
-    request: w::MemoryChange,
-) -> Result<w::MemoryChangeResult> {
-    let mut value = request
-        .memory
-        .into_option()
-        .ok_or_else(|| invalid("memory required"))?;
-    let operation = request
-        .operation
-        .as_known()
-        .ok_or_else(|| invalid("invalid memory operation"))?;
-    actor.companion(&value.companion_id).await?;
+/// Applies one change to what a companion remembers, and answers the memory as
+/// it then stands.
+pub(crate) async fn change(actor: &mut Actor, request: w::MemoryChange) -> Result<w::Memory> {
+    let companion = request.companion_id;
+    let change = request
+        .change
+        .ok_or_else(|| invalid("a memory change must say what changes"))?;
+    actor.companion(&companion).await?;
     let mut tx = actor.db.begin_with("BEGIN IMMEDIATE").await?;
-    if operation == Operation::Remember {
-        validate_fact(&value.text, value.importance)?;
-        value.id = id();
-        value.revision = 1;
-        insert(&mut tx, &value, None).await?;
-    } else {
-        let previous = sqlx::query_as::<_, MemoryRow>(
-            "SELECT m.* FROM memories m WHERE id=? AND (companion_id=? OR shared=1)",
-        )
-        .bind(&value.id)
-        .bind(&value.companion_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| missing("memory not found"))?;
-        value = change(&mut tx, operation, previous.into(), &value).await?;
-    }
-    let result = if operation == Operation::Erase {
-        w::MemoryChangeResult {
-            status: Status::Erased.into(),
-            ..Default::default()
+    let memory = match change {
+        Change::Remember(new) => {
+            let memory = stated(&companion, new.shared, new.fact.into_option())?;
+            insert(&mut tx, &memory, None).await?;
+            memory
         }
-    } else {
-        w::MemoryChangeResult {
-            status: Status::Applied.into(),
-            memory: Some(value).into(),
-            ..Default::default()
+        Change::Correct(new) => {
+            let old = visible(&mut tx, &companion, &new.id).await?;
+            let memory = stated(&old.companion_id, old.shared, new.fact.into_option())?;
+            insert(&mut tx, &memory, Some(&old.id)).await?;
+            memory
+        }
+        Change::Forget(id) => {
+            let memory = visible(&mut tx, &companion, &id).await?;
+            let forgotten = w::Memory {
+                importance: 0,
+                ..memory
+            };
+            revise(&mut tx, forgotten).await?
+        }
+        Change::Share(new) => {
+            let memory = visible(&mut tx, &companion, &new.id).await?;
+            // Whoever stops sharing a memory keeps it.
+            let owner = if new.shared {
+                memory.companion_id.clone()
+            } else {
+                companion
+            };
+            let shared = w::Memory {
+                companion_id: owner,
+                shared: new.shared,
+                ..memory
+            };
+            revise(&mut tx, shared).await?
         }
     };
     tx.commit().await?;
-    if operation == Operation::Erase {
-        store::flush_erasure(&actor.db).await?;
-    }
-    Ok(result)
+    Ok(memory)
 }
 
-async fn change(
-    db: &mut SqliteConnection,
-    operation: Operation,
-    mut old: w::Memory,
-    new: &w::Memory,
-) -> Result<w::Memory> {
-    match operation {
-        Operation::Correct => {
-            validate_fact(&new.text, new.importance)?;
-            let replacement = w::Memory {
-                id: id(),
-                revision: 1,
-                companion_id: old.companion_id.clone(),
-                shared: old.shared,
-                text: new.text.clone(),
-                importance: new.importance,
-                provenance: new.provenance.clone(),
-                ..Default::default()
-            };
-            insert(db, &replacement, Some(&old.id)).await?;
-            return Ok(replacement);
-        }
-        Operation::Forget => old.importance = 0,
-        Operation::Share => {
-            old.shared = new.shared;
-            if !old.shared {
-                old.companion_id.clone_from(&new.companion_id);
-            }
-        }
-        Operation::Erase => {
-            sqlx::query("DELETE FROM memories WHERE id=?")
-                .bind(&old.id)
-                .execute(db)
-                .await?;
-            return Ok(w::Memory {
-                id: old.id,
-                ..Default::default()
-            });
-        }
-        _ => return Err(invalid("invalid memory operation")),
-    }
-    old.revision += 1;
+/// Erases a memory a companion can see, from the database's files too.
+pub(crate) async fn erase(actor: &mut Actor, request: w::MemoryErasure) -> Result<()> {
+    actor.companion(&request.companion_id).await?;
+    let erased = sqlx::query("DELETE FROM memories WHERE id=? AND (companion_id=? OR shared=1)")
+        .bind(&request.id)
+        .bind(&request.companion_id)
+        .execute(&actor.db)
+        .await?;
+    ensure!(erased.rows_affected() > 0, missing("memory not found"));
+    store::flush_erasure(&actor.db).await
+}
+
+/// The memory `id`, when `companion` can see it.
+async fn visible(db: &mut SqliteConnection, companion: &str, id: &str) -> Result<w::Memory> {
+    let row: Option<MemoryRow> =
+        sqlx::query_as("SELECT * FROM memories WHERE id=? AND (companion_id=? OR shared=1)")
+            .bind(id)
+            .bind(companion)
+            .fetch_optional(db)
+            .await?;
+    Ok(row.ok_or_else(|| missing("memory not found"))?.into())
+}
+
+/// Keeps `memory` as its own next revision.
+async fn revise(db: &mut SqliteConnection, mut memory: w::Memory) -> Result<w::Memory> {
+    memory.revision += 1;
     sqlx::query("UPDATE memories SET importance=?,shared=?,companion_id=?,revision=?,updated_at=unixepoch(),last_used=unixepoch() WHERE id=?")
-        .bind(old.importance).bind(old.shared).bind(&old.companion_id).bind(old.revision).bind(&old.id).execute(db).await?;
-    Ok(old)
+        .bind(memory.importance).bind(memory.shared).bind(&memory.companion_id).bind(memory.revision).bind(&memory.id).execute(db).await?;
+    Ok(memory)
 }

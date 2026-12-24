@@ -62,6 +62,8 @@ jobs:
           sudo apt-get install -y clang lld pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig1-dev libvulkan-dev mesa-vulkan-drivers libvulkan1 libasound2-dev xvfb xauth
           cargo fmt --all -- --check
           buf lint
+          # Mesa's software Vulkan is installed above, so the drawing tests must run.
+          echo ENE_REQUIRE_GPU=1 >> "$GITHUB_ENV"
 
       - uses: taiki-e/install-action@v2
         if: runner.os == 'Linux'
@@ -85,11 +87,6 @@ jobs:
 
       - name: Tests
         run: cargo nextest run --profile ci --cargo-profile ci --workspace --locked
-
-      - name: Exercise stdio MCP and the native extension process
-        run: |
-          cargo build --profile ci --locked -p native-echo
-          cargo nextest run --profile ci --cargo-profile ci -p ene-host -p ene-client --locked --run-ignored only -E 'test(approved_stdio_mcp) | binary(native_extension)'
 
       - name: X11 input and capture
         if: runner.os == 'Linux'

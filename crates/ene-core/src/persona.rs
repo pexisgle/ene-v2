@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+//! Who a companion is, as its model is told.
 
 const SYSTEM: &str = "あなたはデスクトップコンパニオンです。話し方と人格は設定に従い、利用者には一人称で話してください。\
 作業の開始・追加指示・中断は作業ツール、予定はスケジュール、記憶の確認と訂正は記憶ツールを使います。\
@@ -42,9 +42,9 @@ impl Persona {
             ("表現語彙", &self.expressions),
         ] {
             if !items.is_empty() {
-                let _written = writeln!(prompt, "\n{label}");
+                prompt.push_str(&format!("\n{label}\n"));
                 for item in items {
-                    let _written = writeln!(prompt, "- {item}");
+                    prompt.push_str(&format!("- {item}\n"));
                 }
             }
         }

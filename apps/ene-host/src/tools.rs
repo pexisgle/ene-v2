@@ -1,22 +1,29 @@
 //! The tools a turn or a work run offers its model: one table of what the model
 //! reads and what runs, so a tool's definition and its implementation never
 //! have to be joined by name.
+//!
+//! A tool's arguments are a type, and one place reads them: [`Toolset::call`]
+//! parses a call and has its caller checked before anything runs.
 
 use crate::{
     actor::{Actor, Host},
+    agent::ToolOutput,
     approval::Operation,
     chat::Dialogue,
-    error::{denied, missing},
-    model::ToolOutput,
+    error::{denied, invalid, missing},
 };
 use anyhow::Result;
 use ene_rpc as w;
+use ene_workspace::tools::schema;
 use futures_util::future::BoxFuture;
 use rig_core::{
     completion::ToolDefinition,
     message::{ToolCall, ToolName},
 };
+use schemars::JsonSchema;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 
 /// The longest tool name a provider accepts.
@@ -40,25 +47,27 @@ impl Caller {
     /// What an approval of a call is bound to: the turn that speaks, or the run.
     pub(crate) fn operation(&self) -> Operation {
         match self {
-            Self::Dialogue(dialogue) => Operation {
-                companion: dialogue.companion.clone(),
-                run: dialogue.turn.clone(),
-                brief: dialogue.direct().unwrap_or_default().to_owned(),
-                cancel: dialogue.cancel.clone(),
-            },
+            Self::Dialogue(dialogue) => Operation::turn(
+                &dialogue.companion,
+                &dialogue.turn,
+                dialogue.direct().unwrap_or_default(),
+                dialogue.cancel.clone(),
+            ),
             Self::Work(operation) => operation.clone(),
         }
     }
 
-    /// Refuses a turn that was superseded or lost its group, and a run that ended.
-    pub(crate) async fn check(&self, actor: &mut Actor, claim: bool) -> Result<()> {
+    /// Refuses a turn that was superseded or lost its group, and a run that
+    /// ended. `acts` says whether the call does something, so a call that only
+    /// reads never claims an utterance another companion may answer.
+    pub(crate) async fn check(&self, actor: &mut Actor, acts: bool) -> Result<()> {
         match self {
-            Self::Dialogue(dialogue) => crate::chat::check_tool(actor, dialogue, claim).await,
+            Self::Dialogue(dialogue) => crate::chat::check_tool(actor, dialogue, acts).await,
             Self::Work(operation) => {
                 if operation.cancel.is_cancelled() {
                     return Err(denied("work cancelled"));
                 }
-                if !actor.touch_work(&operation.run) {
+                if !actor.touch_work(&operation.scope) {
                     return Err(denied("work run no longer active"));
                 }
                 Ok(())
@@ -75,78 +84,130 @@ impl Caller {
     }
 }
 
-type Run = dyn Fn(Host, Caller, Map<String, Value>) -> BoxFuture<'static, Result<ToolOutput>>
-    + Send
-    + Sync;
+/// The arguments of one of the host's own tools. Its schema, with the doc
+/// comments of the fields, is what the model reads.
+///
+/// Providers refuse a schema whose top offers alternatives, so a tool of several
+/// actions is one struct that names the action, not an enum of them: what only
+/// some actions need is an `Option`, and [`crate::error::required`] refuses a call
+/// that leaves it out.
+pub(crate) trait Arguments: DeserializeOwned + JsonSchema + Send + 'static {
+    /// Whether a call with these arguments does something. One that only reads
+    /// never claims an utterance another companion may answer.
+    fn acts(&self) -> bool {
+        true
+    }
+}
 
-/// One tool: what the model reads and what runs.
+/// What a tool declared outside this code takes. Nothing of it says whether the
+/// call only reads, so every call acts.
+impl Arguments for Map<String, Value> {}
+
+/// One tool of the table: what the model reads, and what runs a call of it.
 pub(crate) struct Tool {
     definition: ToolDefinition,
     run: Box<Run>,
 }
 
+type Run = dyn Fn(Host, Caller, Value) -> BoxFuture<'static, Result<ToolOutput>> + Send + Sync;
+
 impl Tool {
-    pub(crate) fn new(
+    /// A tool whose whole body is one actor turn: its caller is checked in that
+    /// same turn, so nothing changes between the check and the work.
+    pub(crate) fn turn<A: Arguments>(
+        name: &str,
+        description: &str,
+        run: impl AsyncFn(&mut Actor, Caller, A) -> Result<String> + Clone + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Ok(Self {
+            definition: definition(name, description, schema::<A>())?,
+            run: Box::new(move |host, caller, arguments| {
+                let run = run.clone();
+                Box::pin(async move {
+                    let arguments: A = parse(arguments)?;
+                    let text = host
+                        .call(async move |actor| {
+                            caller.check(actor, arguments.acts()).await?;
+                            run(actor, caller, arguments).await
+                        })
+                        .await?;
+                    Ok(text.into())
+                })
+            }),
+        })
+    }
+
+    /// A tool whose body works off the actor: its caller is checked in an actor
+    /// turn before the body starts, and an approval checks it again at the
+    /// commit.
+    pub(crate) fn off<A: Arguments, Run: Future<Output = Result<ToolOutput>> + Send>(
+        name: &str,
+        description: &str,
+        run: impl Fn(Host, Caller, A) -> Run + Clone + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::checked(name, description, schema::<A>(), run)
+    }
+
+    /// A tool that works off the actor and whose schema comes from outside its
+    /// code: a device's capability, an MCP server's tool, or the workspace's
+    /// table.
+    pub(crate) fn external<Run: Future<Output = Result<ToolOutput>> + Send>(
         name: &str,
         description: &str,
         schema: Value,
-        run: impl Fn(Host, Caller, Map<String, Value>) -> BoxFuture<'static, Result<ToolOutput>>
-        + Send
-        + Sync
-        + 'static,
+        run: impl Fn(Host, Caller, Map<String, Value>) -> Run + Clone + Send + Sync + 'static,
     ) -> Result<Self> {
-        Ok(Self {
-            definition: ToolDefinition::new(ToolName::new(name)?, description.to_owned(), schema),
-            run: Box::new(run),
-        })
+        Self::checked(name, description, schema, run)
     }
 
-    fn name(&self) -> &ToolName {
-        &self.definition.name
+    fn checked<A: Arguments, Run: Future<Output = Result<ToolOutput>> + Send>(
+        name: &str,
+        description: &str,
+        schema: Value,
+        run: impl Fn(Host, Caller, A) -> Run + Clone + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Ok(Self {
+            definition: definition(name, description, schema)?,
+            run: Box::new(move |host, caller, arguments| {
+                let run = run.clone();
+                Box::pin(async move {
+                    let arguments: A = parse(arguments)?;
+                    let (checked, acts) = (caller.clone(), arguments.acts());
+                    host.call(async move |actor| checked.check(actor, acts).await)
+                        .await?;
+                    run(host, caller, arguments).await
+                })
+            }),
+        })
     }
 }
 
-/// A tool whose whole body is one actor turn, checked in that same turn to belong
-/// to a caller that may still act. One that claims the utterance checks again.
-pub(crate) fn actor_tool(
-    name: &str,
-    description: &str,
-    schema: Value,
-    run: impl for<'a> Fn(&'a mut Actor, Caller, Map<String, Value>) -> BoxFuture<'a, Result<String>>
-    + Copy
-    + Send
-    + Sync
-    + 'static,
-) -> Result<Tool> {
-    Tool::new(name, description, schema, move |host, caller, args| {
-        Box::pin(async move {
-            let text = host
-                .call(move |actor| {
-                    Box::pin(async move {
-                        caller.check(actor, false).await?;
-                        run(actor, caller, args).await
-                    })
-                })
-                .await?;
-            Ok(ToolOutput::from(text))
-        })
-    })
+fn definition(name: &str, description: &str, schema: Value) -> Result<ToolDefinition> {
+    Ok(ToolDefinition::new(
+        ToolName::new(name)?,
+        description.to_owned(),
+        schema,
+    ))
+}
+
+/// A call's arguments, as its tool declared them. A call the tool cannot read is
+/// refused without quoting what the model sent.
+fn parse<A: DeserializeOwned>(arguments: Value) -> Result<A> {
+    serde_json::from_value(arguments)
+        .map_err(|_| invalid("arguments do not match the tool's schema"))
 }
 
 /// The tools of one turn or run, in the order the model is offered them.
+#[derive(Default)]
 pub(crate) struct Toolset(Vec<Tool>);
 
 impl Toolset {
-    pub(crate) fn new() -> Self {
-        Self(Vec::new())
-    }
-
     /// Adds a tool, refusing a name already taken: what a name runs must not
     /// change under the model that calls it.
     pub(crate) fn push(&mut self, tool: Tool) {
-        if self.0.iter().any(|seen| seen.name() == tool.name()) {
+        if self.find(&tool.definition.name).is_some() {
             tracing::warn!(
-                tool = tool.name().as_str(),
+                tool = tool.definition.name.as_str(),
                 "refused a tool whose name is already taken"
             );
             return;
@@ -164,18 +225,23 @@ impl Toolset {
         self.0.iter().map(|tool| tool.definition.clone()).collect()
     }
 
+    fn find(&self, name: &ToolName) -> Option<&Tool> {
+        self.0.iter().find(|tool| tool.definition.name == *name)
+    }
+
+    /// The one path of a call: the arguments are read here, the caller is
+    /// checked once, and the tool runs.
     pub(crate) async fn call(
         &self,
         host: &Host,
         caller: &Caller,
-        call: ToolCall,
+        call: &ToolCall,
     ) -> Result<ToolOutput> {
         let tool = self
-            .0
-            .iter()
-            .find(|tool| *tool.name() == call.function.name)
+            .find(&call.function.name)
             .ok_or_else(|| missing("tool not available"))?;
-        (tool.run)(host.clone(), caller.clone(), call.function.arguments).await
+        let arguments = Value::Object(call.function.arguments.clone());
+        (tool.run)(host.clone(), caller.clone(), arguments).await
     }
 }
 
@@ -197,14 +263,9 @@ pub(crate) fn wire_name(parts: &[&str]) -> String {
     if sanitised == joined && sanitised.len() <= MAX_WIRE_NAME {
         return sanitised;
     }
-    use sha2::{Digest as _, Sha256};
     let digest = hex::encode(Sha256::digest(joined.as_bytes()));
     let kept = sanitised.len().min(MAX_WIRE_NAME - 9);
     format!("{}_{}", &sanitised[..kept], &digest[..8])
-}
-
-fn text<'a>(args: &'a Map<String, Value>, key: &str) -> &'a str {
-    args.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
 /// One tool per capability the companion's active device offers. A tool keeps
@@ -215,26 +276,20 @@ pub(crate) async fn devices(
     dialogue_only: bool,
 ) -> Result<Vec<Tool>> {
     let target = companion.to_owned();
-    let capabilities = host
-        .call(move |actor| {
-            Box::pin(async move {
-                Ok::<Vec<w::Capability>, anyhow::Error>(
-                    actor
-                        .activations
-                        .get(target.as_str())
-                        .and_then(|active| actor.devices.get(active.device_id.as_str()))
-                        .map_or_else(Vec::new, |device| {
-                            device
-                                .callable()
-                                .filter(|capability| !dialogue_only || capability.dialogue)
-                                .cloned()
-                                .collect()
-                        }),
-                )
-            })
-        })
-        .await?;
-    capabilities.iter().map(device_tool).collect()
+    host.call(async move |actor| {
+        let Some(active) = actor.activations.get(target.as_str()) else {
+            return Ok(Vec::new());
+        };
+        let Some(device) = actor.devices.get(active.device_id.as_str()) else {
+            return Ok(Vec::new());
+        };
+        device
+            .callable()
+            .filter(|capability| !dialogue_only || capability.dialogue)
+            .map(device_tool)
+            .collect()
+    })
+    .await
 }
 
 fn device_tool(capability: &w::Capability) -> Result<Tool> {
@@ -243,204 +298,127 @@ fn device_tool(capability: &w::Capability) -> Result<Tool> {
         description.push_str(" Presets: ");
         description.push_str(&capability.presets.join(", "));
     }
-    let name = Arc::new(capability.name.clone());
-    Tool::new(
-        &wire_name(&["device", name.as_str()]),
+    let name = capability.name.clone();
+    Tool::external(
+        &wire_name(&["device", &name]),
         &description,
         serde_json::from_str(&capability.schema_json)?,
-        move |host, caller, args| {
-            let capability = name.clone();
-            Box::pin(async move {
-                let operation = caller.operation();
-                let action = host
-                    .call(move |actor| {
-                        Box::pin(async move {
-                            let action = crate::device::prepare_device(
-                                actor,
-                                caller.companion(),
-                                capability.as_str(),
-                                args,
-                            )?;
-                            // The call is offered only after the turn or run
-                            // that makes it is known to still be able to act.
-                            caller.check(actor, true).await?;
-                            Ok(action)
-                        })
-                    })
-                    .await?;
-                let response = host.run_device(&operation, action).await?;
-                Ok(ToolOutput {
-                    text: response.result_json,
-                    frame: response.frame.into_option(),
-                })
-            })
+        move |host, caller, arguments| {
+            let name = name.clone();
+            async move { host.run_device(&caller.operation(), name, arguments).await }
         },
     )
 }
 
 pub(crate) fn skill() -> Result<Tool> {
-    actor_tool(
+    Tool::turn::<crate::skills::SkillCall>(
         "skill",
         "List reusable skills, read one, or record a proven procedure",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "action": {"enum": ["list", "get", "save"]},
-                "name": {"type": "string"},
-                "overview": {"type": "string"},
-                "instructions": {"type": "string"}
-            },
-            "required": ["action"],
-            "additionalProperties": false
-        }),
-        |actor, caller, args| {
-            Box::pin(async move {
-                // Only recording a skill changes anything, so only that claims
-                // the utterance.
-                if text(&args, "action") == "save" {
-                    caller.check(actor, true).await?;
-                }
-                let companion = caller.companion().to_owned();
-                crate::skills::skill(actor, &companion, &args).await
-            })
+        async move |actor, caller, call| {
+            crate::skills::skill(actor, caller.companion(), call).await
         },
     )
 }
 
 pub(crate) fn memory_search() -> Result<Tool> {
-    Tool::new(
+    Tool::off::<MemorySearchCall, _>(
         "memory_search",
         "Search the companion's memories for facts relevant to this turn or this work",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20}
-            },
-            "required": ["query"],
-            "additionalProperties": false
-        }),
-        |host, caller, args| {
-            Box::pin(async move {
-                let cancel = caller.operation().cancel;
-                let query = w::MemoryQuery {
-                    companion_id: caller.companion().to_owned(),
-                    query: text(&args, "query").to_owned(),
-                    limit: args
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .and_then(|limit| u32::try_from(limit).ok())
-                        .unwrap_or(10),
-                    ..Default::default()
-                };
-                host.call(move |actor| Box::pin(async move { caller.check(actor, true).await }))
-                    .await?;
-                let memories = host.search_memories(query, &cancel).await?;
-                Ok(serde_json::to_string(&memories)?.into())
-            })
+        |host, caller, call| async move {
+            let query = w::MemoryQuery {
+                companion_id: caller.companion().to_owned(),
+                query: call.query,
+                limit: call.limit.unwrap_or(10),
+                ..Default::default()
+            };
+            let memories = crate::memory::search(&host, query).await?;
+            Ok(serde_json::to_string(&memories)?.into())
         },
     )
 }
 
+/// What the `memory_search` tool asks for.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct MemorySearchCall {
+    /// What to look for.
+    query: String,
+    /// How many memories to answer with, ten when left out.
+    limit: Option<u32>,
+}
+
+impl Arguments for MemorySearchCall {
+    fn acts(&self) -> bool {
+        false
+    }
+}
+
 pub(crate) fn progress() -> Result<Tool> {
-    actor_tool(
+    Tool::turn::<ProgressCall>(
         "progress",
         "Report useful progress or a question to the companion",
-        serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
-        |actor, caller, args| {
-            Box::pin(async move {
-                let text = args
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| crate::error::invalid("progress text required"))?;
-                let text = crate::model::truncate(text, 2000).to_owned();
-                let source = caller.operation();
-                crate::inbox::push(
-                    &mut *actor.db.acquire().await?,
-                    &source.companion,
-                    &source.run,
-                    &ene_core::event::Event::WorkProgress { text },
-                )
-                .await?;
-                Ok("Progress recorded.".into())
-            })
+        async move |actor, caller, call| {
+            let source = caller.operation();
+            let text = ene_core::text::truncate(&call.text, 2000).to_owned();
+            crate::inbox::push(
+                &mut *actor.db.acquire().await?,
+                &source.companion,
+                source.scope.id(),
+                &ene_core::event::Event::WorkProgress { text },
+            )
+            .await?;
+            Ok("Progress recorded.".into())
         },
     )
 }
+
+/// What the `progress` tool reports.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct ProgressCall {
+    /// What to tell the companion, in a sentence or two.
+    text: String,
+}
+
+impl Arguments for ProgressCall {}
 
 /// Watching the device's windows. A watch sends their titles to the model, so it
 /// is approved like every other call on the device it is bound to.
 pub(crate) fn watch() -> Result<Tool> {
-    Tool::new(
+    Tool::off::<crate::device::perception::WatchCall, _>(
         "watch",
         "Watch for a window becoming active, losing focus, or changing title, and report it as soon as it matches.",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "target_pattern":{"type":"string","description":"A substring or regular expression matched against the window title or app id."},
-                "match_kind":{"type":"string","enum":["title","app_id"]},
-                "notify_on":{"type":"string","enum":["focus","blur","title_change"]},
-                "enabled":{"type":"boolean"}
-            },
-            "required":["target_pattern","match_kind","notify_on","enabled"],
-            "additionalProperties":false
-        }),
-        |host, caller, args| {
-            Box::pin(async move {
-                // Read before a card is raised, so a call the tool cannot parse
-                // is refused without asking anyone.
-                let rule: crate::device::perception::Watch =
-                    serde_json::from_value(Value::Object(args.clone()))?;
-                let operation = caller.operation();
-                let named = caller.companion().to_owned();
-                let intent = host
-                    .call(move |actor| {
-                        Box::pin(async move { crate::device::prepare_watch(actor, &named, args) })
-                    })
-                    .await?;
-                let recorded = crate::approval::guarded(
-                    &host,
-                    &operation,
-                    intent,
-                    move |actor, _| {
-                        Box::pin(async move {
-                            caller.check(actor, false).await?;
-                            // The device may have lost its sense since the run began.
-                            if !crate::device::senses(actor, caller.companion()) {
-                                return Err(denied("the device has no sense to watch with"));
-                            }
-                            crate::device::perception::watch(actor, caller.companion(), &rule).await
-                        })
-                    },
-                    |()| async { Ok("Watch recorded.".to_owned()) },
-                )
-                .await?;
-                Ok(ToolOutput::from(recorded))
-            })
-        },
+        |host, caller, call| async move { host.set_watch(&caller.operation(), call).await },
     )
 }
 
 pub(crate) fn mind_read() -> Result<Tool> {
-    actor_tool(
+    Tool::turn::<MindRead>(
         "mind_read",
         "Read the companion's current mind state: emotion, relationship, tendencies and interests",
-        serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
-        |actor, caller, _args| {
-            Box::pin(async move {
-                let companion = caller.companion().to_owned();
-                Ok(serde_json::to_string(
-                    &crate::memory::mind(actor, &companion).await?,
-                )?)
-            })
+        async move |actor, caller, _| {
+            let mind = crate::memory::mind(actor, caller.companion()).await?;
+            Ok(serde_json::to_string(&mind)?)
         },
     )
+}
+
+/// What the `mind_read` tool takes: nothing at all.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct MindRead {}
+
+impl Arguments for MindRead {
+    fn acts(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::TestHost;
+    use crate::{
+        device::perception::{Watch, Watches},
+        testing::{TestHost, activate, connect, refusal},
+    };
+    use serde_json::json;
 
     fn call(name: &str, arguments: Value) -> ToolCall {
         ToolCall::from_wire(
@@ -463,34 +441,23 @@ mod tests {
 
     /// A run that has ended.
     fn ended_run(host: &Host) -> Caller {
-        let operation = crate::testing::operation(host, "gone");
+        let operation = Operation::run("ene", "gone", String::new(), host.shutdown.child_token());
         operation.cancel.cancel();
         Caller::Work(operation)
     }
 
-    /// `desk` connected to the companion, granting `grants` before the person
-    /// changes anything and offering `capabilities`.
-    async fn connected(
-        host: &Host,
-        grants: &[&str],
-        capabilities: Vec<w::Capability>,
-    ) -> Result<()> {
-        let grants: Vec<String> = grants.iter().map(|name| (*name).to_owned()).collect();
-        host.call(move |actor| {
-            Box::pin(async move {
-                actor.device_grants = grants;
-                let (_, inbox) = crate::device::connect(actor, "desk", capabilities).await?;
-                drop(inbox);
-                crate::device::activate(
-                    actor,
-                    w::ActivationRequest {
-                        companion_id: "ene".into(),
-                        device_id: "desk".into(),
-                        ..Default::default()
-                    },
-                )
-                .await
-            })
+    /// `desk` connected to the companion, granting what it offers before the
+    /// person changes anything.
+    async fn connected(host: &Host, capabilities: Vec<w::Capability>) -> Result<()> {
+        let grants: Vec<String> = capabilities
+            .iter()
+            .map(|capability| capability.name.clone())
+            .collect();
+        host.call(async move |actor| {
+            actor.grants.names = grants;
+            let (_, inbox) = connect(actor, "desk", capabilities).await?;
+            drop(inbox);
+            activate(actor, "ene", "desk").await
         })
         .await?;
         Ok(())
@@ -499,22 +466,17 @@ mod tests {
     /// A work run that has not ended, which this test answers itself.
     async fn live(host: &Host) -> Result<Caller> {
         let operation = host
-            .call(|actor| Box::pin(async move { Ok(actor.test_run("ene")) }))
+            .call(async move |actor| Ok(actor.test_run("ene")))
             .await?;
         Ok(Caller::Work(operation))
     }
 
     /// The window watches kept for the companion.
-    async fn watches(host: &Host) -> Result<Vec<crate::device::perception::Watch>> {
-        host.call(|actor| {
-            Box::pin(async move {
-                let mut db = actor.db.acquire().await?;
-                Ok::<_, anyhow::Error>(
-                    crate::store::get(&mut db, "watch", "ene")
-                        .await?
-                        .unwrap_or_default(),
-                )
-            })
+    async fn watches(host: &Host) -> Result<Vec<Watch>> {
+        host.call(async move |actor| {
+            let mut db = actor.db.acquire().await?;
+            let kept: Option<Watches> = crate::store::get(&mut db, "ene").await?;
+            Ok(kept.unwrap_or_default().0)
         })
         .await
     }
@@ -544,11 +506,11 @@ mod tests {
     #[test]
     fn a_duplicate_name_is_refused() -> Result<()> {
         let tool = |description: &'static str| {
-            Tool::new("only", description, serde_json::json!({}), |_, _, _| {
-                Box::pin(async { Ok(ToolOutput::from("ran".to_owned())) })
+            Tool::off::<MindRead, _>("only", description, async |_, _, _| {
+                Ok(ToolOutput::from("ran".to_owned()))
             })
         };
-        let mut tools = Toolset::new();
+        let mut tools = Toolset::default();
         tools.push(tool("the first")?);
         tools.push(tool("the second")?);
         let definitions = tools.definitions();
@@ -557,40 +519,56 @@ mod tests {
         Ok(())
     }
 
+    /// A call the tool cannot read is refused before anything runs, and without
+    /// quoting what the model sent.
+    #[tokio::test]
+    async fn unreadable_arguments_are_refused_without_quoting_them() -> Result<()> {
+        let host = TestHost::new().await?;
+        let caller = live(&host).await?;
+        let mut tools = Toolset::default();
+        tools.push(progress()?);
+        let call = call("progress", json!({"text": 7}));
+        assert_eq!(
+            refusal(tools.call(&host, &caller, &call).await),
+            "arguments do not match the tool's schema"
+        );
+        Ok(())
+    }
+
     /// A run that ended runs none of its tools: not a skill, not a device
     /// capability, not a step of the work folder, not the mind, not a report and
     /// not a memory search.
     #[tokio::test]
     async fn a_work_call_after_its_run_ended_is_refused() -> Result<()> {
+        let folder = tempfile::tempdir()?;
         let host = TestHost::new().await?;
-        connected(&host, &["eye.screen"], vec![capability("eye.screen")]).await?;
+        connected(&host, vec![capability("eye.screen")]).await?;
         let caller = ended_run(&host);
-        let mut tools = Toolset::new();
+        let mut tools = Toolset::default();
         tools.push(skill()?);
         tools.push(mind_read()?);
         tools.push(progress()?);
         tools.push(memory_search()?);
         tools.extend(devices(&host, "ene", false).await?);
-        tools.extend(crate::workspace::tools()?);
+        tools.extend(crate::workspace::Workspace::open(folder.path())?.tools()?);
         for (name, arguments) in [
-            ("skill", serde_json::json!({"action": "list"})),
-            ("mind_read", serde_json::json!({})),
-            ("progress", serde_json::json!({"text": "still here"})),
-            ("memory_search", serde_json::json!({"query": "notes"})),
-            (&wire_name(&["device", "eye.screen"]), serde_json::json!({})),
-            ("read", serde_json::json!({"path": "notes.md"})),
+            ("skill", json!({"action": "list"})),
+            ("mind_read", json!({})),
+            ("progress", json!({"text": "still here"})),
+            ("memory_search", json!({"query": "notes"})),
+            (&wire_name(&["device", "eye.screen"]), json!({})),
+            ("read", json!({"path": "notes.md"})),
         ] {
-            let refused = tools.call(&host, &caller, call(name, arguments)).await;
             assert_eq!(
-                refused.map(|_| ()).unwrap_err().to_string(),
+                refusal(tools.call(&host, &caller, &call(name, arguments)).await),
                 "work cancelled",
                 "{name}"
             );
         }
         // A name no tool of this set has runs nothing either.
-        let refused = tools.call(&host, &caller, call("nothing", serde_json::json!({})));
+        let nothing = call("nothing", json!({}));
         assert_eq!(
-            refused.await.map(|_| ()).unwrap_err().to_string(),
+            refusal(tools.call(&host, &caller, &nothing).await),
             "tool not available"
         );
         Ok(())
@@ -606,8 +584,8 @@ mod tests {
             ..capability("body.motion")
         };
         let offered = vec![gesture, capability("eye.screen")];
-        connected(&host, &["body.motion", "eye.screen"], offered).await?;
-        let mut only_dialogue = Toolset::new();
+        connected(&host, offered).await?;
+        let mut only_dialogue = Toolset::default();
         only_dialogue.extend(devices(&host, "ene", true).await?);
         let named: Vec<String> = only_dialogue
             .definitions()
@@ -616,22 +594,15 @@ mod tests {
             .collect();
         assert_eq!(named, [wire_name(&["device", "body.motion"])]);
         // A work run is offered both, as the dialogue never was.
-        let mut all = Toolset::new();
+        let mut all = Toolset::default();
         all.extend(devices(&host, "ene", false).await?);
         assert_eq!(all.definitions().len(), 2);
         // The dialogue cannot call what it is not offered.
-        let caller = Caller::Work(Operation {
-            companion: "ene".into(),
-            run: String::new(),
-            brief: String::new(),
-            cancel: host.shutdown.child_token(),
-        });
+        let caller = live(&host).await?;
         let screen = wire_name(&["device", "eye.screen"]);
-        let refused = only_dialogue
-            .call(&host, &caller, call(&screen, serde_json::json!({})))
-            .await;
+        let call = call(&screen, json!({}));
         assert_eq!(
-            refused.map(|_| ()).unwrap_err().to_string(),
+            refusal(only_dialogue.call(&host, &caller, &call).await),
             "tool not available"
         );
         Ok(())
@@ -647,12 +618,12 @@ mod tests {
             sense: true,
             ..capability("eye.sense")
         };
-        connected(&host, &["eye.sense"], vec![reported]).await?;
+        connected(&host, vec![reported]).await?;
         let caller = live(&host).await?;
-        let mut tools = Toolset::new();
+        let mut tools = Toolset::default();
         tools.push(watch()?);
         let asked = |target: &str| {
-            serde_json::json!({
+            json!({
                 "target_pattern": target,
                 "match_kind": "title",
                 "notify_on": "focus",
@@ -660,28 +631,16 @@ mod tests {
             })
         };
         let recorded = tools
-            .call(&host, &caller, call("watch", asked("Mail")))
+            .call(&host, &caller, &call("watch", asked("Mail")))
             .await?;
         assert_eq!(recorded.text, "Watch recorded.");
         assert_eq!(watches(&host).await?.len(), 1, "the watch is kept");
         // A saved rule reaches the watch, which it could not when the tool built
         // no intent of its own.
-        host.call(|actor| {
-            Box::pin(async move {
-                let deny = w::Rule {
-                    operation: "watch".into(),
-                    effect: w::RuleEffect::Deny.into(),
-                    ..Default::default()
-                };
-                actor.put_rule(deny).await.map(|_| ())
-            })
-        })
-        .await?;
-        let refused = tools
-            .call(&host, &caller, call("watch", asked("Calendar")))
-            .await;
+        host.rule(w::RuleEffect::Deny, "watch").await?;
+        let calendar = call("watch", asked("Calendar"));
         assert_eq!(
-            refused.map(|_| ()).unwrap_err().to_string(),
+            refusal(tools.call(&host, &caller, &calendar).await),
             "operation prohibited"
         );
         assert_eq!(

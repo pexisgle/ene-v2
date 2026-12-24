@@ -1,6 +1,11 @@
 //! `plugin.json`: what a host plugin adds and the commands that serve it.
+
 use crate::model::adapters::adapter_of;
 use anyhow::{Context as _, Result, ensure};
+use ene_rpc::{
+    Command as Program, ModelKind, NumberRange, SettingChoice, SettingField, plugin::Part,
+};
+use ene_sidecar::template;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -14,8 +19,8 @@ pub(crate) struct Manifest {
     pub name: String,
     pub version: String,
     pub description: String,
-    /// What the plugin asks the person to fill in, as `${user_config.<key>}`
-    /// placeholders in its MCP servers.
+    /// What the plugin asks the person to fill in, which its servers name as
+    /// `${user_config.<key>}`.
     pub user_config: BTreeMap<String, Setting>,
     pub providers: Vec<Provider>,
     pub mcp_servers: BTreeMap<String, Server>,
@@ -36,38 +41,108 @@ pub(crate) struct Setting {
     pub default: Option<String>,
     /// The values to pick from; free text when empty.
     pub choices: Vec<String>,
+    /// The least and the most a number may be, which makes the setting a number.
+    pub range: Option<[f64; 2]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Modality {
-    Llm,
-    Embedding,
-    Tts,
-    Stt,
+/// The fields the person is asked to fill in for `settings`.
+pub(crate) fn fields(settings: &BTreeMap<String, Setting>) -> Vec<SettingField> {
+    settings
+        .iter()
+        .map(|(key, setting)| setting.field(key))
+        .collect()
 }
 
-/// A model provider: a known API at an endpoint, or a command answering it.
+impl Setting {
+    /// The field the person is asked to fill in.
+    pub(crate) fn field(&self, key: &str) -> SettingField {
+        use ene_rpc::setting_field::Type;
+        let choices: Vec<SettingChoice> = self
+            .choices
+            .iter()
+            .map(|choice| SettingChoice {
+                value: choice.clone(),
+                label: choice.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let kind = if self.sensitive {
+            Type::Secret
+        } else if !choices.is_empty() {
+            Type::Choice
+        } else if self.range.is_some() {
+            Type::Number
+        } else {
+            Type::Text
+        };
+        SettingField {
+            key: key.into(),
+            label: self.title.clone(),
+            r#type: kind.into(),
+            choices,
+            default_value: self.default.clone().unwrap_or_default(),
+            description: self.description.clone(),
+            required: self.required,
+            range: self
+                .range
+                .map(|[min, max]| NumberRange {
+                    min,
+                    max,
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        }
+    }
+
+    /// Checks that the host can keep the setting and offer its default.
+    fn check(&self, key: &str) -> Result<()> {
+        ensure!(slug(key, b'_'), "setting keys are lowercase, digits and _");
+        ensure!(!self.title.is_empty(), "setting {key} needs a title");
+        // A secret's value only ever comes from the keychain, so neither fixed
+        // choices nor a default could reach a server.
+        let fixes = !self.choices.is_empty() || self.default.is_some();
+        ensure!(!(self.sensitive && fixes), "the secret {key} fixes a value");
+        let ordered = self.range.is_none_or(|[min, max]| min <= max);
+        ensure!(ordered, "{key} ends before it begins");
+        let default = self
+            .default
+            .iter()
+            .map(|value| (key.to_owned(), value.clone()));
+        crate::settings::check(&[self.field(key)], &default.collect())
+            .with_context(|| format!("{key} has a foreign default"))
+    }
+}
+
+/// A model provider: a server that speaks an API the host knows, which the plugin
+/// may bring along.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Provider {
     pub id: String,
     pub name: String,
-    pub kinds: Vec<Modality>,
-    /// A built-in adapter (`openai`, `anthropic`, `gemini`, `voicevox`).
-    pub api: Option<String>,
-    pub command: Option<Command>,
-    #[serde(default)]
+    /// The kinds of model it serves, in the contract's own words.
+    pub kinds: Vec<ModelKind>,
+    /// The API it speaks: `openai`, `anthropic`, `gemini` or `voicevox`.
+    pub api: String,
+    /// Where it answers, which may name the port its program was given.
     pub endpoint: String,
+    /// The program that answers there; none for a server that already runs
+    /// somewhere.
+    pub server: Option<Server>,
     #[serde(default)]
     pub signup_url: String,
+    /// What a connection to it says from the start, among what its API declares.
     #[serde(default)]
-    pub models: Vec<String>,
-    /// Whether the command takes an utterance as a session of clauses.
+    pub settings: BTreeMap<String, String>,
+    /// What a voice of its speech models may say, declared as in `user_config`: a
+    /// request carries every answer under its key.
     #[serde(default)]
-    pub streaming_tts: bool,
+    pub voice: BTreeMap<String, Setting>,
 }
 
+/// A program the host starts for the plugin, whose words and variables may name
+/// `${user_config.<key>}`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Server {
@@ -79,7 +154,6 @@ pub(crate) struct Server {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Agent {
-    pub id: String,
     pub name: String,
     pub command: Command,
 }
@@ -174,118 +248,104 @@ impl Manifest {
     }
 
     /// Checks what the host would otherwise meet later: a `user_config` block it
-    /// can keep, and a provider that names either an API or a command.
+    /// can keep, servers that name only that, and providers it can speak to.
     fn check(&self) -> Result<()> {
         for (key, setting) in &self.user_config {
-            ensure!(slug(key, b'_'), "setting keys are lowercase, digits and _");
-            ensure!(!setting.title.is_empty(), "setting {key} needs a title");
-            let chosen = |default| setting.choices.is_empty() || setting.choices.contains(default);
-            let allowed = setting.default.iter().all(chosen);
-            ensure!(allowed, "{key} has a foreign default");
-            // A secret's value only ever comes from the keychain, so neither
-            // fixed choices nor a default could reach a server.
-            let fixes = setting.choices.is_empty() && setting.default.is_none();
-            ensure!(
-                !setting.sensitive || fixes,
-                "the secret {key} fixes a value"
-            );
+            setting.check(key)?;
         }
         for (name, server) in &self.mcp_servers {
-            let words = server.command.every_word().into_iter().flat_map(named);
-            let env = server.env.values().flat_map(|value| named(value));
-            let named_here = words.map(|key| (key, false));
-            for (key, may_be_secret) in named_here.chain(env.map(|key| (key, true))) {
-                let setting = self.user_config.get(key);
-                let setting = setting.context(format!("server {name} names {key} undeclared"))?;
-                let leaked = !may_be_secret && setting.sensitive;
-                ensure!(!leaked, "secret {key} is on the command line of {name}");
-            }
+            self.check_server(name, server)?;
         }
         for provider in &self.providers {
-            ensure!(
-                provider.api.is_some() != provider.command.is_some(),
-                "provider {} needs either an api or a command",
-                provider.id
-            );
-            let known = provider
-                .api
-                .as_deref()
-                .is_none_or(|api| adapter_of(api).is_some());
-            ensure!(known, "provider {} names an unknown api", provider.id);
+            let id = &provider.id;
+            let adapter = adapter_of(&provider.api);
+            let adapter = adapter.with_context(|| format!("provider {id} names an unknown api"))?;
+            self.check_names(id, &provider.endpoint, false)?;
+            if let Some(server) = &provider.server {
+                self.check_server(id, server)?;
+            }
+            let answers = provider.settings.clone().into_iter().collect();
+            crate::settings::check(&adapter.settings(), &answers)?;
+            // Only OpenAI's protocol carries a field its server alone knows.
+            let carried = provider.voice.is_empty() || adapter.is_compatible();
+            ensure!(carried, "the api of {id} takes no voice of its own");
+            for (key, setting) in &provider.voice {
+                setting.check(key)?;
+                ensure!(!setting.sensitive, "a voice keeps no secret {key}");
+            }
+        }
+        let named = self.agents.iter().all(|agent| !agent.name.is_empty());
+        ensure!(named, "an agent needs a name");
+        Ok(())
+    }
+
+    /// Checks what a server is started with: a secret may only be in a variable,
+    /// since anyone may read a command line.
+    fn check_server(&self, name: &str, server: &Server) -> Result<()> {
+        for word in server.command.every_word() {
+            self.check_names(name, word, false)?;
+        }
+        for value in server.env.values() {
+            self.check_names(name, value, true)?;
         }
         Ok(())
     }
 
-    /// The server `name` as it launches, as executable, arguments and env: `dir`
-    /// resolves a relative program, and each `${user_config.<key>}` `values`
-    /// holds becomes its value. A secret's is left for the keychain.
-    pub(crate) fn launch(
-        &self,
-        name: &str,
-        dir: &Path,
-        values: &BTreeMap<String, String>,
-    ) -> Result<(String, Vec<String>, BTreeMap<String, String>)> {
-        let server = self.mcp_servers.get(name).context("no such server")?;
-        let words = server.command.words()?;
-        let words = words.iter().map(|word| substitute(word, values));
-        let (command, args) = Command::Plain(words.collect()).resolve(dir)?;
-        let env = server.env.iter();
-        let env = env.map(|(variable, value)| (variable.clone(), substitute(value, values)));
-        Ok((command, args, env.collect()))
+    fn check_names(&self, name: &str, text: &str, secrets: bool) -> Result<()> {
+        for key in template::names(text).filter_map(|name| name.strip_prefix(SETTING)) {
+            let setting = self.user_config.get(key);
+            let setting = setting.with_context(|| format!("{name} names {key} undeclared"))?;
+            ensure!(
+                secrets || !setting.sensitive,
+                "{name} shows the secret {key}"
+            );
+        }
+        Ok(())
     }
 
-    /// What the plugin adds: `provider`, `mcp`, `agent`, `hook`.
-    pub(crate) fn capabilities(&self) -> Vec<String> {
+    /// What the plugin adds.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = Part> {
         [
-            ("provider", !self.providers.is_empty()),
-            ("mcp", !self.mcp_servers.is_empty()),
-            ("agent", !self.agents.is_empty()),
-            ("hook", !self.hooks.is_empty()),
+            (Part::Provider, !self.providers.is_empty()),
+            (Part::Mcp, !self.mcp_servers.is_empty()),
+            (Part::Agent, !self.agents.is_empty()),
+            (Part::Hook, !self.hooks.is_empty()),
         ]
         .into_iter()
-        .filter(|(_, added)| *added)
-        .map(|(name, _)| name.to_owned())
-        .collect()
-    }
-
-    pub(crate) fn provider(&self, id: &str) -> Option<&Provider> {
-        self.providers.iter().find(|provider| provider.id == id)
+        .filter_map(|(part, added)| added.then_some(part))
     }
 }
 
-/// What every `${user_config.<key>}` placeholder in a manifest starts with.
-const OPEN: &str = "${user_config.";
-
-/// The `user_config` keys `text` names through `${user_config.<key>}`.
-pub(super) fn named(text: &str) -> Vec<&str> {
-    text.split(OPEN)
-        .skip(1)
-        .map_while(|rest| rest.split_once('}'))
-        .map(|(key, _)| key)
-        .collect()
-}
-
-/// Replaces each `${user_config.<key>}` whose key `values` holds; one it does
-/// not hold, and one that is never closed, stay as they are.
-pub(super) fn substitute(text: &str, values: &BTreeMap<String, String>) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some((before, after)) = rest.split_once(OPEN) {
-        let Some((key, tail)) = after.split_once('}') else {
-            break;
-        };
-        let value = values
-            .get(key)
-            .map_or_else(|| format!("{OPEN}{key}}}"), String::clone);
-        out.push_str(before);
-        out.push_str(&value);
-        rest = tail;
+impl Server {
+    /// The program as it starts from the plugin folder `dir`, with every
+    /// placeholder `values` holds filled in. A secret's is left for the keychain.
+    pub(crate) fn launch(&self, dir: &Path, values: &BTreeMap<String, String>) -> Result<Program> {
+        let words = self.command.words()?.iter();
+        let words = words.map(|word| template::fill(word, values)).collect();
+        let (program, args) = Command::Plain(words).resolve(dir)?;
+        let env = self.env.iter();
+        let env = env.map(|(variable, value)| (variable.clone(), template::fill(value, values)));
+        Ok(Program {
+            program,
+            args,
+            cwd: dir.to_string_lossy().into_owned(),
+            env: env.collect(),
+            ..Default::default()
+        })
     }
-    out.push_str(rest);
-    out
 }
 
-/// A plugin folder: `<state>/plugins/<id>`.
+/// The placeholder of the port a provider's program was given.
+pub(super) const PORT: &str = "port";
+/// What the placeholder of every setting starts with.
+const SETTING: &str = "user_config.";
+
+/// The placeholder of the setting `key`.
+pub(super) fn placeholder(key: &str) -> String {
+    format!("{SETTING}{key}")
+}
+
+/// A plugin folder: `<state>/plugins/<id>`./// A plugin folder: `<state>/plugins/<id>`.
 pub(crate) fn folder(state: &Path, id: &str) -> PathBuf {
     state.join("plugins").join(id)
 }
@@ -302,7 +362,7 @@ mod tests {
     }
 
     fn values(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        let pair = |(key, value): &(&str, &str)| ((*key).to_owned(), (*value).to_owned());
+        let pair = |(key, value): &(&str, &str)| (placeholder(key), (*value).to_owned());
         pairs.iter().map(pair).collect()
     }
 
@@ -357,11 +417,17 @@ mod tests {
                 "mcp_servers":{"s":{"command":["./search","${user_config.k}"]}}}"#,
             r#"{"id":"acme","name":"Acme","mcp_servers":{"s":{"command":["./search"],
                 "env":{"K":"${user_config.gone}"}}}}"#,
-            // A provider that names both, or an api the host does not serve.
-            r#"{"id":"acme","name":"Acme","providers":[{"id":"p","name":"P","kinds":["llm"],
-                "api":"openai","command":["./p"]}]}"#,
-            r#"{"id":"acme","name":"Acme","providers":[{"id":"p","name":"P","kinds":["llm"],
-                "api":"nonesuch"}]}"#,
+            // An api the host does not speak, one that takes no such setting or
+            // voice, and an address that shows a secret.
+            r#"{"id":"acme","name":"Acme","providers":[{"id":"p","name":"P","kinds":["language"],
+                "api":"nonesuch","endpoint":"http://127.0.0.1:1"}]}"#,
+            r#"{"id":"acme","name":"Acme","providers":[{"id":"p","name":"P","kinds":["language"],
+                "api":"anthropic","endpoint":"http://127.0.0.1:1","settings":{"api":"chat"}}]}"#,
+            r#"{"id":"acme","name":"Acme","providers":[{"id":"p","name":"P","kinds":["synthesis"],
+                "api":"voicevox","endpoint":"http://127.0.0.1:1","voice":{"style":{"title":"x"}}}]}"#,
+            r#"{"id":"acme","name":"Acme","user_config":{"k":{"title":"x","sensitive":true}},
+                "providers":[{"id":"p","name":"P","kinds":["language"],"api":"openai",
+                "endpoint":"http://127.0.0.1:1/${user_config.k}"}]}"#,
         ] {
             assert!(read(text).is_err(), "{text} is refused");
         }
@@ -377,29 +443,23 @@ mod tests {
                 "provider":{"title":"Provider","default":"mwmbl"},
                 "api_key":{"title":"Key","sensitive":true},
                 "optional":{"title":"Optional"}},
-                "providers":[{"id":"tts","name":"TTS","kinds":["tts"],"command":["./tts"]}],
                 "mcp_servers":{"search":{
                     "command":["./search","--provider","${user_config.provider}"],
                     "env":{"KEY":"${user_config.api_key}","EMPTY":"x${user_config.optional}"}}}}"#,
         )?;
-        // A provider only streams speech when it says so.
-        let streaming = manifest.provider("tts").is_some_and(|p| p.streaming_tts);
-        assert!(!streaming);
         let dir = Path::new("/plugins/acme");
+        let search = &manifest.mcp_servers["search"];
         let saved = values(&[("provider", "brave"), ("optional", "")]);
-        let (command, args, env) = manifest.launch("search", dir, &saved)?;
-        assert_eq!(command, dir.join("./search").to_string_lossy().into_owned());
-        assert_eq!(args, ["--provider", "brave"]);
+        let started = search.launch(dir, &saved)?;
+        assert_eq!(started.program, dir.join("./search").to_string_lossy());
+        assert_eq!(started.cwd, dir.to_string_lossy());
+        assert_eq!(started.args, ["--provider", "brave"]);
         // The keychain fills a secret in when the server starts.
-        assert_eq!(env["KEY"], "${user_config.api_key}");
-        assert_eq!(env["EMPTY"], "x");
-        // A value the host does not hold leaves its placeholder, as does text
-        // that names no setting and one that is never closed.
-        let unset = manifest.launch("search", dir, &values(&[]))?;
-        assert_eq!(unset.1, ["--provider", "${user_config.provider}"]);
-        let open = "${HOME} ${user_config.open";
-        assert_eq!(substitute(open, &values(&[("open", "x")])), open);
-        assert_eq!(named("${user_config.a}${user_config.b}"), ["a", "b"]);
+        assert_eq!(started.env["KEY"], "${user_config.api_key}");
+        assert_eq!(started.env["EMPTY"], "x");
+        // A value the host does not hold leaves its placeholder.
+        let unset = search.launch(dir, &values(&[]))?;
+        assert_eq!(unset.args, ["--provider", "${user_config.provider}"]);
         Ok(())
     }
 }

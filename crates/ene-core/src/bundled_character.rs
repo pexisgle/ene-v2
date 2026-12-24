@@ -1,10 +1,10 @@
 //! A character shipped as files under `assets/characters/<folder>/character.toml`.
 //!
-//! The host seeds an empty state from these files, so the default character is
-//! edited and distributed as data instead of being compiled in.
+//! The host makes a companion of each one it was not offered before, so the default
+//! character is edited and distributed as data instead of being compiled in.
 
-use crate::persona::Persona;
-use anyhow::{Result, bail};
+use crate::{id::validate_id, persona::Persona};
+use anyhow::{Context as _, Result, ensure};
 use serde::Deserialize;
 
 /// The file name of a bundled character's definition inside its folder.
@@ -16,15 +16,7 @@ pub struct BundledCharacter {
     pub id: String,
     /// VRM path relative to the character's folder, written with `/`.
     pub avatar: String,
-    #[serde(default)]
-    pub companion: Option<BundledCompanion>,
     pub profile: Persona,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BundledCompanion {
-    pub name: String,
 }
 
 impl BundledCharacter {
@@ -32,27 +24,22 @@ impl BundledCharacter {
         // An editor on Windows may save CRLF, which would otherwise end up
         // inside multi-line prompt strings.
         let character: Self = toml::from_str(&text.replace("\r\n", "\n"))?;
-        if character.id.is_empty()
-            || !character
-                .id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            bail!("character id must be ASCII letters, digits, '-' or '_'");
-        }
-        if !relative_path(&character.avatar) {
-            bail!("avatar must be a relative path inside the character folder");
-        }
-        if character.profile.name.trim().is_empty() {
-            bail!("profile name is required");
-        }
+        validate_id(&character.id).context("character id")?;
+        ensure!(
+            relative_path(&character.avatar),
+            "avatar must be a relative path inside the character folder"
+        );
+        ensure!(
+            !character.profile.name.trim().is_empty(),
+            "profile name is required"
+        );
         Ok(character)
     }
 }
 
 /// Whether `path` names a file below its base folder on every platform: no
 /// root, drive, empty, `.` or `..` segment.
-pub fn relative_path(path: &str) -> bool {
+fn relative_path(path: &str) -> bool {
     !path.is_empty()
         && !path.contains(':')
         && path
@@ -77,7 +64,6 @@ speech = "s"
     fn a_minimal_definition_parses_with_empty_lists() -> Result<()> {
         let character = BundledCharacter::parse(MINIMAL)?;
         assert_eq!(character.id, "sample");
-        assert_eq!(character.companion, None);
         assert_eq!(character.profile.facets, Vec::<String>::new());
         Ok(())
     }

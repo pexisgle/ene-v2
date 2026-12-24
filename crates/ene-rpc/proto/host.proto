@@ -3,23 +3,26 @@ syntax = "proto3";
 package ene.host.v2;
 
 message Empty {}
+
 message Id {
   string id = 1;
 }
+
 message Receipt {
   string id = 1;
-  string session_id = 2;
 }
+
 message Snapshot {
   string host_version = 1;
-  repeated Character characters = 2;
-  repeated Companion companions = 3;
-  repeated Approval approvals = 4;
-  repeated Device devices = 5;
-  repeated Activation activations = 6;
-  repeated ActiveTurn active_turns = 7;
+  repeated Companion companions = 2;
+  repeated Approval approvals = 3;
+  repeated Device devices = 4;
+  repeated Activation activations = 5;
+  repeated ActiveTurn active_turns = 6;
 }
-// The first event of every subscription is a snapshot; later ones are changes.
+
+// A subscription begins with the whole state, a snapshot and the settings. Either
+// comes again, whole, when it changes; the other events tell what happened since.
 message Event {
   oneof payload {
     Snapshot snapshot = 1;
@@ -27,16 +30,18 @@ message Event {
     TextDelta delta = 3;
     TurnState turn = 4;
     Approval approval = 5;
-    Activation activation = 6;
-    Notice notice = 7;
+    WorkStalled work_stalled = 6;
     // Every companion's history was erased; clients clear what they show.
-    Empty history_erased = 8;
+    Empty history_erased = 7;
+    Settings settings = 8;
   }
 }
-message Notice {
+
+// A companion's work has not moved for a while. The person is told once.
+message WorkStalled {
   string companion_id = 1;
-  string text = 2;
 }
+
 message Profile {
   string persona = 1;
   string speech = 2;
@@ -45,47 +50,50 @@ message Profile {
   repeated string background = 5;
   repeated string expressions = 6;
 }
-// A registered material: any of a mind, an avatar and a voice. It never changes.
-message Character {
-  string id = 1;
-  string name = 2;
-  optional Profile profile = 3;
-  string avatar = 4;
-  repeated Voice voices = 7;
-}
-// How a companion sounds on one speech model. The speaker and `params` mean
+
+// How a companion sounds on one speech model. The speaker and the settings mean
 // something only to that model, so each model keeps its own.
 message Voice {
   string model = 1;
   string voice = 2;
-  optional float speed = 3;
-  // The model's own settings, as its `VoiceCatalog.settings` describe them.
-  string params_json = 4;
+  // What the model's `ModelSettings.voice` declares, by key.
+  map<string, string> settings = 3;
 }
-// A companion owns copies of its mind, avatar and voice.
+
 message Companion {
   string id = 1;
   int64 revision = 2;
   string name = 3;
   Profile profile = 4;
+  // The roles this companion serves with a model of its own; the host's
+  // assignments serve the rest.
   repeated ModelSelection models = 5;
-  bool resident = 6;
-  string avatar = 7;
-  repeated Voice voices = 11;
+  string avatar = 6;
+  repeated Voice voices = 7;
 }
+
+// A companion as a file to pass on: its mind, avatar and voice, any of which may
+// be left out.
 message CharacterPackage {
   uint32 version = 1;
   string name = 2;
   optional Profile profile = 3;
   bytes avatar = 4;
-  repeated string warnings = 7;
-  repeated Voice voices = 8;
+  repeated Voice voices = 5;
 }
+
+message CharacterExport {
+  CharacterPackage package = 1;
+  // The avatar was asked for, but its license does not let it be passed on.
+  bool avatar_withheld = 2;
+}
+
 // Attached to a refused call so the client can explain it in its own words.
-// The host's English message is for logs only.
+// The host's English message is for logs and the companion only.
 message ErrorDetail {
   ErrorReason reason = 1;
 }
+
 enum ErrorReason {
   ERROR_REASON_UNSPECIFIED = 0;
   ERROR_REASON_CHANGED_ELSEWHERE = 1;
@@ -94,41 +102,57 @@ enum ErrorReason {
   ERROR_REASON_NAME_REQUIRED = 4;
   ERROR_REASON_INVALID_ENDPOINT = 5;
   ERROR_REASON_INCOMPLETE_CONNECTION = 6;
-  ERROR_REASON_OPTIONS_NOT_OBJECT = 7;
-  ERROR_REASON_PROFILE_TOO_LARGE = 8;
-  ERROR_REASON_INVALID_COMPANION = 9;
-  ERROR_REASON_MODEL_REQUIRED = 10;
-  ERROR_REASON_PROVIDER_NOT_FOUND = 11;
-  ERROR_REASON_INVALID_RULE = 12;
-  ERROR_REASON_KEYCHAIN_UNAVAILABLE = 13;
-  ERROR_REASON_INVALID_PLUGIN = 14;
-  ERROR_REASON_PLUGIN_TOO_LARGE = 15;
-  ERROR_REASON_PROVIDER_REJECTED_CREDENTIALS = 16;
-  ERROR_REASON_PROVIDER_DENIED = 17;
-  ERROR_REASON_PROVIDER_RATE_LIMITED = 18;
-  ERROR_REASON_PROVIDER_REJECTED_REQUEST = 19;
-  ERROR_REASON_PROVIDER_HAS_NO_MODEL = 20;
-  ERROR_REASON_PROVIDER_UNAVAILABLE = 21;
-  ERROR_REASON_CANCELLED = 22;
-  ERROR_REASON_CHECKSUM_MISMATCH = 23;
-  ERROR_REASON_DISK_FULL = 24;
-  ERROR_REASON_MEMORY_INSUFFICIENT = 25;
-  ERROR_REASON_DOWNLOAD_UNREACHABLE = 26;
-  ERROR_REASON_SERVER_START_FAILED = 27;
-  ERROR_REASON_BUSY = 28;
-  ERROR_REASON_NO_PREBUILT_SERVER = 29;
-  ERROR_REASON_INSTALL_FAILED = 30;
+  ERROR_REASON_PROFILE_TOO_LARGE = 7;
+  ERROR_REASON_INVALID_COMPANION = 8;
+  ERROR_REASON_MODEL_REQUIRED = 9;
+  ERROR_REASON_PROVIDER_NOT_FOUND = 10;
+  ERROR_REASON_INVALID_RULE = 11;
+  ERROR_REASON_KEYCHAIN_UNAVAILABLE = 12;
+  ERROR_REASON_INVALID_PLUGIN = 13;
+  ERROR_REASON_PLUGIN_TOO_LARGE = 14;
+  ERROR_REASON_PROVIDER_REJECTED_CREDENTIALS = 15;
+  ERROR_REASON_PROVIDER_DENIED = 16;
+  ERROR_REASON_PROVIDER_RATE_LIMITED = 17;
+  ERROR_REASON_PROVIDER_REJECTED_REQUEST = 18;
+  ERROR_REASON_PROVIDER_HAS_NO_MODEL = 19;
+  ERROR_REASON_PROVIDER_UNAVAILABLE = 20;
+  ERROR_REASON_CANCELLED = 21;
+  ERROR_REASON_CHECKSUM_MISMATCH = 22;
+  ERROR_REASON_DISK_FULL = 23;
+  ERROR_REASON_MEMORY_INSUFFICIENT = 24;
+  ERROR_REASON_DOWNLOAD_UNREACHABLE = 25;
+  ERROR_REASON_SERVER_START_FAILED = 26;
+  ERROR_REASON_BUSY = 27;
+  ERROR_REASON_NO_PREBUILT_SERVER = 28;
+  ERROR_REASON_INSTALL_FAILED = 29;
+  ERROR_REASON_MODEL_UNASSIGNED = 30;
+  ERROR_REASON_PROVIDER_DISABLED = 31;
+  ERROR_REASON_CONTEXT_EXCEEDED = 32;
+  ERROR_REASON_TOOL_ROUNDS_SPENT = 33;
+  // The model wrote a tool call as words instead of making it.
+  ERROR_REASON_CALL_AS_TEXT = 34;
+  // A value a person filled in is not one its field takes.
+  ERROR_REASON_INVALID_VALUE = 35;
 }
-// A stored VRM, read by the SHA-256 ID that materials and companions name.
+
+// A VRM, stored under the SHA-256 ID that companions name.
 message Avatar {
   bytes data = 1;
 }
+
+message ImportRequest {
+  CharacterPackage package = 1;
+  // The companion that takes on what the package holds; empty makes a new one.
+  string companion_id = 2;
+}
+
 message ExportRequest {
   string companion_id = 1;
   bool profile = 2;
   bool avatar = 3;
   bool voice = 4;
 }
+
 message Mind {
   int64 revision = 1;
   string emotion = 2;
@@ -137,10 +161,12 @@ message Mind {
   repeated string interests = 5;
   int64 observed_at = 6;
 }
+
 message MindChange {
   string companion_id = 1;
   Mind mind = 2;
 }
+
 message Memory {
   string id = 1;
   int64 revision = 2;
@@ -151,41 +177,63 @@ message Memory {
   string provenance = 7;
   string superseded_by = 8;
 }
+
 message MemoryQuery {
   string companion_id = 1;
   string query = 2;
   uint32 limit = 3;
 }
+
 message Memories {
   repeated Memory items = 1;
 }
+
+// What a memory holds, as someone states it.
+message MemoryFact {
+  string text = 1;
+  // From zero, forgotten, to ten, always in mind.
+  uint32 importance = 2;
+  // Where the fact comes from.
+  string provenance = 3;
+}
+
+// One change to what a companion remembers, which answers the memory as it then
+// stands. A memory is named by its id.
 message MemoryChange {
-  Memory memory = 1;
-  enum Operation {
-    OPERATION_UNSPECIFIED = 0;
-    OPERATION_REMEMBER = 1;
-    OPERATION_CORRECT = 2;
-    OPERATION_FORGET = 3;
-    OPERATION_SHARE = 4;
-    OPERATION_ERASE = 5;
+  string companion_id = 1;
+  message Remember {
+    MemoryFact fact = 1;
+    bool shared = 2;
   }
-  Operation operation = 2;
-}
-message MemoryChangeResult {
-  enum Status {
-    STATUS_UNSPECIFIED = 0;
-    STATUS_APPLIED = 1;
-    STATUS_ERASED = 2;
+  // The fact replaces a memory, which stays only for an explicit search.
+  message Correct {
+    string id = 1;
+    MemoryFact fact = 2;
   }
-  Status status = 1;
-  Memory memory = 2;
+  message Share {
+    string id = 1;
+    bool shared = 2;
+  }
+  oneof change {
+    Remember remember = 2;
+    Correct correct = 3;
+    string forget = 4;
+    Share share = 5;
+  }
 }
+
+message MemoryErasure {
+  string companion_id = 1;
+  string id = 2;
+}
+
 message SendRequest {
   // Chosen by the client; a resent message with the same id is taken once.
   string message_id = 1;
   string companion_id = 2;
   string text = 3;
 }
+
 message Message {
   string id = 1;
   string companion_id = 2;
@@ -201,26 +249,41 @@ message Message {
   int64 created_at = 6;
   uint64 position = 7;
 }
+
+// How what a turn shows changes while it is answered.
 message TextDelta {
   string companion_id = 1;
   string turn_id = 2;
-  string text = 3;
-  bool reset = 4;
+  oneof change {
+    // Words that follow what is shown.
+    string text = 3;
+    // What was shown is taken back; what follows is said anew.
+    Empty cleared = 4;
+  }
 }
+
 message TurnState {
   string companion_id = 1;
   string turn_id = 2;
   Outcome outcome = 3;
-  // The words of a typed message the host took back, when its turn failed
-  // before anything answered it: the message leaves the history and its text is
-  // free to be sent again.
-  optional string retracted_text = 4;
+  // Set for a failed turn only.
+  TurnFailure failure = 4;
 }
+
+message TurnFailure {
+  // Absent when an earlier attempt at the same request already told the person.
+  optional ErrorReason reason = 1;
+  // The words of a typed message nothing answered: it left the history, and its
+  // text is free to be sent again.
+  optional string retracted_text = 2;
+}
+
 message ActiveTurn {
   string companion_id = 1;
   string turn_id = 2;
   string partial_text = 3;
 }
+
 enum Outcome {
   OUTCOME_UNSPECIFIED = 0;
   OUTCOME_RUNNING = 1;
@@ -229,65 +292,88 @@ enum Outcome {
   OUTCOME_FAILED = 4;
   OUTCOME_UNKNOWN = 5;
 }
+
 message HistoryRequest {
   string companion_id = 1;
   uint64 before = 2;
   uint32 limit = 3;
 }
+
 message History {
   repeated Message messages = 1;
   uint64 next_before = 2;
 }
-enum ProviderKind {
-  PROVIDER_KIND_UNSPECIFIED = 0;
-  PROVIDER_KIND_MCP_HTTP = 1;
-  PROVIDER_KIND_MCP_STDIO = 2;
-  // A model provider: a built-in `adapter`, or `plugin_id`/`provider` of a host plugin.
-  PROVIDER_KIND_MODEL = 3;
-  // An ACP agent the work role runs as its harness.
-  PROVIDER_KIND_AGENT = 5;
-}
+
+// Something outside the host that it may use, with how it is named, switched
+// and authenticated. What it is decides everything else.
 message Connection {
   string id = 1;
   int64 revision = 2;
   string name = 3;
-  ProviderKind kind = 4;
-  string endpoint = 5;
-  string command = 6;
-  repeated string args = 7;
-  string plugin_id = 8;
-  string provider = 9;
-  bool credential_configured = 10;
-  bool enabled = 11;
-  optional string credential_env = 12;
-  string options_json = 13;
-  McpToolScope mcp_tools = 14;
-  string adapter = 15;
-  string cwd = 16;
-  map<string, string> env = 17;
-  string secret_env_var = 18;
-  map<string, string> headers = 19;
-  string auth_header = 20;
-  // Whether an MCP server's own read-only hint is believed. Changing where
-  // the connection points turns it off.
-  bool trust_read_only = 21;
+  bool enabled = 4;
+  oneof target {
+    ModelProvider model = 5;
+    McpServer mcp = 6;
+    // An ACP agent the work role runs as its harness.
+    Command agent = 7;
+  }
+  // Where its key comes from; unset when it has none.
+  oneof credential {
+    // The environment variable of the host that holds it.
+    string env = 8;
+    // The host's keychain. Only the host sets this: a save states a new key
+    // in ConnectionChange.
+    Empty keychain = 9;
+  }
 }
-message McpToolScope {
-  bool all = 1;
-  repeated string names = 2;
+
+message ModelProvider {
+  // The way it is spoken to, one row of the host's adapter table.
+  string adapter = 1;
+  // Where it answers; unset for the host's own runtime.
+  oneof at {
+    string endpoint = 2;
+    PluginProvider plugin = 3;
+  }
+  // What the adapter describes by key.
+  map<string, string> settings = 4;
 }
-// How much a model reasons before it answers. An unset effort leaves the
-// provider's own default.
-enum ReasoningEffort {
-  REASONING_EFFORT_UNSPECIFIED = 0;
-  REASONING_EFFORT_OFF = 1;
-  REASONING_EFFORT_MINIMAL = 2;
-  REASONING_EFFORT_LOW = 3;
-  REASONING_EFFORT_MEDIUM = 4;
-  REASONING_EFFORT_HIGH = 5;
-  REASONING_EFFORT_XHIGH = 6;
-  REASONING_EFFORT_MAX = 7;
+
+// A provider a plugin declares, which answers where the plugin says.
+message PluginProvider {
+  string plugin_id = 1;
+  string provider = 2;
 }
+
+message McpServer {
+  oneof transport {
+    Command stdio = 1;
+    McpHttp http = 2;
+  }
+  // The only tools it offers; every tool it has when none is named.
+  repeated string tools = 3;
+  // Whether the server's own read-only hint is believed. Changing where the
+  // connection points turns it off.
+  bool trust_read_only = 4;
+}
+
+message McpHttp {
+  string url = 1;
+  map<string, string> headers = 2;
+  // The header its key travels in; `Authorization` as a bearer token when empty.
+  string auth_header = 3;
+}
+
+// A program the host starts.
+message Command {
+  string program = 1;
+  repeated string args = 2;
+  string cwd = 3;
+  map<string, string> env = 4;
+  // The variable its key is handed over in; it gets none when empty.
+  string secret_env_var = 5;
+}
+
 message ModelSelection {
   enum Role {
     ROLE_UNSPECIFIED = 0;
@@ -306,34 +392,34 @@ message ModelSelection {
   Role role = 1;
   string connection_id = 2;
   string model = 3;
-  // How this assignment uses its model, as a JSON object: `reasoning_effort`
-  // ("off" … "max"), `dimensions`, `image_input`, `language`, `context_window`
-  // and `keywords`, plus `extra_body`, the fields a request carries as they
-  // are. The connection's own `options_json` says only how to reach the
-  // provider.
-  string params_json = 4;
+  // What the model's `ModelSettings.settings` declares, by key.
+  map<string, string> settings = 4;
 }
+
+// What the owner set up, and what the host offers for it.
 message Settings {
   repeated Connection connections = 1;
   Policy policy = 2;
-  repeated Rule rules = 3;
-  repeated Plugin plugins = 4;
-  repeated ProbeResult last_checks = 6;
-  // How much of the machine the host's own models may use.
-  string resource_level = 7;
+  Assignments assignments = 3;
+  repeated Rule rules = 4;
+  repeated Plugin plugins = 5;
+  repeated ConnectionCheck last_checks = 6;
+  // The services a new connection can start from.
+  repeated ProviderPreset presets = 7;
 }
+
 // A connection to save with, when `secret` is set, its new API key; an
 // empty secret removes the key.
 message ConnectionChange {
   Connection connection = 1;
   optional string secret = 2;
 }
+
 message ModelListRequest {
-  string id = 1;
+  string connection_id = 1;
   ModelSelection.Role role = 2;
-  // The one model GetModel describes; ListModels ignores it.
-  string model = 3;
 }
+
 // One choice of a CHOICE setting: the value saved, the name shown, and what
 // choosing it means.
 message SettingChoice {
@@ -341,8 +427,9 @@ message SettingChoice {
   string label = 2;
   string detail = 3;
 }
-// One setting a model or a plugin declares, saved under `key`. The client
-// draws it as the host describes it.
+
+// One setting the host declares, saved under `key`. The client draws it as the
+// host describes it, and a key left out is the default.
 message SettingField {
   enum Type {
     TYPE_UNSPECIFIED = 0;
@@ -351,6 +438,8 @@ message SettingField {
     TYPE_NUMBER = 3;
     // Kept in the host's credential store and never sent back.
     TYPE_SECRET = 4;
+    // One JSON object.
+    TYPE_OBJECT = 5;
   }
   string key = 1;
   string label = 2;
@@ -359,148 +448,154 @@ message SettingField {
   string default_value = 5;
   string description = 6;
   bool required = 7;
+  // What a number may be; any number when unset.
+  NumberRange range = 8;
 }
+
+message NumberRange {
+  double min = 1;
+  double max = 2;
+}
+
 // Where a model the host downloads stands. Absent for a model that needs no
 // download.
 message InstallState {
-  enum Status {
-    STATUS_UNSPECIFIED = 0;
-    STATUS_AVAILABLE = 1;
-    STATUS_RUNNING = 2;
-    STATUS_READY = 3;
-  }
-  Status status = 1;
-  // The model plus the engine it needs when that is missing.
-  uint64 download_mb = 2;
-  uint64 memory_mb = 3;
-  bool recommended = 4;
-  uint64 done_mb = 5;
-  // Why the last install of this model failed, as the client explains it;
-  // UNSPECIFIED when it did not.
-  reserved 6;
-  reserved "error";
-  ErrorReason reason = 8;
-  // What the running install is doing now.
-  string stage = 7;
+  // The size of its files.
+  uint64 size_mb = 1;
+  bool recommended = 2;
+  bool installed = 3;
+  // The install that is running; absent while none is.
+  InstallProgress running = 4;
+  // Why the last install failed; absent when it did not.
+  optional ErrorReason failure = 5;
 }
+
+message InstallProgress {
+  enum Step {
+    STEP_UNSPECIFIED = 0;
+    // Looking at the machine and at what is published for it.
+    STEP_PREPARING = 1;
+    STEP_DOWNLOADING_ENGINE = 2;
+    STEP_UNPACKING_ENGINE = 3;
+    STEP_DOWNLOADING_MODEL = 4;
+    STEP_STARTING = 5;
+  }
+  Step step = 1;
+  // How much of what the step downloads is here; both are zero in a step that
+  // downloads nothing.
+  uint64 done_mb = 2;
+  uint64 total_mb = 3;
+}
+
 message ModelInfo {
   string id = 1;
   string label = 2;
-  repeated SettingField settings = 3;
-  bool image_input = 4;
-  uint32 embedding_dimensions = 5;
-  InstallState install = 6;
-  string license = 7;
-  string license_url = 8;
-  // The voices a speech model speaks in. Only GetModel fills it.
-  VoiceCatalog voices = 9;
-  // How many tokens a language model's context holds, and where the host
-  // learned it; zero when the model is not a language model.
-  uint32 context_window = 10;
-  ContextSource context_source = 11;
+  InstallState install = 3;
+  string license = 4;
+  string license_url = 5;
 }
-// Where the host learned a language model's context window, in the order it
-// tries them: the assignment's own number, the connection's server, the model
-// catalog, the model's definition when the host runs it, then the default.
-enum ContextSource {
-  CONTEXT_SOURCE_UNSPECIFIED = 0;
-  CONTEXT_SOURCE_MANUAL = 1;
-  CONTEXT_SOURCE_ENDPOINT = 2;
-  CONTEXT_SOURCE_CATALOG = 3;
-  CONTEXT_SOURCE_DEFINITION = 4;
-  CONTEXT_SOURCE_DEFAULT = 5;
+
+// What may be said about one model, whether or not a list names it. Answering
+// starts no server.
+message ModelSettings {
+  // What an assignment may say, in `ModelSelection.settings`.
+  repeated SettingField settings = 1;
+  // What a companion's voice may say, in `Voice.settings`; only a speech model
+  // has any.
+  repeated SettingField voice = 2;
 }
+
+// The speakers of one speech model, empty when its server names none and one is
+// typed in. The host starts the engine it runs itself to ask for them.
 message VoiceCatalog {
   repeated VoiceInfo voices = 1;
-  // A speaker the list does not name may still be typed in.
-  bool custom_voice = 2;
-  bool speed = 3;
-  // What `Voice.params_json` may hold for this model.
-  repeated SettingField settings = 4;
 }
+
 message VoiceInfo {
   string id = 1;
   string label = 2;
   string group = 3;
 }
+
 message ModelList {
   repeated ModelInfo models = 1;
   int64 connection_revision = 2;
 }
-// A model of one connection; an empty model names the connection's engines.
+
+// A model of one connection.
 message ModelRef {
   string connection_id = 1;
   string model_id = 2;
 }
+
+// A model to install, and who uses it once it is ready: a companion, or without
+// one every companion that says nothing of its own.
 message InstallRequest {
-  ModelRef target = 1;
-  // The companion whose role gets the model once it is installed; none when empty.
-  string assign_to = 2;
-  ModelSelection.Role role = 3;
+  ModelSelection model = 1;
+  string companion_id = 2;
 }
-message ProviderList {
-  repeated ProviderPreset presets = 1;
-}
+
+// One service the host offers to add, as the template a new connection is made
+// from: its target and name are filled in, and its id is set when the host
+// already keeps that connection.
 message ProviderPreset {
-  ProviderKind kind = 1;
-  string adapter = 2;
-  string label = 3;
-  string endpoint = 4;
-  string signup_url = 5;
-  string options_json = 6;
-  repeated ModelSelection.Role roles = 7;
-  string plugin_id = 10;
-  string provider = 11;
-  repeated string suggested_models = 12;
-  // The agent command of an AGENT preset, resolved in the plugin's folder.
-  string command = 13;
-  repeated string args = 14;
-  string cwd = 15;
-  // Keys of `options_json` a person may set for it, drawn as the host
-  // describes them.
-  repeated SettingField settings = 16;
-  // The connection the host already keeps for it: no other is made.
-  string connection_id = 17;
+  Connection connection = 1;
+  string signup_url = 2;
+  repeated ModelSelection.Role roles = 3;
+  // The connection's settings a person may set, drawn as the host describes
+  // them.
+  repeated SettingField settings = 4;
 }
-message ProbeResult {
-  string connection_id = 1;
-  int64 connection_revision = 2;
-  enum Status {
-    STATUS_UNSPECIFIED = 0;
-    STATUS_OK = 1;
-    STATUS_AUTHENTICATION = 2;
-    STATUS_ACCESS = 3;
-    STATUS_LIMIT = 4;
-    STATUS_UNREACHABLE = 5;
-    STATUS_CONFIGURATION = 6;
-  }
-  Status status = 3;
-  string message = 4;
-  uint32 embedding_dimensions = 5;
-  // An MCP server's tools, each with the server's own read-only claim.
-  repeated McpTool tools = 6;
-}
-message McpTool {
-  string name = 1;
-  bool read_only = 2;
-}
+
+// Asks one model for an answer, or a connection itself. One that does not answer
+// is a refused call, like any other.
 message ProbeRequest {
-  string connection_id = 1;
-  ModelSelection model = 2;
-  string voice = 3;
+  oneof target {
+    string connection_id = 1;
+    ModelSelection model = 2;
+  }
 }
+
+message ProbeAnswer {
+  // The names of an MCP server's tools; nothing from a model.
+  repeated string tools = 1;
+}
+
+// How the last probe of a connection went.
+message ConnectionCheck {
+  string connection_id = 1;
+  // The connection as it was then: a later one has not been checked.
+  int64 connection_revision = 2;
+  // Why it did not answer; absent when it did.
+  optional ErrorReason failure = 3;
+}
+
 message Policy {
   int64 revision = 1;
   string text = 2;
   ApprovalMode mode = 3;
 }
-// An unset mode is the standard one.
-enum ApprovalMode {
-  APPROVAL_MODE_UNSPECIFIED = 0;
-  APPROVAL_MODE_AUTO = 1;
-  APPROVAL_MODE_FULL = 2;
-  APPROVAL_MODE_STANDARD = 3;
+
+// Which model serves each role, for every companion that does not say
+// otherwise.
+message Assignments {
+  int64 revision = 1;
+  repeated ModelSelection models = 2;
+  // What the models the host runs itself may take of its machine.
+  ResourceLevel resource_level = 3;
 }
+
+// When a person is asked, where no rule decides.
+enum ApprovalMode {
+  // Before anything that is not read-only, which is also what saying nothing means.
+  // buf:lint:ignore ENUM_ZERO_VALUE_SUFFIX
+  APPROVAL_MODE_STANDARD = 0;
+  // When the policy model refuses.
+  APPROVAL_MODE_AUTO = 1;
+  // Never.
+  APPROVAL_MODE_FULL = 2;
+}
+
 // A rule covers one receiver (empty: every receiver), one operation, the
 // targets its pattern matches (empty: all), and, when `arguments_json` is set,
 // only a call with exactly those arguments.
@@ -513,40 +608,67 @@ message Rule {
   string receiver = 6;
   string arguments_json = 7;
 }
+
 enum RuleEffect {
   RULE_EFFECT_UNSPECIFIED = 0;
   RULE_EFFECT_ALLOW = 1;
   RULE_EFFECT_DENY = 2;
   RULE_EFFECT_ASK = 3;
 }
+
 message AuditQuery {
   uint64 before = 1;
   uint32 limit = 2;
 }
+
+// What was decided about one protected operation, and by what.
 message AuditEntry {
+  enum Decision {
+    DECISION_UNSPECIFIED = 0;
+    // A person was asked, and had not answered yet.
+    DECISION_PENDING = 1;
+    DECISION_ALLOWED = 2;
+    DECISION_DENIED = 3;
+  }
+  enum Source {
+    SOURCE_UNSPECIFIED = 0;
+    // A saved rule, the approval mode, or what was allowed for the whole turn or run.
+    SOURCE_RULE = 1;
+    // The model that judges by the person's policy.
+    SOURCE_ASSESSMENT = 2;
+    SOURCE_CARD = 3;
+    // A plain answer in the conversation, such as "yes".
+    SOURCE_CONVERSATION = 4;
+  }
   uint64 position = 1;
   int64 time = 2;
   string operation = 3;
-  string decision = 4;
-  string source = 5;
+  Decision decision = 4;
+  Source source = 5;
 }
+
 message Audit {
   repeated AuditEntry items = 1;
 }
+
 message Approval {
   string id = 1;
   string companion_id = 2;
-  string run_id = 3;
-  string operation = 4;
-  string receiver = 5;
-  string arguments_json = 6;
-  string device_id = 7;
+  // What the call belongs to: the turn that answers one utterance, or one
+  // instruction of a work run. Its approval ends with it.
+  oneof scope {
+    string run_id = 3;
+    string turn_id = 4;
+  }
+  string operation = 5;
+  string receiver = 6;
+  string arguments_json = 7;
   // The rule "always allow" saves, as shown on the card. Unset when the card
   // offers no such button.
   Rule always = 8;
-  // Whether the card offers "allow for this run": a run's call that no ask
-  // rule matched and that is not a command.
-  bool for_run = 9;
+  // Whether the card offers "allow for this scope": a call that no ask rule
+  // matched and that is not a command.
+  bool for_scope = 9;
   // What the call does, in the words of the tool that offers it, for a person
   // to read first (for example "ファイルを変更").
   string title = 10;
@@ -557,9 +679,8 @@ message Approval {
   // connection's name. `receiver` stays the machine identity.
   string receiver_label = 12;
   ApprovalRisk risk = 13;
-  // How long "allow for this run" lasts when the card offers it.
-  GrantScope grant_scope = 14;
 }
+
 // What an approved call may do, from what its tool declares.
 enum ApprovalRisk {
   APPROVAL_RISK_UNSPECIFIED = 0;
@@ -570,14 +691,7 @@ enum ApprovalRisk {
   // Runs a command.
   APPROVAL_RISK_COMMAND = 3;
 }
-// The span "allow for this run" covers.
-enum GrantScope {
-  GRANT_SCOPE_UNSPECIFIED = 0;
-  // The work run the call belongs to.
-  GRANT_SCOPE_RUN = 1;
-  // The conversation turn the call belongs to.
-  GRANT_SCOPE_TURN = 2;
-}
+
 message ApprovalAnswer {
   string id = 1;
   enum Choice {
@@ -585,32 +699,37 @@ message ApprovalAnswer {
     CHOICE_ALLOW = 1;
     CHOICE_ALWAYS_ALLOW = 2;
     CHOICE_DENY = 3;
-    // Allows the same operation on the same receiver for the rest of the run.
-    CHOICE_ALLOW_FOR_RUN = 4;
+    // Allows the same operation on the same receiver for the rest of the turn
+    // or run the call belongs to.
+    CHOICE_ALLOW_FOR_SCOPE = 4;
   }
   Choice choice = 2;
 }
+
 // A host plugin in the host's plugins folder.
 message Plugin {
+  // What a plugin adds.
+  enum Part {
+    PART_UNSPECIFIED = 0;
+    PART_PROVIDER = 1;
+    PART_MCP = 2;
+    PART_AGENT = 3;
+    PART_HOOK = 4;
+  }
   string id = 1;
-  reserved 2;
-  reserved "revision";
-  bool enabled = 4;
-  string label = 5;
-  // What the plugin adds: provider, mcp, agent, hook.
-  repeated string capabilities = 6;
-  string version = 7;
-  string description = 8;
+  bool enabled = 2;
+  string label = 3;
+  repeated Part parts = 4;
+  string version = 5;
+  string description = 6;
   // What the plugin asks the person to fill in, as its plugin.json declares
   // it under `user_config`.
-  repeated PluginSetting settings = 9;
+  repeated PluginSetting settings = 7;
   // Shipped with the host: it can be switched and configured, never replaced
   // or deleted.
-  bool bundled = 10;
-  // Why the plugin's servers do not start, such as a required setting that is
-  // empty; empty when nothing stops them.
-  string problem = 11;
+  bool bundled = 8;
 }
+
 // One setting a plugin declares, with what is saved for it.
 message PluginSetting {
   SettingField field = 1;
@@ -619,39 +738,50 @@ message PluginSetting {
   string value = 2;
   // Whether a value is saved, which is all a secret tells.
   bool configured = 3;
+  // Whether the plugin's servers wait for it: it is required, and neither the
+  // person nor the plugin gave a value.
+  bool missing = 4;
 }
 
-// Switches a plugin, or installs one from the zip of its folder; the id comes
-// from its plugin.json. An installed plugin starts disabled.
+// What a person decides about an installed plugin.
 message PluginChange {
   string id = 1;
+  // Its switch, left alone when unset.
   optional bool enabled = 2;
-  optional bytes archive = 3;
   // Setting values to save, by key; an empty value removes the saved one.
-  map<string, string> settings = 4;
+  map<string, string> settings = 3;
 }
 
-message WorkSession {
-  string id = 1;
-  string companion_id = 2;
-  repeated Run runs = 3;
-  string device_id = 4;
+// The zip of a plugin's folder. Its plugin.json names the id, and a plugin of
+// that id is replaced. An installed plugin starts disabled.
+message PluginPackage {
+  bytes archive = 1;
 }
-message Run {
+
+// One instruction given to a session of delegated work, as a debug listing
+// reports it.
+message WorkRun {
   string id = 1;
-  string instruction = 2;
-  string report = 3;
-  Outcome outcome = 4;
-  int64 started_at = 5;
-}
-message WorkInput {
-  string companion_id = 1;
   string session_id = 2;
-  string instruction = 3;
-  string device_id = 4;
+  string companion_id = 3;
+  string instruction = 4;
+  WorkState state = 5;
+  string report = 6;
+  int64 started_at = 7;
 }
+
+enum WorkState {
+  WORK_STATE_UNSPECIFIED = 0;
+  WORK_STATE_QUEUED = 1;
+  WORK_STATE_RUNNING = 2;
+  WORK_STATE_COMPLETED = 3;
+  WORK_STATE_STOPPED = 4;
+  WORK_STATE_FAILED = 5;
+  WORK_STATE_UNKNOWN = 6;
+}
+
 message WorkList {
-  repeated WorkSession items = 1;
+  repeated WorkRun items = 1;
 }
 
 // One utterance per stream: `start` once, then `pcm`, with a `pause` wherever
@@ -665,34 +795,47 @@ message AudioInput {
     Empty end = 4;
   }
 }
+
+// The companions on the device are the ones that hear it.
 message AudioStart {
   string device_id = 1;
-  uint64 generation = 2;
-  uint32 sample_rate = 3;
-  bool push_to_talk = 4;
+  uint32 sample_rate = 2;
+  bool push_to_talk = 3;
 }
+
 message Transcription {
   string text = 1;
   // Empty when the utterance started no conversation.
   string id = 2;
   bool is_final = 3;
 }
+
 message AudioSubscription {
   string device_id = 1;
-  uint64 generation = 2;
 }
+
+// One step of an utterance, as the device plays it.
 message AudioOutput {
+  // Empty to stop whatever the companion is saying.
   string utterance_id = 1;
   string companion_id = 2;
-  uint64 generation = 3;
-  bytes pcm = 4;
-  uint32 sample_rate = 5;
-  bool stop = 6;
-  bool end = 7;
-  // The text of the sentence whose audio starts with this packet, so the
-  // client can show what is being said as it is heard. Empty on the rest.
-  string caption = 8;
+  oneof event {
+    AudioChunk audio = 3;
+    // Everything was sent, and what is queued plays to its end.
+    Empty end = 4;
+    // Falls silent at once.
+    Empty stop = 5;
+  }
 }
+
+message AudioChunk {
+  // 16-bit mono samples, 24,000 a second.
+  bytes pcm = 1;
+  // The text of the sentence whose audio starts with this chunk, so the client
+  // can show what is being said as it is heard. Empty on the rest.
+  string caption = 2;
+}
+
 message SpeakRequest {
   string companion_id = 1;
   string text = 2;
@@ -722,6 +865,7 @@ message Capability {
   // The desktop a host started may use it before the person changes anything.
   bool default_granted = 13;
 }
+
 // One argument a call acts on, named by the tool that offers the capability:
 // nothing is inferred from an argument name on the host.
 message CapabilitySubject {
@@ -729,6 +873,7 @@ message CapabilitySubject {
   string argument = 1;
   SubjectKind kind = 2;
 }
+
 // What one declared argument holds.
 enum SubjectKind {
   SUBJECT_KIND_UNSPECIFIED = 0;
@@ -736,25 +881,34 @@ enum SubjectKind {
   SUBJECT_KIND_COMMAND = 2;
   SUBJECT_KIND_URL = 3;
 }
+
 // A device as the host sees it: one that is connected, or reconnecting.
 message Device {
   string id = 1;
   string label = 2;
   repeated DeviceCapability capabilities = 3;
 }
+
 message DeviceCapability {
   Capability capability = 1;
   bool granted = 2;
 }
+
 message CapabilityGrant {
   string device_id = 1;
   string name = 2;
   bool granted = 3;
 }
+
+// Moves a companion to a device, or with no device puts it away.
 message ActivationRequest {
   string device_id = 1;
   string companion_id = 2;
 }
+
+// Where a companion is: on one device, or away while `device_id` is empty. One
+// that is away stays so until it is called; one without an activation, or whose
+// device is gone, goes to the next device that connects.
 message Activation {
   string device_id = 1;
   uint64 generation = 2;
@@ -775,6 +929,7 @@ message DeviceMessage {
     Empty ping = 6;
   }
 }
+
 // What the host sends on that connection.
 message HostMessage {
   oneof payload {
@@ -789,6 +944,7 @@ message HostMessage {
     Empty ping = 5;
   }
 }
+
 message DeviceHello {
   string id = 1;
   string label = 2;
@@ -796,19 +952,21 @@ message DeviceHello {
   // Claimed operations whose result the host has not received yet.
   repeated string unfinished = 4;
 }
+
 message DeviceOperation {
   string id = 1;
   string capability = 2;
   string arguments_json = 3;
   string companion_id = 4;
-  string run_id = 5;
 }
+
 message OperationResult {
   string id = 1;
   Outcome outcome = 2;
   string result_json = 3;
   ScreenFrame frame = 4;
 }
+
 message Perception {
   string observation = 1;
   string interpretation = 2;
@@ -816,26 +974,31 @@ message Perception {
   // The window watches this sample matched.
   repeated string fired = 4;
 }
+
 message Touch {
   string companion_id = 1;
   // `head` or `body`; empty when unknown.
   string region = 2;
 }
+
 message WatchRules {
   repeated WatchRule rules = 1;
 }
+
 message WatchRule {
   string id = 1;
   string target_pattern = 2;
   WatchMatch match_kind = 3;
   WatchTrigger notify_on = 4;
 }
+
 // Which part of a window a rule's pattern is matched against.
 enum WatchMatch {
   WATCH_MATCH_UNSPECIFIED = 0;
   WATCH_MATCH_TITLE = 1;
   WATCH_MATCH_APP_ID = 2;
 }
+
 // The transition a rule reports.
 enum WatchTrigger {
   WATCH_TRIGGER_UNSPECIFIED = 0;
@@ -843,27 +1006,30 @@ enum WatchTrigger {
   WATCH_TRIGGER_BLUR = 2;
   WATCH_TRIGGER_TITLE_CHANGE = 3;
 }
+
+// One picture of a screen.
 message ScreenFrame {
-  string id = 1;
-  uint32 width = 2;
-  uint32 height = 3;
-  bytes jpeg = 4;
+  bytes jpeg = 1;
 }
 
-// How much of the machine the host's own models may use: `light`,
-// `standard` or `generous`.
-message ResourceLevel {
-  string level = 1;
+// How much of the machine the host's own models may use.
+enum ResourceLevel {
+  // Like an ordinary application: the models that stay loaded are small and on
+  // the CPU, and nothing holds the GPU while idle. Saying nothing means this too.
+  // buf:lint:ignore ENUM_ZERO_VALUE_SUFFIX
+  RESOURCE_LEVEL_LIGHT = 0;
+  RESOURCE_LEVEL_STANDARD = 1;
+  RESOURCE_LEVEL_GENEROUS = 2;
 }
 
 service HostService {
   rpc Subscribe(Empty) returns (stream Event);
-  rpc DeleteCharacter(Id) returns (Empty);
   rpc PutCompanion(Companion) returns (Companion);
   rpc DeleteCompanion(Id) returns (Empty);
-  rpc ExportCharacter(ExportRequest) returns (CharacterPackage);
-  rpc ImportCharacter(CharacterPackage) returns (Character);
+  rpc ExportCharacter(ExportRequest) returns (CharacterExport);
+  rpc ImportCharacter(ImportRequest) returns (Companion);
   rpc GetAvatar(Id) returns (Avatar);
+  rpc PutAvatar(Avatar) returns (Id);
 }
 
 service ChatService {
@@ -878,22 +1044,23 @@ service DebugService {
   rpc GetMind(Id) returns (Mind);
   rpc PutMind(MindChange) returns (Mind);
   rpc SearchMemories(MemoryQuery) returns (Memories);
-  rpc ChangeMemory(MemoryChange) returns (MemoryChangeResult);
+  rpc ChangeMemory(MemoryChange) returns (Memory);
+  rpc EraseMemory(MemoryErasure) returns (Empty);
   rpc AuditHistory(AuditQuery) returns (Audit);
 }
 
 service SettingsService {
-  rpc Get(Empty) returns (Settings);
   rpc EraseHistory(Empty) returns (Empty);
   rpc PutConnection(ConnectionChange) returns (Connection);
   rpc DeleteConnection(Id) returns (Empty);
-  rpc Probe(ProbeRequest) returns (ProbeResult);
+  rpc Probe(ProbeRequest) returns (ProbeAnswer);
   rpc PutPolicy(Policy) returns (Policy);
+  rpc PutAssignments(Assignments) returns (Assignments);
   rpc PutRule(Rule) returns (Rule);
   rpc DeleteRule(Id) returns (Empty);
   rpc PutPlugin(PluginChange) returns (Plugin);
+  rpc InstallPlugin(PluginPackage) returns (Plugin);
   rpc DeletePlugin(Id) returns (Empty);
-  rpc PutResourceLevel(ResourceLevel) returns (Settings);
 }
 
 service VoiceService {
@@ -913,9 +1080,9 @@ service ClientService {
 // The model providers: what can be added, the models each offers and the
 // downloads of those the host runs itself.
 service ProviderService {
-  rpc List(Empty) returns (ProviderList);
   rpc ListModels(ModelListRequest) returns (ModelList);
-  rpc GetModel(ModelListRequest) returns (ModelInfo);
+  rpc DescribeModel(ModelSelection) returns (ModelSettings);
+  rpc ListVoices(ModelSelection) returns (VoiceCatalog);
   rpc Install(InstallRequest) returns (Empty);
   rpc CancelInstall(ModelRef) returns (Empty);
   rpc Uninstall(ModelRef) returns (Empty);

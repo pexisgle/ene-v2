@@ -1,18 +1,21 @@
 //! Stdout is the MCP channel, so this binary logs only to stderr.
+
 mod config;
 mod search;
 mod server;
+#[cfg(test)]
+mod testing;
 
 use rmcp::ServiceExt as _;
 
 /// Serves MCP over stdio; a configuration error answers every call with its message.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    let config = config::from_env();
-    if let Err(message) = &config {
+    let client = config::from_env().and_then(search::Client::new);
+    if let Err(message) = &client {
         eprintln!("ene-web-search: {message}");
     }
-    let service = server::WebSearch::new(config);
+    let service = server::WebSearch(client);
     let running = service.serve(rmcp::transport::io::stdio()).await?;
     running.waiting().await?;
     Ok(())

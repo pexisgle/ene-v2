@@ -7,7 +7,7 @@
 
 use crate::actor::{Actor, now};
 use anyhow::Result;
-use ene_core::{event::Event, mind::Role};
+use ene_core::event::Event;
 use sqlx::{FromRow, SqliteConnection, types::Json};
 
 /// How many ready entries one tick looks at.
@@ -19,6 +19,19 @@ struct Entry {
     companion_id: String,
     source: String,
     event: Json<Event>,
+}
+
+/// Forgets a companion's waiting events, or every one a scheduled request did
+/// not leave behind: an erased history keeps what still asks to be done.
+pub(crate) async fn forget(db: &mut SqliteConnection, companion: Option<&str>) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM inbox WHERE companion_id=?1
+         OR (?1 IS NULL AND json_extract(event,'$.kind')<>'schedule_due')",
+    )
+    .bind(companion)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Writes an event into the caller's transaction, ready now.
@@ -74,31 +87,14 @@ async fn deliver_one(actor: &mut Actor, entry: Entry) -> Result<()> {
     let event = entry.event.0;
     // A card lives in memory only, so one answered, withdrawn or from before
     // the last start can never be delivered: it goes instead of waiting.
-    if matches!(event, Event::ApprovalPending { .. })
-        && !actor.approvals.pending.contains_key(&entry.source)
-    {
-        return acknowledge(&mut *actor.db.acquire().await?, &entry.id).await;
-    }
-    let answered = actor
-        .journal(&entry.companion_id)
-        .await?
-        .has_message(&entry.id, Role::Assistant)
-        .await?;
-    if answered {
-        // The host stopped between journalling the reply and acknowledging it.
-        return acknowledge(&mut *actor.db.acquire().await?, &entry.id).await;
+    if matches!(event, Event::ApprovalPending { .. }) && !actor.approvals.is_open(&entry.source) {
+        take(&mut *actor.db.acquire().await?, &entry.id).await?;
+        return Ok(());
     }
     defer(&mut *actor.db.acquire().await?, &entry.id).await?;
     actor
         .answer_event(&entry.companion_id, entry.id, &event)
         .await
-}
-
-/// Removes the entry a finished turn answered; a turn that came from nowhere in
-/// the inbox has none, and removing none succeeds.
-pub(crate) async fn acknowledge(db: &mut SqliteConnection, turn: &str) -> Result<()> {
-    take(db, turn).await?;
-    Ok(())
 }
 
 /// Removes the entry `turn` answers and answers whether it was still waiting.

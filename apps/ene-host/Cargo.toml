@@ -6,9 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+agent-client-protocol.workspace = true
 anyhow.workspace = true
-agent-client-protocol = "5.6.1"
 async-stream.workspace = true
 axum = { workspace = true, features = ["http2"] }
 base64.workspace = true
@@ -16,62 +15,63 @@ bytes.workspace = true
 clap.workspace = true
 connectrpc = { workspace = true, features = ["axum"] }
 croner.workspace = true
-directories = "6"
-flate2 = "1.1"
+directories.workspace = true
+dunce.workspace = true
 ene-core.workspace = true
 ene-rpc.workspace = true
+ene-sidecar.workspace = true
 ene-workspace.workspace = true
 futures-util.workspace = true
-getrandom = "0.4"
+getrandom.workspace = true
 hex.workspace = true
 http.workspace = true
 http-body-util.workspace = true
-io-lifetimes = "3"
-jsonschema.workspace = true
+image = { workspace = true, features = ["jpeg"] }
+io-lifetimes.workspace = true
 jiff.workspace = true
-keyring-core = "1"
+jsonschema.workspace = true
+keyring-core.workspace = true
 parking_lot.workspace = true
-private-fs = "0.2.1"
-process-wrap.workspace = true
+private-fs.workspace = true
 reqwest.workspace = true
+reqwest-websocket.workspace = true
 rig-core.workspace = true
 rig-reqwest.workspace = true
 rmcp.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "derive", "migrate", "json", "macros"] }
-subtle = "2"
-sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
-tar = "0.4"
+sqlx = { workspace = true, features = ["sqlite", "runtime-tokio", "derive", "migrate", "json", "macros"] }
+subtle.workspace = true
+sysinfo = { workspace = true, features = ["system", "disk", "gpu"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "io-util", "process", "fs"] }
 tokio-util = { workspace = true, features = ["codec", "compat"] }
 tracing.workspace = true
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 url.workspace = true
 uuid.workspace = true
-wav-codec = "0.1.0"
-which = "8"
-zip = { version = "9", default-features = false, features = ["deflate"] }
+walkdir.workspace = true
+zip = { workspace = true, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+zbus-secret-service-keyring-store = { workspace = true, features = ["crypto-rust"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-apple-native-keyring-store = { version = "1", features = ["keychain"] }
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["fs"] }
+apple-native-keyring-store = { workspace = true, features = ["keychain"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-native-keyring-store = "1"
+windows-native-keyring-store.workspace = true
 
 [dev-dependencies]
-regex = "1"
-ignore = "0.4"
+agent-client-protocol = { workspace = true, features = ["stdio"] }
+axum = { workspace = true, features = ["ws"] }
+ene-rpc = { workspace = true, features = ["client"] }
+ignore.workspace = true
+regex.workspace = true
+rmcp = { workspace = true, features = ["macros", "server", "transport-io"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-ene-rpc = { workspace = true, features = ["client"] }
 
 [lints]
 workspace = true

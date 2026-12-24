@@ -1,5 +1,7 @@
 //! `plugin.json`: what a desktop plugin declares about itself.
+
 use anyhow::{Context as _, Result, ensure};
+use ene_sidecar::{download::Pinned, template};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -8,6 +10,7 @@ use std::{
 };
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
     pub id: String,
     pub name: String,
@@ -15,9 +18,6 @@ pub(crate) struct Manifest {
     pub version: String,
     #[serde(default = "default_main")]
     pub main: String,
-    /// Native extension per OS (`windows`, `linux`, `macos`).
-    #[serde(default)]
-    pub native: BTreeMap<String, String>,
     /// Whether a bundled plugin runs before the user asks for it, which also
     /// means before anything it needs is downloaded.
     #[serde(default = "default_true")]
@@ -29,16 +29,19 @@ pub(crate) struct Manifest {
     /// enabled, one pinned release per platform.
     #[serde(default)]
     pub downloads: BTreeMap<String, Download>,
-    /// MCP servers whose listed tools become this plugin's capabilities.
+    /// Programs the plugin works with. The tools it lists of one become its
+    /// capabilities.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServer>,
 }
 
 /// An MCP server a plugin starts over standard input and output.
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct McpServer {
-    /// The program and its arguments; `./` names a file in the plugin folder
-    /// and `${download:<name>}` the folder a download was installed into.
+    /// The program and its arguments; `./` names a file in the plugin folder,
+    /// `${download:<name>}` the folder a download was installed into, `${data}`
+    /// the folder the plugin keeps its own state in and `${arch}` the processor.
     pub command: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -47,14 +50,14 @@ pub(crate) struct McpServer {
     #[serde(default)]
     pub when: Vec<String>,
     /// The tools offered to companions, and what of each one is offered. Any
-    /// other tool is never called.
+    /// other tool answers only to the plugin's own script.
+    #[serde(default)]
     pub tools: BTreeMap<String, Offer>,
     /// Runs the server's calls one at a time, in the order they arrive.
     #[serde(default)]
     pub exclusive: bool,
-    /// The most characters of one line of a tool result that leave this
-    /// desktop: a longer line keeps its head and, when it closes like a row,
-    /// its end, with a marker between them. Absent keeps the text as the
+    /// The characters kept of the head of a long line of a tool result. Its
+    /// end stays too, with a marker between them. Absent keeps the text as the
     /// server wrote it.
     #[serde(default)]
     pub max_line_chars: Option<usize>,
@@ -63,15 +66,14 @@ pub(crate) struct McpServer {
 /// What a plugin offers of one tool one of its MCP servers lists, written as
 /// `{"description": …, "arguments": {...}}`.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct Offer {
     /// Replaces the server's own description of the tool.
-    #[serde(default)]
     pub description: Option<String>,
     /// The arguments offered, when the plugin offers fewer than the server
     /// declares: only these are offered, and a string replaces the server's
     /// description of that argument while `null` keeps it. Absent offers every
     /// argument the server declares.
-    #[serde(default)]
     pub arguments: Option<BTreeMap<String, Option<String>>>,
 }
 
@@ -86,81 +88,24 @@ const MIN_LINE_CHARS: usize = 80;
 /// and the cap stops keeping a result small.
 const MAX_LINE_CHARS: usize = 100_000;
 
-/// A program a plugin fetches, pinned by version and by platform.
+/// A program a plugin fetches, pinned for each platform.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(try_from = "RawDownload")]
 pub(crate) struct Download {
-    /// The installed folder is keyed by this, so a new version replaces the old.
+    /// What the user is told it is.
     pub version: String,
     /// The licence to show the user before enabling, inside the plugin folder.
     pub license: Option<String>,
     /// One release per platform key such as `windows-x86_64`.
-    pub releases: BTreeMap<String, Release>,
-}
-
-/// One platform's download of a pinned program.
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct Release {
-    pub url: String,
-    /// Lowercase hex SHA-256 of the file as served.
-    pub sha256: String,
-    pub size: u64,
-}
-
-/// `downloads` mixes fixed keys with platform keys, so the platform entries
-/// are split off before they are checked.
-#[derive(Deserialize)]
-struct RawDownload {
-    version: String,
-    #[serde(default)]
-    license: Option<String>,
     #[serde(flatten)]
-    releases: BTreeMap<String, Release>,
+    pub releases: BTreeMap<String, Pinned>,
 }
 
-impl TryFrom<RawDownload> for Download {
-    type Error = anyhow::Error;
-
-    fn try_from(raw: RawDownload) -> Result<Self> {
-        ensure!(
-            !raw.version.is_empty()
-                && raw.version.len() <= 64
-                && raw
-                    .version
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'),
-            "a download version must be letters, digits, '.', '-' and '_'"
-        );
-        for (platform, release) in &raw.releases {
-            ensure!(platform_key(platform), "invalid platform {platform}");
-            ensure!(
-                release.url.starts_with("https://") || release.url.starts_with("http://"),
-                "download {platform} needs an http(s) url"
-            );
-            ensure!(
-                release.sha256.len() == 64
-                    && release.sha256.bytes().all(|b| b.is_ascii_digit()
-                        || (b.is_ascii_alphabetic() && b.is_ascii_lowercase())),
-                "download {platform} needs a lowercase hex sha256"
-            );
-            ensure!(release.size > 0, "download {platform} needs a size");
-        }
-        Ok(Self {
-            version: raw.version,
-            license: raw.license,
-            releases: raw.releases,
-        })
-    }
-}
-
-/// A platform key is `os-arch`, both ASCII without separators of their own.
-fn platform_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 32
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-}
+/// What stands for the plugin's own data folder in `${…}`.
+pub(super) const DATA: &str = "data";
+/// What stands for the processor there, called as in the `downloads` keys.
+pub(super) const ARCH: &str = "arch";
+/// What the name of every download starts with there.
+pub(super) const DOWNLOAD: &str = "download:";
 
 fn default_main() -> String {
     "main.js".into()
@@ -174,17 +119,15 @@ impl Manifest {
     pub(crate) fn read(dir: &Path) -> Result<Self> {
         let text = std::fs::read(dir.join("plugin.json")).context("plugin.json is missing")?;
         let manifest: Self = serde_json::from_slice(&text).context("invalid plugin.json")?;
-        ensure!(
-            !manifest.id.is_empty()
-                && manifest.id.len() <= 64
-                && manifest
-                    .id
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-            "plugin id must be lowercase letters, digits and hyphens"
-        );
+        // Each becomes the name of a folder.
+        for name in manifest.downloads.keys().chain([&manifest.id]) {
+            ensure!(
+                is_name(name),
+                "{name} must be lowercase letters, digits and hyphens"
+            );
+        }
         inside(dir, &manifest.main)?;
-        for file in manifest.motions.values().chain(manifest.native.values()) {
+        for file in manifest.motions.values() {
             inside(dir, file)?;
         }
         for download in manifest.downloads.values() {
@@ -199,6 +142,14 @@ impl Manifest {
                 .context("an MCP server needs a command")?;
             if program.starts_with("./") {
                 inside(dir, program)?;
+            }
+            for named in server.texts().flat_map(template::names) {
+                let download = named.strip_prefix(DOWNLOAD);
+                ensure!(
+                    [DATA, ARCH].contains(&named)
+                        || download.is_some_and(|name| manifest.downloads.contains_key(name)),
+                    "MCP server {name} names {named}, which this desktop does not know"
+                );
             }
             if let Some(cap) = server.max_line_chars {
                 ensure!(
@@ -224,12 +175,6 @@ impl Manifest {
         Ok(manifest)
     }
 
-    /// The native extension for this OS, if the plugin ships one.
-    pub(crate) fn native_library(&self, dir: &Path) -> Option<PathBuf> {
-        let file = self.native.get(std::env::consts::OS)?;
-        inside(dir, file).ok()
-    }
-
     /// The servers that run on this desktop.
     pub(crate) fn servers(&self) -> impl Iterator<Item = (&String, &McpServer)> {
         let here = environments();
@@ -238,28 +183,24 @@ impl Manifest {
             .filter(move |(_, server)| server.applies(&here))
     }
 
-    /// The `downloads` names the servers of this desktop refer to.
-    pub(crate) fn downloads_used(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        for (_, server) in self.servers() {
-            let texts = server
-                .command
-                .iter()
-                .chain(server.env.values())
-                .map(String::as_str);
-            for text in texts {
-                for name in super::download::references(text) {
-                    if !names.iter().any(|known| known == name) {
-                        names.push(name.to_owned());
-                    }
-                }
-            }
-        }
-        names
+    /// The downloads that the servers of this desktop name.
+    pub(crate) fn needed(&self) -> BTreeMap<&String, &Download> {
+        let texts = self.servers().flat_map(|(_, server)| server.texts());
+        texts
+            .flat_map(template::names)
+            .filter_map(|name| name.strip_prefix(DOWNLOAD))
+            .filter_map(|name| self.downloads.get_key_value(name))
+            .collect()
     }
 }
 
 impl McpServer {
+    /// What may name something of this desktop as `${…}`.
+    fn texts(&self) -> impl Iterator<Item = &str> {
+        let texts = self.command.iter().chain(self.env.values());
+        texts.map(String::as_str)
+    }
+
     /// Whether this server runs where `here` names this desktop.
     fn applies(&self, here: &[&str]) -> bool {
         self.when.is_empty() || self.when.iter().any(|when| here.contains(&&**when))
@@ -271,13 +212,18 @@ impl McpServer {
 pub(crate) fn environments() -> Vec<&'static str> {
     let mut names = vec![std::env::consts::OS];
     if cfg!(target_os = "linux") {
-        names.push(if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        names.push(if ene_platform_os::wayland_session() {
             "linux-wayland"
         } else {
             "linux-x11"
         });
     }
     names
+}
+
+fn is_name(text: &str) -> bool {
+    let kept = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    (1..=64).contains(&text.len()) && text.bytes().all(kept)
 }
 
 /// The `downloads` key for this desktop, such as `windows-x86_64`.
@@ -324,145 +270,118 @@ pub(crate) fn revision(dir: &Path) -> Result<String> {
     }
     let mut hash = Sha256::new();
     walk(dir, dir, &mut hash)?;
-    Ok(hash
-        .finalize()
-        .iter()
-        .take(16)
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(hex::encode(&hash.finalize()[..16]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::testing::merge;
+    use serde_json::{Value, json};
+
+    /// The plugin `party` with `more` in its manifest.
+    fn party(more: Value) -> Result<Manifest> {
+        let dir = tempfile::tempdir()?;
+        let mut manifest = json!({"id": "party", "name": "Party"});
+        merge(&mut manifest, more);
+        std::fs::write(dir.path().join("plugin.json"), manifest.to_string())?;
+        Manifest::read(dir.path())
+    }
+
+    /// The same with one MCP server, `probe`.
+    fn served(more: Value) -> Result<McpServer> {
+        let mut server = json!({"command": ["probe"]});
+        merge(&mut server, more);
+        let mut manifest = party(json!({"mcp_servers": {"probe": server}}))?;
+        manifest.mcp_servers.remove("probe").context("the server")
+    }
 
     #[test]
-    fn paths_stay_in_the_folder_and_edits_change_the_revision() -> Result<()> {
+    fn a_plugin_keeps_to_its_folder_and_its_name() -> Result<()> {
+        assert_eq!(party(json!({}))?.main, "main.js");
+        for refused in [
+            json!({"id": "Party"}),
+            json!({"main": "../outside.js"}),
+            json!({"motions": {"wave": "../wave.vrma"}}),
+            json!({"colour": "red"}),
+        ] {
+            assert!(party(refused.clone()).is_err(), "{refused}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_edit_changes_the_revision() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        std::fs::write(
-            dir.path().join("plugin.json"),
-            r#"{"id":"party","name":"Party","motions":{"wave":"motions/wave.vrma"}}"#,
-        )?;
-        let manifest = Manifest::read(dir.path())?;
-        assert_eq!(manifest.main, "main.js");
-        assert!(inside(dir.path(), "../outside.js").is_err());
         let before = revision(dir.path())?;
         std::fs::write(dir.path().join("main.js"), "export function start() {}")?;
         assert_ne!(before, revision(dir.path())?);
-        std::fs::write(
-            dir.path().join("plugin.json"),
-            r#"{"id":"Party","name":"Party"}"#,
-        )?;
-        assert!(Manifest::read(dir.path()).is_err());
         Ok(())
     }
 
     #[test]
-    fn downloads_are_pinned_checked_and_limited_to_this_desktop() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let hash = "a".repeat(64);
-        let write = |version: &str, url: &str, sha: &str, size: u64| -> Result<Manifest> {
-            std::fs::write(
-                dir.path().join("plugin.json"),
-                format!(
-                    r#"{{"id":"party","name":"Party",
-                        "downloads":{{"tool":{{"version":"{version}","license":"LICENSE",
-                            "{platform}":{{"url":"{url}","sha256":"{sha}","size":{size}}}}}}},
-                        "mcp_servers":{{
-                            "here":{{"command":["${{download:tool}}/tool","mcp"],"tools": {{"go": {{}}}}}},
-                            "elsewhere":{{"command":["${{download:other}}"],"when":["nowhere"],"tools": {{"go": {{}}}}}}
-                        }}}}"#,
-                    platform = platform(),
-                ),
-            )?;
-            Manifest::read(dir.path())
-        };
-        let manifest = write("1.2.3", "https://example.com/tool", &hash, 9)?;
-        // Only the servers of this desktop ask for a download.
-        assert_eq!(manifest.downloads_used(), ["tool".to_owned()]);
-        assert_eq!(manifest.downloads["tool"].version, "1.2.3");
-        assert_eq!(manifest.downloads["tool"].releases[&platform()].size, 9);
-        // A version that could leave the data folder, and a release that
-        // cannot be checked, are refused.
-        assert!(write("../x", "https://example.com/tool", &hash, 9).is_err());
-        assert!(write("1.2.3", "file:///tool", &hash, 9).is_err());
-        assert!(write("1.2.3", "https://example.com/tool", "abc", 9).is_err());
-        assert!(write("1.2.3", "https://example.com/tool", &hash, 0).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn a_line_cap_is_read_for_a_server_and_kept_inside_its_range() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let write = |cap: Option<usize>| -> Result<Manifest> {
-            let server = cap.map_or_else(
-                || r#"{"command":["probe"],"tools": {"go": {}}}"#.to_owned(),
-                |cap| {
-                    format!(
-                        r#"{{"command":["probe"],"tools": {{"go": {{}}}},"max_line_chars":{cap}}}"#
-                    )
+    fn only_the_servers_of_this_desktop_need_their_downloads() -> Result<()> {
+        let manifest = |sha256: &str| {
+            let release = json!({"url": "https://example.com/a", "sha256": sha256, "size": 9});
+            party(json!({
+                "downloads": {
+                    "tool": {"version": "1.2.3", platform(): release},
+                    "other": {"version": "2.0.0"},
                 },
-            );
-            std::fs::write(
-                dir.path().join("plugin.json"),
-                format!(r#"{{"id":"party","name":"Party","mcp_servers":{{"probe":{server}}}}}"#),
-            )?;
-            Manifest::read(dir.path())
+                "mcp_servers": {
+                    "here": {"command": ["${download:tool}/tool"]},
+                    "elsewhere": {"command": ["${download:other}/tool"], "when": ["nowhere"]},
+                },
+            }))
         };
-        // A server that declares nothing keeps the text as it wrote it.
-        assert_eq!(write(None)?.mcp_servers["probe"].max_line_chars, None);
-        // The ends of the range are kept, and so is the cap of the plugin that
-        // needed one.
-        for cap in [MIN_LINE_CHARS, 400, MAX_LINE_CHARS] {
+        let pinned = manifest(&"a".repeat(64))?;
+        assert!(pinned.needed().into_keys().eq(["tool"]));
+        assert!(manifest("abc").is_err(), "it could not be checked");
+        Ok(())
+    }
+
+    #[test]
+    fn a_server_may_name_only_what_this_desktop_knows() {
+        assert!(served(json!({"env": {"HOME": "${data}/${arch}"}})).is_ok());
+        for unknown in ["${home}", "${download:tool}"] {
+            let error = served(json!({"env": {"HOME": unknown}})).expect_err(unknown);
+            assert!(error.to_string().contains("does not know"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_line_cap_leaves_a_row_readable_and_a_result_small() -> Result<()> {
+        assert_eq!(served(json!({}))?.max_line_chars, None);
+        for cap in [MIN_LINE_CHARS, MAX_LINE_CHARS] {
             assert_eq!(
-                write(Some(cap))?.mcp_servers["probe"].max_line_chars,
+                served(json!({"max_line_chars": cap}))?.max_line_chars,
                 Some(cap)
             );
         }
-        // A cap too small to hold a row, or one that keeps a result large, is
-        // refused by name rather than shortening everything or nothing.
-        for cap in [0, MIN_LINE_CHARS - 1, MAX_LINE_CHARS + 1] {
-            let error = write(Some(cap)).expect_err("a cap outside the range");
+        for cap in [MIN_LINE_CHARS - 1, MAX_LINE_CHARS + 1] {
+            let error = served(json!({"max_line_chars": cap})).expect_err("out of range");
             assert!(error.to_string().contains("max_line_chars"), "{error}");
         }
         Ok(())
     }
 
-    /// What a plugin offers of each tool is written in the same place: a
-    /// description, and the arguments it offers.
     #[test]
     fn what_is_offered_of_each_tool_is_read() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let write = |tools: &str| -> Result<Manifest> {
-            std::fs::write(
-                dir.path().join("plugin.json"),
-                format!(
-                    r#"{{"id":"party","name":"Party","mcp_servers":{{"probe":{{"command":["probe"],"tools":{tools}}}}}}}"#
-                ),
-            )?;
-            Manifest::read(dir.path())
-        };
-        let manifest = write(
-            r#"{"click":{"description":"Click a thing.","arguments":{"pid":"Its process.","x":null}},
-                "list_apps":{}}"#,
-        )?;
-        let tools = &manifest.mcp_servers["probe"].tools;
-        let click = &tools["click"];
-        assert_eq!(click.description.as_deref(), Some("Click a thing."));
+        let click =
+            json!({"description": "Click it.", "arguments": {"pid": "Its process.", "x": null}});
+        let server = served(json!({"tools": {"click": click, "list_apps": {}}}))?;
+        let click = &server.tools["click"];
+        assert_eq!(click.description.as_deref(), Some("Click it."));
         let arguments = click.arguments.as_ref().context("the offered arguments")?;
         assert_eq!(arguments["pid"].as_deref(), Some("Its process."));
-        // `null` keeps the server's own words for that argument.
-        assert!(arguments["x"].is_none());
-        // `{}` offers the tool as the server declares it.
-        assert!(tools["list_apps"].description.is_none());
-        assert!(tools["list_apps"].arguments.is_none());
-        // A name no server could answer to is refused when the plugin is read,
-        // instead of quietly offering nothing.
-        let error = write(r#"{"":{"arguments":{}}}"#).expect_err("an empty tool name");
-        assert!(error.to_string().contains("cannot be offered"), "{error}");
-        let error =
-            write(r#"{"click":{"arguments":{"":null}}}"#).expect_err("an empty argument name");
-        assert!(error.to_string().contains("cannot be offered"), "{error}");
+        // `null` keeps the server's own words, and `{}` the whole tool as it is.
+        assert_eq!(arguments["x"], None);
+        assert!(server.tools["list_apps"].arguments.is_none());
+        // No server could answer to these.
+        for tools in [json!({"": {}}), json!({"click": {"arguments": {"": null}}})] {
+            let error = served(json!({"tools": tools})).expect_err("an empty name");
+            assert!(error.to_string().contains("cannot be offered"), "{error}");
+        }
         Ok(())
     }
 }

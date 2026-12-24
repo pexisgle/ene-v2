@@ -1,121 +1,102 @@
+//! Delegated work: what a companion does in the background, from the instruction to
+//! the report it ends with. A session takes one instruction at a time.
+
 pub(crate) mod harness;
 mod runner;
-mod status;
+pub(crate) mod runs;
+
+pub(crate) use runs::{busy, forget, recent};
 
 use runner::run_work;
-use status::halt_session;
 
 use crate::{
-    actor::{Actor, Host, Turn, id, now},
+    actor::{Actor, id, now},
     approval::Operation,
-    error::{conflict, denied, invalid, missing},
+    error::{ApiError, conflict, denied, invalid, missing, refusal},
     inbox,
-    mcp::Mcp,
-    model::{Ask, Models, truncate},
-    store,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use ene_core::{
     event::{Ending, Event},
-    mind::{Prompt, Stopped},
-    policy::{PermissionIntent, Risk},
+    policy::Scope,
 };
-use ene_rpc::{self as w, model_selection::Role};
-use serde_json::Value;
-use std::{collections::hash_map::Entry, sync::Arc, time::Duration};
+use ene_rpc::{self as w, event::Payload, model_selection::Role};
+use runs::State;
+use serde::Serialize;
+use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 
-/// What a run the last host did not finish is reported as.
-const CUT_OFF_REPORT: &str = "ホストが再起動したため、完了を確認できません。";
+/// How many instructions one session may have waiting.
+const QUEUE_LIMIT: i64 = 16;
 
-pub(crate) struct Work {
-    pub session: w::WorkSession,
-    pub active: Option<Turn>,
+/// How long a run may go without reporting progress before the person is told.
+const STALL: Duration = Duration::from_secs(120);
+
+/// A run in flight, keyed by its session in `Actor::work`. Everything else about
+/// it is in the database.
+pub(crate) struct InFlight {
+    /// The run, and the companion it is for.
+    operation: Operation,
     last_activity: Instant,
     warned: bool,
 }
 
-impl Work {
-    fn new(session: w::WorkSession) -> Self {
+impl InFlight {
+    /// A run that has just started, and reports no stall yet.
+    pub(crate) fn started(operation: Operation) -> Self {
         Self {
-            session,
-            active: None,
+            operation,
             last_activity: Instant::now(),
             warned: false,
         }
     }
+
+    /// Whether this is `run` of `companion`, and still going.
+    fn is(&self, companion: &str, run: &str) -> bool {
+        self.operation.companion == companion
+            && self.operation.scope.id() == run
+            && !self.operation.cancel.is_cancelled()
+    }
 }
 
-/// Records the device that owns a work session the first time it starts.
-fn bind_device(session: &mut w::WorkSession, requested: &str, active: Option<&str>) {
-    if !session.device_id.is_empty() {
-        return;
-    }
-    session.device_id = match requested.trim() {
-        "" => active.unwrap_or_default().to_owned(),
-        requested => requested.to_owned(),
-    };
+/// What a submitted instruction tells the client to follow.
+#[derive(Serialize)]
+pub(crate) struct Submitted {
+    pub(crate) run: String,
+    pub(crate) session: String,
 }
 
 impl Actor {
     /// Reports every run the last host stopped in the middle of, once: the
-    /// outcome it settles on is saved with the report in one write, so a second
-    /// start finds the run settled and says nothing again.
+    /// outcome and its report are one write, so a second start finds the run
+    /// settled and says nothing again.
     pub(crate) async fn restore_work(&mut self) -> Result<()> {
-        let mut db = self.db.acquire().await?;
-        let rows = sqlx::query_as::<_, (String, sqlx::types::Json<w::WorkSession>)>(
-            "SELECT id,body FROM records WHERE kind='work'",
-        )
-        .fetch_all(&mut *db)
-        .await?;
-        drop(db);
-        for (id, body) in rows {
-            let mut session = body.0;
-            let cut_off: Vec<String> = session
-                .runs
-                .iter()
-                .filter(|run| run.outcome == w::Outcome::Running)
-                .map(|run| run.id.clone())
-                .collect();
-            if !cut_off.is_empty() {
-                for run in &mut session.runs {
-                    if run.outcome == w::Outcome::Running {
-                        run.outcome = w::Outcome::Unknown.into();
-                        run.report = CUT_OFF_REPORT.into();
-                    }
-                }
-                let mut tx = self.db.begin().await?;
-                store::put(&mut tx, "work", &id, &session).await?;
-                for run in cut_off {
-                    inbox::push(
-                        &mut tx,
-                        &session.companion_id,
-                        &run,
-                        &Event::WorkEnded {
-                            ending: Ending::Unknown,
-                            report: CUT_OFF_REPORT.into(),
-                        },
-                    )
-                    .await?;
-                }
-                tx.commit().await?;
-            }
-            if session
-                .runs
-                .iter()
-                .any(|run| run.outcome == w::Outcome::Unspecified)
-            {
-                self.work.insert(id, Work::new(session));
-            }
+        let mut tx = self.db.begin().await?;
+        for (run, companion) in runs::cut_off(&mut tx).await? {
+            inbox::push(
+                &mut tx,
+                &companion,
+                &run,
+                &Event::WorkEnded {
+                    ending: Ending::Unknown,
+                    report: runs::CUT_OFF_REPORT.into(),
+                },
+            )
+            .await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
+    /// Queues one instruction, starting it when the session has nothing in
+    /// flight. An empty `session` starts a new one.
     pub(crate) async fn submit_work(
         &mut self,
-        request: w::WorkInput,
+        companion: &str,
+        session: &str,
+        instruction: String,
         schedule_turn: Option<&str>,
-    ) -> Result<w::Receipt> {
+    ) -> Result<Submitted> {
         let mut tx = self.db.begin().await?;
         // A scheduled request starts its work once, however often its turn
         // asks: the entry that requested it is what says it has not yet.
@@ -124,147 +105,65 @@ impl Actor {
         {
             return Err(conflict("this scheduled request already started its work"));
         }
-        if request.instruction.trim().is_empty() || request.instruction.len() > 12000 {
+        if instruction.trim().is_empty() || instruction.len() > 12_000 {
             return Err(invalid("invalid work instruction"));
         }
-        let companion = self.companion(&request.companion_id).await?;
-        let session_id = if request.session_id.is_empty() {
+        let companion = self.companion(companion).await?;
+        let session = if session.is_empty() {
             id()
         } else {
-            request.session_id
+            session.to_owned()
         };
-        crate::configuration::identifier(&session_id)?;
-        let mut session = if let Some(work) = self.work.get(&session_id) {
-            // An unsaved stop has already canceled the runs in memory.
-            work.session.clone()
-        } else {
-            store::get::<w::WorkSession>(&mut tx, "work", &session_id)
-                .await?
-                .unwrap_or_else(|| w::WorkSession {
-                    id: session_id.clone(),
-                    companion_id: companion.id.clone(),
-                    ..Default::default()
-                })
-        };
-        if session.companion_id != companion.id {
+        crate::configuration::identifier(&session)?;
+        let owner = runs::owner(&mut tx, &session).await?;
+        if owner.as_deref().is_some_and(|owner| owner != companion.id) {
             return Err(denied("work belongs to another companion"));
         }
-        let active = self
-            .activations
-            .get(companion.id.as_str())
-            .map(|active| active.device_id.as_str());
-        bind_device(&mut session, &request.device_id, active);
-        if session
-            .runs
-            .iter()
-            .filter(|run| run.outcome == w::Outcome::Unspecified)
-            .count()
-            >= 16
-        {
+        if runs::waiting_in(&mut tx, &session).await? >= QUEUE_LIMIT {
             return Err(conflict("work queue is full"));
         }
-        let run = w::Run {
-            id: id(),
-            instruction: request.instruction,
-            outcome: w::Outcome::Unspecified.into(),
-            ..Default::default()
-        };
-        let receipt = w::Receipt {
-            id: run.id.clone(),
-            session_id: session_id.clone(),
-            ..Default::default()
-        };
-        session.runs.push(run);
-        store::put(&mut tx, "work", &session_id, &session).await?;
-        tx.commit().await?;
-        let idle = match self.work.entry(session_id.clone()) {
-            Entry::Occupied(mut entry) => {
-                let work = entry.get_mut();
-                work.session = session;
-                work.active.is_none()
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(Work::new(session));
-                true
-            }
-        };
-        if idle {
-            // The queue is durable. The next tick retries a failed start.
-            let _queued = self.start_work(&session_id).await;
+        if owner.is_none() {
+            runs::add_session(&mut tx, &session, &companion.id).await?;
         }
-        Ok(receipt)
+        let run = runs::add_run(&mut tx, &session, &instruction).await?;
+        tx.commit().await?;
+        if !self.work.contains_key(&session) {
+            // The queue is durable. The next tick retries a failed start.
+            let _queued = self.start_work(&session).await;
+        }
+        Ok(Submitted { run, session })
     }
 
-    async fn start_work(&mut self, session_id: &str) -> Result<()> {
-        let work = self
-            .work
-            .get(session_id)
-            .ok_or_else(|| missing("work session unavailable"))?;
-        let mut session = work.session.clone();
-        let Some(index) = session
-            .runs
-            .iter()
-            .position(|run| run.outcome == w::Outcome::Unspecified)
-        else {
+    async fn start_work(&mut self, session: &str) -> Result<()> {
+        let mut db = self.db.acquire().await?;
+        let Some(queued) = runs::next_queued(&mut db, session).await? else {
             return Ok(());
         };
-        let companion = self.companion(&session.companion_id).await?;
-        let binding = self.selection(&companion, Role::Work).await;
-        let run = &mut session.runs[index];
-        run.outcome = w::Outcome::Running.into();
-        run.started_at = now();
-        let operation = Operation {
-            companion: session.companion_id.clone(),
-            run: run.id.clone(),
-            brief: run.instruction.clone(),
-            cancel: self.host.shutdown.child_token(),
+        let Some(owner) = runs::owner(&mut db, session).await? else {
+            return Err(missing("work session unavailable"));
         };
-        let history = session.runs[index.saturating_sub(4)..index]
-            .iter()
-            .map(|run| {
-                format!(
-                    "Instruction: {}\nReport: {}",
-                    truncate(&run.instruction, 1200),
-                    truncate(&run.report, 1200)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        store::put(&mut *self.db.acquire().await?, "work", session_id, &session).await?;
-        let work = self
-            .work
-            .get_mut(session_id)
-            .context("work session missing")?;
-        work.session = session;
-        work.active = Some(Turn {
-            id: operation.run.clone(),
-            cancel: operation.cancel.clone(),
-            partial_text: String::new(),
-        });
-        work.last_activity = Instant::now();
-        work.warned = false;
+        let companion = self.companion(&owner).await?;
+        let binding = self.assigned(Some(&companion), Role::Work).await;
+        let history = runs::history(&mut db, session, &queued.id).await?;
+        runs::start(&mut db, &queued.id, now()).await?;
+        drop(db);
+        let cancel = self.host.shutdown.child_token();
+        let run = queued.id.clone();
+        let operation = Operation::run(&owner, &run, queued.instruction, cancel);
+        self.work
+            .insert(session.to_owned(), InFlight::started(operation.clone()));
         let host = self.host.clone();
-        let models = self.models.clone();
-        let session_id = session_id.to_owned();
+        let session = session.to_owned();
         self.jobs.spawn(async move {
-            let result = Arc::new(
-                Box::pin(run_work(
-                    &host,
-                    &models,
-                    &operation,
-                    binding,
-                    &history,
-                    &session_id,
-                ))
-                .await,
-            );
+            let result =
+                Arc::new(Box::pin(run_work(&host, &operation, binding, &history, &session)).await);
+            // The end of a run is written once it is reached. A write that fails
+            // is tried again, since a run must not stay in flight forever.
             loop {
-                let session = session_id.clone();
-                let run = operation.run.clone();
-                let result = result.clone();
+                let (job_session, job_run, result) = (session.clone(), run.clone(), result.clone());
                 if host
-                    .call(move |actor| {
-                        Box::pin(async move { actor.finish_work(&session, &run, &result).await })
+                    .call(async move |actor| {
+                        actor.finish_work(&job_session, &job_run, &result).await
                     })
                     .await
                     .is_ok()
@@ -272,7 +171,7 @@ impl Actor {
                     break;
                 }
                 tokio::select! {
-                    () = operation.cancel.cancelled() => break,
+                    () = host.shutdown.cancelled() => break,
                     () = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
             }
@@ -280,625 +179,476 @@ impl Actor {
         Ok(())
     }
 
+    /// The one writer of a run's end: what it reached, what it reports and the
+    /// event its companion is told are one write.
     async fn finish_work(
         &mut self,
-        session_id: &str,
-        run_id: &str,
+        session: &str,
+        run: &str,
         result: &Result<String>,
     ) -> Result<()> {
-        let Some(work) = self.work.get_mut(session_id) else {
-            return Ok(());
-        };
-        if !work
-            .active
-            .as_ref()
-            .is_some_and(|active| active.id == run_id)
-        {
+        // A host that is stopping keeps the run as it is: the next start
+        // reports it as cut off.
+        if self.host.shutdown.is_cancelled() {
             return Ok(());
         }
-        let mut session = work.session.clone();
-        let run = session
-            .runs
-            .iter_mut()
-            .find(|run| run.id == run_id)
-            .context("run missing")?;
-        match result {
-            Ok(report) => {
-                run.outcome = w::Outcome::Completed.into();
-                run.report.clone_from(report);
-            }
-            Err(failure) => {
-                // Only the error chain reaches the log: tool failures carry
-                // fixed text, provider failures only their status.
-                tracing::warn!(
-                    run = run_id,
-                    error = format!("{failure:#}"),
-                    "work run failed"
-                );
-                let error = failure.downcast_ref::<crate::error::ApiError>();
-                run.outcome =
-                    if error.is_some_and(|error| error.0 == connectrpc::ErrorCode::Unknown) {
-                        w::Outcome::Unknown
-                    } else {
-                        w::Outcome::Failed
-                    }
-                    .into();
-                run.report = error
-                    .map_or_else(|| failure_report(failure), |error| error.1)
-                    .into();
-            }
+        // A finish for a run that is not the one in flight changes nothing.
+        let Some(running) = self.work.get(session) else {
+            return Ok(());
+        };
+        if running.operation.scope.id() != run {
+            return Ok(());
         }
-        let companion = session.companion_id.clone();
-        let ending = match run.outcome.as_known() {
-            Some(w::Outcome::Completed) => Ending::Finished,
-            Some(w::Outcome::Unknown) => Ending::Unknown,
-            _ => Ending::Failed,
+        let companion = running.operation.companion.clone();
+        let stopped = running.operation.cancel.is_cancelled();
+        let (state, report) = match result {
+            Ok(report) => (State::Completed, report.clone()),
+            Err(_) if stopped => (State::Stopped, runs::STOPPED_REPORT.to_owned()),
+            Err(failure) => failed_run(failure),
         };
-        let event = Event::WorkEnded {
-            ending,
-            report: run.report.clone(),
-        };
-        // The outcome and what it tells the companion are one write: a run is
-        // never saved as over with no one told. A write that fails leaves it
-        // active, so the next tick retries it as before.
         let mut tx = self.db.begin().await?;
-        store::put(&mut tx, "work", session_id, &session).await?;
-        inbox::push(&mut tx, &companion, run_id, &event).await?;
-        tx.commit().await?;
-        work.active = None;
-        work.session = session;
-        if !work
-            .session
-            .runs
-            .iter()
-            .any(|run| run.outcome == w::Outcome::Unspecified)
-        {
-            self.work.remove(session_id);
+        runs::end(&mut tx, run, state, &report).await?;
+        if !stopped {
+            // The person stopped it themself: nobody has to be told.
+            inbox::push(
+                &mut tx,
+                &companion,
+                run,
+                &Event::WorkEnded {
+                    ending: ending(state),
+                    report: report.clone(),
+                },
+            )
+            .await?;
         }
+        tx.commit().await?;
+        self.work.remove(session);
         // The run is over: what a person allowed for it goes with it, and the
         // cards it left are answered no.
-        let withdrawn = self.approvals.revoke(&companion, run_id);
-        if withdrawn != 0 {
+        if self.approvals.end(&companion, &Scope::Run(run.to_owned())) {
             self.announce_snapshot().await?;
         }
         Ok(())
     }
 
-    pub(crate) async fn stop_session(&mut self, session: &str, scope: Option<&str>) -> Result<()> {
+    /// Stops every instruction of a session, the one in flight included. It is
+    /// cancelled first, so a stop never waits for the disk.
+    pub(crate) async fn stop_session(
+        &mut self,
+        session: &str,
+        companion: Option<&str>,
+    ) -> Result<()> {
+        let mut db = self.db.acquire().await?;
+        let owner = runs::owner(&mut db, session).await?;
         // Reporting success here would hide a wrong ID from the model.
-        let Some(work) = self.work.get(session) else {
+        let stopping = owner.is_some() && runs::busy_session(&mut db, session).await?;
+        if !stopping {
             return Err(missing(
                 "no running work has this session ID; check it with list",
             ));
-        };
-        if scope.is_some_and(|scope| scope != work.session.companion_id) {
+        }
+        if companion.is_some_and(|companion| owner.as_deref() != Some(companion)) {
             return Err(denied("work belongs to another companion"));
         }
-        halt_session(self, session).await
+        if let Some(running) = self.work.get(session) {
+            running.operation.cancel.cancel();
+        }
+        // The run in flight is saved as stopped when it unwinds.
+        runs::stop_waiting(&mut db, session, runs::STOPPED_REPORT).await?;
+        Ok(())
     }
 
     pub(crate) async fn tick_work(&mut self) {
-        let queued: Vec<_> = self
-            .work
-            .iter()
-            .filter(|(_, work)| {
-                work.active.is_none()
-                    && work
-                        .session
-                        .runs
-                        .iter()
-                        .any(|run| run.outcome == w::Outcome::Unspecified)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for session in queued {
+        let sessions = match self.db.acquire().await {
+            Ok(mut db) => runs::startable(&mut db).await,
+            Err(error) => Err(error.into()),
+        };
+        for session in sessions.unwrap_or_else(|error| {
+            tracing::warn!(%error, "queued work could not be read");
+            Vec::new()
+        }) {
             if self.start_work(&session).await.is_err() {
                 tracing::warn!("queued work could not start");
             }
         }
         // A run waiting on the person has not stalled: the wait is theirs.
-        let waiting: std::collections::HashSet<String> = self
-            .approvals
-            .pending
-            .values()
-            .map(|pending| pending.card.run_id.clone())
-            .collect();
         let mut notices = Vec::new();
-        for work in self.work.values_mut() {
-            if work
-                .active
-                .as_ref()
-                .is_some_and(|active| waiting.contains(&active.id))
-            {
-                work.last_activity = Instant::now();
+        for running in self.work.values_mut() {
+            let Operation {
+                companion, scope, ..
+            } = &running.operation;
+            if self.approvals.waits_for(companion, scope) {
+                running.last_activity = Instant::now();
                 continue;
             }
-            if work.active.is_some()
-                && !work.warned
-                && work.last_activity.elapsed() >= Duration::from_secs(120)
-            {
-                work.warned = true;
-                notices.push(work.session.companion_id.clone());
+            if !running.warned && running.last_activity.elapsed() >= STALL {
+                running.warned = true;
+                notices.push(running.operation.companion.clone());
             }
         }
         // The person is told once; the companion reads it in every prompt for as
         // long as it holds.
         for companion in notices {
-            self.notice(companion, "作業が2分以上進んでいません。".into());
+            self.emit(Payload::WorkStalled(Box::new(w::WorkStalled {
+                companion_id: companion,
+                ..Default::default()
+            })));
         }
     }
 
-    /// The runs of this companion that have stalled, as its next prompt says it.
-    /// This is read from the runs themselves, so it holds until one reports
+    /// Whether `run` of `companion` is the one in flight, and still allowed to
+    /// act for it.
+    pub(crate) fn is_running(&self, companion: &str, run: &str) -> bool {
+        self.work.values().any(|running| running.is(companion, run))
+    }
+
+    /// The sessions of this companion that have stalled, as its next prompt says
+    /// it. This is read from the runs themselves, so it holds until one reports
     /// progress or ends.
     pub(crate) fn stalled(&self, companion: &str) -> Vec<String> {
         self.work
-            .values()
-            .filter(|work| {
-                work.active.is_some() && work.warned && work.session.companion_id == companion
-            })
-            .map(|work| {
+            .iter()
+            .filter(|(_, running)| running.warned && running.operation.companion == companion)
+            .map(|(session, _)| {
                 format!(
-                    "[Work status] Session {} has not reported progress for over 2 minutes.",
-                    work.session.id
+                    "[Work status] Session {session} has not reported progress for over 2 minutes."
                 )
             })
             .collect()
     }
 
     /// Marks a work run as active, which clears a pending stall warning.
-    pub(crate) fn touch_work(&mut self, run: &str) -> bool {
-        let Some(work) = self
+    pub(crate) fn touch_work(&mut self, scope: &Scope) -> bool {
+        let Some(running) = self
             .work
             .values_mut()
-            .find(|work| work.active.as_ref().is_some_and(|active| active.id == run))
+            .find(|running| running.operation.scope == *scope)
         else {
             return false;
         };
-        work.last_activity = Instant::now();
-        work.warned = false;
+        running.last_activity = Instant::now();
+        running.warned = false;
         true
     }
 
-    /// One run of `companion` that has not ended, as a test of the tools that
-    /// act within a run sees it.
-    #[cfg(test)]
-    pub(crate) fn test_run(&mut self, companion: &str) -> Operation {
-        let cancel = self.host.shutdown.child_token();
-        let session = w::WorkSession {
-            id: "session".into(),
-            companion_id: companion.into(),
-            ..Default::default()
-        };
-        self.work.insert(
-            session.id.clone(),
-            Work {
-                active: Some(Turn {
-                    id: "run".into(),
-                    cancel: cancel.clone(),
-                    partial_text: String::new(),
-                }),
-                ..Work::new(session)
-            },
-        );
-        Operation {
-            companion: companion.into(),
-            run: "run".into(),
-            brief: String::new(),
-            cancel,
+    /// Stops every run in flight, so nothing begun before an erasure is saved
+    /// after it.
+    pub(crate) fn cancel_work(&mut self) {
+        for (_, running) in self.work.drain() {
+            running.operation.cancel.cancel();
         }
     }
 }
 
-/// What the person reads when a run ends on a failure of its own rather than a
-/// refusal: the cause where the turn names one, so they know what to change.
-fn failure_report(failure: &anyhow::Error) -> &'static str {
-    match failure.downcast_ref::<Stopped>() {
-        Some(Stopped::ContextExceeded) => {
-            "作業の途中経過が作業モデルの扱える長さを超えたため止めました。より長い文脈を扱えるモデルを作業に割り当てると続けられます。"
-        }
-        Some(Stopped::RoundLimit) => {
-            "操作の回数が1回の作業の上限に達したため止めました。途中までの操作は反映されている場合があります。"
-        }
-        Some(Stopped::CallAsText) => {
-            "作業モデルが操作の指示を正しい形式で出せなかったため止めました。別のモデルを作業に割り当てると改善する場合があります。"
-        }
-        None => "作業を完了できませんでした。外部操作の結果を確認してください。",
+/// How a run that failed on its own is saved. An unknown outcome is told apart:
+/// what it changed may or may not have happened.
+fn failed_run(failure: &anyhow::Error) -> (State, String) {
+    // Only the error chain reaches the log: tool failures carry fixed text,
+    // provider failures only their status.
+    tracing::warn!(error = format!("{failure:#}"), "work run failed");
+    let error = failure.downcast_ref::<ApiError>();
+    let state = if error.is_some_and(|error| error.0 == connectrpc::ErrorCode::Unknown) {
+        State::Unknown
+    } else {
+        State::Failed
+    };
+    let report = refusal(failure).unwrap_or(runs::FAILED_REPORT.into());
+    (state, report.into_owned())
+}
+
+/// What the companion is told a run ended as.
+fn ending(state: State) -> Ending {
+    match state {
+        State::Completed => Ending::Finished,
+        State::Unknown => Ending::Unknown,
+        _ => Ending::Failed,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::TestActor;
-    use ene_core::id::CompanionId;
+    use crate::testing::{TestActor, accept_writes, column, refuse_writes, running};
+    use anyhow::Context as _;
+    use ene_core::policy::{Grant, PermissionIntent};
+    use serde_json::Map;
 
-    #[test]
-    fn the_work_agent_reaches_memories_and_mind_read_only() -> Result<()> {
-        let mut tools = crate::tools::Toolset::new();
-        tools.push(crate::tools::memory_search()?);
-        tools.push(crate::tools::mind_read()?);
-        let names: Vec<String> = tools
-            .definitions()
-            .into_iter()
-            .map(|tool| tool.name.to_string())
-            .collect();
-        assert!(names.contains(&"memory_search".to_owned()));
-        assert!(names.contains(&"mind_read".to_owned()));
-        Ok(())
+    /// The state the database keeps for a run.
+    async fn state(db: &sqlx::SqlitePool, run: &str) -> Result<String> {
+        Ok(sqlx::query_scalar("SELECT state FROM work_runs WHERE id=?")
+            .bind(run)
+            .fetch_one(db)
+            .await?)
     }
 
-    #[test]
-    fn a_session_binds_the_requested_or_active_device_only_once() {
-        let mut session = w::WorkSession::default();
-        bind_device(&mut session, "  ", Some("device-active"));
-        assert_eq!(session.device_id, "device-active");
-
-        let mut requested = w::WorkSession::default();
-        bind_device(&mut requested, "device-asked", Some("device-active"));
-        assert_eq!(requested.device_id, "device-asked");
-        bind_device(&mut requested, "device-other", Some("device-active"));
-        assert_eq!(requested.device_id, "device-asked");
+    /// The end of a run that worked.
+    fn done() -> Result<String> {
+        Ok("done".into())
     }
 
+    /// The end of a run the person stopped.
+    fn cancelled() -> Result<String> {
+        Err(denied("work cancelled"))
+    }
+
+    /// A run whose end cannot be written stays in flight, so the next attempt
+    /// writes it and a start that fails leaves the instruction queued.
     #[tokio::test]
-    async fn a_started_work_session_records_the_active_device() -> Result<()> {
+    async fn a_start_or_a_finish_that_fails_can_be_retried() -> Result<()> {
         let actor = &mut TestActor::new().await?;
-        actor.activations.insert(
-            CompanionId::try_from("ene".to_owned())?,
-            w::Activation {
-                device_id: "device-7".into(),
-                companion_id: "ene".into(),
-                ..Default::default()
-            },
-        );
-        let receipt = actor
-            .submit_work(
-                w::WorkInput {
-                    companion_id: "ene".into(),
-                    instruction: "summarize the notes".into(),
-                    ..Default::default()
-                },
-                None,
-            )
+        refuse_writes(&actor.db, "UPDATE ON work_runs").await?;
+        let submitted = actor
+            .submit_work("ene", "retry", "check a fixture".into(), None)
             .await?;
-        let mut db = actor.db.acquire().await?;
-        let session = store::get::<w::WorkSession>(&mut db, "work", &receipt.session_id)
-            .await?
-            .context("work session missing")?;
-        assert_eq!(session.device_id, "device-7");
-        Ok(())
-    }
+        assert!(
+            !actor.work.contains_key("retry"),
+            "a start that failed leaves nothing in flight"
+        );
+        assert_eq!(state(&actor.db, &submitted.run).await?, "queued");
 
-    #[tokio::test]
-    async fn failed_start_and_completion_preserve_retryable_work() -> Result<()> {
-        let actor = &mut TestActor::new().await?;
-        sqlx::raw_sql(
-            "CREATE TRIGGER fail_start BEFORE UPDATE ON records
-             WHEN OLD.kind='work' BEGIN SELECT RAISE(FAIL, 'write failed'); END",
-        )
-        .execute(&actor.db)
-        .await?;
-        let request = w::WorkInput {
-            session_id: "retry".into(),
-            companion_id: "ene".into(),
-            instruction: "check a fixture".into(),
-            ..Default::default()
-        };
-        let accepted = actor.submit_work(request, None).await?;
-        assert!(actor.work["retry"].active.is_none());
-        assert_eq!(
-            actor.work["retry"].session.runs[0].outcome,
-            w::Outcome::Unspecified
-        );
-        sqlx::raw_sql("DROP TRIGGER fail_start")
-            .execute(&actor.db)
-            .await?;
+        accept_writes(&actor.db).await?;
         actor.tick_work().await;
-        assert_eq!(
-            actor.work["retry"].session.runs[0].outcome,
-            w::Outcome::Running
+        assert!(
+            actor.is_running("ene", &submitted.run),
+            "the tick started it"
         );
-        sqlx::raw_sql(
-            "CREATE TRIGGER fail_finish BEFORE UPDATE ON records
-             WHEN OLD.kind='work' BEGIN SELECT RAISE(FAIL, 'write failed'); END",
-        )
-        .execute(&actor.db)
-        .await?;
-        let result = Ok("done".into());
+        assert_eq!(state(&actor.db, &submitted.run).await?, "running");
+
+        refuse_writes(&actor.db, "UPDATE ON work_runs").await?;
         assert!(
             actor
-                .finish_work("retry", &accepted.id, &result)
+                .finish_work("retry", &submitted.run, &done())
                 .await
                 .is_err()
         );
-        assert!(actor.work["retry"].active.is_some());
-        assert_eq!(
-            actor.work["retry"].session.runs[0].outcome,
-            w::Outcome::Running
+        assert!(
+            actor.work.contains_key("retry"),
+            "the run stays in flight for the next attempt"
         );
-        sqlx::raw_sql("DROP TRIGGER fail_finish")
-            .execute(&actor.db)
-            .await?;
-        actor.finish_work("retry", &accepted.id, &result).await?;
-        let stored: w::WorkSession = store::get(&mut *actor.db.acquire().await?, "work", "retry")
-            .await?
-            .context("work missing")?;
-        assert_eq!(stored.runs.len(), 1);
-        assert_eq!(stored.runs[0].outcome, w::Outcome::Completed);
+        assert_eq!(state(&actor.db, &submitted.run).await?, "running");
+
+        accept_writes(&actor.db).await?;
+        actor.finish_work("retry", &submitted.run, &done()).await?;
+        assert_eq!(state(&actor.db, &submitted.run).await?, "completed");
+        assert!(!actor.work.contains_key("retry"), "the run is over");
         Ok(())
     }
 
+    /// The end of a run and the event it leaves are one write: an inbox that
+    /// cannot take the event leaves the run in flight.
     #[tokio::test]
     async fn a_report_that_cannot_be_queued_leaves_the_finished_run_active() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let (host, running) = Actor::start(state.path().to_owned()).await?;
-        host.call(|actor| {
-            Box::pin(async move {
-                let session = w::WorkSession {
-                    id: "session".into(),
-                    companion_id: "ene".into(),
-                    runs: vec![w::Run {
-                        id: "run".into(),
-                        outcome: w::Outcome::Running.into(),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                };
-                let mut db = actor.db.acquire().await?;
-                store::put(&mut db, "work", &session.id, &session).await?;
-                drop(db);
-                actor.work.insert(
-                    session.id.clone(),
-                    Work {
-                        active: Some(Turn {
-                            id: "run".into(),
-                            cancel: actor.host.shutdown.child_token(),
-                            partial_text: String::new(),
-                        }),
-                        ..Work::new(session)
-                    },
-                );
-                sqlx::raw_sql(
-                    "CREATE TRIGGER fail_inbox BEFORE INSERT ON inbox
-                     BEGIN SELECT RAISE(FAIL, 'write failed'); END",
-                )
-                .execute(&actor.db)
-                .await?;
-                assert!(
-                    actor
-                        .finish_work("session", "run", &Ok("done".into()))
-                        .await
-                        .is_err()
-                );
-                assert!(
-                    actor.work["session"].active.is_some(),
-                    "the run stays active for the next attempt"
-                );
-                let saved: w::WorkSession =
-                    store::get(&mut *actor.db.acquire().await?, "work", "session")
-                        .await?
-                        .context("work missing")?;
-                assert_eq!(
-                    saved.runs[0].outcome,
-                    w::Outcome::Running,
-                    "nothing of the end was saved"
-                );
-                sqlx::raw_sql("DROP TRIGGER fail_inbox")
-                    .execute(&actor.db)
-                    .await?;
-                actor
-                    .finish_work("session", "run", &Ok("done".into()))
-                    .await?;
-                assert!(!actor.work.contains_key("session"), "the run is over");
-                assert_eq!(
-                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM inbox WHERE source='run'")
-                        .fetch_one(&actor.db)
-                        .await?,
-                    1,
-                    "the report the person must hear is kept"
-                );
-                Ok(())
-            })
-        })
-        .await?;
-        host.shutdown.cancel();
-        running.await?;
+        let actor = &mut TestActor::new().await?;
+        let operation = running(actor, "session", "ene").await?;
+        let run = operation.scope.id();
+        refuse_writes(&actor.db, "INSERT ON inbox").await?;
+        assert!(actor.finish_work("session", run, &done()).await.is_err());
+        assert!(
+            actor.work.contains_key("session"),
+            "the run stays in flight for the next attempt"
+        );
+        assert_eq!(
+            state(&actor.db, run).await?,
+            "running",
+            "nothing of the end was saved"
+        );
+        accept_writes(&actor.db).await?;
+        actor.finish_work("session", run, &done()).await?;
+        assert!(!actor.work.contains_key("session"), "the run is over");
+        assert_eq!(
+            column::<String>(&actor.db, "SELECT source FROM inbox").await?,
+            [run],
+            "the report the person must hear is kept"
+        );
         Ok(())
     }
 
+    /// A stalled run is told to the person once, and the companion reads it
+    /// until the run reports progress or ends.
     #[tokio::test]
     async fn a_stall_is_told_to_the_person_once_and_read_until_it_ends() -> Result<()> {
-        let mut actor = crate::testing::TestActor::new().await?;
-        actor.test_run("ene");
-        assert!(actor.stalled("ene").is_empty(), "the run just started");
-        tokio::time::pause();
+        let mut actor = TestActor::new().await?;
+        let operation = running(&mut actor, "session", "ene").await?;
+        let running = actor.work.get_mut("session").context("work missing")?;
+        running.last_activity = Instant::now() - Duration::from_secs(121);
+        assert!(actor.stalled("ene").is_empty(), "nothing was told yet");
         let mut events = actor.events.subscribe();
-        tokio::time::advance(Duration::from_secs(121)).await;
         actor.tick_work().await;
         actor.tick_work().await;
         let mut told = 0;
         while let Ok(event) = events.try_recv() {
-            told += usize::from(matches!(event.payload, Some(w::event::Payload::Notice(_))));
+            told += usize::from(matches!(
+                event.payload,
+                Some(ene_rpc::event::Payload::WorkStalled(_))
+            ));
         }
         assert_eq!(told, 1, "the person is told once");
         assert_eq!(actor.stalled("ene").len(), 1);
         assert_eq!(actor.stalled("ene").len(), 1, "reading it keeps it");
         assert!(actor.stalled("other").is_empty(), "the run is not theirs");
-        actor.touch_work("run");
-        assert!(actor.stalled("ene").is_empty(), "the run moved again");
-        tokio::time::advance(Duration::from_secs(121)).await;
-        actor.tick_work().await;
-        assert_eq!(actor.stalled("ene").len(), 1);
-        actor
-            .work
-            .get_mut("session")
-            .context("work missing")?
-            .active = None;
+        assert!(actor.touch_work(&operation.scope), "the run moved again");
+        assert!(actor.stalled("ene").is_empty(), "the notice is cleared");
+        actor.work.remove("session");
         assert!(
             actor.stalled("ene").is_empty(),
-            "a run that ended is not stalled"
+            "an ended run is not stalled"
         );
         Ok(())
     }
 
-    /// Gives a session one active run, with what a person allowed for it and a
-    /// card it left waiting.
-    fn current_run(actor: &mut Actor, session: &mut w::WorkSession) {
-        let cancel = actor.host.shutdown.child_token();
-        actor.work.insert(
-            session.id.clone(),
-            Work {
-                active: Some(Turn {
-                    id: "run".into(),
-                    cancel,
-                    partial_text: String::new(),
-                }),
-                ..Work::new(session.clone())
-            },
-        );
-        let intent = PermissionIntent::new("workspace/local", "work.write", Default::default())
-            .expect("an intent");
-        actor.approvals.for_run.push(ene_core::policy::RunGrant::of(
-            "ene",
-            "run",
-            actor.approvals.revision,
-            &intent,
-        ));
-        let (response, _answered) = tokio::sync::oneshot::channel();
-        actor.approvals.pending.insert(
-            "card".into(),
-            crate::approval::Pending {
-                card: w::Approval {
-                    id: "card".into(),
-                    companion_id: "ene".into(),
-                    run_id: "run".into(),
-                    ..Default::default()
-                },
-                intent,
-                response,
-            },
-        );
-    }
-
-    /// A run ended by finishing or by a halt takes its run grant and its cards
-    /// with it.
+    /// A finished or stopped run takes its run grant and its cards with it.
     #[tokio::test]
-    async fn an_ended_run_takes_its_run_grant_and_its_cards_with_it() -> Result<()> {
-        for halt in [false, true] {
+    async fn an_ended_run_takes_its_grant_and_its_cards_with_it() -> Result<()> {
+        for stopped in [false, true] {
             let actor = &mut TestActor::new().await?;
-            let mut session = w::WorkSession {
-                id: "session".into(),
-                companion_id: "ene".into(),
-                runs: vec![w::Run {
-                    id: "run".into(),
-                    outcome: w::Outcome::Running.into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            };
-            current_run(actor, &mut session);
-            if halt {
+            let operation = running(actor, "session", "ene").await?;
+            let run = operation.scope.id();
+            let intent = PermissionIntent::new("workspace/local", "work.write", Map::new())?;
+            let grant = Grant::of("ene", &operation.scope, &intent);
+            actor.approvals.allow(grant.clone());
+            let answered = crate::approval::ask(actor, &operation, intent).await?;
+            if stopped {
                 actor.stop_session("session", None).await?;
+                actor.finish_work("session", run, &cancelled()).await?;
             } else {
-                actor
-                    .finish_work("session", "run", &Ok("done".into()))
-                    .await?;
+                actor.finish_work("session", run, &done()).await?;
             }
             assert!(
-                actor.approvals.for_run.is_empty(),
+                !actor.approvals.allows(&grant),
                 "the run's grant ends with it"
             );
-            assert!(
-                actor.approvals.pending.is_empty(),
-                "a card for a finished run is answered no"
-            );
+            assert!(answered.await.is_err(), "a card it left is answered no");
         }
         Ok(())
     }
 
+    /// A stop cancels the run before it touches the disk, so a write that fails
+    /// leaves the stop to be tried again.
     #[tokio::test]
     async fn a_failed_stop_cancels_immediately_and_can_be_retried() -> Result<()> {
         let actor = &mut TestActor::new().await?;
-        let session = w::WorkSession {
-            id: "session".into(),
-            companion_id: "ene".into(),
-            runs: vec![
-                w::Run {
-                    id: "active".into(),
-                    outcome: w::Outcome::Running.into(),
-                    ..Default::default()
-                },
-                w::Run {
-                    id: "queued".into(),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-        {
-            let mut db = actor.db.acquire().await?;
-            store::put(&mut db, "work", &session.id, &session).await?;
-        }
-        let cancel = actor.host.shutdown.child_token();
-        actor.work.insert(
-            session.id.clone(),
-            Work {
-                active: Some(Turn {
-                    id: "active".into(),
-                    cancel: cancel.clone(),
-                    partial_text: String::new(),
-                }),
-                ..Work::new(session)
-            },
-        );
-        sqlx::query(
-            "CREATE TRIGGER fail_stop BEFORE UPDATE ON records WHEN OLD.kind='work'
-         BEGIN SELECT RAISE(FAIL, 'stop write failed'); END",
-        )
-        .execute(&actor.db)
-        .await?;
+        let operation = running(actor, "session", "ene").await?;
+        let run = operation.scope.id();
+        let mut db = actor.db.acquire().await?;
+        let queued = runs::add_run(&mut db, "session", "the next instruction").await?;
+        drop(db);
+        refuse_writes(&actor.db, "UPDATE ON work_runs").await?;
         assert!(actor.stop_session("session", None).await.is_err());
-        assert!(cancel.is_cancelled());
-        assert!(actor.work["session"].active.is_none());
         assert!(
-            actor.work["session"]
-                .session
-                .runs
-                .iter()
-                .all(|run| run.outcome == w::Outcome::Stopped)
+            operation.cancel.is_cancelled(),
+            "the stop waits for no disk"
+        );
+        assert!(!actor.is_running("ene", run));
+        assert_eq!(
+            state(&actor.db, &queued).await?,
+            "queued",
+            "nothing of the stop was saved"
         );
 
-        sqlx::query("DROP TRIGGER fail_stop")
-            .execute(&actor.db)
-            .await?;
+        accept_writes(&actor.db).await?;
         actor.stop_session("session", None).await?;
-        assert!(!actor.work.contains_key("session"));
-        // A finished or unknown session is an error, so a wrong ID is visible.
+        actor.finish_work("session", run, &cancelled()).await?;
+        assert_eq!(state(&actor.db, &queued).await?, "stopped");
+        assert_eq!(state(&actor.db, run).await?, "stopped");
+        // A finished session is an error, so a wrong ID is visible.
         assert!(actor.stop_session("session", None).await.is_err());
         assert!(actor.stop_session("unknown", None).await.is_err());
-        let mut db = actor.db.acquire().await?;
-        let saved: w::WorkSession = store::get(&mut db, "work", "session")
-            .await?
-            .context("work session missing")?;
-        assert!(
-            saved
-                .runs
-                .iter()
-                .all(|run| run.outcome == w::Outcome::Stopped)
+        Ok(())
+    }
+
+    /// A run stopped by the person is written as stopped and tells the
+    /// companion nothing: they stopped it themself.
+    #[tokio::test]
+    async fn a_stopped_run_tells_the_companion_nothing() -> Result<()> {
+        let actor = &mut TestActor::new().await?;
+        let operation = running(actor, "session", "ene").await?;
+        let run = operation.scope.id();
+        actor.stop_session("session", Some("ene")).await?;
+        actor.finish_work("session", run, &cancelled()).await?;
+        assert_eq!(state(&actor.db, run).await?, "stopped");
+        let runs = runs::all(&mut *actor.db.acquire().await?).await?;
+        assert_eq!(runs[0].report, runs::STOPPED_REPORT);
+        assert_eq!(
+            column::<i64>(&actor.db, "SELECT count(*) FROM inbox").await?,
+            [0],
+            "the person stopped it themself"
         );
         Ok(())
     }
 
+    /// A host that is stopping writes nothing: the next start reports the run.
+    #[tokio::test]
+    async fn a_run_is_left_as_it_was_when_the_host_stops() -> Result<()> {
+        let actor = &mut TestActor::new().await?;
+        let operation = running(actor, "session", "ene").await?;
+        let run = operation.scope.id();
+        actor.host.shutdown.cancel();
+        actor.finish_work("session", run, &done()).await?;
+        assert_eq!(
+            state(&actor.db, run).await?,
+            "running",
+            "nothing is written while the host stops"
+        );
+        assert_eq!(
+            column::<i64>(&actor.db, "SELECT count(*) FROM inbox").await?,
+            [0]
+        );
+        Ok(())
+    }
+
+    /// Two sessions of one companion run at the same time; one session runs one
+    /// instruction at a time.
+    #[tokio::test]
+    async fn two_sessions_run_at_once_and_one_session_runs_one_instruction() -> Result<()> {
+        let actor = &mut TestActor::new().await?;
+        let first = running(actor, "first", "ene").await?;
+        let first_run = first.scope.id();
+        let second = running(actor, "second", "ene").await?;
+        let second_run = second.scope.id();
+        assert!(actor.is_running("ene", first_run));
+        assert!(
+            actor.is_running("ene", second_run),
+            "another session runs at the same time"
+        );
+
+        let mut db = actor.db.acquire().await?;
+        let queued = runs::add_run(&mut db, "first", "the next instruction").await?;
+        assert!(
+            runs::startable(&mut db).await?.is_empty(),
+            "a session with a run in flight starts nothing else"
+        );
+        assert_eq!(
+            state(&actor.db, &queued).await?,
+            "queued",
+            "the queued instruction waits"
+        );
+        drop(db);
+
+        // The first session's run ends; the next tick starts what waited in it.
+        actor.finish_work("first", first_run, &done()).await?;
+        actor.tick_work().await;
+        assert_eq!(state(&actor.db, &queued).await?, "running");
+        assert_eq!(
+            state(&actor.db, second_run).await?,
+            "running",
+            "the other session was left alone"
+        );
+        Ok(())
+    }
+
+    /// The companion reads why its work failed, and nothing of a failure the host
+    /// does not know.
     #[test]
-    fn a_run_that_outgrew_its_context_says_so() {
-        let context = anyhow::Error::new(Stopped::ContextExceeded);
-        assert!(failure_report(&context).contains("長さを超えた"));
-        let rounds = anyhow::Error::new(Stopped::RoundLimit);
-        assert!(failure_report(&rounds).contains("上限"));
-        let as_text = anyhow::Error::new(Stopped::CallAsText);
-        assert!(failure_report(&as_text).contains("正しい形式で出せなかった"));
-        let other = anyhow::anyhow!("socket closed");
-        assert!(failure_report(&other).contains("外部操作の結果を確認"));
+    fn a_failed_run_reports_its_reason_and_no_other_detail() {
+        let limited = crate::error::reject(crate::error::Reason::ProviderRateLimited);
+        assert_eq!(
+            failed_run(&limited.context("asking the model")),
+            (State::Failed, "provider rate limit reached".to_owned())
+        );
+        let unknown = anyhow::anyhow!("socket 10.0.0.1 closed");
+        assert_eq!(
+            failed_run(&unknown),
+            (State::Failed, runs::FAILED_REPORT.to_owned())
+        );
     }
 }

@@ -1,19 +1,12 @@
 //! Static glTF models that follow one of a character's bones.
-use super::loader::{Load, Loader, asset_path, poll};
-use crate::{
-    PropConfig,
-    asset::{Bounds, Model},
-    gpu::{GpuModel, Graphics},
+
+use super::{
+    figure::Figure,
+    loader::{Load, poll},
 };
+use crate::{PropConfig, asset::Model, gpu::Graphics};
 use anyhow::Result;
-use glam::{Mat4, Quat, Vec3};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Draw keys for props, apart from character keys so bind groups never mix.
-static NEXT_KEY: AtomicU64 = AtomicU64::new(1 << 62);
-
-/// At most this many props per character.
-pub const MAX_PROPS: usize = 32;
+use glam::{FloatExt as _, Mat4, Quat, Vec3};
 
 /// Where a prop sits on its bone.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,7 +29,7 @@ impl Pose {
         Self {
             offset: self.offset.lerp(to.offset, t),
             rotation: self.rotation.slerp(to.rotation, t),
-            scale: self.scale + (to.scale - self.scale) * t,
+            scale: self.scale.lerp(to.scale, t),
         }
     }
 }
@@ -49,7 +42,7 @@ struct Tween {
     duration: f32,
 }
 
-pub struct Prop {
+pub(crate) struct Prop {
     pub id: String,
     config: PropConfig,
     /// The pose drawn last frame.
@@ -57,42 +50,25 @@ pub struct Prop {
     tween: Option<Tween>,
     /// Degrees turned so far by `spin`.
     turned: Vec3,
-    pub(crate) key: u64,
-    pub(crate) model: Option<Model>,
-    pub(crate) gpu: Option<GpuModel>,
-    pub(crate) bounds: Vec<Bounds>,
     loading: Option<Load<Model>>,
-    joints: Vec<Mat4>,
-}
-
-impl std::fmt::Debug for Prop {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Prop")
-            .field("id", &self.id)
-            .field("loaded", &self.model.is_some())
-            .finish_non_exhaustive()
-    }
+    pub figure: Option<Figure>,
 }
 
 impl Prop {
-    pub(super) fn load(loader: &Loader, id: String, config: PropConfig) -> Result<Self> {
-        let loading = loader.prop(asset_path(&config.model)?)?;
-        Ok(Self {
+    /// A prop whose model is still being read.
+    pub(super) fn new(id: String, config: PropConfig, loading: Load<Model>) -> Self {
+        Self {
             id,
             shown: Pose::of(&config),
             tween: None,
             turned: Vec3::ZERO,
             config,
-            key: NEXT_KEY.fetch_add(1, Ordering::Relaxed),
-            model: None,
-            gpu: None,
-            bounds: Vec::new(),
             loading: Some(loading),
-            joints: Vec::new(),
-        })
+            figure: None,
+        }
     }
 
-    pub fn config(&self) -> &PropConfig {
+    pub(crate) fn config(&self) -> &PropConfig {
         &self.config
     }
 
@@ -116,9 +92,9 @@ impl Prop {
         self.shown = match &mut self.tween {
             Some(tween) => {
                 tween.elapsed += dt;
-                let t = (tween.elapsed / tween.duration).min(1.);
-                let pose = tween.from.blend(target, t * t * (3. - 2. * t));
-                if t >= 1. {
+                let eased = tween.elapsed.smoothstep(0., tween.duration);
+                let pose = tween.from.blend(target, eased);
+                if tween.elapsed >= tween.duration {
                     self.tween = None;
                 }
                 pose
@@ -139,9 +115,7 @@ impl Prop {
     pub(super) fn poll(&mut self) -> Result<()> {
         if let Some(result) = self.loading.as_ref().and_then(poll) {
             self.loading = None;
-            let model = result?;
-            self.joints = vec![Mat4::IDENTITY; model.joints.len()];
-            self.model = Some(model);
+            self.figure = Some(Figure::new(result?));
         }
         Ok(())
     }
@@ -150,43 +124,20 @@ impl Prop {
     /// character's model space.
     pub(super) fn update(&mut self, dt: f32, bone: Mat4, gpu: Option<&Graphics>) -> Result<()> {
         let attach = bone * self.advance(dt);
-        let Some(model) = self.model.as_mut() else {
+        let Some(figure) = &mut self.figure else {
             return Ok(());
         };
-        for (matrix, &(node, inverse)) in self.joints.iter_mut().zip(&model.joints) {
-            *matrix = attach * model.rig.rest[node] * inverse;
+        for (world, rest) in figure.world.iter_mut().zip(&figure.model.rig.rest) {
+            *world = attach * *rest;
         }
-        self.bounds.clear();
-        self.bounds.extend(model.meshes.iter().filter_map(|mesh| {
-            mesh.joint_bounds
-                .iter()
-                .map(|&(joint, bounds)| bounds.transformed(self.joints[joint], Vec3::ZERO))
-                .reduce(Bounds::union)
-        }));
-        let Some(gpu) = gpu else { return Ok(()) };
-        if self.gpu.is_none() {
-            self.gpu = Some(GpuModel::upload(gpu, model)?);
-            for mesh in &mut model.meshes {
-                mesh.vertices = Vec::new();
-                mesh.indices = Vec::new();
-                mesh.morphs = Vec::new();
-            }
-        }
-        if let Some(data) = &mut self.gpu {
-            let morphs: Vec<_> = model
-                .meshes
-                .iter()
-                .map(|mesh| mesh.weights.clone())
-                .collect();
-            data.update(&gpu.queue, &self.joints, &morphs, &model.materials);
-        }
-        Ok(())
+        figure.update(gpu)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::channel;
 
     fn hat(offset: [f32; 3], spin: [f32; 3]) -> PropConfig {
         PropConfig {
@@ -199,25 +150,9 @@ mod tests {
         }
     }
 
-    fn prop(config: PropConfig) -> Prop {
-        Prop {
-            id: "party/1".into(),
-            shown: Pose::of(&config),
-            tween: None,
-            turned: Vec3::ZERO,
-            config,
-            key: 0,
-            model: None,
-            gpu: None,
-            bounds: Vec::new(),
-            loading: None,
-            joints: Vec::new(),
-        }
-    }
-
     #[test]
     fn a_move_eases_to_its_target_and_spin_keeps_turning() {
-        let mut prop = prop(hat([0.; 3], [0.; 3]));
+        let mut prop = Prop::new("party/1".into(), hat([0.; 3], [0.; 3]), channel().1);
         prop.retarget(hat([0., 1., 0.], [0., 90., 0.]), 1.);
         let height = |matrix: Mat4| matrix.w_axis.y;
         let quarter = height(prop.advance(0.25));
@@ -234,7 +169,7 @@ mod tests {
 
     #[test]
     fn a_move_to_another_bone_is_immediate() {
-        let mut prop = prop(hat([0.; 3], [0.; 3]));
+        let mut prop = Prop::new("party/1".into(), hat([0.; 3], [0.; 3]), channel().1);
         let mut hand = hat([0., 1., 0.], [0.; 3]);
         hand.bone = Some("rightHand".into());
         prop.retarget(hand, 5.);

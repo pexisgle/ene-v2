@@ -1,4 +1,5 @@
 //! Input and decision contract for the policy model of the auto mode.
+
 use super::PermissionIntent;
 use anyhow::Result;
 use serde_json::json;
@@ -29,7 +30,7 @@ pub fn permits(reply: &str) -> Result<bool> {
         confidence: f64,
     }
 
-    let ruling: Ruling = serde_json::from_str(crate::mind::strip_fence(reply))?;
+    let ruling: Ruling = crate::json_reply::parse(reply)?;
     Ok(ruling.allow && (0.9..=1.0).contains(&ruling.confidence))
 }
 

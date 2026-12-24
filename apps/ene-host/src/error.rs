@@ -1,20 +1,29 @@
-use connectrpc::{ConnectError, ErrorCode};
-use ene_rpc::ErrorReason as Reason;
-use std::fmt::{self, Display, Formatter};
+//! How a failure leaves the host: as a status with its own words, or as a reason
+//! the client explains in its own.
 
+use connectrpc::{ConnectError, ErrorCode};
+pub(crate) use ene_rpc::ErrorReason as Reason;
+use std::{
+    borrow::Cow,
+    fmt::{self, Display, Formatter},
+};
+
+/// A failure the client sees as it was written. An owned text may name what the
+/// person typed, so only a fixed one is ever logged.
 #[derive(Debug)]
-pub(crate) struct ApiError(pub ErrorCode, pub &'static str);
+pub(crate) struct ApiError(pub ErrorCode, pub Cow<'static, str>);
 
 impl Display for ApiError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.1)
+        formatter.write_str(&self.1)
     }
 }
 
 impl std::error::Error for ApiError {}
 
-/// A refusal the client explains in its own words. It reaches the client as
-/// an `ErrorDetail`; the English text only goes to logs and tests.
+/// A refusal the client explains in its own words, from its reason alone. The
+/// English text is fixed: it goes to the logs, and to a companion whose tool or
+/// work was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Rejected(pub Reason);
 
@@ -34,10 +43,6 @@ impl Rejected {
             Reason::IncompleteConnection => (
                 ErrorCode::InvalidArgument,
                 "incomplete provider configuration",
-            ),
-            Reason::OptionsNotObject => (
-                ErrorCode::InvalidArgument,
-                "provider options must be a JSON object",
             ),
             Reason::ProfileTooLarge => {
                 (ErrorCode::InvalidArgument, "profile must fit within 16 KiB")
@@ -106,6 +111,30 @@ impl Rejected {
                 "no prebuilt server for this platform",
             ),
             Reason::InstallFailed => (ErrorCode::Internal, "the local install failed"),
+            Reason::ModelUnassigned => (
+                ErrorCode::FailedPrecondition,
+                "no model is assigned to this role",
+            ),
+            Reason::ProviderDisabled => (
+                ErrorCode::FailedPrecondition,
+                "the connection is turned off",
+            ),
+            Reason::ContextExceeded => (
+                ErrorCode::ResourceExhausted,
+                "the input exceeds the model's context; a model with a longer one can take it",
+            ),
+            Reason::ToolRoundsSpent => (
+                ErrorCode::ResourceExhausted,
+                "every tool round was used up; the calls made so far may have taken effect",
+            ),
+            Reason::CallAsText => (
+                ErrorCode::FailedPrecondition,
+                "the model wrote a tool call as words; another model may call tools properly",
+            ),
+            Reason::InvalidValue => (
+                ErrorCode::InvalidArgument,
+                "a value is not one its field takes",
+            ),
         }
     }
 }
@@ -122,18 +151,31 @@ pub(crate) fn reject(reason: Reason) -> anyhow::Error {
     Rejected(reason).into()
 }
 
+/// The refusal behind a failure: a reason the host gave, or what the status of a
+/// provider's reply means.
+pub(crate) fn rejection(error: &anyhow::Error) -> Option<Rejected> {
+    error.downcast_ref().copied().or_else(|| {
+        let reply = error.downcast_ref::<reqwest::Error>()?;
+        Some(status_error(reply.status()))
+    })
+}
+
+/// What a refusal says to the model that reads it. `None` for any other failure,
+/// whose chain may hold details nothing should repeat.
+pub(crate) fn refusal(error: &anyhow::Error) -> Option<Cow<'static, str>> {
+    match error.downcast_ref() {
+        Some(ApiError(_, text)) => Some(text.clone()),
+        None => Some(rejection(error)?.status().1.into()),
+    }
+}
+
 /// Maps a host failure into the Connect status the client sees.
 #[expect(clippy::needless_pass_by_value, reason = "used as a map_err callback")]
 pub(crate) fn rpc(error: anyhow::Error) -> ConnectError {
     if let Some(ApiError(code, message)) = error.downcast_ref() {
-        return ConnectError::new(*code, *message);
+        return ConnectError::new(*code, message.to_string());
     }
-    let rejected = error.downcast_ref::<Rejected>().copied().or_else(|| {
-        error
-            .downcast_ref::<reqwest::Error>()
-            .map(|source| status_error(source.status()))
-    });
-    if let Some(rejected) = rejected {
+    if let Some(rejected) = rejection(&error) {
         let (code, message) = rejected.status();
         let detail = ene_rpc::ErrorDetail {
             reason: rejected.0.into(),
@@ -167,45 +209,58 @@ pub(crate) fn status_error(status: Option<http::StatusCode>) -> Rejected {
     })
 }
 
-pub(crate) fn invalid(message: &'static str) -> anyhow::Error {
-    ApiError(ErrorCode::InvalidArgument, message).into()
+pub(crate) fn invalid(message: impl Into<Cow<'static, str>>) -> anyhow::Error {
+    ApiError(ErrorCode::InvalidArgument, message.into()).into()
+}
+
+/// Refuses a value a person filled in. `why` names its field for the logs, and
+/// never says what was typed.
+pub(crate) fn unfit(why: impl Display + Send + Sync + 'static) -> anyhow::Error {
+    reject(Reason::InvalidValue).context(why)
 }
 
 pub(crate) fn conflict(message: &'static str) -> anyhow::Error {
-    ApiError(ErrorCode::Aborted, message).into()
+    ApiError(ErrorCode::Aborted, message.into()).into()
 }
 
 pub(crate) fn missing(message: &'static str) -> anyhow::Error {
-    ApiError(ErrorCode::NotFound, message).into()
+    ApiError(ErrorCode::NotFound, message.into()).into()
 }
 
 pub(crate) fn denied(message: &'static str) -> anyhow::Error {
-    ApiError(ErrorCode::PermissionDenied, message).into()
+    ApiError(ErrorCode::PermissionDenied, message.into()).into()
+}
+
+/// The argument an action requires, refused by the message that names it.
+pub(crate) fn required<T>(value: Option<T>, refused: &'static str) -> Result<T, anyhow::Error> {
+    value.ok_or_else(|| invalid(refused))
 }
 
 /// What the model reads when a tool call fails, which is also what the history
-/// keeps of it. A host refusal carries fixed text that says what to do instead;
-/// any other failure stays generic, since its chain may hold details the model
-/// should not repeat.
+/// keeps of it.
 pub(crate) fn tool_failure(error: &anyhow::Error) -> String {
-    error.downcast_ref::<ApiError>().map_or_else(
+    refusal(error).map_or_else(
         || String::from("Operation failed or was refused."),
-        |error| format!("Operation failed or was refused: {}", error.1),
+        |text| format!("Operation failed or was refused: {text}"),
     )
 }
 
 #[cfg(test)]
-#[test]
-fn a_rejected_request_is_told_apart_from_an_unavailable_provider() {
-    let code = |status: u16| {
-        status_error(http::StatusCode::from_u16(status).ok())
-            .status()
-            .0
-    };
-    assert_eq!(code(400), ErrorCode::FailedPrecondition);
-    assert_eq!(code(422), ErrorCode::FailedPrecondition);
-    assert_eq!(code(404), ErrorCode::NotFound);
-    assert_eq!(code(401), ErrorCode::Unauthenticated);
-    assert_eq!(code(500), ErrorCode::Unavailable);
-    assert_eq!(status_error(None).status().0, ErrorCode::Unavailable);
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rejected_request_is_told_apart_from_an_unavailable_provider() {
+        for (status, code) in [
+            (Some(400), ErrorCode::FailedPrecondition),
+            (Some(422), ErrorCode::FailedPrecondition),
+            (Some(404), ErrorCode::NotFound),
+            (Some(401), ErrorCode::Unauthenticated),
+            (Some(500), ErrorCode::Unavailable),
+            (None, ErrorCode::Unavailable),
+        ] {
+            let status = status.and_then(|status| http::StatusCode::from_u16(status).ok());
+            assert_eq!(status_error(status).status().0, code, "{status:?}");
+        }
+    }
 }

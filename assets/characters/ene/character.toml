@@ -1,14 +1,11 @@
 # 既定キャラクター「エネ」の定義。
-# ホストは状態が空のとき、assets/characters/*/character.toml からキャラクターとコンパニオンを作成する。
+# ホストは assets/characters/*/character.toml ごとに、最初の 1 回だけコンパニオンを作成する。
 # 既に作成済みの状態には反映されないため、変更を試すときは新しい状態ディレクトリで起動する。
 
 # キャラクターの識別子。英数字・ハイフン・アンダースコア。
 id = "ene"
 # アバター VRM。このフォルダーからの相対パス。
 avatar = "ENE.vrm"
-
-[companion]
-name = "エネ"
 
 [profile]
 name = "エネ"

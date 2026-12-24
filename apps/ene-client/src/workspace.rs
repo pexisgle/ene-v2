@@ -5,9 +5,10 @@
 //! device, binds every call to the folder it was offered for, runs it, and
 //! turns the one picture a read may return into a frame for the host.
 
+use crate::network::Output;
 use anyhow::{Context as _, Result, bail};
 use ene_rpc as w;
-use ene_workspace::tools::{Subject, Tool};
+use ene_workspace::tools::{self, Subject, Tool};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -43,17 +44,10 @@ impl Workspace {
         Ok(Self { inner, binding })
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        self.inner.path()
-    }
-
     /// The capabilities this folder offers, one per tool, each declaring the
     /// argument its call acts on inside the schema that carries the binding.
     pub(crate) fn specs(&self) -> Vec<w::Capability> {
-        ene_workspace::tools::tools()
-            .iter()
-            .map(|tool| self.spec(tool))
-            .collect()
+        tools::tools().iter().map(|tool| self.spec(tool)).collect()
     }
 
     fn spec(&self, tool: &Tool) -> w::Capability {
@@ -98,15 +92,11 @@ impl Workspace {
 
     /// Runs one capability the host approved, refusing a call bound to another
     /// folder and returning a picture as the frame the host reads.
-    pub(crate) async fn run(
-        self: Arc<Self>,
-        capability: &str,
-        input: Value,
-    ) -> Result<(Value, Option<w::ScreenFrame>)> {
+    pub(crate) async fn run(self: Arc<Self>, capability: &str, input: Value) -> Result<Output> {
         let name = capability
             .strip_prefix(PREFIX)
             .context("unknown workspace tool")?;
-        let tool = ene_workspace::tools::tool(name).context("unknown workspace tool")?;
+        let tool = tools::tool(name).context("unknown workspace tool")?;
         let Value::Object(mut arguments) = input else {
             bail!("invalid workspace tool arguments");
         };
@@ -114,17 +104,11 @@ impl Workspace {
             Some(Value::String(binding)) if binding == self.binding => {}
             _ => bail!("the workspace has changed"),
         }
-        let output = ene_workspace::tools::run(&self.inner, tool, Value::Object(arguments)).await?;
-        Ok((
-            output.metadata,
-            output.image.map(|image| w::ScreenFrame {
-                id: crate::network::id(),
-                jpeg: image.jpeg,
-                width: image.width,
-                height: image.height,
-                ..Default::default()
-            }),
-        ))
+        let output = tools::run(&self.inner, tool, Value::Object(arguments)).await?;
+        Ok(Output {
+            value: output.metadata,
+            frame: output.picture.map(w::ScreenFrame::new),
+        })
     }
 }
 

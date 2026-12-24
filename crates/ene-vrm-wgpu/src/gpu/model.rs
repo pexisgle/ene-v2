@@ -1,9 +1,14 @@
-use super::{Graphics, binding, group};
-use crate::asset::{Material, Mesh, Model, SLOTS, Sampler};
+//! A character's meshes, materials and textures on the GPU.
+
+use super::{Graphics, binding, checked, group};
+use crate::asset::{Face, Map, Material, Mesh, Model, OutlineMode, Sampler, Shading, Slot};
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use glam::{Mat3, Mat4, Vec3};
-use gltf::texture::{MagFilter, MinFilter, WrappingMode};
+use gltf::{
+    material::AlphaMode,
+    texture::{MagFilter, MinFilter, WrappingMode},
+};
 use std::sync::PoisonError;
 use wgpu::{
     util::{BufferInitDescriptor, DeviceExt, TextureDataOrder},
@@ -41,25 +46,43 @@ struct SkinMatrix {
     normal: [[f32; 4]; 3],
 }
 
+/// A material as `Material` in the shader reads it.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 struct MaterialData {
     base: [f32; 4],
-    shade: [f32; 4],
-    emission: [f32; 4],
-    rim: [f32; 4],
-    matcap: [f32; 4],
-    outline: [f32; 4],
-    shading: [f32; 4],
-    details: [f32; 4],
-    scroll: [f32; 4],
-    pbr: [f32; 4],
-    flags: [u32; 4],
-    uv: [[[f32; 4]; 3]; SLOTS],
+    emission: [f32; 3],
+    cutoff: f32,
+    shade: [f32; 3],
+    shift: f32,
+    matcap: [f32; 3],
+    toony: f32,
+    rim: [f32; 3],
+    rim_power: f32,
+    outline: [f32; 3],
+    outline_width: f32,
+    rim_lift: f32,
+    rim_mix: f32,
+    outline_mix: f32,
+    outline_on_screen: u32,
+    scroll: [f32; 2],
+    spin: f32,
+    shift_scale: f32,
+    metallic: f32,
+    roughness: f32,
+    normal_scale: f32,
+    occlusion_strength: f32,
+    shading: u32,
+    alpha: u32,
+    textures: u32,
+    second_uv: u32,
+    uv: [[[f32; 4]; 3]; Slot::ALL.len()],
 }
 
 impl GpuModel {
-    pub fn upload(gpu: &Graphics, model: &mut Model) -> Result<Self> {
+    /// Moves the geometry and the textures of `model` to the GPU, which draws
+    /// them from there.
+    pub(crate) fn upload(gpu: &Graphics, model: &mut Model) -> Result<Self> {
         let device = &gpu.device;
         let limits = device.limits();
         let total_weights: usize = model.meshes.iter().map(|mesh| mesh.weights.len()).sum();
@@ -88,8 +111,15 @@ impl GpuModel {
             "VRM texture exceeds GPU dimensions"
         );
 
-        let scope = device.push_error_scope(ErrorFilter::Validation);
-        let oom = device.push_error_scope(ErrorFilter::OutOfMemory);
+        checked(device, ErrorFilter::Validation, || {
+            checked(device, ErrorFilter::OutOfMemory, || {
+                Self::create(gpu, model, total_weights)
+            })
+        })?
+    }
+
+    fn create(gpu: &Graphics, model: &mut Model, total_weights: usize) -> Self {
+        let device = &gpu.device;
         let dynamic = BufferUsages::COPY_DST;
         let storage = BufferUsages::STORAGE;
         let joint_data = vec![SkinMatrix::zeroed(); model.joints.len()];
@@ -108,7 +138,7 @@ impl GpuModel {
         );
         let placement = init(
             device,
-            "avatar screen placement",
+            "avatar placement",
             BufferUsages::UNIFORM | dynamic,
             &[0; 16],
         );
@@ -124,10 +154,13 @@ impl GpuModel {
         let mut first_weight = 0;
         let meshes = model
             .meshes
-            .iter()
+            .iter_mut()
             .map(|mesh| {
                 let shape = Shape::upload(gpu, mesh, first_weight);
                 first_weight += mesh.weights.len() as u32;
+                mesh.vertices = Vec::new();
+                mesh.indices = Vec::new();
+                mesh.morphs = Vec::new();
                 shape
             })
             .collect();
@@ -149,12 +182,7 @@ impl GpuModel {
             .iter()
             .map(|material| GpuMaterial::upload(gpu, material, &textures))
             .collect();
-        let out_of_memory = pollster::block_on(oom.pop());
-        let invalid = pollster::block_on(scope.pop());
-        if let Some(error) = out_of_memory.or(invalid) {
-            anyhow::bail!("{error}");
-        }
-        Ok(Self {
+        Self {
             meshes,
             materials,
             pose,
@@ -163,16 +191,10 @@ impl GpuModel {
             weights,
             joint_data,
             weight_data,
-        })
+        }
     }
 
-    pub fn update(
-        &mut self,
-        queue: &Queue,
-        joints: &[Mat4],
-        weights: &[Vec<f32>],
-        materials: &[Material],
-    ) {
+    pub(crate) fn update(&mut self, queue: &Queue, joints: &[Mat4], face: &Face) {
         for (dst, &position) in self.joint_data.iter_mut().zip(joints) {
             let linear = Mat3::from_mat4(position);
             let normal = if linear.determinant().abs() > f32::EPSILON {
@@ -185,12 +207,16 @@ impl GpuModel {
                 normal: columns(normal),
             };
         }
-        for (dst, &weight) in self.weight_data.iter_mut().zip(weights.iter().flatten()) {
+        for (dst, &weight) in self
+            .weight_data
+            .iter_mut()
+            .zip(face.morphs.iter().flatten())
+        {
             *dst = weight;
         }
         queue.write_buffer(&self.joints, 0, cast_slice(&self.joint_data));
         queue.write_buffer(&self.weights, 0, cast_slice(&self.weight_data));
-        for (gpu, material) in self.materials.iter_mut().zip(materials) {
+        for (gpu, material) in self.materials.iter_mut().zip(&face.materials) {
             let data = MaterialData::from(material);
             if data != gpu.previous {
                 queue.write_buffer(&gpu.data, 0, bytes_of(&data));
@@ -261,37 +287,29 @@ impl GpuMaterial {
             BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             bytes_of(&previous),
         );
-        let slots: [_; SLOTS] = std::array::from_fn(|i| {
-            let slot = material.slots[i];
-            let texture = slot
-                .texture
-                .map_or(&gpu.white, |texture| &textures[texture.image]);
-            let color = matches!(i, 0 | 1 | 3 | 4 | 7);
+        let bound = Slot::ALL.map(|slot| {
+            let source = material.map(slot).texture;
+            let texture = source.map_or(&gpu.white, |texture| &textures[texture.image]);
             let view = texture.create_view(&TextureViewDescriptor {
-                format: Some(if color {
+                format: Some(if slot.holds_color() {
                     TextureFormat::Rgba8UnormSrgb
                 } else {
                     TextureFormat::Rgba8Unorm
                 }),
                 ..Default::default()
             });
-            (
-                view,
-                gpu.sampler(
-                    slot.texture
-                        .map_or_else(Sampler::default, |texture| texture.sampler),
-                ),
-            )
+            let sampler = source.map_or_else(Sampler::default, |texture| texture.sampler);
+            (view, gpu.sampler(sampler))
         });
         let mut entries = vec![binding(0, &data)];
-        for (i, (view, sampler)) in slots.iter().enumerate() {
+        for (i, (view, sampler)) in (0..).zip(&bound) {
             entries.extend([
                 BindGroupEntry {
-                    binding: i as u32 * 2 + 1,
+                    binding: i * 2 + 1,
                     resource: BindingResource::TextureView(view),
                 },
                 BindGroupEntry {
-                    binding: i as u32 * 2 + 2,
+                    binding: i * 2 + 2,
                     resource: BindingResource::Sampler(sampler),
                 },
             ]);
@@ -306,52 +324,47 @@ impl GpuMaterial {
 
 impl From<&Material> for MaterialData {
     fn from(material: &Material) -> Self {
-        let mut textures = 0;
-        let mut uv_sets = 0;
-        let uv = std::array::from_fn(|i| {
-            let slot = material.slots[i];
-            textures |= u32::from(slot.texture.is_some()) << i;
-            uv_sets |= u32::from(slot.uv == 1) << i;
-            columns(slot.transform)
-        });
-        let alpha = match material.alpha {
-            gltf::material::AlphaMode::Opaque => 0,
-            gltf::material::AlphaMode::Mask => 1,
-            gltf::material::AlphaMode::Blend => 2,
+        let toon = &material.toon;
+        let slots = |holds: fn(&Map) -> bool| {
+            let held = Slot::ALL.map(|slot| u32::from(holds(material.map(slot))) << slot as u32);
+            held.into_iter().sum()
         };
-        let flags = u32::from(material.toon)
-            | (u32::from(material.unlit) << 1)
-            | (u32::from(material.outline_screen) << 3);
         Self {
             base: material.base.to_array(),
-            shade: material.shade.extend(0.).to_array(),
-            emission: (material.emission * material.emission_strength)
-                .extend(0.)
-                .to_array(),
-            rim: material.rim.extend(0.).to_array(),
-            matcap: material.matcap.extend(0.).to_array(),
-            outline: material.outline.extend(0.).to_array(),
-            shading: [
-                material.shift,
-                material.toony,
-                material.rim_power,
-                material.rim_lift,
-            ],
-            details: [
-                material.rim_mix,
-                material.outline_width,
-                material.outline_mix,
-                material.cutoff,
-            ],
-            scroll: material.scroll.extend(material.shift_tex_scale).to_array(),
-            pbr: [
-                material.metallic,
-                material.roughness,
-                material.normal_scale,
-                material.occlusion_strength,
-            ],
-            flags: [textures, uv_sets, flags, alpha],
-            uv,
+            emission: (material.emission * material.emission_strength).to_array(),
+            cutoff: material.cutoff,
+            shade: toon.shade.to_array(),
+            shift: toon.shift,
+            matcap: toon.matcap.to_array(),
+            toony: toon.toony,
+            rim: toon.rim.to_array(),
+            rim_power: toon.rim_power,
+            outline: toon.outline.to_array(),
+            outline_width: toon.outline_width,
+            rim_lift: toon.rim_lift,
+            rim_mix: toon.rim_mix,
+            outline_mix: toon.outline_mix,
+            outline_on_screen: u32::from(toon.outline_mode == OutlineMode::ScreenCoordinates),
+            scroll: [toon.scroll_x, toon.scroll_y],
+            spin: toon.spin,
+            shift_scale: material.map(Slot::ShadingShift).scale,
+            metallic: material.metallic,
+            roughness: material.roughness,
+            normal_scale: material.map(Slot::Normal).scale,
+            occlusion_strength: material.map(Slot::Occlusion).scale,
+            shading: match material.shading {
+                Shading::Standard => 0,
+                Shading::Unlit => 1,
+                Shading::Toon => 2,
+            },
+            alpha: match material.alpha {
+                AlphaMode::Opaque => 0,
+                AlphaMode::Mask => 1,
+                AlphaMode::Blend => 2,
+            },
+            textures: slots(|map| map.texture.is_some()),
+            second_uv: slots(|map| map.uv == 1),
+            uv: Slot::ALL.map(|slot| columns(material.map(slot).transform)),
         }
     }
 }
@@ -390,30 +403,11 @@ pub(super) fn texture(
             format: TextureFormat::Rgba8Unorm,
             usage: TextureUsages::TEXTURE_BINDING,
             view_formats: &[TextureFormat::Rgba8UnormSrgb],
+            texture_binding_view_dimension: None,
         },
         TextureDataOrder::LayerMajor,
         pixels,
     )
-}
-
-/// Hashable form of the immutable sampler state a glTF texture asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct SamplerKey {
-    mag: u32,
-    min: u32,
-    u: u32,
-    v: u32,
-}
-
-impl SamplerKey {
-    fn new(sampler: Sampler) -> Self {
-        Self {
-            mag: sampler.mag as u32,
-            min: sampler.min as u32,
-            u: sampler.u as u32,
-            v: sampler.v as u32,
-        }
-    }
 }
 
 impl Graphics {
@@ -422,7 +416,12 @@ impl Graphics {
         let mut samplers = self.samplers.lock().unwrap_or_else(PoisonError::into_inner);
         let device = &self.device;
         samplers
-            .entry(SamplerKey::new(sampler))
+            .entry([
+                sampler.mag as u32,
+                sampler.min as u32,
+                sampler.u as u32,
+                sampler.v as u32,
+            ])
             .or_insert_with(|| create_sampler(device, sampler))
             .clone()
     }

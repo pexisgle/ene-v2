@@ -1,19 +1,18 @@
 //! Configuration read once from the process environment at startup.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const NO_PROVIDER: &str =
-    "ENE_WEB_SEARCH_PROVIDER is not set (mwmbl, searxng, brave, tavily or exa)";
 const BAD_PROVIDER: &str =
     "ENE_WEB_SEARCH_PROVIDER must be one of mwmbl, searxng, brave, tavily, exa";
 const BAD_ENDPOINT: &str = "ENE_WEB_SEARCH_ENDPOINT is not a valid endpoint \
      (https required except loopback, no credentials, query or fragment)";
-const BRAVE_URL: &str = "https://api.search.brave.com/res/v1/web/search";
+const NO_ENDPOINT: &str = "ENE_WEB_SEARCH_ENDPOINT is required for this provider";
+const NO_KEY: &str = "ENE_WEB_SEARCH_API_KEY is required for this provider";
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum Provider {
+pub(crate) enum Provider {
     Mwmbl,
     Searxng,
     Brave,
@@ -22,27 +21,32 @@ pub enum Provider {
 }
 
 impl Provider {
-    /// The result-JSON label, default endpoint and key requirement.
-    pub fn spec(self) -> (&'static str, Option<&'static str>, bool) {
+    /// Where the service answers. SearXNG is run by whoever uses it, so it has
+    /// no address of its own.
+    fn default_endpoint(self) -> Option<&'static str> {
         match self {
-            Self::Mwmbl => ("mwmbl", Some("https://api.mwmbl.org/api/v2/search/"), false),
-            Self::Searxng => ("searxng", None, false),
-            Self::Brave => ("brave", Some(BRAVE_URL), true),
-            Self::Tavily => ("tavily", Some("https://api.tavily.com/search"), true),
-            Self::Exa => ("exa", Some("https://api.exa.ai/search"), true),
+            Self::Mwmbl => Some("https://api.mwmbl.org/api/v2/search/"),
+            Self::Searxng => None,
+            Self::Brave => Some("https://api.search.brave.com/res/v1/web/search"),
+            Self::Tavily => Some("https://api.tavily.com/search"),
+            Self::Exa => Some("https://api.exa.ai/search"),
         }
+    }
+
+    fn needs_key(self) -> bool {
+        matches!(self, Self::Brave | Self::Tavily | Self::Exa)
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct Config {
+pub(crate) struct Config {
     pub provider: Provider,
     pub endpoint: url::Url,
     pub api_key: Option<String>,
 }
 
 /// Reads the three ENE_WEB_SEARCH_* variables; an empty value counts as unset.
-pub fn from_env() -> Result<Config, String> {
+pub(crate) fn from_env() -> Result<Config, &'static str> {
     let var = |name: &str| std::env::var(name).ok();
     from_lookup(
         var("ENE_WEB_SEARCH_PROVIDER").as_deref(),
@@ -51,31 +55,26 @@ pub fn from_env() -> Result<Config, String> {
     )
 }
 
-/// Builds the configuration from the three values; error text never quotes a value.
-pub fn from_lookup(
+/// Builds the configuration from the three values. An error is fixed text, so it
+/// cannot quote a value.
+pub(crate) fn from_lookup(
     provider: Option<&str>,
     endpoint: Option<&str>,
     api_key: Option<&str>,
-) -> Result<Config, String> {
-    let provider: Provider = match provider.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(value) => serde_json::from_value(Value::String(value.to_owned()))
-            .map_err(|_| String::from(BAD_PROVIDER))?,
-        None => return Err(String::from(NO_PROVIDER)),
+) -> Result<Config, &'static str> {
+    let given = |value: Option<&str>| {
+        let value = value?.trim();
+        (!value.is_empty()).then(|| value.to_owned())
     };
-    let (name, default, key_required) = provider.spec();
-    let endpoint = match endpoint.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(value) => value.to_owned(),
-        None => default
-            .ok_or_else(|| format!("ENE_WEB_SEARCH_ENDPOINT is required for the {name} provider"))?
-            .to_owned(),
-    };
-    let endpoint =
-        ene_core::net::service_url(&endpoint).ok_or_else(|| String::from(BAD_ENDPOINT))?;
-    let api_key = api_key.filter(|key| !key.is_empty()).map(str::to_owned);
-    if key_required && api_key.is_none() {
-        return Err(format!(
-            "ENE_WEB_SEARCH_API_KEY is required for the {name} provider"
-        ));
+    let provider = Value::String(given(provider).ok_or(BAD_PROVIDER)?);
+    let provider: Provider = serde_json::from_value(provider).map_err(|_| BAD_PROVIDER)?;
+    let endpoint = given(endpoint)
+        .or_else(|| provider.default_endpoint().map(str::to_owned))
+        .ok_or(NO_ENDPOINT)?;
+    let endpoint = ene_core::net::service_url(&endpoint).ok_or(BAD_ENDPOINT)?;
+    let api_key = given(api_key);
+    if provider.needs_key() && api_key.is_none() {
+        return Err(NO_KEY);
     }
     Ok(Config {
         provider,
@@ -114,7 +113,11 @@ mod tests {
         let mwmbl = "https://api.mwmbl.org/api/v2/search/";
         for (p, key, url) in [
             ("mwmbl", None, mwmbl),
-            ("brave", Some("fixture"), BRAVE_URL),
+            (
+                "brave",
+                Some("fixture"),
+                "https://api.search.brave.com/res/v1/web/search",
+            ),
             ("tavily", Some("fixture"), "https://api.tavily.com/search"),
             ("exa", Some("fixture"), "https://api.exa.ai/search"),
         ] {

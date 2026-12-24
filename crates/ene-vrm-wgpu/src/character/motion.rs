@@ -1,3 +1,5 @@
+//! The motion a character plays, and the ones fading out under it.
+
 use crate::asset::{Clip, Pose};
 use glam::FloatExt as _;
 use std::sync::Arc;
@@ -21,18 +23,11 @@ struct Playing {
     time: f32,
     looping: bool,
     finished: bool,
-    request: Option<u64>,
     weight: f32,
 }
 
 impl Playback {
-    pub fn change(
-        &mut self,
-        clip: Option<Arc<Clip>>,
-        looping: bool,
-        request: Option<u64>,
-        crossfade: bool,
-    ) {
+    pub(super) fn change(&mut self, clip: Option<Arc<Clip>>, looping: bool, crossfade: bool) {
         if !crossfade || clip.is_none() {
             self.outgoing.clear();
         } else if let Some(current) = self.current.take()
@@ -50,21 +45,12 @@ impl Playback {
             time: 0.,
             looping,
             finished: false,
-            request,
             weight: f32::from(self.outgoing.is_empty()),
         });
     }
 
-    #[cfg(test)]
-    pub fn times(&self) -> Vec<f32> {
-        self.outgoing
-            .iter()
-            .map(|fade| fade.clip.time)
-            .chain(self.current.iter().map(|clip| clip.time))
-            .collect()
-    }
-
-    pub fn advance(&mut self, dt: f32, looping: bool) -> Option<Option<u64>> {
+    /// Moves on by `dt` seconds, and says whether the motion just ended.
+    pub(super) fn advance(&mut self, dt: f32) -> bool {
         let mut outgoing = 0.;
         self.outgoing.retain_mut(|fade| {
             fade.elapsed += dt;
@@ -76,16 +62,13 @@ impl Playback {
             fade.clip.advance(dt);
             true
         });
-        let current = self.current.as_mut()?;
-        if looping && !current.looping {
-            current.finished = false;
-        }
-        current.looping = looping;
-        current.weight = (1. - outgoing).max(0.);
-        current.advance(dt).then_some(current.request)
+        self.current.as_mut().is_some_and(|current| {
+            current.weight = (1. - outgoing).max(0.);
+            current.advance(dt)
+        })
     }
 
-    pub fn pose(&self) -> Pose {
+    pub(super) fn pose(&self) -> Pose {
         // A single active clip has weight one against itself, so mixing would
         // only copy the sample into a second pose.
         if self.outgoing.is_empty() {
@@ -132,44 +115,44 @@ impl Playing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use crate::testing::assets;
+
+    fn idle() -> Arc<Clip> {
+        Arc::new(Clip::load(&assets().join("motions").join("idle-breath.vrma")).unwrap())
+    }
+
+    /// How far each motion is, those that fade out first.
+    fn times(playback: &Playback) -> Vec<f32> {
+        let fading = playback.outgoing.iter().map(|fade| fade.clip.time);
+        fading
+            .chain(playback.current.iter().map(|clip| clip.time))
+            .collect()
+    }
 
     #[test]
     fn replay_keeps_the_outgoing_poses_and_finishes_a_one_shot_once() {
-        let clip = Arc::new(
-            Clip::load(
-                &Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../assets/motions/idle-breath.vrma"),
-            )
-            .unwrap(),
-        );
+        let clip = idle();
         let mut playback = Playback::default();
-        playback.change(Some(clip.clone()), true, Some(1), false);
-        playback.advance(0.2, true);
-        playback.change(Some(clip.clone()), false, Some(2), true);
-        playback.advance(0.1, false);
-        let times = playback.times();
-        playback.change(Some(clip.clone()), false, Some(3), true);
-        assert_eq!(playback.times(), [times[0], times[1], 0.]);
-        playback.advance(0.31, false);
-        assert_eq!(playback.times().len(), 1);
-        assert_eq!(playback.advance(clip.duration, false), Some(Some(3)));
-        assert_eq!(playback.advance(clip.duration, false), None);
+        playback.change(Some(clip.clone()), true, false);
+        playback.advance(0.2);
+        playback.change(Some(clip.clone()), false, true);
+        playback.advance(0.1);
+        let before = times(&playback);
+        playback.change(Some(clip.clone()), false, true);
+        assert_eq!(times(&playback), [before[0], before[1], 0.]);
+        playback.advance(0.31);
+        assert_eq!(times(&playback).len(), 1);
+        assert!(playback.advance(clip.duration));
+        assert!(!playback.advance(clip.duration));
     }
 
     #[test]
     fn a_single_active_clip_poses_exactly_like_its_sample() {
-        let clip = Arc::new(
-            Clip::load(
-                &Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../assets/motions/idle-breath.vrma"),
-            )
-            .unwrap(),
-        );
+        let clip = idle();
         let mut playback = Playback::default();
-        playback.change(Some(clip.clone()), true, Some(1), false);
-        assert!(playback.advance(0.2, true).is_none());
-        let time = playback.times()[0];
+        playback.change(Some(clip.clone()), true, false);
+        assert!(!playback.advance(0.2));
+        let time = times(&playback)[0];
         let expected = clip.sample(time);
         let pose = playback.pose();
         assert_eq!(pose.rotations, expected.rotations);

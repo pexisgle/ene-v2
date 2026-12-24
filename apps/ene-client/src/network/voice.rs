@@ -1,595 +1,550 @@
-//! Streaming speech-to-text: one `VoiceService/Input` stream per utterance.
+//! The voice streams: one `VoiceService/Input` per utterance, and the replies.
 
-use super::{Clients, Duration, HttpClient, Update, subscription, w};
-use crate::sound::{PlaybackHandle, Segment, VoiceDiagnostics, VoiceEvent};
-use ene_rpc::pcm::VOICE_RATE;
-use tokio::sync::{mpsc, watch};
-use tokio_util::sync::CancellationToken;
+use super::{Clients, Update, id};
+use crate::{
+    preferences::Preferences,
+    sound::{Hold, Recognition, Segment, Speaker, VoiceEvent, VoiceStatus},
+    state,
+};
+use anyhow::Result;
+use connectrpc::client::HttpClient;
+use ene_rpc::{
+    self as w,
+    audio_input::Event,
+    audio_output,
+    pcm::{VOICE_RATE, WIRE_RATE, resample_pcm16_mono},
+};
+use std::time::Duration;
+use tokio::sync::{
+    mpsc::{self, error::TrySendError},
+    watch,
+};
 
-/// Audio chunks one utterance may buffer before the host has to catch up: 256
-/// chunks are 10 s, so a slow local recognizer delays the interim text
-/// instead of aborting the utterance.
-const FEED_CAPACITY: usize = 256;
+type Host = w::VoiceServiceClient<HttpClient>;
 
-/// What the audio side feeds an open utterance: everything after its start.
-#[derive(Debug)]
-enum Feed {
-    Pcm(Vec<u8>),
-    Pause,
-    End,
+/// The audio chunks an utterance may buffer until the host catches up: 10 s, so
+/// a slow recognizer delays the interim text instead of losing the utterance.
+const FEED_CAPACITY: usize = 640;
+
+/// How long to wait before a reply stream that ended is opened again.
+const REOPEN: Duration = Duration::from_millis(500);
+
+/// What the host says about an utterance before its stream ends.
+enum Reply {
+    /// What it has recognized so far.
+    Interim(String),
+    Failed(&'static str),
 }
 
-impl From<Feed> for w::audio_input::Event {
-    fn from(feed: Feed) -> Self {
-        match feed {
-            Feed::Pcm(pcm) => Self::Pcm(pcm),
-            Feed::Pause => Self::Pause(Box::default()),
-            Feed::End => Self::End(Box::default()),
-        }
-    }
+/// An utterance on its way to the host, on a stream of its own.
+///
+/// The host recognizes an utterance that was sent to its end, even once the
+/// next one has begun, and forgets one whose feed closes before that.
+struct Upload {
+    /// Open until the speaker is done.
+    feed: Option<mpsc::Sender<Event>>,
+    replies: mpsc::UnboundedReceiver<Reply>,
 }
 
-/// What the stream reports back once the host answered.
-enum Report {
-    Text {
-        utterance: u64,
-        text: String,
-        is_final: bool,
-    },
-    /// The utterance ended without a final transcription.
-    Ended {
-        utterance: u64,
-        error: Option<String>,
-    },
+enum Utterance {
+    /// A microphone test, which is played back once it ends.
+    Test(Vec<u8>),
+    Upload(Upload),
 }
 
-/// Everything the worker needs but does not own.
-struct Sources {
-    clients: watch::Receiver<Option<Clients>>,
-    activations: watch::Receiver<Vec<super::w::Activation>>,
+/// Sends what the microphone hears to the host, and tells the window about it.
+pub(super) struct Worker {
+    /// The host to speak to, while connected.
+    link: watch::Receiver<Option<Clients>>,
+    activations: watch::Receiver<Vec<w::Activation>>,
     device: String,
-    reports: mpsc::UnboundedSender<Report>,
-    /// The output device: a reply plays quietly while the user speaks, and a
-    /// microphone test plays its recording back.
-    playback: PlaybackHandle,
+    speaker: Speaker,
+    updates: mpsc::Sender<Update>,
+    utterance: Option<Utterance>,
+    status: VoiceStatus,
+    /// What the windows see of it.
+    shown: watch::Sender<VoiceStatus>,
 }
 
-/// What the desktop hands the voice worker.
-pub(super) struct Wiring {
-    pub events: mpsc::UnboundedReceiver<VoiceEvent>,
-    pub clients: watch::Receiver<Option<Clients>>,
-    pub activations: watch::Receiver<Vec<w::Activation>>,
-    pub device: String,
-    pub playback: PlaybackHandle,
-    pub updates: mpsc::Sender<Update>,
-    pub stop: CancellationToken,
-}
-
-/// Forwards microphone segments into the host and diagnostics into the UI.
-pub(super) async fn worker(wiring: Wiring) {
-    let Wiring {
-        mut events,
-        clients,
-        activations,
-        device,
-        playback,
-        updates,
-        stop,
-    } = wiring;
-    let (reports, mut reported) = mpsc::unbounded_channel();
-    let sources = Sources {
-        clients,
-        activations,
-        device,
-        reports,
-        playback,
-    };
-    let mut state = State::default();
-    loop {
-        tokio::select! {
-            () = stop.cancelled() => break,
-            event = events.recv() => match event {
-                Some(event) => state.event(event, &sources, &updates).await,
-                None => break,
-            },
-            report = reported.recv() => match report {
-                Some(report) => state.report(report, &sources, &updates).await,
-                None => break,
-            },
+impl Worker {
+    pub(super) fn new(
+        link: watch::Receiver<Option<Clients>>,
+        activations: watch::Receiver<Vec<w::Activation>>,
+        device: String,
+        speaker: Speaker,
+        updates: mpsc::Sender<Update>,
+        shown: watch::Sender<VoiceStatus>,
+    ) -> Self {
+        Self {
+            link,
+            activations,
+            device,
+            speaker,
+            updates,
+            utterance: None,
+            status: VoiceStatus::default(),
+            shown,
         }
     }
-    state.stop();
-}
 
-#[derive(Default)]
-struct State {
-    diagnostics: VoiceDiagnostics,
-    emitted: VoiceDiagnostics,
-    feed: Option<mpsc::Sender<Feed>>,
-    cancel: Option<CancellationToken>,
-    utterance: u64,
-    /// A microphone test's audio, played back once it ends.
-    recording: Option<Vec<u8>>,
-    audible: bool,
-}
+    pub(super) async fn run(mut self, mut events: mpsc::UnboundedReceiver<VoiceEvent>) {
+        loop {
+            tokio::select! {
+                event = events.recv() => match event {
+                    Some(event) => self.event(event),
+                    None => return,
+                },
+                reply = next_reply(&mut self.utterance) => self.reply(reply),
+            }
+            state::set(&self.shown, self.status.clone());
+        }
+    }
 
-impl State {
-    async fn event(
-        &mut self,
-        event: VoiceEvent,
-        sources: &Sources,
-        updates: &mpsc::Sender<Update>,
-    ) {
+    fn event(&mut self, event: VoiceEvent) {
         match event {
-            VoiceEvent::Ready => {
-                self.diagnostics.mic_ready = true;
-                self.diagnostics.mic_error = None;
-                self.diagnostics.stt_status = "待機中".into();
-            }
-            VoiceEvent::Failed(error) => {
-                self.diagnostics.mic_ready = false;
-                self.diagnostics.mic_error = Some(error);
-                self.diagnostics.gate_open = false;
-                self.stop();
-            }
-            VoiceEvent::State(meter) => {
-                self.audible = meter.audible();
-                self.diagnostics.input_level = meter.level;
-                self.diagnostics.muted = meter.muted;
-                self.diagnostics.auto_vad = meter.automatic;
-                self.diagnostics.gate_open = meter.gate;
-            }
-            VoiceEvent::EngineStatus(label) => {
-                self.diagnostics.engine_label = label;
-            }
-            VoiceEvent::Segment(segment) => self.segment(segment, sources).await,
-        }
-        self.publish(updates).await;
-    }
-
-    async fn segment(&mut self, segment: Segment, sources: &Sources) {
-        let feed = match segment {
-            Segment::Start {
-                diagnostic,
-                push_to_talk,
-            } => {
-                self.stop();
-                if diagnostic {
-                    self.recording = Some(Vec::new());
-                    self.diagnostics.stt_status = "録音中".into();
-                } else {
-                    // The host decides whether the reply stops; until then it
-                    // only steps back.
-                    sources.playback.duck(true);
-                    self.start(push_to_talk, sources);
+            VoiceEvent::Hearing(now) => {
+                let failed = now.failure.is_some() && self.status.hearing.failure.is_none();
+                self.status.hearing = now;
+                if failed {
+                    let notice = "マイクを使えません。接続と設定を確認してください。";
+                    let _full = self.updates.try_send(Update::Notice(notice.into()));
                 }
-                return;
             }
-            Segment::Chunk { pcm } => {
-                if let Some(recording) = self.recording.as_mut() {
-                    recording.extend_from_slice(&pcm);
-                    return;
-                }
-                Feed::Pcm(pcm)
-            }
-            Segment::Pause => Feed::Pause,
-            Segment::Commit => {
-                if let Some(pcm) = self.recording.take() {
-                    self.play_back(pcm, sources);
-                    return;
-                }
-                if self.feed.is_none() {
-                    sources.playback.duck(false);
-                    return;
-                }
-                self.diagnostics.stt_status = "認識中".into();
-                Feed::End
-            }
-            Segment::Cancel => {
-                sources.playback.duck(false);
-                self.stop();
-                return;
-            }
-            // The capture worker routes a TurnEval to the Smart Turn thread
-            // itself, so it never travels over this stream.
-            Segment::TurnEval { .. } => return,
-        };
-        let end = matches!(feed, Feed::End);
-        let Some(sender) = (if end {
-            self.feed.take()
-        } else {
-            self.feed.clone()
-        }) else {
-            return;
-        };
-        let sent = sender.try_send(feed).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => "送信待ちが上限に達しました",
-            mpsc::error::TrySendError::Closed(_) => "音声ストリームが切断されました",
-        });
-        if let Err(reason) = sent {
-            sources.playback.duck(false);
-            self.fail(reason);
+            VoiceEvent::Segment(segment) => self.segment(segment),
         }
     }
 
-    /// Plays a microphone test back through the speaker, never the host.
-    fn play_back(&mut self, pcm: Vec<u8>, sources: &Sources) {
-        self.diagnostics.stt_status = "再生中".into();
-        sources.playback.push(&w::AudioOutput {
-            utterance_id: format!("mic-test-{}", self.utterance),
-            pcm,
-            sample_rate: VOICE_RATE,
-            end: true,
-            ..Default::default()
-        });
+    fn segment(&mut self, segment: Segment) {
+        match segment {
+            Segment::Start { held } => self.start(held),
+            Segment::Chunk { pcm } => match &mut self.utterance {
+                Some(Utterance::Test(recording)) => recording.extend(pcm),
+                _ => self.feed(Event::Pcm(pcm)),
+            },
+            Segment::Pause => self.feed(Event::Pause(Box::default())),
+            Segment::Commit => self.commit(),
+            Segment::Cancel => self.finish(Recognition::Idle),
+        }
     }
 
-    fn start(&mut self, push_to_talk: bool, sources: &Sources) {
-        self.diagnostics.gate_open = true;
-        let Some(clients) = sources.clients.borrow().clone() else {
-            self.diagnostics.stt_status = "未接続".into();
+    fn start(&mut self, held: Option<Hold>) {
+        self.finish(Recognition::Idle);
+        if held == Some(Hold::Test) {
+            self.utterance = Some(Utterance::Test(Vec::new()));
+            self.status.recognition = Recognition::Recording;
             return;
-        };
-        let Some(generation) = sources
-            .activations
-            .borrow()
+        }
+        match self.upload(held == Some(Hold::Talk)) {
+            Ok(upload) => {
+                // The host decides whether the reply stops; until then it only
+                // steps back.
+                self.speaker.duck(true);
+                self.utterance = Some(Utterance::Upload(upload));
+                self.status.recognition = Recognition::Sending;
+            }
+            Err(reason) => self.status.recognition = Recognition::Failed(reason),
+        }
+    }
+
+    fn upload(&self, push_to_talk: bool) -> Result<Upload, &'static str> {
+        let host = self.link.borrow().as_ref().map(|link| link.voice.clone());
+        let host = host.ok_or("ホストに接続していません")?;
+        let activations = self.activations.borrow();
+        if !activations
             .iter()
-            .find(|active| active.device_id == sources.device)
-            .map(|active| active.generation)
-        else {
-            self.diagnostics.stt_status = "対象のコンパニオンがいません".into();
-            return;
+            .any(|active| active.device_id == self.device)
+        {
+            return Err("この端末にコンパニオンがいません");
+        }
+        let start = w::AudioStart {
+            device_id: self.device.clone(),
+            sample_rate: VOICE_RATE,
+            push_to_talk,
+            ..Default::default()
         };
         let (feed, feeds) = mpsc::channel(FEED_CAPACITY);
-        let cancel = CancellationToken::new();
-        self.feed = Some(feed);
-        self.cancel = Some(cancel.clone());
-        self.diagnostics.stt_status = "送信中".into();
-        tokio::spawn(stream(
-            clients.voice,
-            w::AudioStart {
-                device_id: sources.device.clone(),
-                generation,
-                sample_rate: VOICE_RATE,
-                push_to_talk,
+        let (answers, replies) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            if let Err(reason) = stream(host, start, feeds, &answers).await {
+                let _superseded = answers.send(Reply::Failed(reason));
+            }
+        });
+        Ok(Upload {
+            feed: Some(feed),
+            replies,
+        })
+    }
+
+    fn feed(&mut self, event: Event) {
+        // A stream that broke says so itself, in its replies.
+        if let Some(Utterance::Upload(upload)) = &self.utterance
+            && let Some(feed) = &upload.feed
+            && let Err(TrySendError::Full(_)) = feed.try_send(event)
+        {
+            self.finish(Recognition::Failed("音声の送信が間に合いませんでした"));
+        }
+    }
+
+    fn commit(&mut self) {
+        self.feed(Event::End(Box::default()));
+        match &mut self.utterance {
+            Some(Utterance::Upload(upload)) => {
+                upload.feed = None;
+                self.status.recognition = Recognition::Recognizing;
+            }
+            Some(Utterance::Test(recording)) => {
+                let recording = std::mem::take(recording);
+                let ended = self.play_back(&recording).map_or_else(
+                    |error| {
+                        tracing::warn!(%error, "the microphone test cannot be played");
+                        Recognition::Failed("録音を再生できませんでした")
+                    },
+                    |()| Recognition::Idle,
+                );
+                self.finish(ended);
+            }
+            None => {}
+        }
+    }
+
+    /// Plays what the microphone test recorded, as a reply is played.
+    fn play_back(&self, recording: &[u8]) -> Result<()> {
+        let utterance = id();
+        let chunk = w::AudioChunk {
+            pcm: resample_pcm16_mono(recording, VOICE_RATE, WIRE_RATE)?,
+            ..Default::default()
+        };
+        for event in [chunk.into(), audio_output::Event::End(Box::default())] {
+            self.speaker.take(w::AudioOutput {
+                utterance_id: utterance.clone(),
+                event: Some(event),
                 ..Default::default()
-            },
-            self.utterance,
-            feeds,
-            sources.reports.clone(),
-            cancel,
-        ));
+            })?;
+        }
+        Ok(())
     }
 
-    /// Ends the current utterance and cancels its stream.
-    fn stop(&mut self) {
-        self.feed = None;
-        self.recording = None;
-        if let Some(cancel) = self.cancel.take() {
-            cancel.cancel();
+    fn reply(&mut self, reply: Option<Reply>) {
+        match reply {
+            Some(Reply::Interim(text)) => self.status.interim = text,
+            Some(Reply::Failed(reason)) => self.finish(Recognition::Failed(reason)),
+            None => self.finish(Recognition::Idle),
         }
-        self.utterance += 1;
-        self.diagnostics.interim_text.clear();
-        self.diagnostics.stt_status = "待機中".into();
     }
 
-    /// Ends the current utterance after a transport failure.
-    fn fail(&mut self, reason: &str) {
-        self.stop();
-        self.diagnostics.stt_status = format!("認識できません: {reason}");
-    }
-
-    async fn report(&mut self, report: Report, sources: &Sources, updates: &mpsc::Sender<Update>) {
-        match report {
-            Report::Text {
-                utterance,
-                text,
-                is_final,
-            } => {
-                if utterance != self.utterance {
-                    return;
-                }
-                if is_final {
-                    self.diagnostics.stt_status = "認識完了".into();
-                    self.diagnostics.interim_text.clear();
-                } else if !text.trim().is_empty() {
-                    self.diagnostics.stt_status = "認識中（途中）".into();
-                    self.diagnostics.interim_text.clone_from(&text);
-                }
-                let _closed = updates.send(Update::Transcription { text, is_final }).await;
-            }
-            Report::Ended { utterance, error } => {
-                if utterance != self.utterance {
-                    return;
-                }
-                // The host answered without a stop, so the reply plays on at
-                // its own volume.
-                sources.playback.duck(false);
-                let Some(error) = error else {
-                    return;
-                };
-                self.fail(&error);
-            }
-        }
-        self.publish(updates).await;
-    }
-
-    /// Sends diagnostics only when the UI would actually change.
-    async fn publish(&mut self, updates: &mpsc::Sender<Update>) {
-        let mut next = self.diagnostics.clone();
-        if next.differs_only_in_level(&self.emitted) {
-            let moved = next.input_level.abs_diff(self.emitted.input_level) >= 2;
-            if !self.audible || !moved {
-                return;
-            }
-        } else if !self.audible {
-            next.input_level = self.emitted.input_level;
-        }
-        if next == self.emitted {
-            return;
-        }
-        self.emitted = next.clone();
-        let _closed = updates.send(Update::Voice(next)).await;
+    /// Lets go of the utterance, and the reply plays on at its own volume.
+    fn finish(&mut self, recognition: Recognition) {
+        self.utterance = None;
+        self.status.recognition = recognition;
+        self.status.interim.clear();
+        self.speaker.duck(false);
     }
 }
 
-/// Sends audio and reads transcriptions on independent halves of one RPC.
-///
-/// The task always reports back, so a refused connection or a broken stream
-/// becomes a visible status instead of a silently stuck utterance.
+/// What the host says next about the utterance, `None` once it is done with it.
+async fn next_reply(utterance: &mut Option<Utterance>) -> Option<Reply> {
+    match utterance {
+        Some(Utterance::Upload(upload)) => upload.replies.recv().await,
+        _ => std::future::pending().await,
+    }
+}
+
+/// Sends one utterance and reads what the host recognizes, at the same time.
 async fn stream(
-    voice: w::VoiceServiceClient<HttpClient>,
+    host: Host,
     start: w::AudioStart,
-    utterance: u64,
-    feeds: mpsc::Receiver<Feed>,
-    reports: mpsc::UnboundedSender<Report>,
-    cancel: CancellationToken,
-) {
-    let error = talk(voice, start, utterance, feeds, &reports, &cancel).await;
-    let _closed = reports.send(Report::Ended { utterance, error });
-}
-
-/// Runs one utterance until it ends, fails or is cancelled.
-async fn talk(
-    voice: w::VoiceServiceClient<HttpClient>,
-    start: w::AudioStart,
-    utterance: u64,
-    mut feeds: mpsc::Receiver<Feed>,
-    reports: &mpsc::UnboundedSender<Report>,
-    cancel: &CancellationToken,
-) -> Option<String> {
-    let stream = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return None,
-        opened = voice.input() => match opened {
-            Ok(stream) => stream,
-            Err(error) => return Some(error.to_string()),
-        },
-    };
+    mut feeds: mpsc::Receiver<Event>,
+    replies: &mpsc::UnboundedSender<Reply>,
+) -> Result<(), &'static str> {
+    let stream = host.input().await.map_err(|error| {
+        tracing::debug!(%error, "the voice stream could not be opened");
+        "音声を送信できませんでした"
+    })?;
     let (mut send, mut receive) = stream.into_split();
+    // Answers whether the utterance was sent to its end.
     let sending = async move {
-        let mut event = w::audio_input::Event::from(start);
+        let mut event = Event::from(start);
         loop {
-            let end = matches!(event, w::audio_input::Event::End(_));
+            let end = matches!(event, Event::End(_));
             let input = w::AudioInput {
                 event: Some(event),
                 ..Default::default()
             };
-            if let Err(error) = send.send(input).await {
+            send.send(input).await.map_err(|error| {
                 tracing::debug!(%error, "the voice input was rejected");
-                return Err("音声を送信できませんでした".to_owned());
-            }
+                "音声を送信できませんでした"
+            })?;
             if end {
                 send.close_send();
-                return Ok(());
+                return Ok::<_, &'static str>(true);
             }
-            // A closed feed is an utterance dropped without its end, which the
-            // host discards.
-            let Some(feed) = feeds.recv().await else {
-                return Err(String::new());
-            };
-            event = feed.into();
+            match feeds.recv().await {
+                Some(next) => event = next,
+                None => return Ok(false),
+            }
         }
     };
     let receiving = async {
         loop {
-            match receive.message::<w::Transcription>().await {
-                Ok(Some(transcription)) => {
-                    let message = transcription.to_owned_message();
-                    let report = Report::Text {
-                        utterance,
-                        text: message.text,
-                        is_final: message.is_final,
-                    };
-                    if reports.send(report).is_err() {
-                        return None;
-                    }
-                }
-                Ok(None) => return None,
-                Err(error) => {
+            let message = receive
+                .message::<w::Transcription>()
+                .await
+                .map_err(|error| {
                     tracing::debug!(%error, "the speech stream failed");
-                    return Some("音声認識に失敗しました".to_owned());
-                }
+                    "音声認識に失敗しました"
+                })?;
+            let Some(transcription) = message else {
+                return Ok(());
+            };
+            let transcription = transcription.to_owned_message();
+            if !transcription.is_final && !transcription.text.trim().is_empty() {
+                let _superseded = replies.send(Reply::Interim(transcription.text));
             }
         }
     };
     tokio::pin!(receiving);
     tokio::select! {
-        biased;
-        () = cancel.cancelled() => None,
-        sent = sending => match sent {
-            Ok(()) => receiving.await,
-            Err(reason) => (!reason.is_empty()).then_some(reason),
-        },
-        reason = &mut receiving => reason,
+        received = &mut receiving => received,
+        sent = sending => if sent? { receiving.await } else { Ok(()) },
     }
 }
 
-pub(super) async fn audio_worker(
-    clients: Clients,
+/// Plays what the companions on this device say, while they are read aloud.
+pub(super) async fn play(
+    host: Host,
     device: String,
-    mut enabled: watch::Receiver<bool>,
-    playback: PlaybackHandle,
-    stop: CancellationToken,
+    mut preferences: watch::Receiver<Preferences>,
+    speaker: Speaker,
+    updates: mpsc::Sender<Update>,
 ) {
     loop {
-        let yes = *enabled.borrow_and_update();
-        if yes {
-            let stream = async {
-                let mut stream = clients.voice.output(subscription(&device)).await?;
-                while let Some(message) = stream.message::<w::AudioOutput>().await? {
-                    // The playback thread owns the device, so a packet never
-                    // passes through the render loop.
-                    playback.push(&message.to_owned_message());
-                }
-                Ok::<_, connectrpc::ConnectError>(())
-            };
-            tokio::select! {
-                () = stop.cancelled() => break,
-                changed = enabled.changed() => { if changed.is_err() { break; } }
-                _ = stream => tokio::time::sleep(Duration::from_millis(500)).await,
-            }
-            playback.interrupt();
-        } else {
-            tokio::select! {
-                () = stop.cancelled() => break,
-                changed = enabled.changed() => { if changed.is_err() { break; } }
-            }
+        let on = preferences.borrow_and_update().speaker;
+        if on && let Err(error) = speaker.warm() {
+            // The first reply tries again, and says so if it fails too.
+            tracing::debug!(%error, "the speaker is not ready");
+        }
+        let changed = tokio::select! {
+            changed = preferences.wait_for(|now| now.speaker != on) => changed.map(drop),
+            () = listen(&host, &device, &speaker, &updates), if on => Ok(()),
+        };
+        speaker.interrupt();
+        if changed.is_err() {
+            return;
         }
     }
+}
+
+/// Plays one stream of replies until it breaks, and a moment longer so the next
+/// attempt does not follow at once.
+async fn listen(host: &Host, device: &str, speaker: &Speaker, updates: &mpsc::Sender<Update>) {
+    let subscription = w::AudioSubscription {
+        device_id: device.into(),
+        ..Default::default()
+    };
+    let played = async {
+        let mut stream = host.output(subscription).await?;
+        while let Some(message) = stream.message::<w::AudioOutput>().await? {
+            if let Err(error) = speaker.take(message.to_owned_message()) {
+                tracing::warn!(%error, "a reply cannot be played");
+                let notice = "音声出力を開けません。".into();
+                let _full = updates.try_send(Update::Notice(notice));
+            }
+        }
+        Ok::<_, connectrpc::ConnectError>(())
+    };
+    if let Err(error) = played.await {
+        tracing::debug!(%error, "the reply stream broke");
+    }
+    tokio::time::sleep(REOPEN).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sound::{Ears, Hearing};
     use anyhow::Context as _;
-    use connectrpc::{Response, Router, Server, ServiceStream, bidi_streaming_handler_fn};
+    use connectrpc::{Response, Router, ServiceStream, bidi_streaming_handler_fn};
     use futures_util::StreamExt as _;
+    use tokio_util::task::AbortOnDropHandle;
 
-    fn opened() -> w::AudioStart {
-        w::AudioStart {
-            device_id: "desktop".into(),
-            generation: 1,
-            sample_rate: VOICE_RATE,
-            ..Default::default()
-        }
-    }
+    /// The utterances the host was sent to their end, as the bytes of each.
+    type Recognized = mpsc::UnboundedReceiver<Vec<u8>>;
 
-    #[tokio::test]
-    async fn transcription_reaches_the_desktop_before_the_end() -> anyhow::Result<()> {
+    /// A host that hears `partial` at once, and takes a moment to recognize an
+    /// utterance after its end.
+    async fn host() -> Result<(Clients, Recognized, AbortOnDropHandle<()>)> {
+        let (recognized, utterances) = mpsc::unbounded_channel();
         let router = Router::new().route_bidi_stream(
             "ene.host.v2.VoiceService",
             "Input",
-            bidi_streaming_handler_fn(|_, requests: ServiceStream<w::AudioInput>| async move {
-                let replies: ServiceStream<w::Transcription> =
-                    Box::pin(requests.filter_map(|request| async move {
-                        let text = match request.map(|input| input.event) {
-                            Err(error) => return Some(Err(error)),
-                            Ok(Some(w::audio_input::Event::Pause(_))) => "partial",
-                            Ok(Some(w::audio_input::Event::End(_))) => "finished",
-                            Ok(_) => return None,
-                        };
-                        Some(Ok(w::Transcription {
-                            text: text.into(),
-                            is_final: text == "finished",
+            bidi_streaming_handler_fn(move |_, mut requests: ServiceStream<w::AudioInput>| {
+                let recognized = recognized.clone();
+                async move {
+                    let finished = async move {
+                        let mut heard = Vec::new();
+                        while let Some(input) = requests.next().await {
+                            match input?.event {
+                                Some(Event::Pcm(pcm)) => heard.extend(pcm),
+                                Some(Event::End(_)) => {
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                    let _closed = recognized.send(std::mem::take(&mut heard));
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(w::Transcription {
+                            is_final: true,
                             ..Default::default()
-                        }))
-                    }));
-                Response::ok(replies)
+                        })
+                    };
+                    let partial = w::Transcription {
+                        text: "partial".into(),
+                        ..Default::default()
+                    };
+                    let replies: ServiceStream<w::Transcription> = Box::pin(
+                        futures_util::stream::iter([Ok(partial)])
+                            .chain(futures_util::stream::once(finished)),
+                    );
+                    Response::ok(replies)
+                }
             }),
         );
-        let server = Server::bind("127.0.0.1:0")
-            .await
-            .map_err(anyhow::Error::from_boxed)?;
-        let endpoint = format!("http://{}", server.local_addr()?);
-        let server = tokio::spawn(server.serve(router));
-        let voice = w::VoiceServiceClient::new(
-            HttpClient::plaintext_http2_only(),
-            connectrpc::client::ClientConfig::new(endpoint.parse()?),
-        );
-        let (feed, feeds) = mpsc::channel(4);
-        let (reports, mut reported) = mpsc::unbounded_channel();
-        let capture = tokio::spawn(stream(
-            voice,
-            opened(),
-            1,
-            feeds,
-            reports,
-            CancellationToken::new(),
-        ));
-        feed.send(Feed::Pcm(vec![0, 0])).await?;
-        feed.send(Feed::Pause).await?;
+        let (clients, server) = crate::network::testing::host(router).await?;
+        Ok((clients, utterances, server))
+    }
 
-        let mut state = State {
-            utterance: 1,
-            ..Default::default()
-        };
-        let (updates, mut displayed) = mpsc::channel(8);
-        let sources = Sources {
-            clients: watch::channel(None).1,
-            activations: watch::channel(Vec::new()).1,
-            device: "desktop".into(),
-            reports: mpsc::unbounded_channel().0,
-            playback: PlaybackHandle::spawn(Default::default(), false, updates.clone()),
-        };
-        let partial = tokio::time::timeout(Duration::from_secs(5), reported.recv())
-            .await?
-            .context("partial transcription")?;
-        state.report(partial, &sources, &updates).await;
-        assert_eq!(state.diagnostics.interim_text, "partial");
-        assert!(
-            matches!(displayed.try_recv()?, Update::Transcription { text, is_final: false } if text == "partial")
-        );
+    /// The worker, and what a window would send it and see of it.
+    struct Bench {
+        events: mpsc::UnboundedSender<VoiceEvent>,
+        shown: watch::Receiver<VoiceStatus>,
+        notices: mpsc::Receiver<Update>,
+        _worker: AbortOnDropHandle<()>,
+        /// The worker's view of the host, which must stay open.
+        _host: (
+            watch::Sender<Option<Clients>>,
+            watch::Sender<Vec<w::Activation>>,
+        ),
+    }
 
-        feed.send(Feed::End).await?;
-        let final_reply = tokio::time::timeout(Duration::from_secs(5), reported.recv())
-            .await?
-            .context("final transcription")?;
-        assert!(matches!(
-            &final_reply,
-            Report::Text {
-                text,
-                is_final: true,
-                ..
-            } if text == "finished"
-        ));
-        state.stop();
-        state.report(final_reply, &sources, &updates).await;
-        assert_eq!(state.diagnostics.stt_status, "待機中");
-        tokio::time::timeout(Duration::from_secs(5), capture).await??;
-        server.abort();
+    impl Bench {
+        fn new(host: Option<Clients>) -> Self {
+            let (host, connected) = watch::channel(host);
+            let (activations, active) = watch::channel(vec![w::Activation {
+                device_id: "desktop".into(),
+                generation: 1,
+                ..Default::default()
+            }]);
+            let (status, shown) = watch::channel(VoiceStatus::default());
+            let (updates, notices) = mpsc::channel(4);
+            let speaker = Speaker::new(Ears::deaf());
+            let device = "desktop".into();
+            let worker = Worker::new(connected, active, device, speaker, updates, status);
+            let (events, heard) = mpsc::unbounded_channel();
+            let running = tokio::spawn(worker.run(heard));
+            Self {
+                events,
+                shown,
+                notices,
+                _worker: AbortOnDropHandle::new(running),
+                _host: (host, activations),
+            }
+        }
+
+        fn hear(&self, segments: impl IntoIterator<Item = Segment>) {
+            for segment in segments {
+                self.tell(VoiceEvent::Segment(segment));
+            }
+        }
+
+        fn tell(&self, event: VoiceEvent) {
+            self.events.send(event).ok();
+        }
+
+        /// Waits until the window is shown a status that `matches`.
+        async fn shows(&mut self, matches: impl FnMut(&VoiceStatus) -> bool) -> Result<()> {
+            let shown = self.shown.wait_for(matches);
+            tokio::time::timeout(Duration::from_secs(5), shown).await??;
+            Ok(())
+        }
+    }
+
+    const START: Segment = Segment::Start { held: None };
+
+    fn chunk(byte: u8) -> Segment {
+        Segment::Chunk { pcm: vec![byte; 2] }
+    }
+
+    #[tokio::test]
+    async fn the_window_sees_what_is_recognized_before_the_end() -> Result<()> {
+        let (clients, mut recognized, _server) = host().await?;
+        let mut bench = Bench::new(Some(clients));
+        bench.hear([START, chunk(1), Segment::Pause]);
+        bench.shows(|status| status.interim == "partial").await?;
+        bench.hear([Segment::Commit]);
+        bench
+            .shows(|status| status.recognition == Recognition::Recognizing)
+            .await?;
+        bench
+            .shows(|status| status.recognition == Recognition::Idle && status.interim.is_empty())
+            .await?;
+        assert_eq!(recognized.recv().await.context("utterance")?, [1, 1]);
+        Ok(())
+    }
+
+    /// Someone who goes on talking must not lose the sentence before.
+    #[tokio::test]
+    async fn an_utterance_is_recognized_even_once_the_next_one_begins() -> Result<()> {
+        let (clients, mut recognized, _server) = host().await?;
+        let bench = Bench::new(Some(clients));
+        bench.hear([START, chunk(1), Segment::Commit]);
+        bench.hear([START, chunk(2), Segment::Commit]);
+        let mut utterances = [
+            recognized.recv().await.context("first")?,
+            recognized.recv().await.context("second")?,
+        ];
+        utterances.sort();
+        assert_eq!(utterances, [[1, 1], [2, 2]]);
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_refused_stream_is_reported_instead_of_hanging() -> anyhow::Result<()> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = format!("http://{}", listener.local_addr()?);
-        drop(listener);
-        let voice = w::VoiceServiceClient::new(
-            HttpClient::plaintext_http2_only(),
-            connectrpc::client::ClientConfig::new(endpoint.parse()?),
-        );
-        let (_feed, feeds) = mpsc::channel(1);
-        let (reports, mut reported) = mpsc::unbounded_channel();
-        tokio::spawn(stream(
-            voice,
-            opened(),
-            3,
-            feeds,
-            reports,
-            CancellationToken::new(),
-        ));
-        let report = tokio::time::timeout(Duration::from_secs(5), reported.recv())
-            .await?
-            .context("failure report")?;
-        assert!(matches!(
-            report,
-            Report::Ended {
-                utterance: 3,
-                error: Some(_)
-            }
-        ));
+    async fn a_cancelled_utterance_is_never_recognized() -> Result<()> {
+        let (clients, mut recognized, _server) = host().await?;
+        let bench = Bench::new(Some(clients));
+        bench.hear([START, chunk(1), Segment::Cancel]);
+        bench.hear([START, chunk(2), Segment::Commit]);
+        assert_eq!(recognized.recv().await.context("second")?, [2, 2]);
+        assert!(recognized.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_utterance_nobody_hears_says_why() -> Result<()> {
+        let failed = |status: &VoiceStatus| matches!(status.recognition, Recognition::Failed(_));
+        let mut offline = Bench::new(None);
+        offline.hear([START]);
+        offline.shows(failed).await?;
+
+        let (gone, _, server) = host().await?;
+        drop(server);
+        let mut refused = Bench::new(Some(gone));
+        refused.hear([START]);
+        refused.shows(failed).await
+    }
+
+    #[tokio::test]
+    async fn a_microphone_that_fails_says_so_once() -> Result<()> {
+        let mut bench = Bench::new(None);
+        for level in 1..=2 {
+            bench.tell(VoiceEvent::Hearing(Hearing {
+                failure: Some("unplugged".into()),
+                level,
+                ..Hearing::default()
+            }));
+        }
+        bench.shows(|status| status.hearing.level == 2).await?;
+        assert!(matches!(bench.notices.try_recv(), Ok(Update::Notice(_))));
+        assert!(bench.notices.try_recv().is_err());
         Ok(())
     }
 }

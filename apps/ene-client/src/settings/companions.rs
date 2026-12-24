@@ -1,345 +1,179 @@
-//! `コンパニオン`: the companions and the characters they copy from.
-//!
-//! A character is a registered material: any of a mind, an avatar and a voice.
-//! A companion owns its own copies of those, its models and its residency.
-//! Every editor expands inline under its own row, and new items open where the
-//! `+` was pressed.
+//! `コンパニオン`: who lives with the person, and the files that carry one
+//! elsewhere.
 
-use super::{companion_form, *};
-use crate::ui::widgets::{ButtonStyle, StatusTone};
+mod files;
+mod form;
 
-/// The chapter body: header, collapsible create/import panels, then the lists.
-pub(super) fn render(
-    settings: &Settings,
-    snapshot: &w::Snapshot,
-    active: &str,
-    cx: &Context<Window>,
-) -> impl IntoElement {
-    let theme = Theme::strawberry_milk();
-    let header = widgets::chapter_header(
-        "コンパニオン",
-        "一緒に過ごすコンパニオンの性格・姿・声を設定します。キャラクターは、コンパニオンに写せる素材です。",
-        &theme,
-    );
-    let import_open = settings.creating(Form::Package);
-    let companions = snapshot
-        .companions
-        .iter()
-        .map(|companion| companion_row(settings, snapshot, companion, active, &theme, cx));
-    let characters = snapshot
-        .characters
-        .iter()
-        .map(|character| characters::row(character, &theme, cx));
-    div()
-        .w_full()
-        .v_flex()
-        .gap(px(16.))
-        .child(header)
-        .child(widgets::section_heading(
-            "コンパニオン",
-            Some(add_companion(settings, cx)),
-            &theme,
-        ))
-        .when(settings.creating(Form::Companion), |body| {
-            body.child(widgets::card(&theme).p(px(16.)).child(companion_form::render(
-                settings, snapshot, cx,
-            )))
-        })
-        .child(
-            div()
-                .w_full()
-                .v_flex()
-                .gap(px(10.))
-                .when(snapshot.companions.is_empty(), |list| {
-                    list.child(widgets::card(&theme).child(empty_line(
-                        "登録されているコンパニオンはありません。",
-                        &theme,
-                    )))
-                })
-                .children(companions),
-        )
-        .child(widgets::section_heading(
-            "キャラクター",
-            Some(import_button(settings, cx)),
-            &theme,
-        ))
-        .children(import_open.then(|| forms::form_body(settings, Form::Package, cx)))
-        .child(
-            div()
-                .w_full()
-                .v_flex()
-                .gap(px(10.))
-                .when(snapshot.characters.is_empty(), |list| {
-                    list.child(widgets::card(&theme).child(empty_line(
-                        "キャラクターがいません。パッケージを読み込むか、コンパニオンを書き出して追加できます。",
-                        &theme,
-                    )))
-                })
-                .children(characters),
-        )
-}
+use super::{
+    controls::{Pick, action, button, more, on, pick},
+    host,
+    sheet::{confirm, edit},
+    tell,
+};
+use crate::{network::Clients, ui::icons::Icon};
+use anyhow::Result;
+use ene_rpc as w;
+use files::{Export, import};
+use form::CompanionForm;
+use gpui::{
+    App, ParentElement as _, SharedString, Styled as _,
+    base::StyledExt as _,
+    component::{
+        menu::PopupMenuItem,
+        setting::{SettingField, SettingGroup, SettingItem},
+        switch::Switch,
+    },
+    div,
+};
+use std::rc::Rc;
 
-fn empty_line(text: &'static str, theme: &Theme) -> AnyElement {
-    div()
-        .px(px(16.))
-        .py(px(18.))
-        .text_xs()
-        .text_color(theme.ink_muted)
-        .child(text)
-        .into_any_element()
-}
-
-fn import_button(settings: &Settings, cx: &Context<Window>) -> AnyElement {
-    let importing = settings.creating(Form::Package);
-    widgets::action_button(
-        "comp-toggle-import",
-        if importing {
-            "読込を閉じる"
-        } else {
-            "読み込む"
-        },
-        ButtonStyle::new(if importing { Tone::Soft } else { Tone::Ghost }).icon(Icon::Upload),
-        cx,
-        move |window, gpui, cx| {
-            if window.editor().creating(Form::Package) {
-                window.editor().close_form();
-            } else {
-                let specs = [FieldSpec::line("パッケージファイルパス", String::new())];
-                window
-                    .editor()
-                    .open(Form::Package, String::new(), specs, gpui, cx);
-            }
-            cx.notify();
-        },
-    )
-}
-
-fn add_companion(settings: &Settings, cx: &Context<Window>) -> AnyElement {
-    let open = settings.creating(Form::Companion);
-    widgets::action_button(
-        "add-companion",
-        if open {
-            "閉じる"
-        } else {
-            "コンパニオンを追加"
-        },
-        ButtonStyle::new(if open { Tone::Ghost } else { Tone::Primary }).icon(if open {
-            Icon::Close
-        } else {
-            Icon::Plus
-        }),
-        cx,
-        move |window, gpui, cx| {
-            if open {
-                window.editor().close_form();
-            } else {
-                companion_form::open_new(window, gpui, cx);
-            }
-            cx.notify();
-        },
-    )
-}
-
-/// One companion card: identity, residency switch, actions and the editor.
-fn companion_row(
-    settings: &Settings,
-    snapshot: &w::Snapshot,
-    companion: &w::Companion,
-    active: &str,
-    theme: &Theme,
-    cx: &Context<Window>,
-) -> AnyElement {
-    let id = companion.id.clone();
-    let resident = is_resident(snapshot, companion);
-    let row = widgets::row(
-        identity(companion, active, theme),
-        controls(settings, companion, resident, theme, cx),
-    )
-    .px(px(16.))
-    .py(px(12.));
-    let editor = settings
-        .editing(Form::Companion, &id)
-        .then(|| companion_form::render(settings, snapshot, cx));
-    widgets::card(theme)
-        .child(row)
-        .children(editor.map(|editor| widgets::expansion_fence(theme, editor)))
-        .when(settings.editing(Form::Package, &id), |card| {
-            card.child(widgets::expansion_fence(
-                theme,
-                forms::form_body(settings, Form::Package, cx),
-            ))
-        })
-        .into_any_element()
-}
-
-/// The left column: the name with its `対話中` pill and the persona. The pill
-/// says the pod is talking with this companion, not that its avatar is drawn:
-/// a companion that is not resident has no body on this screen.
-fn identity(companion: &w::Companion, active: &str, theme: &Theme) -> AnyElement {
-    let is_current = companion.id == active;
-    div()
-        .flex_1()
-        .min_w_0()
-        .v_flex()
-        .gap(px(2.))
-        .child(
-            div()
-                .h_flex()
-                .gap(px(8.))
-                .child(widgets::title(companion.name.clone(), theme).truncate())
-                .when(is_current, |line| {
-                    line.child(StatusTone::Ok.pill("対話中", theme))
-                }),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.ink_muted)
-                .truncate()
-                .child(companion.profile.persona.clone()),
-        )
-        .into_any_element()
-}
-
-/// The right column: the residency switch, the editor toggle and delete.
-fn controls(
-    settings: &Settings,
-    companion: &w::Companion,
-    resident: bool,
-    theme: &Theme,
-    cx: &Context<Window>,
-) -> AnyElement {
-    let editing = settings.editing(Form::Companion, &companion.id);
-    div()
-        .flex_none()
-        .h_flex()
-        .gap(px(8.))
-        .child(residency_switch(companion, resident, theme, cx))
-        .child(action_menu::menu(
-            format!("companion-menu-{}", companion.id),
-            format!("{}の操作", companion.name),
-            vec![
-                edit_button(companion, editing, cx),
-                export_button(companion, cx),
-                delete_button(companion, cx),
-            ],
-        ))
-        .into_any_element()
-}
-
-/// The `常駐` caption and the switch that moves this companion in or out.
-fn residency_switch(
-    companion: &w::Companion,
-    resident: bool,
-    theme: &Theme,
-    cx: &Context<Window>,
-) -> AnyElement {
-    let id = companion.id.clone();
-    let target = companion.clone();
-    div()
-        .h_flex()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_xs()
-                .text_color(if resident {
-                    theme.mint_fg
-                } else {
-                    theme.ink_muted
-                })
-                .child(if resident { "常駐中" } else { "常駐" }),
-        )
-        .child(crate::ui::widgets::toggle_switch(
-            format!("companion-resident-{id}"),
-            resident,
-            true,
-            theme,
-            widgets::deferred(cx, move |window, _, cx| {
-                window.apply_settings(save::resident_action(&target, !resident), cx);
-                if !resident {
-                    window.apply_settings(Action::Activate(target.id.clone()), cx);
-                }
-            }),
-        ))
-        .into_any_element()
-}
-
-/// Opens and closes the inline companion editor.
-fn edit_button(
-    companion: &w::Companion,
-    editing: bool,
-    cx: &Context<Window>,
-) -> action_menu::Command {
-    let id = companion.id.clone();
-    let draft = companion.clone();
-    action_menu::Command::new(
-        if editing {
-            "編集を閉じる"
-        } else {
-            "コンパニオンを編集"
-        },
-        Icon::SlidersVertical,
-        cx,
-        {
-            let target = id;
-            move |window, gpui, cx| {
-                if window.editor().editing(Form::Companion, &target) {
-                    window.editor().close_form();
-                } else {
-                    companion_form::open(window, draft.clone(), gpui, cx);
-                }
-                cx.notify();
-            }
-        },
-    )
-}
-
-/// Opens the package form that writes this companion out as a character.
-fn export_button(companion: &w::Companion, cx: &Context<Window>) -> action_menu::Command {
-    let id = companion.id.clone();
-    action_menu::Command::new(
-        "書き出し",
-        Icon::Download,
-        cx,
-        move |window, gpui, cx| {
-            let settings = window.editor();
-            settings.export_profile = true;
-            settings.export_avatar = true;
-            settings.export_voice = true;
-            let specs = [FieldSpec::line("保存先ファイルパス", String::new())];
-            settings.open(Form::Package, id.clone(), specs, gpui, cx);
-            cx.notify();
-        },
-    )
-}
-
-/// Deletes the companion, arming first and executing on the second press.
-fn delete_button(companion: &w::Companion, cx: &Context<Window>) -> action_menu::Command {
-    let id = companion.id.clone();
-    let name = companion.name.clone();
-    action_menu::Command::new(
-        "コンパニオンを削除",
-        Icon::Trash,
-        cx,
-        move |window, gpui, cx| {
-            window.confirm_action(
-                Confirmation::delete("コンパニオンを削除しますか？", name.clone()),
-                Action::DeleteCompanion(w::Id {
-                    id: id.clone(),
-                    ..Default::default()
-                }),
-                gpui,
+pub(super) fn groups(cx: &App) -> Vec<SettingGroup> {
+    let companions = host(cx).snapshot.companions.iter();
+    let create = action("新しいコンパニオン", "作る", |cx| {
+        // Until it is given a body of its own, it borrows one that is there.
+        let mut dressed = host(cx).snapshot.companions.iter();
+        let dressed = dressed.find(|companion| !companion.avatar.is_empty());
+        let companion = w::Companion {
+            avatar: dressed.map_or_else(String::new, |other| other.avatar.clone()),
+            ..Default::default()
+        };
+        edit(CompanionForm::new(companion, cx), cx);
+    });
+    let take_in = action(
+        "書き出したファイルから迎える",
+        "ファイルを選ぶ",
+        |cx| {
+            pick(
+                Pick::File,
+                "コンパニオンのファイルを選ぶ",
                 cx,
+                |path, cx| {
+                    import(path, String::new(), cx);
+                },
             );
         },
-    )
+    );
+    vec![
+        SettingGroup::new()
+            .title("コンパニオン")
+            .items(companions.map(|companion| row(companion, cx))),
+        SettingGroup::new()
+            .title("迎える")
+            .item(create.description("名前・性格・姿・声を決めて作ります。"))
+            .item(take_in),
+    ]
 }
 
-/// The residency the row shows: the persisted intent or a live activation.
-fn is_resident(snapshot: &w::Snapshot, companion: &w::Companion) -> bool {
-    companion.resident
-        || snapshot
-            .activations
-            .iter()
-            .any(|activation| activation.companion_id == companion.id)
+/// One companion: whether it lives here, and what can be done with it.
+fn row(companion: &w::Companion, cx: &App) -> SettingItem {
+    let here = host(cx).here().any(|living| living.id == companion.id);
+    let persona = companion.profile.persona.lines().next();
+    let persona = persona.unwrap_or_default().to_owned();
+    let shown = Rc::new(companion.clone());
+    let field = SettingField::render(move |_, _, _| {
+        let id = &shown.id;
+        let live = Switch::new(SharedString::from(format!("companion-here-{id}")))
+            .label("常駐")
+            .accessibility_label(format!("{} をこの端末に常駐させる", shown.name))
+            .checked(here)
+            .on_change({
+                let shown = shown.clone();
+                move |here, _, cx| {
+                    let device = here.then(|| host(cx).device.clone());
+                    let (device, id) = (device.unwrap_or_default(), shown.id.clone());
+                    tell(cx, async move |clients| live(&clients, id, device).await);
+                }
+            });
+        let change = button(format!("companion-edit-{id}"), &shown.name, "編集").on_click(on(
+            &shown,
+            |companion, cx| {
+                edit(CompanionForm::new(companion.clone(), cx), cx);
+            },
+        ));
+        let menu = shown.clone();
+        div()
+            .h_flex()
+            .gap_2()
+            .child(live)
+            .child(change)
+            .child(more(id, &shown.name, move || commands(&menu)))
+    });
+    SettingItem::new(companion.name.clone(), field).description(persona)
+}
+
+/// Has a companion live on `device`, or nowhere without one.
+async fn live(clients: &Clients, companion: String, device: String) -> Result<()> {
+    let place = w::ActivationRequest {
+        device_id: device,
+        companion_id: companion,
+        ..Default::default()
+    };
+    clients.device.activate(place).await?;
+    Ok(())
+}
+
+fn commands(companion: &Rc<w::Companion>) -> Vec<PopupMenuItem> {
+    let copy = PopupMenuItem::new("複製").icon(Icon::Copy);
+    let replace = PopupMenuItem::new("ファイルの内容で上書き").icon(Icon::Upload);
+    let export = PopupMenuItem::new("書き出し").icon(Icon::Download);
+    let delete = PopupMenuItem::new("削除").icon(Icon::Trash).danger();
+    vec![
+        copy.on_click(on(companion, |companion, cx| {
+            edit(CompanionForm::new(copy_of(companion), cx), cx);
+        })),
+        replace.on_click(on(companion, overwrite)),
+        export.on_click(on(companion, |companion, cx| {
+            edit(Export::of(companion), cx)
+        })),
+        delete.on_click(on(companion, |companion, cx| {
+            let id = w::Id {
+                id: companion.id.clone(),
+                ..Default::default()
+            };
+            let detail = format!("{} を削除します。元に戻せません。", companion.name);
+            confirm(
+                "コンパニオンを削除しますか？",
+                detail,
+                "削除する",
+                cx,
+                move |cx| {
+                    let id = id.clone();
+                    tell(cx, async move |clients| {
+                        clients.state.delete_companion(id).await
+                    });
+                },
+            );
+        })),
+    ]
+}
+
+/// Another companion that starts out as `companion` is.
+fn copy_of(companion: &w::Companion) -> w::Companion {
+    w::Companion {
+        id: String::new(),
+        revision: 0,
+        name: format!("{} のコピー", companion.name),
+        ..companion.clone()
+    }
+}
+
+/// Has a companion take on what a file holds, once the person agreed to it.
+fn overwrite(companion: &w::Companion, cx: &mut App) {
+    let (id, name) = (companion.id.clone(), companion.name.clone());
+    pick(
+        Pick::File,
+        "コンパニオンのファイルを選ぶ",
+        cx,
+        move |path, cx| {
+            confirm(
+                "このコンパニオンを上書きしますか？",
+                format!(
+                    "{name} の性格・姿・声を、選んだファイルの内容で置き換えます。元に戻せません。"
+                ),
+                "上書きする",
+                cx,
+                move |cx| import(path.clone(), id.clone(), cx),
+            );
+        },
+    );
 }

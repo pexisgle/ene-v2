@@ -1,45 +1,175 @@
 //! Asks before a companion acts: rules and the mode decide, the policy model
 //! judges in the auto mode, and a person answers the rest on a card or in
 //! conversation. An approval holds the exact call it allows.
+
 use crate::{
     actor::{Actor, Host, id},
     error::{denied, invalid, missing},
     inbox,
-    model::Models,
+    model::Assignment,
     store,
 };
 use anyhow::Result;
 use ene_core::{
     event::Event,
     policy::{
-        DialogueAnswer, Gate, Mode, PermissionIntent, Rule, RuleEffect, RunGrant, Subject,
-        assessment, dialogue_answer, receiver_covered, run_grant_applies,
+        DialogueAnswer, Gate, Grant, Mode, PermissionIntent, Risk, Rule, RuleEffect, Scope,
+        Subject, assessment, dialogue_answer, grant_applies, receiver_covered,
     },
 };
-use ene_rpc::{self as w, approval_answer::Choice, event::Payload, model_selection::Role};
-use futures_util::future::BoxFuture;
-use std::{future::Future, time::Duration};
+use ene_rpc::{
+    self as w,
+    approval_answer::Choice,
+    audit_entry::{Decision as Audited, Source},
+    event::Payload,
+    model_selection::Role,
+};
+use sqlx::SqliteConnection;
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    future::Future,
+    time::Duration,
+};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 /// How long the policy model may take before a person is asked instead.
 const ASSESSMENT_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub(crate) struct Pending {
-    pub card: w::Approval,
-    pub(crate) intent: PermissionIntent,
-    pub(crate) response: oneshot::Sender<bool>,
-}
-
+/// One call of a turn or a run, as an approval binds it.
 #[derive(Clone)]
 pub(crate) struct Operation {
     pub companion: String,
-    pub run: String,
+    /// What the call belongs to, and what its approval ends with.
+    pub scope: Scope,
+    /// What the person asked for, which the policy model reads.
     pub brief: String,
     pub cancel: CancellationToken,
 }
 
-/// Permission to run one exact call within one run.
+impl Operation {
+    /// A call of one work run, which ends when the run does.
+    pub(crate) fn run(
+        companion: &str,
+        run: &str,
+        brief: String,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            companion: companion.to_owned(),
+            scope: Scope::Run(run.to_owned()),
+            brief,
+            cancel,
+        }
+    }
+
+    /// A call of one dialogue turn, which ends with the turn.
+    pub(crate) fn turn(
+        companion: &str,
+        turn: &str,
+        input: &str,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            companion: companion.to_owned(),
+            scope: Scope::Turn(turn.to_owned()),
+            brief: input.to_owned(),
+            cancel,
+        }
+    }
+}
+
+/// One card waiting for a person.
+pub(crate) struct Pending {
+    pub card: w::Approval,
+    /// The call the card asks about, as "allow for this scope" would keep it.
+    pub grant: Grant,
+    pub response: oneshot::Sender<bool>,
+}
+
+/// The approval cards a person may answer, and what a person allowed for the
+/// turn or run each call belongs to. Nothing else changes them.
+#[derive(Default)]
+pub(crate) struct Approvals {
+    /// Counts the times a receiver changed; an approval given before the last
+    /// change fails its final check.
+    revision: u64,
+    pending: BTreeMap<String, Pending>,
+    /// What a person allowed for the rest of one turn or run. Kept in memory
+    /// only.
+    grants: Vec<Grant>,
+}
+
+impl Approvals {
+    /// The cards a snapshot shows.
+    pub(crate) fn cards(&self) -> impl Iterator<Item = &w::Approval> {
+        self.pending.values().map(|pending| &pending.card)
+    }
+
+    /// Whether a card is still waiting for a person.
+    pub(crate) fn is_open(&self, card: &str) -> bool {
+        self.pending.contains_key(card)
+    }
+
+    /// Whether a turn or a run waits for a person.
+    pub(crate) fn waits_for(&self, companion: &str, scope: &Scope) -> bool {
+        self.pending
+            .values()
+            .any(|pending| pending.grant.belongs_to(companion, scope))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Puts a card on the list, so a person may answer it.
+    pub(crate) fn open(&mut self, pending: Pending) {
+        self.pending.insert(pending.card.id.clone(), pending);
+    }
+
+    /// Refuses every card `picked` names: dropping its sender already answers
+    /// the waiting call no.
+    pub(crate) fn refuse(&mut self, picked: impl Fn(&w::Approval) -> bool) {
+        self.pending.retain(|_, pending| !picked(&pending.card));
+    }
+
+    /// Keeps what a person allowed for the rest of its turn or run.
+    pub(crate) fn allow(&mut self, grant: Grant) {
+        self.grants.push(grant);
+    }
+
+    /// Whether a person already allowed this.
+    pub(crate) fn allows(&self, grant: &Grant) -> bool {
+        self.grants.contains(grant)
+    }
+
+    /// Ends a turn or a run: its cards are answered no and what a person
+    /// allowed for it goes. Returns whether a card was still waiting.
+    pub(crate) fn end(&mut self, companion: &str, scope: &Scope) -> bool {
+        let waiting = self.waits_for(companion, scope);
+        self.pending
+            .retain(|_, pending| !pending.grant.belongs_to(companion, scope));
+        self.grants
+            .retain(|grant| !grant.belongs_to(companion, scope));
+        waiting
+    }
+
+    /// A receiver changed: what a person allowed goes with the receivers it was
+    /// given for, and an approval given before fails its final check.
+    pub(crate) fn changed(&mut self) {
+        self.revision += 1;
+        self.grants.clear();
+    }
+
+    /// Drops every card and every grant, as an erasure does.
+    pub(crate) fn clear(&mut self) {
+        self.changed();
+        self.pending.clear();
+    }
+}
+
+/// Permission to run one exact call within one turn or run.
 pub(crate) struct Authorization {
     operation: Operation,
     intent: PermissionIntent,
@@ -47,9 +177,10 @@ pub(crate) struct Authorization {
 }
 
 impl Authorization {
-    /// Checks, right before execution, that the run is live and the call allowed.
+    /// Checks, right before execution, that the turn or run is still live and
+    /// that no receiver changed since the person answered.
     pub(crate) fn verify(&self, actor: &Actor) -> Result<()> {
-        if self.operation.cancel.is_cancelled() || self.revision != actor.approvals.revision {
+        if self.revision != actor.approvals.revision {
             return Err(denied("operation is no longer authorized"));
         }
         check_operation(actor, &self.operation, &self.intent)
@@ -58,10 +189,16 @@ impl Authorization {
 
 /// What the policy model needs, read on the actor and used off it.
 struct Assessment {
-    models: Models,
-    selection: w::ModelSelection,
-    connection: w::Connection,
+    assignment: Assignment,
     policy: String,
+}
+
+/// Who still has to allow a call the rules did not refuse.
+enum Decision {
+    Allowed,
+    /// The policy model reads it first.
+    Assess(Box<Assessment>),
+    AskPerson,
 }
 
 impl Host {
@@ -70,68 +207,67 @@ impl Host {
         operation: &Operation,
         intent: PermissionIntent,
     ) -> Result<Authorization> {
-        let (seen, seen_action) = (operation.clone(), intent.clone());
-        let (decision, assessment, revision) = self
-            .call(move |actor| Box::pin(async move { decide(actor, &seen, &seen_action).await }))
+        let (seen, action) = (operation.clone(), intent.clone());
+        let (decision, revision) = self
+            .call(async move |actor| {
+                let decision = decide(actor, &seen, &action).await?;
+                Ok((decision, actor.approvals.revision))
+            })
             .await?;
         let authorization = Authorization {
             operation: operation.clone(),
             intent,
             revision,
         };
-        let ask_person = match decision {
-            Gate::Allow => false,
-            Gate::Deny => return Err(denied("operation prohibited")),
-            Gate::Ask => true,
-            Gate::Assess => !assess(assessment, operation, &authorization.intent).await,
+        let source = match decision {
+            Decision::Allowed => Some(Source::Rule),
+            Decision::Assess(assessment) => assess(assessment, operation, &authorization.intent)
+                .await
+                .then_some(Source::Assessment),
+            Decision::AskPerson => None,
         };
-        if ask_person {
-            let (seen, action) = (operation.clone(), authorization.intent.clone());
-            let response = self
-                .call(move |actor| Box::pin(async move { ask(actor, &seen, action).await }))
-                .await?;
-            tokio::select! {
-                () = operation.cancel.cancelled() => return Err(denied("operation cancelled")),
-                allowed = response => if !allowed.unwrap_or(false) {
-                    return Err(denied("operation refused"));
-                },
-            }
-        } else {
-            let name = authorization.intent.operation().to_owned();
-            let source = if decision == Gate::Assess {
-                "assessment"
-            } else {
-                "rule"
-            };
-            self.call(move |actor| {
-                Box::pin(async move {
-                    store::audit(&mut *actor.db.acquire().await?, &name, "allowed", source).await
-                })
-            })
-            .await?;
+        match source {
+            Some(source) => self.audited(&authorization.intent, source).await?,
+            None => asked(self, &authorization).await?,
         }
         if operation.cancel.is_cancelled() {
             return Err(denied("operation cancelled"));
         }
         Ok(authorization)
     }
-}
 
-/// Whether a call that returned did what it said, as its hooks are told: only a
-/// device can return a call it failed.
-pub(crate) trait Outcome {
-    fn failed(&self) -> bool {
-        false
+    /// Records what a call was allowed as, so a person can read it back.
+    async fn audited(&self, intent: &PermissionIntent, source: Source) -> Result<()> {
+        let name = intent.operation().to_owned();
+        self.call(async move |actor| {
+            store::audit(
+                &mut *actor.db.acquire().await?,
+                &name,
+                Audited::Allowed,
+                source,
+            )
+            .await
+        })
+        .await
     }
 }
 
-impl Outcome for String {}
-
-impl Outcome for () {}
-
-impl Outcome for w::OperationResult {
-    fn failed(&self) -> bool {
-        self.outcome != w::Outcome::Completed
+/// Asks a person, and refuses the call if they do not allow it or its turn or
+/// run ends first.
+async fn asked(host: &Host, authorization: &Authorization) -> Result<()> {
+    let (seen, action) = (
+        authorization.operation.clone(),
+        authorization.intent.clone(),
+    );
+    let response = host
+        .call(async move |actor| ask(actor, &seen, action).await)
+        .await?;
+    tokio::select! {
+        () = authorization.operation.cancel.cancelled() => Err(denied("operation cancelled")),
+        allowed = response => match allowed.unwrap_or(false) {
+            true => Ok(()),
+            false => Err(denied("operation refused")),
+        },
     }
 }
 
@@ -139,41 +275,40 @@ impl Outcome for w::OperationResult {
 /// refuse, then the approval decides; one actor turn verifies it and commits what
 /// the call needs, so nothing it was bound to changes in between; the call runs
 /// off the actor, and the hooks are told how it ended.
-pub(crate) async fn guarded<P, T, C, F, Fut>(
+pub(crate) async fn guarded<P, C, F, Fut>(
     host: &Host,
     operation: &Operation,
     intent: PermissionIntent,
     commit: C,
     finish: F,
-) -> Result<T>
+) -> Result<crate::agent::ToolOutput>
 where
-    C: for<'a> FnOnce(&'a mut Actor, &'a PermissionIntent) -> BoxFuture<'a, Result<P>>
-        + Send
-        + 'static,
+    C: AsyncFnOnce(&mut Actor, &PermissionIntent) -> Result<P> + Send + 'static,
     P: Send + 'static,
     F: FnOnce(P) -> Fut + Send,
-    Fut: Future<Output = Result<T>> + Send,
-    T: Outcome + Send,
+    Fut: Future<Output = Result<crate::agent::ToolOutput>> + Send,
 {
     let call = async {
         if operation.cancel.is_cancelled() {
             return Err(denied("operation cancelled"));
         }
-        crate::plugins::before_tool(host, operation, &intent).await?;
+        host.plugins.before_tool(operation, &intent).await?;
         let authorization = host.authorize(operation, intent.clone()).await?;
         let prepared = host
-            .call(move |actor| {
-                Box::pin(async move {
-                    authorization.verify(actor)?;
-                    commit(actor, &authorization.intent).await
-                })
+            .call(async move |actor| {
+                authorization.verify(actor)?;
+                commit(actor, &authorization.intent).await
             })
             .await?;
         finish(prepared).await
     };
     let result = call.await;
-    let failed = result.as_ref().map_or(true, Outcome::failed);
-    crate::plugins::observe_tool(host, operation, intent.operation(), failed).await;
+    let failed = result
+        .as_ref()
+        .map_or(true, |answer: &crate::agent::ToolOutput| answer.failed);
+    host.plugins
+        .observe_tool(operation, intent.operation(), failed)
+        .await;
     result
 }
 
@@ -181,55 +316,41 @@ async fn decide(
     actor: &mut Actor,
     operation: &Operation,
     action: &PermissionIntent,
-) -> Result<(Gate, Option<Assessment>, u64)> {
+) -> Result<Decision> {
     check_operation(actor, operation, action)?;
     let mut db = actor.db.acquire().await?;
     let (policy, rules) = crate::configuration::policy_rules(&mut db).await?;
-    let mut decision = evaluate(action, &policy, &rules);
-    if matches!(decision, Gate::Ask | Gate::Assess)
-        && granted_for_run(actor, &rules, operation, action)
-    {
-        decision = Gate::Allow;
-    }
-    if decision == Gate::Deny {
-        store::audit(&mut db, action.operation(), "denied", "rule").await?;
+    match evaluate(action, &policy, &rules) {
+        Gate::Deny => {
+            store::audit(&mut db, action.operation(), Audited::Denied, Source::Rule).await?;
+            return Err(denied("operation prohibited"));
+        }
+        Gate::Allow => return Ok(Decision::Allowed),
+        Gate::Ask | Gate::Assess if granted(actor, &rules, operation, action) => {
+            return Ok(Decision::Allowed);
+        }
+        Gate::Ask => return Ok(Decision::AskPerson),
+        Gate::Assess => {}
     }
     drop(db);
-    let assessment = if decision == Gate::Assess {
-        let companion = actor.companion(&operation.companion).await?;
-        actor
-            .selection(&companion, Role::Policy)
-            .await
-            .ok()
-            .map(|(selection, connection)| Assessment {
-                models: actor.models.clone(),
-                selection,
-                connection,
-                policy: policy.text,
-            })
-    } else {
-        None
+    let companion = actor.companion(&operation.companion).await?;
+    // Without a policy model, a person decides.
+    let Ok(assignment) = actor.assigned(Some(&companion), Role::Policy).await else {
+        return Ok(Decision::AskPerson);
     };
-    Ok((decision, assessment, actor.approvals.revision))
+    Ok(Decision::Assess(Box::new(Assessment {
+        assignment,
+        policy: policy.text,
+    })))
 }
 
 /// Asks the policy model; anything short of a confident allow asks a person.
-async fn assess(
-    input: Option<Assessment>,
-    operation: &Operation,
-    action: &PermissionIntent,
-) -> bool {
-    let Some(input) = input else {
-        return false;
-    };
+async fn assess(input: Box<Assessment>, operation: &Operation, action: &PermissionIntent) -> bool {
     let Ok(Some(data)) = assessment::payload(action, &operation.brief, &input.policy) else {
         return false;
     };
     let ruling = async {
-        let model = input
-            .models
-            .model(input.selection, input.connection)
-            .await?;
+        let model = input.assignment.open().await?;
         assessment::permits(&model.text(assessment::PROMPT, &data).await?)
     };
     tokio::select! {
@@ -243,65 +364,48 @@ pub(crate) async fn ask(
     operation: &Operation,
     action: PermissionIntent,
 ) -> Result<oneshot::Receiver<bool>> {
-    if operation.cancel.is_cancelled() {
-        return Err(denied("operation cancelled"));
-    }
     check_operation(actor, operation, &action)?;
-    let (_, rules) = crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
+    let mut tx = actor.db.begin().await?;
+    let (_, rules) = crate::configuration::policy_rules(&mut tx).await?;
     let rules = saved_rules(&rules);
     // An ask rule wins over any allow, so "always allow" would not take effect.
     let asked = ene_core::policy::ruled(&action, &rules) == Some(RuleEffect::Ask);
     let card = w::Approval {
         id: id(),
         companion_id: operation.companion.clone(),
-        run_id: operation.run.clone(),
+        scope: Some(match &operation.scope {
+            Scope::Turn(turn) => w::approval::Scope::TurnId(turn.clone()),
+            Scope::Run(run) => w::approval::Scope::RunId(run.clone()),
+        }),
         operation: action.operation().to_owned(),
         receiver: action.receiver().to_owned(),
         arguments_json: serde_json::to_string(action.arguments())?,
-        device_id: action
-            .device()
-            .map_or_else(String::new, |(device, _)| device.clone()),
         always: (!asked).then(|| always_rule(&action)).transpose()?.into(),
-        for_run: run_grant_applies(&action, &rules, &operation.run),
-        title: action.title_text().to_owned(),
+        for_scope: grant_applies(&action, &rules),
+        title: action.title().to_owned(),
         subjects: action.subjects().iter().map(Subject::text).collect(),
-        receiver_label: action.receiver_label_text().to_owned(),
-        risk: card_risk(&action).into(),
-        grant_scope: if in_dialogue_turn(actor, operation, &action) {
-            w::GrantScope::Turn
-        } else {
-            w::GrantScope::Run
+        receiver_label: action.receiver_label().to_owned(),
+        risk: match action.risk() {
+            Risk::ReadOnly => w::ApprovalRisk::ReadOnly,
+            Risk::Change => w::ApprovalRisk::Change,
+            Risk::Command => w::ApprovalRisk::Command,
         }
         .into(),
         ..Default::default()
     };
-    store::audit(
-        &mut *actor.db.acquire().await?,
-        &card.operation,
-        "pending",
-        "card",
-    )
-    .await?;
-    let (response, receive) = oneshot::channel();
-    inbox::push(
-        &mut *actor.db.acquire().await?,
-        &card.companion_id,
-        &card.id,
-        &Event::ApprovalPending {
-            operation: card.operation.clone(),
-        },
-    )
-    .await?;
-    actor.emit(Payload::Approval(Box::new(card.clone())));
-    let pending = Pending {
-        card,
-        intent: action,
-        response,
+    store::audit(&mut tx, &card.operation, Audited::Pending, Source::Card).await?;
+    let event = Event::ApprovalPending {
+        operation: card.operation.clone(),
     };
-    actor
-        .approvals
-        .pending
-        .insert(pending.card.id.clone(), pending);
+    inbox::push(&mut tx, &card.companion_id, &card.id, &event).await?;
+    tx.commit().await?;
+    let (response, receive) = oneshot::channel();
+    actor.emit(Payload::Approval(Box::new(card.clone())));
+    actor.approvals.open(Pending {
+        card,
+        grant: Grant::of(&operation.companion, &operation.scope, &action),
+        response,
+    });
     Ok(receive)
 }
 
@@ -311,19 +415,17 @@ pub(crate) async fn answer(actor: &mut Actor, request: w::ApprovalAnswer) -> Res
         .as_known()
         .filter(|choice| *choice != Choice::Unspecified)
         .ok_or_else(|| invalid("approval choice required"))?;
-    resolve(actor, &request.id, choice, "card").await?;
+    resolve(actor, &request.id, choice, Source::Card).await?;
     Ok(w::Empty::default())
 }
 
 /// Treats a person's direct message as an answer when it is one: a bare "いいよ"
 /// answers the companion's only pending card, `承認 <id>` the card it names.
-pub(crate) async fn answer_in_conversation(
-    actor: &mut Actor,
-    companion: &str,
-    text: &str,
-) -> Result<bool> {
+/// Answers whether it was one. The message stands whatever becomes of the card,
+/// so a card that could not be resolved is only logged.
+pub(crate) async fn answer_in_conversation(actor: &mut Actor, companion: &str, text: &str) -> bool {
     let Some(DialogueAnswer { allow, id }) = dialogue_answer(text) else {
-        return Ok(false);
+        return false;
     };
     let mut cards = actor
         .approvals
@@ -336,121 +438,91 @@ pub(crate) async fn answer_in_conversation(
         None => cards.next().filter(|_| cards.next().is_none()),
     };
     let Some(target) = target else {
-        return Ok(false);
+        return false;
     };
     let choice = if allow { Choice::Allow } else { Choice::Deny };
-    resolve(actor, &target, choice, "conversation").await?;
-    Ok(true)
+    if let Err(error) = resolve(actor, &target, choice, Source::Conversation).await {
+        tracing::warn!(%error, "an approval was not answered from the conversation");
+        return false;
+    }
+    true
 }
 
-async fn resolve(actor: &mut Actor, id: &str, choice: Choice, source: &str) -> Result<()> {
-    let Some(pending) = actor.approvals.pending.get(id) else {
+async fn resolve(actor: &mut Actor, id: &str, choice: Choice, source: Source) -> Result<()> {
+    let Entry::Occupied(pending) = actor.approvals.pending.entry(id.to_owned()) else {
         return Err(missing("approval no longer pending"));
     };
-    if choice == Choice::AlwaysAllow && pending.card.always.as_option().is_none() {
+    let card = &pending.get().card;
+    if choice == Choice::AlwaysAllow && card.always.is_unset() {
         return Err(invalid("this approval offers no standing rule"));
     }
-    if choice == Choice::AllowForRun && !pending.card.for_run {
-        return Err(invalid("this approval cannot cover the run"));
+    if choice == Choice::AllowForScope && !card.for_scope {
+        return Err(invalid("this approval cannot cover its scope"));
     }
-    let Some(pending) = actor.approvals.pending.remove(id) else {
-        return Err(missing("approval no longer pending"));
-    };
+    let pending = pending.remove();
     let allow = choice != Choice::Deny;
     let mut tx = actor.db.begin().await?;
     // The rule saved is the one the card showed, unchanged.
     if choice == Choice::AlwaysAllow
         && let Some(mut rule) = pending.card.always.clone().into_option()
-        && store::get::<w::Rule>(&mut tx, "rule", &rule.id)
-            .await?
-            .is_none()
+        && store::get::<w::Rule>(&mut tx, &rule.id).await?.is_none()
     {
         store::put_setting(&mut tx, &mut rule).await?;
     }
-    let decision = if allow { "allowed" } else { "denied" };
+    let decision = if allow {
+        Audited::Allowed
+    } else {
+        Audited::Denied
+    };
     store::audit(&mut tx, &pending.card.operation, decision, source).await?;
     tx.commit().await?;
-    if choice == Choice::AllowForRun {
-        let revision = actor.approvals.revision;
-        let card = &pending.card;
-        actor.approvals.for_run.push(RunGrant::of(
-            &card.companion_id,
-            &card.run_id,
-            revision,
-            &pending.intent,
-        ));
+    if choice == Choice::AllowForScope {
+        actor.approvals.allow(pending.grant);
     }
     let _closed = pending.response.send(allow);
+    if choice == Choice::AlwaysAllow {
+        actor.announce_settings().await?;
+    }
     actor.announce_snapshot().await
 }
 
-/// Whether a person already allowed this exact call for the run it belongs to.
-fn granted_for_run(
+/// Whether a person already allowed this exact call for the turn or run it
+/// belongs to.
+fn granted(
     actor: &Actor,
     rules: &[w::Rule],
     operation: &Operation,
     action: &PermissionIntent,
 ) -> bool {
-    run_grant_applies(action, &saved_rules(rules), &operation.run)
-        && actor.approvals.for_run.contains(&RunGrant::of(
-            &operation.companion,
-            &operation.run,
-            actor.approvals.revision,
-            action,
-        ))
+    grant_applies(action, &saved_rules(rules))
+        && actor
+            .approvals
+            .allows(&Grant::of(&operation.companion, &operation.scope, action))
 }
 
-/// The risk the card shows: a call that runs a command is a command whatever
-/// else it touches, then a read-only call, then any other change.
-fn card_risk(action: &PermissionIntent) -> w::ApprovalRisk {
-    if action.runs_command() {
-        w::ApprovalRisk::Command
-    } else if action.is_read_only() {
-        w::ApprovalRisk::ReadOnly
-    } else {
-        w::ApprovalRisk::Change
-    }
-}
-
-/// Whether the call is a dialogue capability's, in the companion's live turn,
-/// rather than a work run's.
-fn in_dialogue_turn(actor: &Actor, operation: &Operation, action: &PermissionIntent) -> bool {
-    let (companion, run) = (operation.companion.as_str(), operation.run.as_str());
-    action.device().is_some_and(|(device, _)| {
-        actor.devices.get(device.as_str()).is_some_and(|device| {
-            device
-                .capabilities
-                .iter()
-                .any(|capability| capability.name == action.operation() && capability.dialogue)
-        })
-    }) && actor
-        .conversations
-        .turns
-        .get(companion)
-        .is_some_and(|turn| turn.id == run && !turn.cancel.is_cancelled())
-}
-
-/// Whether the run (or the device activation) the call belongs to is still live.
+/// Whether the turn or the run the call belongs to can still act, and the
+/// device activation it is bound to is the one still active.
 fn check_operation(actor: &Actor, operation: &Operation, action: &PermissionIntent) -> Result<()> {
-    let (companion, run) = (operation.companion.as_str(), operation.run.as_str());
-    let dialogue = in_dialogue_turn(actor, operation, action);
-    if !run.is_empty()
-        && !dialogue
-        && !actor.work.values().any(|work| {
-            work.session.companion_id == companion
-                && work
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.id == run && !active.cancel.is_cancelled())
-        })
-    {
-        return Err(denied("work run is no longer active"));
+    let live = match &operation.scope {
+        Scope::Turn(turn) => actor
+            .conversations
+            .turns
+            .get(operation.companion.as_str())
+            .is_some_and(|current| {
+                current.dialogue.turn == *turn && !current.dialogue.cancel.is_cancelled()
+            }),
+        Scope::Run(run) => actor.is_running(&operation.companion, run),
+    };
+    if !live {
+        return Err(denied("the turn or run of the call has ended"));
     }
-    if let Some((device, generation)) = action.device()
-        && crate::device::active(actor, device, *generation)
-            .map_or(true, |active| active.companion_id != companion)
-    {
-        return Err(denied("device activation changed"));
+    if let Some((device, generation)) = action.device() {
+        let active = actor.activations.get(operation.companion.as_str());
+        let same = active
+            .is_some_and(|active| active.device_id == *device && active.generation == *generation);
+        if !same || !actor.devices.contains_key(device.as_str()) {
+            return Err(denied("device activation changed"));
+        }
     }
     Ok(())
 }
@@ -493,7 +565,7 @@ pub(crate) fn always_rule(action: &PermissionIntent) -> Result<w::Rule> {
     let mut rule = w::Rule {
         receiver: action.receiver().to_owned(),
         operation: action.operation().to_owned(),
-        arguments_json: if action.runs_command() {
+        arguments_json: if action.risk() == Risk::Command {
             serde_json::to_string(action.arguments())?
         } else {
             String::new()
@@ -508,17 +580,22 @@ pub(crate) fn always_rule(action: &PermissionIntent) -> Result<w::Rule> {
 /// Withdraws what was allowed for the receivers under `prefix`: their cards are
 /// refused, approvals already given fail their last check, and their allow rules
 /// go, or every rule when `all`.
-pub(crate) async fn revoke(actor: &mut Actor, prefixes: &[String], all: bool) -> Result<()> {
-    let covered = |receiver: &str| {
-        prefixes
-            .iter()
-            .any(|prefix| receiver_covered(prefix, receiver))
-    };
+///
+/// The rules go in the transaction that changes the receiver, so no older allow
+/// outlives what it was given for.
+pub(crate) async fn revoke(
+    actor: &mut Actor,
+    db: &mut SqliteConnection,
+    prefix: &str,
+    all: bool,
+) -> Result<()> {
     withdraw(
         actor,
-        |card| covered(&card.receiver),
-        |rule| covered(&rule.receiver) && (all || rule.effect == w::RuleEffect::Allow),
-        true,
+        db,
+        |card| receiver_covered(prefix, &card.receiver),
+        |rule| {
+            receiver_covered(prefix, &rule.receiver) && (all || rule.effect == w::RuleEffect::Allow)
+        },
     )
     .await
 }
@@ -530,52 +607,39 @@ pub(crate) async fn revoke_capabilities(
     device: &str,
     operations: &[String],
 ) -> Result<()> {
-    let receiver = crate::device::receiver(device);
+    let receiver = crate::device::calls::receiver(device);
     let named = |operation: &str| operations.iter().any(|name| name == operation);
+    let mut tx = actor.db.begin().await?;
     withdraw(
         actor,
-        |card| card.device_id == device && named(&card.operation),
+        &mut tx,
+        |card| card.receiver == receiver && named(&card.operation),
         // Only an allow goes: an ask or a deny still holds the new receiver.
         |rule| {
             rule.receiver == receiver
                 && named(&rule.operation)
                 && rule.effect == w::RuleEffect::Allow
         },
-        false,
     )
-    .await
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Refuses and deletes the named cards and rules. The new revision makes an
-/// approval given before this fail its last check.
+/// approval given before this fail its last check, and drops every grant.
 async fn withdraw(
     actor: &mut Actor,
+    db: &mut SqliteConnection,
     refuse: impl Fn(&w::Approval) -> bool,
     delete: impl Fn(&w::Rule) -> bool,
-    announce: bool,
 ) -> Result<()> {
-    actor.approvals.revision += 1;
-    let refused: Vec<String> = actor
-        .approvals
-        .pending
-        .values()
-        .filter(|pending| refuse(&pending.card))
-        .map(|pending| pending.card.id.clone())
-        .collect();
-    for id in refused {
-        if let Some(pending) = actor.approvals.pending.remove(&id) {
-            let _closed = pending.response.send(false);
-        }
-    }
-    let mut tx = actor.db.begin().await?;
-    for rule in store::list::<w::Rule>(&mut tx, "rule").await? {
+    actor.approvals.changed();
+    actor.approvals.refuse(refuse);
+    for rule in store::list::<w::Rule>(db).await? {
         if delete(&rule) {
-            store::delete(&mut tx, "rule", &rule.id).await?;
+            store::delete::<w::Rule>(db, &rule.id).await?;
         }
-    }
-    tx.commit().await?;
-    if announce {
-        actor.announce_snapshot().await?;
     }
     Ok(())
 }
@@ -583,89 +647,121 @@ async fn withdraw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{TestActor, TestHost, operation};
+    use crate::agent::ToolOutput;
+    use crate::testing::{
+        self, TestActor, TestHost, connect, connection_to, mcp_http, provider, selection, turn,
+    };
     use anyhow::Context as _;
-    use ene_core::policy::{Risk, Subject};
+    use ene_core::policy::Subject;
     use serde_json::{Map, json};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
 
-    /// One card waiting for an answer, and the answer's receiver.
-    fn card(id: &str, receiver: &str, operation: &str) -> (Pending, oneshot::Receiver<bool>) {
+    /// One card of the run `run` waiting for an answer, and the answer's receiver.
+    fn card(
+        id: &str,
+        companion: &str,
+        receiver: &str,
+        operation: &str,
+    ) -> (Pending, oneshot::Receiver<bool>) {
         let (response, answered) = oneshot::channel();
+        let scope = Scope::Run("run".into());
         let card = w::Approval {
             id: id.into(),
-            companion_id: "ene".into(),
+            companion_id: companion.into(),
+            scope: Some(w::approval::Scope::RunId("run".into())),
             receiver: receiver.into(),
             operation: operation.into(),
             ..Default::default()
         };
         let intent =
             PermissionIntent::new(receiver, operation, Map::new()).expect("a permission intent");
+        let grant = Grant::of(companion, &scope, &intent);
         (
             Pending {
                 card,
-                intent,
+                grant,
                 response,
             },
             answered,
         )
     }
 
-    /// A call of `run` in flight.
-    fn in_run(run: &str) -> Operation {
-        Operation {
-            companion: "ene".into(),
-            run: run.into(),
-            brief: String::new(),
-            cancel: CancellationToken::new(),
-        }
+    /// Safety is judged by the host's own policy model when it has one, and else
+    /// by whoever does the companion's work.
+    #[tokio::test]
+    async fn the_policy_is_judged_by_the_hosts_model_or_the_companions_work() -> Result<()> {
+        let actor = &mut TestActor::new().await?;
+        actor
+            .put_connection(connection_to(
+                "cloud",
+                provider("openai-compatible", "https://provider.invalid/v1"),
+            ))
+            .await?;
+        let chosen = |role: Role, model: &str| selection(role, "cloud", model);
+        actor
+            .put_assignments(w::Assignments {
+                models: vec![
+                    chosen(Role::Policy, "judge"),
+                    chosen(Role::Work, "host-work"),
+                ],
+                ..Default::default()
+            })
+            .await?;
+        let companion = actor.companion("ene").await?;
+        let judged = actor.assigned(Some(&companion), Role::Policy).await?;
+        assert_eq!(judged.selection.model, "judge");
+        assert_eq!(judged.selection.role, Role::Policy, "it is asked as policy");
+
+        // Without a policy model, whoever works for the companion judges.
+        let mut assignments = crate::store::assignments(&mut *actor.db.acquire().await?).await?;
+        assignments
+            .models
+            .retain(|model| model.role != Role::Policy);
+        actor.put_assignments(assignments).await?;
+        let mut companion = actor.companion("ene").await?;
+        companion.models = vec![chosen(Role::Work, "own-work")];
+        let mut companion = actor.put_companion(companion).await?;
+        let judged = actor.assigned(Some(&companion), Role::Policy).await?;
+        assert_eq!(judged.selection.model, "own-work");
+
+        // A companion that names no work model is judged by the host's.
+        companion.models.clear();
+        let companion = actor.put_companion(companion).await?;
+        let judged = actor.assigned(Some(&companion), Role::Policy).await?;
+        assert_eq!(judged.selection.model, "host-work");
+        Ok(())
     }
 
     /// A call that changes something, so the mode has to decide it.
     fn write(operation: &str) -> Result<PermissionIntent> {
         PermissionIntent::new("workspace/local", operation, Map::new())
-            .map(|call| call.risk(Risk::Write))
     }
 
-    /// How far one guarded call got: its commit, and then its finish.
-    #[derive(Clone, Default)]
-    struct Called {
-        committed: Arc<AtomicBool>,
-        ran: Arc<AtomicBool>,
-    }
-
-    impl Called {
-        fn commit_ran(&self) -> bool {
-            self.committed.load(Ordering::SeqCst)
-        }
-
-        fn finish_ran(&self) -> bool {
-            self.ran.load(Ordering::SeqCst)
-        }
-    }
-
-    async fn run(host: &Host, intent: PermissionIntent, called: &Called) -> Result<String> {
-        let committed = called.committed.clone();
-        let ran = called.ran.clone();
-        guarded(
+    /// Guards one call of a live run which answers `output`, and tells whether it
+    /// was committed.
+    async fn run(
+        host: &Host,
+        intent: PermissionIntent,
+        output: ToolOutput,
+    ) -> Result<(Result<ToolOutput>, bool)> {
+        let operation = testing::run(host).await?;
+        let committed = Arc::new(AtomicBool::default());
+        let commit = Arc::clone(&committed);
+        let result = guarded(
             host,
-            &operation(host, ""),
+            &operation,
             intent,
-            move |_actor, _| {
-                Box::pin(async move {
-                    committed.store(true, Ordering::SeqCst);
-                    Ok(())
-                })
+            async move |_, _| {
+                commit.store(true, Ordering::SeqCst);
+                Ok(())
             },
-            move |()| async move {
-                ran.store(true, Ordering::SeqCst);
-                Ok("done".to_owned())
-            },
-        )
-        .await
+            move |()| async move { Ok(output) },
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), result).await?;
+        Ok((result, committed.load(Ordering::SeqCst)))
     }
 
     /// What the guard plugin left in its own folder: the record of its
@@ -677,9 +773,10 @@ mod tests {
             self.0.join("before.txt").is_file()
         }
 
-        /// What the `after_tool` hook was told, as it was told it.
-        fn observed(&self) -> Result<String> {
-            Ok(std::fs::read_to_string(self.0.join("after.txt"))?)
+        /// Whether the `after_tool` hook was told that the call failed.
+        fn heard_a_failure(&self) -> Result<bool> {
+            let told = std::fs::read_to_string(self.0.join("after.txt"))?;
+            Ok(told.contains(r#""is_error":true"#))
         }
 
         /// What its `before_tool` hook answers next.
@@ -693,7 +790,7 @@ mod tests {
     /// in a file rather than on a command line, so no shell has to quote it.
     async fn hook(host: &Host, before: &str) -> Result<Guard> {
         let dir = host
-            .call(|actor| Box::pin(async { Ok(actor.state.join("plugins").join("guard")) }))
+            .call(async |actor| Ok(actor.state.join("plugins").join("guard")))
             .await?;
         std::fs::create_dir_all(&dir)?;
         // The first command only records that its hook ran, the second answers:
@@ -712,14 +809,8 @@ mod tests {
             },
         });
         std::fs::write(dir.join("plugin.json"), manifest.to_string())?;
-        host.call(|actor| {
-            Box::pin(async move {
-                crate::plugins::switch(actor, "guard".into(), true)
-                    .await
-                    .map(|_| ())
-            })
-        })
-        .await?;
+        host.call(async move |actor| actor.host.plugins.keep_enabled("guard").await.map(|_| ()))
+            .await?;
         let guard = Guard(dir);
         guard.answers(before)?;
         Ok(guard)
@@ -751,37 +842,60 @@ mod tests {
         Ok(())
     }
 
-    /// A card offers "allow for this run" only where a grant would cover it, and
-    /// the grant then repeats that exact call of that run.
+    /// A card offers "allow for this scope" only where a grant would cover it,
+    /// and the grant then repeats that exact call of that turn or run, until a
+    /// receiver changes.
     #[tokio::test]
-    async fn a_run_grant_is_offered_where_it_covers_and_repeats_one_call() -> Result<()> {
+    async fn a_grant_is_offered_where_it_covers_and_repeats_one_call() -> Result<()> {
         let actor = &mut TestActor::new().await?;
         let click = PermissionIntent::new("mcp/server-a", "click", Map::new())?;
-        let (mut waiting, answered) = card("card", "mcp/server-a", "click");
-        waiting.card.run_id = "run".into();
-        waiting.intent = click.clone();
-        actor.approvals.pending.insert("card".into(), waiting);
+        let (waiting, _refused) = card("card", "ene", "mcp/server-a", "click");
+        actor.approvals.open(waiting);
         assert!(
-            resolve(actor, "card", Choice::AllowForRun, "card")
+            resolve(actor, "card", Choice::AllowForScope, Source::Card)
                 .await
                 .is_err(),
             "a card that does not offer it refuses it"
         );
-        actor
-            .approvals
-            .pending
-            .get_mut("card")
-            .context("still pending")?
-            .card
-            .for_run = true;
-        resolve(actor, "card", Choice::AllowForRun, "card").await?;
+        let (mut offered, answered) = card("card", "ene", "mcp/server-a", "click");
+        offered.card.for_scope = true;
+        actor.approvals.open(offered);
+        resolve(actor, "card", Choice::AllowForScope, Source::Card).await?;
         assert!(answered.await?);
-        assert!(granted_for_run(actor, &[], &in_run("run"), &click));
+        let run = actor.test_run("ene");
+        assert!(granted(actor, &[], &run, &click));
         let script = click.clone().subject(Subject::Command(vec!["ls".into()]));
+        assert!(!granted(actor, &[], &run, &script), "it repeats one call");
+        actor.approvals.changed();
+        assert!(!granted(actor, &[], &run, &click), "a receiver changed");
+        Ok(())
+    }
+
+    /// A call of a turn and a call of a run that share an id are two calls: the
+    /// turn's ends when its turn does, the run's when the run does, and one is
+    /// no evidence of the other.
+    #[tokio::test]
+    async fn a_run_is_not_live_as_a_turn_of_the_same_id() -> Result<()> {
+        let actor = &mut TestActor::new().await?;
+        let turn = turn(actor, "ene", "run");
+        let run = actor.test_run("ene");
+        assert_eq!(turn.scope.id(), run.scope.id(), "one id, two calls");
+        let write = write("work.write")?;
+        check_operation(actor, &turn, &write)?;
+        check_operation(actor, &run, &write)?;
+        actor.approvals.allow(Grant::of("ene", &turn.scope, &write));
+        assert!(granted(actor, &[], &turn, &write));
         assert!(
-            !granted_for_run(actor, &[], &in_run("run"), &script),
-            "a run's grant repeats one call, not one run"
+            !granted(actor, &[], &run, &write),
+            "what the turn allowed says nothing about the run"
         );
+        // The turn ends, and only the turn's call ends with it.
+        actor.conversations.turns.remove("ene");
+        assert!(
+            check_operation(actor, &turn, &write).is_err(),
+            "the turn is over"
+        );
+        check_operation(actor, &run, &write)?;
         Ok(())
     }
 
@@ -789,18 +903,15 @@ mod tests {
     async fn the_rule_saved_is_the_one_the_card_showed() -> Result<()> {
         let actor = &mut TestActor::new().await?;
         let command = |command: &str| -> Result<PermissionIntent> {
-            let arguments = json!({"command": command})
-                .as_object()
-                .cloned()
-                .context("object")?;
+            let arguments = Map::from_iter([("command".into(), json!(command))]);
             PermissionIntent::new("mcp/server-a", "shell.run", arguments)
                 .map(|call| call.subject(Subject::Command(vec![command.to_owned()])))
         };
         let shown = always_rule(&command("ls")?)?;
-        let (mut waiting, answered) = card("card", "mcp/server-a", "shell.run");
+        let (mut waiting, answered) = card("card", "ene", "mcp/server-a", "shell.run");
         waiting.card.always = Some(shown.clone()).into();
-        actor.approvals.pending.insert("card".into(), waiting);
-        resolve(actor, "card", Choice::AlwaysAllow, "card").await?;
+        actor.approvals.open(waiting);
+        resolve(actor, "card", Choice::AlwaysAllow, Source::Card).await?;
         assert!(answered.await?);
         let (policy, saved) =
             crate::configuration::policy_rules(&mut *actor.db.acquire().await?).await?;
@@ -825,21 +936,42 @@ mod tests {
         let actor = &mut TestActor::new().await?;
         let mut answers = Vec::new();
         for id in ["card-a", "card-b", "card-c"] {
-            let (mut waiting, answered) = card(id, "workspace/local", "work.write");
+            let (mut waiting, answered) = card(id, "ene", "workspace/local", "work.write");
             if id == "card-c" {
                 waiting.card.companion_id = "other".into();
             }
-            actor.approvals.pending.insert(id.into(), waiting);
+            actor.approvals.open(waiting);
             answers.push(answered);
         }
         for unanswered in ["いいよ", "承認 card-c", "承認 card-x", "いいよ、ついでに"]
         {
-            assert!(!answer_in_conversation(actor, "ene", unanswered).await?);
+            assert!(!answer_in_conversation(actor, "ene", unanswered).await);
         }
-        assert!(answer_in_conversation(actor, "ene", "承認 card-a").await?);
+        assert!(answer_in_conversation(actor, "ene", "承認 card-a").await);
         assert!(answers[0].try_recv()?);
-        assert!(answer_in_conversation(actor, "ene", "やめて").await?);
-        assert!(actor.approvals.pending.keys().eq(["card-c"]));
+        assert!(answer_in_conversation(actor, "ene", "やめて").await);
+        assert!(
+            actor
+                .approvals
+                .cards()
+                .map(|card| card.id.as_str())
+                .eq(["card-c"])
+        );
+        // A person can read back what was decided, newest first.
+        let decided: Vec<_> = store::audit_history(&actor.db, 0, 10)
+            .await?
+            .into_iter()
+            .map(|entry| (entry.operation, entry.decision, entry.source))
+            .collect();
+        let write = "work.write".to_owned();
+        assert_eq!(
+            decided,
+            [Audited::Denied, Audited::Allowed].map(|decision| (
+                write.clone(),
+                decision.into(),
+                Source::Conversation.into()
+            ))
+        );
         Ok(())
     }
 
@@ -848,14 +980,10 @@ mod tests {
     #[tokio::test]
     async fn moving_a_connection_withdraws_its_allows_and_waiting_cards() -> Result<()> {
         let actor = &mut TestActor::new().await?;
-        let connection = w::Connection {
-            name: "files".into(),
-            kind: w::ProviderKind::McpHttp.into(),
-            endpoint: "https://files.example/mcp".into(),
-            enabled: true,
-            trust_read_only: true,
-            ..Default::default()
-        };
+        let mut connection = mcp_http("files", "https://files.example/mcp");
+        if let Some(w::connection::Target::Mcp(server)) = connection.target.as_mut() {
+            server.trust_read_only = true;
+        }
         let connection = actor.put_connection(connection).await?;
         let receiver = format!("mcp/{}", connection.id);
         for (operation, effect) in [
@@ -870,22 +998,30 @@ mod tests {
             };
             actor.put_rule(rule).await?;
         }
-        let (waiting, answered) = card("card", &receiver, "read");
-        actor.approvals.pending.insert("card".into(), waiting);
+        let (waiting, answered) = card("card", "ene", &receiver, "read");
+        actor.approvals.open(waiting);
         let renamed = w::Connection {
             name: "my files".into(),
             ..connection
         };
         let renamed = actor.put_connection(renamed).await?;
         assert_eq!(actor.settings().await?.rules.len(), 2);
-        assert!(actor.approvals.pending.contains_key("card"));
-        let moved = w::Connection {
-            endpoint: "https://elsewhere.example/mcp".into(),
-            ..renamed
-        };
-        let moved = actor.put_connection(moved).await?;
-        assert!(!moved.trust_read_only, "trust does not follow a new server");
-        assert!(!answered.await?, "the waiting card is refused");
+        assert!(actor.approvals.is_open("card"));
+        // The same connection, moved to another server.
+        let mut elsewhere = mcp_http("files", "https://elsewhere.example/mcp");
+        elsewhere.revision = renamed.revision;
+        if let Some(w::connection::Target::Mcp(server)) = elsewhere.target.as_mut() {
+            server.trust_read_only = true;
+        }
+        let moved = actor.put_connection(elsewhere).await?;
+        assert!(
+            moved.mcp().is_some_and(|server| !server.trust_read_only),
+            "trust does not follow a new server"
+        );
+        assert!(
+            !answered.await.unwrap_or(false),
+            "the waiting card answers no when its receiver is withdrawn"
+        );
         let rules = actor.settings().await?.rules;
         assert_eq!(rules.len(), 1, "only the deny still holds");
         assert_eq!(rules[0].effect, w::RuleEffect::Deny);
@@ -894,62 +1030,32 @@ mod tests {
 
     /// A hook can only refuse. It is asked before the rules, so a call it refuses
     /// never waits on a card even where a rule allows it, and it never loosens a
-    /// deny. A device result counts as a failure unless the device completed it,
-    /// and the hooks are told so.
+    /// deny. Afterwards the hooks are told whether the call failed.
     #[tokio::test]
     async fn a_hook_can_only_refuse_and_is_told_how_a_call_ended() -> Result<()> {
         let mut host = TestHost::new().await?;
         let guard = hook(&host, r#"{"deny":"not this one"}"#).await?;
         host.rule(w::RuleEffect::Allow, "work.write").await?;
-        let called = Called::default();
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            run(&host, write("work.write")?, &called),
-        )
-        .await?;
-        assert!(result.is_err(), "a hook can only refuse");
+        let done = || ToolOutput::from("done".to_owned());
+        let (result, committed) = run(&host, write("work.write")?, done()).await?;
+        assert!(result.is_err() && !committed, "a hook can only refuse");
         assert!(guard.ran_before(), "the hook was asked first");
-        assert!(!called.commit_ran(), "the commit never ran");
-        assert!(!called.finish_ran(), "the call never ran");
         assert!(host.cards().is_empty(), "no card was raised");
-        assert!(
-            guard.observed()?.contains("\"is_error\":true"),
-            "the hooks were told"
-        );
+        assert!(guard.heard_a_failure()?);
 
         guard.answers(r#"{"allow":true}"#)?;
         host.rule(w::RuleEffect::Deny, "work.edit").await?;
-        let called = Called::default();
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            run(&host, write("work.edit")?, &called),
-        )
-        .await?;
-        assert!(result.is_err(), "a hook never loosens a deny");
-        assert!(!called.commit_ran() && !called.finish_ran());
+        let (result, committed) = run(&host, write("work.edit")?, done()).await?;
+        assert!(result.is_err() && !committed, "a hook never loosens a deny");
 
-        // A failed device result is a failed call, and the hooks hear it.
         guard.answers("{}")?;
-        host.rule(w::RuleEffect::Allow, "body.motion").await?;
-        let intent = PermissionIntent::new("device/laptop", "body.motion", Map::new())?;
-        let result = guarded(
-            &host,
-            &operation(&host, ""),
-            intent,
-            move |_actor, _| Box::pin(async { Ok::<(), anyhow::Error>(()) }),
-            move |()| async move {
-                Ok(w::OperationResult {
-                    outcome: w::Outcome::Failed.into(),
-                    ..Default::default()
-                })
-            },
-        )
-        .await?;
-        assert!(result.failed(), "a failed operation is a failed call");
-        assert!(
-            guard.observed()?.contains("\"is_error\":true"),
-            "the hooks were told the device did not complete the call"
-        );
+        for failed in [false, true] {
+            let output = ToolOutput { failed, ..done() };
+            let (result, committed) = run(&host, write("work.write")?, output).await?;
+            assert!(committed);
+            assert_eq!(result?.failed, failed);
+            assert_eq!(guard.heard_a_failure()?, failed);
+        }
         Ok(())
     }
 
@@ -958,37 +1064,26 @@ mod tests {
     #[tokio::test]
     async fn the_commit_runs_in_the_turn_that_verified_the_approval() -> Result<()> {
         let mut host = TestHost::new().await?;
-        let write_card = write("work.write")?;
-        let waiting = tokio::spawn({
-            let host = host.host.clone();
-            async move {
-                let called = Called::default();
-                let result = run(&host, write_card, &called).await;
-                (result, called)
-            }
+        let running = host.host.clone();
+        let waiting = tokio::spawn(async move {
+            let output = ToolOutput::from("done".to_owned());
+            run(&running, write("work.write")?, output).await
         });
         let card = host.next_card().await?;
-        host.call(move |actor| {
-            Box::pin(async move {
-                let request = w::ApprovalAnswer {
-                    id: card.id,
-                    choice: Choice::Allow.into(),
-                    ..Default::default()
-                };
-                answer(actor, request).await?;
-                // What a receiver changing would do in the same turn.
-                actor.approvals.revision += 1;
-                Ok(())
-            })
+        host.call(async move |actor| {
+            let request = w::ApprovalAnswer {
+                id: card.id,
+                choice: Choice::Allow.into(),
+                ..Default::default()
+            };
+            answer(actor, request).await?;
+            // What a receiver changing would do in the same turn.
+            actor.approvals.changed();
+            Ok(())
         })
         .await?;
-        let (result, called) = waiting.await?;
-        assert!(
-            result.is_err(),
-            "an approval given before a change does not cover the call"
-        );
-        assert!(!called.commit_ran(), "the commit never ran");
-        assert!(!called.finish_ran(), "the call never ran");
+        let (result, committed) = waiting.await??;
+        assert!(result.is_err() && !committed);
         Ok(())
     }
 
@@ -997,7 +1092,7 @@ mod tests {
     #[tokio::test]
     async fn the_card_carries_what_the_tool_declared() -> Result<()> {
         let actor = &mut TestActor::new().await?;
-        crate::device::connect(
+        connect(
             actor,
             "laptop",
             vec![w::Capability {
@@ -1010,50 +1105,34 @@ mod tests {
         )
         .await?;
         // A dialogue capability of its device, in the companion's live turn.
-        let cancel = actor.host.shutdown.child_token();
-        actor.conversations.turns.insert(
-            "ene".into(),
-            crate::actor::Turn {
-                id: "turn-1".into(),
-                cancel: cancel.clone(),
-                partial_text: String::new(),
-            },
-        );
-        let motion = crate::device::prepare_device(actor, "ene", "body.motion", Map::new())?;
-        let turn = Operation {
-            companion: "ene".into(),
-            run: "turn-1".into(),
-            brief: String::new(),
-            cancel,
-        };
+        let turn = turn(actor, "ene", "turn-1");
+        let motion = crate::device::calls::prepare(actor, &turn, "body.motion", Map::new())?;
         ask(actor, &turn, motion).await?;
         // One active work run, which its command belongs to.
         let run = actor.test_run("ene");
         let command = PermissionIntent::new("workspace/local", "work.shell", Map::new())?
             .subject(Subject::Command(vec!["cargo".into(), "test".into()]))
-            .title("コマンドを実行");
+            .titled("コマンドを実行");
         ask(actor, &run, command).await?;
 
         let card = |operation: &str| {
             actor
                 .approvals
-                .pending
-                .values()
-                .map(|pending| &pending.card)
+                .cards()
                 .find(|card| card.operation == operation)
                 .with_context(|| format!("a card for {operation}"))
         };
         let motion = card("body.motion")?;
         assert_eq!(
-            motion.grant_scope.as_known(),
-            Some(w::GrantScope::Turn),
+            motion.scope,
+            Some(w::approval::Scope::TurnId("turn-1".into())),
             "a dialogue turn's card grants only the turn"
         );
         assert_eq!(motion.risk.as_known(), Some(w::ApprovalRisk::Change));
         let command = card("work.shell")?;
         assert_eq!(
-            command.grant_scope.as_known(),
-            Some(w::GrantScope::Run),
+            command.scope,
+            Some(w::approval::Scope::RunId("run".into())),
             "a work run is not a dialogue turn"
         );
         assert_eq!(command.risk.as_known(), Some(w::ApprovalRisk::Command));

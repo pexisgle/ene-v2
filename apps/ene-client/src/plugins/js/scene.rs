@@ -1,59 +1,71 @@
 //! `ene.scene`: glTF objects and particle emitters on a character's bones.
 //! `add` and `emit` return an id that `set` changes and `remove` takes away.
-use super::{Action, Effect, Setup, Shared, from_js};
-use ene_vrm_wgpu::{EmitterConfig, PropConfig};
-use rquickjs::{Ctx, Exception, Function, Object as JsObject, function::Opt};
-use serde::Deserialize;
-use std::path::Path;
 
-/// Something a plugin shows in the scene.
-#[derive(Clone, Debug)]
-pub(super) enum Object {
-    Prop(PropConfig),
-    Emitter(EmitterConfig),
-}
+use super::{Setup, Shared, Stage, from_js, or_throw};
+use crate::overlay::Cue;
+use anyhow::{Context as _, Result, anyhow, ensure};
+use ene_vrm_wgpu::{Attachment, EmitterConfig, PropConfig};
+use rquickjs::{
+    Ctx, Object,
+    function::{Func, Opt},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
 
-impl Object {
-    /// The action that shows this object, moving there over `duration` seconds.
-    fn action(&self, id: String, duration: f32) -> Action {
-        match self {
-            Self::Prop(prop) => Action::Prop {
-                id,
-                prop: Some(prop.clone()),
-                duration,
-            },
-            Self::Emitter(emitter) => Action::Emitter {
-                id,
-                emitter: Some(emitter.clone()),
-            },
+/// The longest a `set` may take to move an object, in seconds.
+const MAX_DURATION: f32 = 600.;
+
+/// The options a script gave, by name. What nobody takes out or reads is an
+/// error, so a misspelt option is never ignored.
+type Options = Map<String, Value>;
+
+/// Changes what `options` names and nothing else.
+fn change(attachment: &mut Attachment, options: Options, dir: &Path) -> Result<()> {
+    match attachment {
+        Attachment::Prop(prop) => {
+            serde_json::from_value::<PropOptions>(options.into())?.apply(prop)
         }
-    }
-
-    /// The action that takes this object away.
-    pub(super) fn removal(&self, id: String) -> Action {
-        match self {
-            Self::Prop(_) => Action::Prop {
-                id,
-                prop: None,
-                duration: 0.,
-            },
-            Self::Emitter(_) => Action::Emitter { id, emitter: None },
+        Attachment::Emitter(emitter) => {
+            serde_json::from_value::<EmitterOptions>(options.into())?.apply(emitter, dir)
         }
     }
 }
 
-/// Options for `add`, `emit` and `set`. Each field left out keeps its value.
-#[derive(Debug, Default, Deserialize)]
+fn take<T: DeserializeOwned>(options: &mut Options, name: &str) -> Result<Option<T>> {
+    let value = options.remove(name).map(serde_json::from_value);
+    value
+        .transpose()
+        .with_context(|| format!("invalid option {name}"))
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Options {
-    character: Option<String>,
+struct PropOptions {
     bone: Option<String>,
     offset: Option<[f32; 3]>,
     rotation: Option<[f32; 3]>,
     scale: Option<f32>,
     spin: Option<[f32; 3]>,
-    /// Seconds a `set` takes to move an object to its new place.
-    duration: Option<f32>,
+}
+
+impl PropOptions {
+    fn apply(self, prop: &mut PropConfig) -> Result<()> {
+        set(&mut prop.bone, self.bone.map(bone));
+        set(&mut prop.offset, self.offset);
+        set(&mut prop.rotation, self.rotation);
+        set(&mut prop.scale, self.scale);
+        set(&mut prop.spin, self.spin);
+        ensure!(prop.valid(), "invalid placement");
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmitterOptions {
+    bone: Option<String>,
+    offset: Option<[f32; 3]>,
     rate: Option<f32>,
     burst: Option<u32>,
     lifetime: Option<f32>,
@@ -63,11 +75,35 @@ struct Options {
     gravity: Option<[f32; 3]>,
     size: Option<Ramp<f32>>,
     color: Option<Ramp<[f32; 4]>>,
+    /// A WGSL file in the plugin folder.
     shader: Option<String>,
 }
 
+impl EmitterOptions {
+    fn apply(self, emitter: &mut EmitterConfig, dir: &Path) -> Result<()> {
+        set(&mut emitter.bone, self.bone.map(bone));
+        set(&mut emitter.offset, self.offset);
+        set(&mut emitter.rate, self.rate);
+        set(&mut emitter.burst, self.burst);
+        set(&mut emitter.lifetime, self.lifetime);
+        set(&mut emitter.speed, self.speed);
+        set(&mut emitter.direction, self.direction);
+        set(&mut emitter.spread, self.spread);
+        set(&mut emitter.gravity, self.gravity);
+        set(&mut emitter.size, self.size.map(Ramp::ends));
+        set(&mut emitter.color, self.color.map(Ramp::ends));
+        if let Some(name) = self.shader {
+            let source = std::fs::read_to_string(file(dir, &name)?)?;
+            ene_vrm_wgpu::gpu::check_shader(&source).map_err(|error| anyhow!("{name}: {error}"))?;
+            emitter.shader = Some(source);
+        }
+        ensure!(emitter.valid(), "invalid particle settings");
+        Ok(())
+    }
+}
+
 /// One value for a particle's whole life, or `[birth, death]`.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum Ramp<T> {
     Fixed(T),
@@ -83,93 +119,9 @@ impl<T: Copy> Ramp<T> {
     }
 }
 
-fn read<'js>(ctx: &Ctx<'js>, options: Option<JsObject<'js>>) -> rquickjs::Result<Options> {
-    let Some(options) = options else {
-        return Ok(Options::default());
-    };
-    let json = from_js(ctx, options.into_value())
-        .and_then(|json| Ok(serde_json::from_value(json)?))
-        .map_err(|error| {
-            Exception::throw_message(ctx, &format!("invalid scene options: {error}"))
-        })?;
-    Ok(json)
-}
-
-fn throw(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
-    Exception::throw_message(ctx, message)
-}
-
-/// A file inside the plugin folder, as an absolute path.
-fn file(ctx: &Ctx<'_>, dir: &Path, name: &str) -> rquickjs::Result<std::path::PathBuf> {
-    crate::plugins::manifest::inside(dir, name)
-        .ok()
-        .filter(|path| path.is_file())
-        .ok_or_else(|| throw(ctx, &format!("{name} is not in the plugin folder")))
-}
-
-impl Options {
-    /// Applies the fields that are set to `object`.
-    fn apply(self, ctx: &Ctx<'_>, dir: &Path, object: &mut Object) -> rquickjs::Result<()> {
-        let bone = self
-            .bone
-            .map(|bone| Some(bone).filter(|bone| bone != "root"));
-        match object {
-            Object::Prop(prop) => {
-                let particle_only = self.rate.is_some()
-                    || self.burst.is_some()
-                    || self.lifetime.is_some()
-                    || self.speed.is_some()
-                    || self.direction.is_some()
-                    || self.spread.is_some()
-                    || self.gravity.is_some()
-                    || self.size.is_some()
-                    || self.color.is_some()
-                    || self.shader.is_some();
-                if particle_only {
-                    return Err(throw(ctx, "that option is for particles"));
-                }
-                set(&mut prop.bone, bone);
-                set(&mut prop.offset, self.offset);
-                set(&mut prop.rotation, self.rotation);
-                set(&mut prop.scale, self.scale);
-                set(&mut prop.spin, self.spin);
-                if !prop.valid() {
-                    return Err(throw(ctx, "invalid placement"));
-                }
-            }
-            Object::Emitter(emitter) => {
-                if self.rotation.is_some()
-                    || self.scale.is_some()
-                    || self.spin.is_some()
-                    || self.duration.is_some()
-                {
-                    return Err(throw(ctx, "that option is for objects"));
-                }
-                set(&mut emitter.bone, bone);
-                set(&mut emitter.offset, self.offset);
-                set(&mut emitter.rate, self.rate);
-                set(&mut emitter.burst, self.burst);
-                set(&mut emitter.lifetime, self.lifetime);
-                set(&mut emitter.speed, self.speed);
-                set(&mut emitter.direction, self.direction);
-                set(&mut emitter.spread, self.spread);
-                set(&mut emitter.gravity, self.gravity);
-                set(&mut emitter.size, self.size.map(Ramp::ends));
-                set(&mut emitter.color, self.color.map(Ramp::ends));
-                if let Some(name) = self.shader {
-                    let source = std::fs::read_to_string(file(ctx, dir, &name)?)
-                        .map_err(|error| throw(ctx, &error.to_string()))?;
-                    ene_vrm_wgpu::gpu::check_shader(&source)
-                        .map_err(|error| throw(ctx, &format!("{name}: {error}")))?;
-                    emitter.shader = Some(source);
-                }
-                if !emitter.valid() {
-                    return Err(throw(ctx, "invalid particle settings"));
-                }
-            }
-        }
-        Ok(())
-    }
+/// The bone an option names; `root` is the character itself.
+fn bone(name: String) -> Option<String> {
+    (name != "root").then_some(name)
 }
 
 fn set<T>(field: &mut T, value: Option<T>) {
@@ -178,109 +130,120 @@ fn set<T>(field: &mut T, value: Option<T>) {
     }
 }
 
+/// A file inside the plugin folder.
+fn file(dir: &Path, name: &str) -> Result<PathBuf> {
+    crate::plugins::manifest::inside(dir, name)
+        .ok()
+        .filter(|path| path.is_file())
+        .with_context(|| format!("{name} is not in the plugin folder"))
+}
+
+/// What one plugin has in the scene.
+#[derive(Clone)]
+struct Scene {
+    state: Shared,
+    stage: Stage,
+    dir: PathBuf,
+}
+
+impl Scene {
+    fn add(&self, mut attachment: Attachment, mut options: Options) -> Result<String> {
+        let character: Option<String> = take(&mut options, "character")?;
+        change(&mut attachment, options, &self.dir)?;
+        let mut state = self.state.borrow_mut();
+        let id = format!("{}/{}", self.stage.plugin, state.next_id());
+        self.show(character.clone(), &id, &attachment, 0.);
+        state.scene.insert(id.clone(), (character, attachment));
+        Ok(id)
+    }
+
+    fn set(&self, id: &str, mut options: Options) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        let (character, attachment) = state.scene.get_mut(id).context("unknown scene object")?;
+        let duration = match attachment {
+            Attachment::Prop(_) => take(&mut options, "duration")?.unwrap_or(0.),
+            Attachment::Emitter(_) => 0.,
+        };
+        ensure!(
+            (0.0..=MAX_DURATION).contains(&duration),
+            "duration must be 0 to {MAX_DURATION} seconds"
+        );
+        let mut changed = attachment.clone();
+        change(&mut changed, options, &self.dir)?;
+        self.show(character.clone(), id, &changed, duration);
+        *attachment = changed;
+        Ok(())
+    }
+
+    fn show(&self, character: Option<String>, id: &str, attachment: &Attachment, duration: f32) {
+        let cue = Cue::Attach {
+            id: id.to_owned(),
+            attachment: attachment.clone(),
+            duration,
+        };
+        self.stage.cue(character, cue);
+    }
+
+    fn remove(&self, id: String) {
+        if let Some((character, _)) = self.state.borrow_mut().scene.remove(&id) {
+            self.stage.cue(character, Cue::Detach { id });
+        }
+    }
+}
+
 pub(super) fn api<'js>(
     ctx: &Ctx<'js>,
     state: &Shared,
     setup: &Setup,
-) -> rquickjs::Result<JsObject<'js>> {
-    let scene = JsObject::new(ctx.clone())?;
-    let show = {
-        let (effects, plugin) = (setup.effects.clone(), setup.id.clone());
-        move |character: Option<String>, action: Action| {
-            let _closed = effects.send(Effect {
-                plugin: plugin.clone(),
-                character,
-                action,
-            });
-        }
+) -> rquickjs::Result<Object<'js>> {
+    fn read<'js>(ctx: &Ctx<'js>, options: Option<Object<'js>>) -> Result<Options> {
+        options.map_or(Ok(Options::new()), |options| {
+            Ok(serde_json::from_value(from_js(ctx, options.into_value())?)?)
+        })
+    }
+    let api = Object::new(ctx.clone())?;
+    let scene = Scene {
+        state: state.clone(),
+        stage: Stage::new(setup),
+        dir: setup.dir.clone(),
     };
-    // Adds a new object built by `make` from the options.
-    let create = {
-        let (state, dir, plugin, show) = (
-            state.clone(),
-            setup.dir.clone(),
-            setup.id.clone(),
-            show.clone(),
-        );
-        move |ctx: &Ctx<'_>, mut object: Object, options: Options| -> rquickjs::Result<String> {
-            if options.duration.is_some() {
-                return Err(throw(ctx, "duration is for set"));
-            }
-            let character = options.character.clone();
-            options.apply(ctx, &dir, &mut object)?;
-            let mut state = state.borrow_mut();
-            state.next_scene += 1;
-            let id = format!("{plugin}/{}", state.next_scene);
-            show(character.clone(), object.action(id.clone(), 0.));
-            state.scene.insert(id.clone(), (character, object));
-            Ok(id)
-        }
+    let this = scene.clone();
+    let add = move |ctx: &Ctx<'js>, model: &str, options| {
+        let prop = PropConfig {
+            model: file(&this.dir, model)?,
+            bone: None,
+            offset: [0.; 3],
+            rotation: [0.; 3],
+            scale: 1.,
+            spin: [0.; 3],
+        };
+        this.add(Attachment::Prop(prop), read(ctx, options)?)
     };
-    let (add, dir) = (create.clone(), setup.dir.clone());
-    scene.set(
+    api.set(
         "add",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>,
-                  model: String,
-                  options: Opt<JsObject<'js>>|
-                  -> rquickjs::Result<String> {
-                let prop = PropConfig {
-                    model: file(&ctx, &dir, &model)?.to_string_lossy().into_owned(),
-                    bone: None,
-                    offset: [0.; 3],
-                    rotation: [0.; 3],
-                    scale: 1.,
-                    spin: [0.; 3],
-                };
-                add(&ctx, Object::Prop(prop), read(&ctx, options.0)?)
+        Func::from(
+            move |ctx: Ctx<'js>, model: String, options: Opt<Object<'js>>| {
+                or_throw(&ctx, add(&ctx, &model, options.0))
             },
-        )?,
+        ),
     )?;
-    scene.set(
+    let this = scene.clone();
+    api.set(
         "emit",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, options: Opt<JsObject<'js>>| -> rquickjs::Result<String> {
-                let options = read(&ctx, options.0)?;
-                create(&ctx, Object::Emitter(EmitterConfig::default()), options)
-            },
-        )?,
+        Func::from(move |ctx: Ctx<'js>, options: Opt<Object<'js>>| {
+            let emitter = Attachment::Emitter(EmitterConfig::default());
+            let options = read(&ctx, options.0);
+            or_throw(&ctx, options.and_then(|options| this.add(emitter, options)))
+        }),
     )?;
-    let (objects, dir, send) = (state.clone(), setup.dir.clone(), show.clone());
-    scene.set(
+    let this = scene.clone();
+    api.set(
         "set",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, id: String, options: JsObject<'js>| -> rquickjs::Result<()> {
-                let options = read(&ctx, Some(options))?;
-                if options.character.is_some() {
-                    return Err(throw(&ctx, "an object cannot move to another character"));
-                }
-                let duration = options.duration.unwrap_or(0.);
-                if !(0.0..=600.).contains(&duration) {
-                    return Err(throw(&ctx, "duration must be 0 to 600 seconds"));
-                }
-                let mut state = objects.borrow_mut();
-                let Some((character, object)) = state.scene.get_mut(&id) else {
-                    return Err(throw(&ctx, "unknown scene object"));
-                };
-                let mut changed = object.clone();
-                options.apply(&ctx, &dir, &mut changed)?;
-                *object = changed;
-                send(character.clone(), object.action(id, duration));
-                Ok(())
-            },
-        )?,
+        Func::from(move |ctx: Ctx<'js>, id: String, options: Object<'js>| {
+            let options = read(&ctx, Some(options));
+            or_throw(&ctx, options.and_then(|options| this.set(&id, options)))
+        }),
     )?;
-    let objects = state.clone();
-    scene.set(
-        "remove",
-        Function::new(ctx.clone(), move |id: String| {
-            if let Some((character, object)) = objects.borrow_mut().scene.remove(&id) {
-                show(character, object.removal(id));
-            }
-        })?,
-    )?;
-    Ok(scene)
+    api.set("remove", Func::from(move |id: String| scene.remove(id)))?;
+    Ok(api)
 }

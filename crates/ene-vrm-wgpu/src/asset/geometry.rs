@@ -1,8 +1,14 @@
+//! The meshes of a character and the joints that move them.
+
 use super::{Gltf, JOINT_MATRIX_BYTES, SKIN_MATRIX_BYTES};
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
 use gltf::mesh::util::{ReadColors, ReadJoints, ReadTexCoords, ReadWeights};
+use std::{
+    collections::{BTreeMap, HashMap, hash_map::Entry},
+    ops::Range,
+};
 
 // Every morph target expands to every vertex, so both the target count and the
 // expanded size need a ceiling.
@@ -35,19 +41,18 @@ pub(crate) struct Bounds {
 }
 
 impl Bounds {
-    fn new() -> Self {
-        Self {
-            min: Vec3::splat(f32::INFINITY),
-            max: Vec3::splat(f32::NEG_INFINITY),
-        }
-    }
+    /// The bounds of nothing, which any point or other bounds widen.
+    pub(crate) const EMPTY: Self = Self {
+        min: Vec3::INFINITY,
+        max: Vec3::NEG_INFINITY,
+    };
 
     fn add(&mut self, point: Vec3) {
         self.min = self.min.min(point);
         self.max = self.max.max(point);
     }
 
-    pub fn transformed(self, matrix: Mat4, padding: Vec3) -> Self {
+    pub(crate) fn transformed(self, matrix: Mat4, padding: Vec3) -> Self {
         let center = matrix.transform_point3((self.min + self.max) * 0.5);
         let extent = Mat3::from_mat4(matrix).abs() * ((self.max - self.min) * 0.5 + padding);
         Self {
@@ -56,7 +61,7 @@ impl Bounds {
         }
     }
 
-    pub fn union(self, other: Self) -> Self {
+    pub(crate) fn union(self, other: Self) -> Self {
         Self {
             min: self.min.min(other.min),
             max: self.max.max(other.max),
@@ -75,6 +80,15 @@ pub(crate) struct Mesh {
     pub morph_extent: Vec<Vec3>,
 }
 
+/// The joints that move the vertices of a mesh.
+#[derive(Clone)]
+enum Joints {
+    /// Every vertex follows this one, which is the mesh's own node.
+    Rigid(usize),
+    /// Each vertex names up to four of these.
+    Skin(Range<usize>),
+}
+
 type Geometry = (Vec<Mesh>, Vec<(usize, Mat4)>);
 
 pub(super) fn read(gltf: &Gltf) -> Result<Geometry> {
@@ -86,26 +100,23 @@ pub(super) fn read(gltf: &Gltf) -> Result<Geometry> {
     let mut nodes: Vec<_> = scene.nodes().collect();
     let mut meshes = Vec::new();
     let mut joints = Vec::new();
-    let mut skins = std::collections::HashMap::new();
+    let mut skins = HashMap::<usize, Range<usize>>::new();
     let default_material = gltf.doc.materials().len();
     while let Some(node) = nodes.pop() {
         nodes.extend(node.children());
         let Some(mesh) = node.mesh() else { continue };
-        let (first, count) = if let Some(skin) = node.skin() {
-            let index = skin.index();
-            if let Some(&range) = skins.get(&index) {
-                range
-            } else {
-                let first = joints.len();
-                joints.extend(read_skin(gltf, &skin)?);
-                let range = (first, joints.len() - first);
-                skins.insert(index, range);
-                range
-            }
+        let first = joints.len();
+        let bound = if let Some(skin) = node.skin() {
+            Joints::Skin(match skins.entry(skin.index()) {
+                Entry::Occupied(read) => read.get().clone(),
+                Entry::Vacant(unread) => {
+                    joints.extend(read_skin(gltf, &skin)?);
+                    unread.insert(first..joints.len()).clone()
+                }
+            })
         } else {
-            let first = joints.len();
             joints.push((node.index(), Mat4::IDENTITY));
-            (first, 0)
+            Joints::Rigid(first)
         };
         for primitive in mesh.primitives() {
             let mode = primitive.mode();
@@ -121,7 +132,7 @@ pub(super) fn read(gltf: &Gltf) -> Result<Geometry> {
                 gltf,
                 &primitive,
                 node.index(),
-                (first, count),
+                &bound,
                 default_material,
                 node.weights().or(mesh.weights()).unwrap_or_default(),
             )?);
@@ -164,7 +175,7 @@ fn read_mesh(
     gltf: &Gltf,
     primitive: &gltf::Primitive<'_>,
     node: usize,
-    skin: (usize, usize),
+    bound: &Joints,
     default_material: usize,
     initial_weights: &[f32],
 ) -> Result<Mesh> {
@@ -201,22 +212,25 @@ fn read_mesh(
     let mut colors = read.read_colors(0).map(ReadColors::into_rgba_f32);
     let mut joints = read.read_joints(0).map(ReadJoints::into_u16);
     let mut weights = read.read_weights(0).map(ReadWeights::into_f32);
-    let mut bounds = std::collections::BTreeMap::new();
+    let mut bounds = BTreeMap::new();
     let mut vertices = Vec::with_capacity(positions.len());
     for (index, &position) in positions.iter().enumerate() {
-        let (ids, influences) = match (
-            joints.as_mut().and_then(Iterator::next),
-            weights.as_mut().and_then(Iterator::next),
-        ) {
-            (Some(ids), Some(weights)) if skin.1 > 0 => influences(skin, ids, weights)?,
-            _ if skin.1 == 0 => ([skin.0 as u32; 4], [1., 0., 0., 0.]),
-            _ => anyhow::bail!("VRM skinned primitive is missing vertex weights"),
+        let (ids, influences) = match bound {
+            Joints::Rigid(joint) => ([*joint as u32; 4], [1., 0., 0., 0.]),
+            Joints::Skin(skin) => {
+                let ids = joints.as_mut().and_then(Iterator::next);
+                let weights = weights.as_mut().and_then(Iterator::next);
+                let (ids, weights) = ids
+                    .zip(weights)
+                    .context("VRM skinned primitive is missing vertex weights")?;
+                influences(skin, ids, weights)?
+            }
         };
         for (joint, weight) in ids.into_iter().zip(influences) {
             if weight > 0. {
                 bounds
                     .entry(joint as usize)
-                    .or_insert_with(Bounds::new)
+                    .or_insert(Bounds::EMPTY)
                     .add(Vec3::from_array(position));
             }
         }
@@ -276,12 +290,12 @@ fn read_mesh(
 }
 
 fn influences(
-    (first, count): (usize, usize),
+    skin: &Range<usize>,
     ids: [u16; 4],
     mut weights: [f32; 4],
 ) -> Result<([u32; 4], [f32; 4])> {
     ensure!(
-        ids.iter().all(|&joint| usize::from(joint) < count),
+        ids.iter().all(|&joint| usize::from(joint) < skin.len()),
         "VRM vertex joint out of range"
     );
     let sum: f32 = weights.iter().sum();
@@ -295,7 +309,7 @@ fn influences(
         weights = [1., 0., 0., 0.];
     }
     Ok((
-        ids.map(|joint| (first + usize::from(joint)) as u32),
+        ids.map(|joint| (skin.start + usize::from(joint)) as u32),
         weights,
     ))
 }

@@ -1,40 +1,36 @@
-//! Operating-system integration: desktop observation, tray icon, and native input.
+//! What ene needs of the operating system: the window in front and pictures of
+//! the screen, whether the screen is locked, the tray, and what its own windows
+//! cannot ask of their toolkit.
 //!
-//! Every adapter here exchanges plain data with its caller; no OS handle or
-//! pointer crosses this crate's boundary.
+//! Each module says what every system offers and picks the file that offers it
+//! here, so nobody who uses this crate asks which system it is. Callers exchange
+//! plain data with it: no handle and no pointer crosses its boundary.
 
-#[cfg(any(windows, target_os = "linux"))]
-mod anchor;
-pub mod computer;
-pub mod extension;
+mod bounds;
+pub use bounds::Bounds;
+pub mod capture;
 mod observation;
-pub use observation::{Observation, ObservedWindow, Window};
-pub mod tray;
-
-#[cfg(target_os = "linux")]
-pub mod observe_linux;
-#[cfg(target_os = "linux")]
-#[path = "process_linux.rs"]
-pub mod process;
-#[cfg(not(target_os = "linux"))]
-pub mod process;
-#[cfg(target_os = "linux")]
-pub mod screen_lock;
-
-#[cfg(windows)]
-#[path = "observe_windows.rs"]
-mod sensor;
-#[cfg(windows)]
-pub use sensor::observe;
-
-#[cfg(windows)]
+pub use observation::{Observation, Observer, Window};
 pub mod perch;
-#[cfg(windows)]
-pub mod play;
-#[cfg(windows)]
+mod screen_lock;
+pub use screen_lock::ScreenLock;
+pub mod tray;
+#[cfg(any(windows, target_os = "linux"))]
 pub mod window;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::cursor_position;
 #[cfg(target_os = "linux")]
-#[path = "window_x11.rs"]
-pub mod window;
-#[cfg(windows)]
-pub mod windows;
+mod x11;
+
+/// Whether this session's desktop runs on Wayland.
+#[must_use]
+pub fn wayland_session() -> bool {
+    cfg!(target_os = "linux") && names_a_display("WAYLAND_DISPLAY")
+}
+
+/// Whether the environment variable `name` says which display to use.
+fn names_a_display(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}

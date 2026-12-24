@@ -2,6 +2,7 @@
 //!
 //! Directory permissions, atomic publication and lock checks belong to
 //! `private-fs`; the host only supplies the paths and token.
+
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use io_lifetimes::AsFilelike;
 use private_fs::{Durability, FileAccess, FileCreation, OpenOptions, PrivateDir, PrivateFile};
@@ -99,65 +100,76 @@ impl Drop for Access {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    /// The endpoint a test publishes.
+    const ENDPOINT: &str = "http://127.0.0.1:1234/rpc";
+
+    /// A temporary root folder and its canonical path.
+    fn root() -> Result<(TempDir, PathBuf)> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        Ok((temp, root))
+    }
+
+    /// What a runtime folder published in its `connection.json`.
+    fn published(runtime: &Path) -> Result<serde_json::Value> {
+        let bytes = fs::read(runtime.join("connection.json"))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
 
     #[test]
-    fn discovery_is_private_exclusive_rotates_and_is_removed() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+    fn discovery_is_private_exclusive_rotates_and_is_removed() -> Result<()> {
+        let (_temp, root) = root()?;
         let state = root.join("state");
         let runtime = root.join("runtime");
         let connection = runtime.join("connection.json");
-        let first = Access::acquire(&state, &runtime).unwrap();
-        let first_token = first.publish("http://127.0.0.1:1234/rpc").unwrap();
-        private_fs::verify(&File::open(&connection).unwrap()).unwrap();
-        let value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&connection).unwrap()).unwrap();
-        assert_eq!(value["token"], first_token);
-        first.publish("http://127.0.0.1:4321/rpc").unwrap();
-        let value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&connection).unwrap()).unwrap();
-        assert_eq!(value["endpoint"], "http://127.0.0.1:4321/rpc");
+        let first = Access::acquire(&state, &runtime)?;
+        let first_token = first.publish(ENDPOINT)?;
+        private_fs::verify(&File::open(&connection)?)?;
+        assert_eq!(published(&runtime)?["token"], first_token);
+        first.publish("http://127.0.0.1:4321/rpc")?;
+        assert_eq!(
+            published(&runtime)?["endpoint"],
+            "http://127.0.0.1:4321/rpc"
+        );
         assert!(Access::acquire(&state, &root.join("other-runtime")).is_err());
         assert!(Access::acquire(&root.join("other-state"), &runtime).is_err());
         drop(first);
         assert!(!connection.exists());
-        let second = Access::acquire(&state, &runtime).unwrap();
-        assert_ne!(
-            first_token,
-            second.publish("http://127.0.0.1:1234/rpc").unwrap()
-        );
+        let second = Access::acquire(&state, &runtime)?;
+        assert_ne!(first_token, second.publish(ENDPOINT)?);
+        Ok(())
     }
 
     #[test]
-    fn an_empty_folder_made_beforehand_is_made_private_and_a_full_one_is_kept() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+    fn an_empty_folder_made_beforehand_is_made_private_and_a_full_one_is_kept() -> Result<()> {
+        let (_temp, root) = root()?;
         let (state, runtime, full) = (root.join("state"), root.join("runtime"), root.join("full"));
         for directory in [&state, &runtime, &full] {
-            fs::create_dir(directory).unwrap();
+            fs::create_dir(directory)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                fs::set_permissions(directory, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o755))?;
             }
         }
-        fs::write(full.join("kept"), b"data").unwrap();
-        let access = Access::acquire(&state, &runtime).unwrap();
-        access.publish("http://127.0.0.1:1234/rpc").unwrap();
-        private_fs::verify(&File::open(runtime.join("connection.json")).unwrap()).unwrap();
+        fs::write(full.join("kept"), b"data")?;
+        let access = Access::acquire(&state, &runtime)?;
+        access.publish(ENDPOINT)?;
+        private_fs::verify(&File::open(runtime.join("connection.json"))?)?;
         drop(access);
-        #[cfg(unix)]
-        assert!(Access::acquire(&full, &runtime).is_err());
         assert!(full.join("kept").exists());
+        Ok(())
     }
 
     #[test]
-    fn one_directory_can_serve_as_both_state_and_runtime() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+    fn one_directory_can_serve_as_both_state_and_runtime() -> Result<()> {
+        let (_temp, root) = root()?;
         let shared = root.join("shared");
-        let first = Access::acquire(&shared, &shared).unwrap();
-        first.publish("http://127.0.0.1:1234/rpc").unwrap();
+        let first = Access::acquire(&shared, &shared)?;
+        first.publish(ENDPOINT)?;
         assert!(shared.join("connection.json").exists());
         // The same directory spelled differently is still the same lock.
         assert!(Access::acquire(&shared, &shared.join(".")).is_err());
@@ -165,46 +177,38 @@ mod tests {
         assert!(Access::acquire(&root.join("other-state"), &shared).is_err());
         drop(first);
         assert!(Access::acquire(&shared, &shared).is_ok());
+        Ok(())
     }
 
-    /// A refusal names the folder and what to do about it.
-    #[test]
-    fn a_refusal_names_the_folder_and_what_to_do() {
-        let message = refused(Path::new("state"));
-        assert!(message.contains("state"), "{message}");
-        assert!(
-            message.contains("must be readable only by this user"),
-            "{message}"
-        );
-    }
-
-    /// An empty folder that cannot be made private is refused in the same
-    /// words as one that was refused outright: the person only sees the error.
+    /// A folder that is not private is refused in words that name it and say
+    /// what to do, whether it holds something or is only a link to a folder.
     #[cfg(unix)]
     #[test]
-    fn a_folder_that_cannot_be_made_private_says_what_to_do() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+    fn a_refusal_names_the_folder_and_what_to_do() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let (_temp, root) = root()?;
+        let runtime = root.join("runtime");
+        // A full folder with ordinary permissions is refused outright.
+        let full = root.join("full");
+        fs::create_dir(&full)?;
+        fs::set_permissions(&full, fs::Permissions::from_mode(0o755))?;
+        fs::write(full.join("kept"), b"data")?;
+        // A link reads as an empty folder, but cannot be made private as one.
         let open = root.join("open");
-        fs::create_dir(&open).unwrap();
-        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
-        // A link reads as an empty folder, but cannot be removed as one.
+        fs::create_dir(&open)?;
         let link = root.join("link");
-        std::os::unix::fs::symlink(&open, &link).unwrap();
-        if PrivateDir::ensure(&link).is_ok() {
-            // This platform accepts the link as it is, so the branch it would
-            // take is the one that succeeds.
-            return;
+        symlink(&open, &link)?;
+        for (folder, name) in [(&full, "full"), (&link, "link")] {
+            let error = Access::acquire(folder, &runtime)
+                .err()
+                .context("a folder that is not private is refused")?;
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("must be readable only by this user"),
+                "{message}"
+            );
+            assert!(message.contains(name), "{message}");
         }
-        let message = match Access::acquire(&link, &root.join("runtime")) {
-            Ok(_) => panic!("a folder that is not private is refused"),
-            Err(error) => format!("{error:#}"),
-        };
-        assert!(
-            message.contains("must be readable only by this user"),
-            "{message}"
-        );
-        assert!(message.contains("link"), "{message}");
+        Ok(())
     }
 }

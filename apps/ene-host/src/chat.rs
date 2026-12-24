@@ -1,64 +1,126 @@
-mod dialogue;
-mod reflection;
+//! The dialogue turn: why it started, what it answers, and what it shows, says
+//! and keeps.
+//!
+//! A turn is one [`Dialogue`], held by the actor's [`Turn`] while it lasts.
+//! Everything that differs between turns is derived from the [`Cause`] it started
+//! with, and every change to it happens on the actor, in one call, after checking
+//! the dialogue is still current.
+
+mod delivery;
+mod draft;
+mod plan;
 mod tools;
 mod turn;
 
-pub(crate) use turn::{Draft, start_draft};
-
-use crate::voice::latency::TurnTrace;
-use std::sync::Arc;
-
+pub(crate) use draft::Draft;
 pub(crate) use tools::check_tool;
-use tools::{dialogue_tools, execute_tool};
 
 use crate::{
-    actor::{Actor, Host, Turn, id, now},
+    actor::{Actor, id, now},
     error::invalid,
-    memory::{ReflectionProgress, reflection_memories},
-    model::{Ask, truncate},
+    journal::{self, Entry},
+    voice::latency::TurnClock,
 };
 use anyhow::Result;
-use ene_core::mind::{Action, Message, Prompt, Record, Role};
-use ene_rpc::{self as w, event::Payload, model_selection};
-use rig_core::message::ToolCall;
-use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
+use ene_core::{
+    conversation::{Message, Role},
+    event::Event,
+    policy::Scope,
+};
+use ene_rpc::{self as w, event::Payload, text_delta::Change};
+use std::{collections::HashMap, sync::Arc};
+use tokio::time::Instant;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
+/// Why a turn started, which decides everything that differs between turns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// A message the person typed.
+    Typed,
+    /// Words the microphone heard; `alone` when one companion alone heard them.
+    Spoken { alone: bool },
+    /// A host event the companion is told about.
+    Event,
+    /// A scheduled request, the only event that may act.
+    Schedule,
+}
+
+/// One dialogue turn in flight, and what it answers.
 pub(crate) struct Dialogue {
     pub companion: String,
     pub turn: String,
     /// What this turn answers: the person's words, or the host event that
     /// started it, which its journal keeps as the turn's trigger.
     pub input: String,
+    pub cause: Cause,
+    /// The timings of a spoken turn, and a clock that times nothing otherwise.
+    pub clock: TurnClock,
     pub cancel: CancellationToken,
-    trigger: Trigger,
-    deferred: std::sync::atomic::AtomicBool,
-    /// How the speech model wants the reply written; its markup never reaches
-    /// what the listener reads or the history.
-    guide: ene_core::speech_guide::SpeechGuide,
 }
 
 impl Dialogue {
     /// The person's own words, when the turn answers them: a host event is no
     /// dialogue of theirs.
     pub(crate) fn direct(&self) -> Option<&str> {
-        matches!(self.trigger, Trigger::User | Trigger::Group).then_some(&self.input)
+        matches!(self.cause, Cause::Typed | Cause::Spoken { .. }).then_some(&self.input)
+    }
+
+    /// What the turn answers, as its history keeps it: nothing for the person's
+    /// own words, which are in the history before the turn starts, and the
+    /// event or the schedule that started it otherwise.
+    pub(crate) fn trigger(&self) -> Option<Message> {
+        self.direct()
+            .is_none()
+            .then(|| new_message(&self.turn, Role::Trigger, self.input.clone()))
     }
 }
 
-#[derive(Clone)]
-struct Conversation {
-    system: String,
-    summary: String,
-    history: Vec<Message>,
-    state: w::Mind,
-    observation: Option<(String, String)>,
-    notices: Vec<String>,
-    input: String,
-    memories: Vec<w::Memory>,
-    /// The quick reply this turn already spoke, which the head answers after
-    /// the latest input rather than in the history.
-    quick_reply: Option<String>,
+/// One dialogue turn as the actor holds it while it lasts.
+pub(crate) struct Turn {
+    pub dialogue: Arc<Dialogue>,
+    /// What the turn has shown and not yet journalled.
+    pub partial_text: String,
+    /// Whether the turn has shown, said or done something. Until then, what the
+    /// speaker goes on to say is still the same input.
+    pub answered: bool,
+}
+
+impl Turn {
+    pub(crate) fn new(dialogue: Arc<Dialogue>) -> Self {
+        Self {
+            dialogue,
+            partial_text: String::new(),
+            answered: false,
+        }
+    }
+}
+
+/// What the host holds of every companion's conversation, by its id: at most one
+/// of each.
+#[derive(Default)]
+pub(crate) struct Conversations {
+    pub turns: HashMap<String, Turn>,
+    /// The reflection each one runs. Letting go of its guard stops it, so one
+    /// whose conversation is gone writes nothing.
+    pub reflecting: HashMap<String, DropGuard>,
+    /// The remark the hooks are choosing for each one, stopped the same way.
+    pub reacting: HashMap<String, DropGuard>,
+    /// When the person last spoke to each one.
+    pub talked: HashMap<String, Instant>,
+    /// When each one last reacted to a touch.
+    pub touched: HashMap<String, Instant>,
+}
+
+impl Conversations {
+    /// Lets go of everything held of one companion, which stops what it was in
+    /// the middle of.
+    pub(crate) fn forget(&mut self, companion: &str) {
+        self.turns.remove(companion);
+        self.reflecting.remove(companion);
+        self.reacting.remove(companion);
+        self.talked.remove(companion);
+        self.touched.remove(companion);
+    }
 }
 
 impl Actor {
@@ -66,11 +128,12 @@ impl Actor {
         let companion = self.companion(&request.companion_id).await?;
         Self::validate_input(&request.text)?;
         if request.message_id.len() > 128 {
-            return Err(crate::error::invalid("message id too long"));
+            return Err(invalid("message id too long"));
         }
-        let client_id = Some(request.message_id.clone()).filter(|id| !id.is_empty());
+        let client_id = Some(request.message_id).filter(|id| !id.is_empty());
         if let Some(client_id) = &client_id
-            && let Some(id) = self.journal(&companion.id).await?.sent(client_id).await?
+            && let Some(id) =
+                journal::sent(&mut *self.db.acquire().await?, &companion.id, client_id).await?
         {
             return Ok(w::Receipt {
                 id,
@@ -78,46 +141,41 @@ impl Actor {
             });
         }
         let turn = id();
-        self.append_message(
-            &companion.id,
-            Message {
-                id: turn.clone(),
-                turn_id: turn.clone(),
-                role: Role::User,
-                text: request.text.clone(),
-                time: now(),
-            },
-            client_id,
-        )
-        .await?;
-        crate::approval::answer_in_conversation(self, &companion.id, &request.text).await?;
+        let message = Message {
+            id: turn.clone(),
+            ..new_message(&turn, Role::User, request.text.clone())
+        };
+        self.append_message(&companion.id, message, client_id)
+            .await?;
+        // The message is kept now, and sending it again only answers this
+        // receipt, so nothing below may fail the call.
+        crate::approval::answer_in_conversation(self, &companion.id, &request.text).await;
         // A typed message interrupts the voice at once, with no backchannel check.
         crate::voice::stop_speech(self, &companion.id);
-        let companion_id = companion.id.clone();
-        let started = dialogue::start_dialogue(
-            self,
-            companion,
-            dialogue::TurnStart {
-                turn: turn.clone(),
-                input: request.text,
-                trigger: Trigger::User,
-                ..Default::default()
-            },
-        )
-        .await;
-        if let Err(error) = started {
-            // The turn never began, so nothing of it was journalled after the
-            // message: it goes back to the person instead of staying twice.
-            let retracted = self
-                .retract_failed(&companion_id, &turn, Trigger::User)
-                .await;
-            self.turn_state(companion_id, turn, w::Outcome::Failed, retracted);
-            return Err(error);
-        }
+        let dialogue = self.dialogue(&companion.id, turn.clone(), request.text, Cause::Typed);
+        turn::start(self, dialogue, None).await;
         Ok(w::Receipt {
             id: turn,
             ..Default::default()
         })
+    }
+
+    /// A new dialogue of `companion`, which nobody times.
+    pub(crate) fn dialogue(
+        &self,
+        companion: &str,
+        turn: String,
+        input: String,
+        cause: Cause,
+    ) -> Dialogue {
+        Dialogue {
+            companion: companion.to_owned(),
+            turn,
+            input,
+            cause,
+            clock: TurnClock::default(),
+            cancel: self.host.shutdown.child_token(),
+        }
     }
 
     fn validate_input(text: &str) -> Result<()> {
@@ -134,140 +192,106 @@ impl Actor {
         if self.conversations.turns.contains_key(companion_id) {
             return Ok(false);
         }
-        let companion = self.companion(companion_id).await?;
-        dialogue::start_dialogue(
-            self,
-            companion,
-            dialogue::TurnStart {
-                turn: id(),
-                input: text,
-                trigger: Trigger::Event,
-                ..Default::default()
-            },
-        )
-        .await?;
-        Ok(self.conversations.turns.contains_key(companion_id))
+        self.companion(companion_id).await?;
+        let dialogue = self.dialogue(companion_id, id(), text, Cause::Event);
+        turn::start(self, dialogue, None).await;
+        Ok(true)
     }
 
-    /// Starts a grouped utterance, carrying the timings of the spoken turn
-    /// that produced it and, when one is running, its draft.
-    ///
-    /// The trace and the draft reach the turn a companion claims, so a draft
-    /// never answers for a companion it was not made for.
+    /// Starts the turn of every companion that heard `text`, all under one id.
+    /// The draft goes to the turn it was made for.
     pub(crate) async fn send_group(
         &mut self,
-        companions: Vec<w::Companion>,
+        companions: &[w::Companion],
         text: String,
-        trace: Option<Arc<parking_lot::Mutex<TurnTrace>>>,
+        clock: TurnClock,
         mut draft: Option<Draft>,
-    ) -> Result<w::Receipt> {
+    ) -> Result<String> {
+        Self::validate_input(&text)?;
         let group = id();
-        let response = w::Receipt {
-            id: group.clone(),
-            ..Default::default()
+        let cause = Cause::Spoken {
+            alone: companions.len() == 1,
         };
-        self.conversations.groups.insert(group.clone(), None);
-        // One companion hears this spoken turn alone, so it is told how to
-        // answer a backchannel rather than how to stay quiet for a group.
-        let single_voice = companions.len() == 1;
-        if Self::validate_input(&text).is_ok() {
-            for companion in companions {
-                let mut message = Message {
-                    id: id(),
-                    turn_id: group.clone(),
-                    role: Role::User,
-                    text: text.clone(),
-                    time: now(),
-                };
-                self.continue_input(&companion.id, &mut message).await?;
-                crate::approval::answer_in_conversation(self, &companion.id, &text).await?;
-                let unanswered = (companion.id.clone(), (group.clone(), message.text.clone()));
-                dialogue::start_dialogue(
-                    self,
-                    companion,
-                    dialogue::TurnStart {
-                        turn: group.clone(),
-                        input: message.text,
-                        trigger: Trigger::Group,
-                        single_voice,
-                        trace: trace.clone(),
-                        draft: draft.take(),
-                    },
-                )
-                .await?;
-                // Until the turn shows, says or does something, what the
-                // speaker goes on to say is still this input.
-                self.conversations.unanswered.extend([unanswered]);
-            }
+        for companion in companions {
+            let input = self.hear(&companion.id, &group, &text).await?;
+            crate::approval::answer_in_conversation(self, &companion.id, &text).await;
+            let dialogue = Dialogue {
+                clock,
+                ..self.dialogue(&companion.id, group.clone(), input, cause)
+            };
+            turn::start(self, dialogue, draft.take()).await;
         }
-        self.conversations.clean_group(&group);
-        Ok(response)
+        Ok(group)
     }
 
-    /// Records a spoken input, folded into the one before it when the
-    /// companion has not answered that yet: the turn answering it stops, and
-    /// the history keeps one user message with everything the speaker said.
-    async fn continue_input(&mut self, companion: &str, message: &mut Message) -> Result<()> {
+    /// Records what a companion heard, and answers the input its turn answers.
+    ///
+    /// Words spoken before the companion answered the ones before them are the
+    /// same input: the turn answering those stops, and the history keeps one
+    /// message with everything the speaker said.
+    async fn hear(&mut self, companion: &str, turn: &str, text: &str) -> Result<String> {
         let unanswered = self
             .conversations
-            .unanswered
-            .remove(companion)
-            .filter(|(turn, _)| {
-                self.conversations
-                    .turns
-                    .get(companion)
-                    .is_some_and(|current| current.id == *turn && !current.cancel.is_cancelled())
-            });
-        let Some((turn, said)) = unanswered else {
-            return self.append_message(companion, message.clone(), None).await;
-        };
-        self.cancel_turn(companion).await;
-        message.text = format!("{said}\n{}", message.text);
-        let journal = self.journal(companion).await?;
-        if !journal.rewrite_last(&turn, message).await? {
-            return self.append_message(companion, message.clone(), None).await;
+            .turns
+            .get(companion)
+            .filter(|turn| !turn.answered && matches!(turn.dialogue.cause, Cause::Spoken { .. }))
+            .map(|turn| Arc::clone(&turn.dialogue))
+            .filter(|before| !before.cancel.is_cancelled());
+        if let Some(before) = unanswered {
+            self.cancel_turn(companion).await;
+            let said = format!("{}\n{text}", before.input);
+            let message = new_message(turn, Role::User, said.clone());
+            let mut db = self.db.acquire().await?;
+            let rewritten =
+                journal::rewrite_last(&mut db, companion, &before.turn, &message).await?;
+            // Without a place, the history has gone on since: the new words are
+            // a message of their own.
+            if let Some(position) = rewritten {
+                self.publish(companion, &[Entry { position, message }]);
+                return Ok(said);
+            }
         }
-        let wire = wire_message(companion, message, journal.len() - 1);
-        if let Some(wire) = wire {
-            self.emit(Payload::Message(Box::new(wire)));
-        }
-        Ok(())
+        self.append_message(companion, new_message(turn, Role::User, text.into()), None)
+            .await?;
+        Ok(text.into())
     }
 
     /// Whether `dialogue` is still its companion's current turn. A cancelled
-    /// one is not: an inbox entry's id is its turn's id again on the next
-    /// attempt.
-    fn is_current_turn(&self, dialogue: &Dialogue) -> bool {
+    /// one is not: at shutdown tokens are cancelled while the map still holds
+    /// the turn, and a stopped turn must not take its message back.
+    fn is_current_turn(&self, dialogue: &Arc<Dialogue>) -> bool {
         !dialogue.cancel.is_cancelled()
             && self
                 .conversations
                 .turns
                 .get(&dialogue.companion)
-                .is_some_and(|turn| turn.id == dialogue.turn)
+                .is_some_and(|turn| Arc::ptr_eq(&turn.dialogue, dialogue))
     }
 
-    pub(crate) async fn claim(&mut self, dialogue: &Dialogue) -> bool {
-        if dialogue.trigger != Trigger::Group {
-            return true;
-        }
-        let Some(winner) = self.conversations.groups.get_mut(&dialogue.turn) else {
+    /// Takes an utterance away from every other companion that heard it.
+    ///
+    /// Several companions may hear one spoken utterance, each in a turn with
+    /// the same id; the first that shows, says or does something keeps it, and
+    /// the others are cancelled. A turn that is no longer its companion's
+    /// current one claims nothing.
+    pub(crate) async fn claim(&mut self, dialogue: &Arc<Dialogue>) -> bool {
+        if !self.is_current_turn(dialogue) {
             return false;
-        };
-        if let Some(owner) = winner {
-            return *owner == dialogue.companion;
         }
-        *winner = Some(dialogue.companion.clone());
-        let others: Vec<_> = self
+        let others: Vec<String> = self
             .conversations
             .turns
             .iter()
             .filter(|(companion, turn)| {
-                turn.id == dialogue.turn && **companion != dialogue.companion
+                turn.dialogue.turn == dialogue.turn && companion.as_str() != dialogue.companion
             })
             .map(|(companion, _)| companion.clone())
             .collect();
         for companion in others {
             self.cancel_turn(&companion).await;
+        }
+        if let Some(turn) = self.conversations.turns.get_mut(&dialogue.companion) {
+            turn.answered = true;
         }
         true
     }
@@ -279,115 +303,101 @@ impl Actor {
         &mut self,
         companion_id: &str,
         turn: String,
-        event: &ene_core::event::Event,
+        event: &Event,
     ) -> Result<()> {
-        let companion = self.companion(companion_id).await?;
-        let trigger = match event {
-            ene_core::event::Event::ScheduleDue { .. } => Trigger::Schedule,
-            _ => Trigger::Event,
+        self.companion(companion_id).await?;
+        let cause = match event {
+            Event::ScheduleDue { .. } => Cause::Schedule,
+            _ => Cause::Event,
         };
-        dialogue::start_dialogue(
-            self,
-            companion,
-            dialogue::TurnStart {
-                turn,
-                input: event.prompt(),
-                trigger,
-                ..Default::default()
-            },
-        )
-        .await
+        let dialogue = self.dialogue(companion_id, turn, event.prompt(), cause);
+        turn::start(self, dialogue, None).await;
+        Ok(())
     }
 
     pub(crate) async fn cancel_turn(&mut self, companion: &str) {
-        crate::character::reactions::cancel_character_event(self, companion);
+        self.conversations.reacting.remove(companion);
         if let Some(turn) = self.conversations.turns.remove(companion) {
-            turn.cancel.cancel();
-            self.conversations.clean_group(&turn.id);
-            let revoked = self.approvals.revoke(companion, &turn.id);
-            self.turn_state(companion.to_owned(), turn.id, w::Outcome::Stopped, None);
-            if revoked != 0 && self.announce_snapshot().await.is_err() {
-                tracing::warn!("could not publish the updated approval list");
-            }
+            turn.dialogue.cancel.cancel();
+            self.end_approvals(&turn.dialogue).await;
+            self.turn_state(&turn.dialogue, w::Outcome::Stopped, None);
         }
     }
 
+    /// Ends what a person allowed for a turn that is over, and the cards it left.
+    async fn end_approvals(&mut self, dialogue: &Dialogue) {
+        let scope = Scope::Turn(dialogue.turn.clone());
+        if self.approvals.end(&dialogue.companion, &scope)
+            && let Err(error) = self.announce_snapshot().await
+        {
+            tracing::warn!(%error, "could not publish the updated approval list");
+        }
+    }
+
+    /// Publishes that a turn runs, or how it ended and what a failed one tells.
     fn turn_state(
         &mut self,
-        companion_id: String,
-        turn_id: String,
+        dialogue: &Dialogue,
         outcome: w::Outcome,
-        retracted: Option<String>,
+        failure: Option<w::TurnFailure>,
     ) {
         self.emit(Payload::Turn(Box::new(w::TurnState {
-            companion_id,
-            turn_id,
+            companion_id: dialogue.companion.clone(),
+            turn_id: dialogue.turn.clone(),
             outcome: outcome.into(),
-            retracted_text: retracted,
+            failure: failure.into(),
             ..Default::default()
         })));
     }
 
-    /// Takes back the words of a typed message whose turn failed before
-    /// anything answered it, so the person's text is not sent twice.
-    ///
-    /// The journal decides what is still the turn's: a reply, a tool call or a
-    /// newer message after it keeps it. A turn the person did not start, and a
-    /// cancelled one, keeps its message too.
-    async fn retract_failed(
-        &mut self,
-        companion: &str,
-        turn: &str,
-        trigger: Trigger,
-    ) -> Option<String> {
-        if trigger != Trigger::User {
-            return None;
-        }
-        let retracted = match self.journal(companion).await {
-            Ok(journal) => journal.retract(turn).await,
-            Err(error) => Err(error),
-        };
-        match retracted {
-            Ok(text) => text,
-            Err(error) => {
-                tracing::warn!(%error, "the failed message could not be taken back");
-                None
+    /// Shows one change to the reply a turn is writing, which its caller has just
+    /// found to be current. What follows a cleared reply is read as the next thing
+    /// said.
+    pub(crate) fn show(&mut self, dialogue: &Dialogue, change: Change) {
+        if let Some(turn) = self.conversations.turns.get_mut(&dialogue.companion) {
+            match &change {
+                Change::Text(text) => turn.partial_text.push_str(text),
+                Change::Cleared(_) => turn.partial_text.clear(),
             }
         }
-    }
-
-    pub(crate) fn emit_delta(&mut self, delta: w::TextDelta) {
-        let Some(turn) = self.conversations.turns.get_mut(&delta.companion_id) else {
-            return;
-        };
-        if turn.id != delta.turn_id {
-            return;
-        }
-        if !delta.text.is_empty() {
-            self.conversations.unanswered.remove(&delta.companion_id);
-        }
-        if delta.reset {
-            turn.partial_text.clear();
-        } else {
-            turn.partial_text.push_str(&delta.text);
-        }
-        self.emit(Payload::Delta(Box::new(delta)));
+        self.emit(Payload::Delta(Box::new(w::TextDelta {
+            companion_id: dialogue.companion.clone(),
+            turn_id: dialogue.turn.clone(),
+            change: Some(change),
+            ..Default::default()
+        })));
     }
 
     pub(crate) fn active_turns(&self) -> Vec<w::ActiveTurn> {
         self.conversations
             .turns
             .iter()
-            .filter(|(_, turn)| !turn.cancel.is_cancelled())
+            .filter(|(_, turn)| !turn.dialogue.cancel.is_cancelled())
             .map(|(companion_id, turn)| w::ActiveTurn {
                 companion_id: companion_id.clone(),
-                turn_id: turn.id.clone(),
+                turn_id: turn.dialogue.turn.clone(),
                 partial_text: turn.partial_text.clone(),
                 ..Default::default()
             })
             .collect()
     }
 
+    /// Appends one message of a turn and publishes it, with what the turn answers
+    /// before it when nothing of the turn is in the history yet.
+    pub(crate) async fn append_turn(
+        &mut self,
+        dialogue: &Dialogue,
+        message: Message,
+    ) -> Result<()> {
+        let companion = &dialogue.companion;
+        let mut db = self.db.acquire().await?;
+        let entries = journal::append_turn(&mut db, companion, dialogue.trigger(), message).await?;
+        self.publish(companion, &entries);
+        Ok(())
+    }
+
+    /// Appends one message and publishes it; a tool call is appended the same
+    /// way and publishes nothing, since only the prompt history replays one.
     pub(crate) async fn append_message(
         &mut self,
         companion: &str,
@@ -395,155 +405,74 @@ impl Actor {
         client_id: Option<String>,
     ) -> Result<()> {
         if message.role == Role::User {
-            self.talked
-                .insert(companion.to_owned(), tokio::time::Instant::now());
+            let talked = &mut self.conversations.talked;
+            talked.insert(companion.to_owned(), Instant::now());
         }
-        let journal = self.journal(companion).await?;
-        let wire = wire_message(companion, &message, journal.len());
-        journal.append(Record::Entry { message, client_id }).await?;
-        if let Some(wire) = wire {
-            self.emit(Payload::Message(Box::new(wire)));
-        }
+        let position = journal::append(
+            &mut *self.db.acquire().await?,
+            companion,
+            &message,
+            client_id.as_deref(),
+        )
+        .await?;
+        self.publish(companion, &[Entry { position, message }]);
         Ok(())
     }
 
-    /// Journals a tool call the turn made, which only the prompt history
-    /// replays: a client reads what the companion said, not what it called.
-    pub(crate) async fn append_action(&mut self, companion: &str, message: Message) -> Result<()> {
-        self.journal(companion)
-            .await?
-            .append(Record::Entry {
-                message,
-                client_id: None,
-            })
-            .await
+    /// Publishes what a commit appended, as a client reads it: the words, and
+    /// never the tool calls that only the prompt history replays.
+    fn publish(&self, companion: &str, entries: &[Entry]) {
+        for entry in entries {
+            if let Some(wire) = wire_message(companion, &entry.message, entry.position) {
+                self.emit(Payload::Message(Box::new(wire)));
+            }
+        }
     }
 
-    pub(crate) async fn history(&mut self, request: w::HistoryRequest) -> Result<w::History> {
+    /// One page of a companion's history, newest last.
+    pub(crate) async fn history(&self, request: w::HistoryRequest) -> Result<w::History> {
         self.companion(&request.companion_id).await?;
-        let journal = self.journal(&request.companion_id).await?;
-        let end = if request.before == 0 {
-            journal.len()
-        } else {
-            usize::try_from(request.before.saturating_sub(1))
-                .unwrap_or(usize::MAX)
-                .min(journal.len())
-        };
-        let start = end.saturating_sub(request.limit.clamp(1, 200) as usize);
-        let messages = journal
-            .messages(start..end)
-            .await?
-            .iter()
-            .enumerate()
-            .filter_map(|(offset, message)| {
-                wire_message(&request.companion_id, message, start + offset)
-            })
-            .collect();
+        let before = (request.before > 0).then_some(request.before);
+        let entries = journal::page(
+            &mut *self.db.acquire().await?,
+            &request.companion_id,
+            before,
+            request.limit.clamp(1, 200),
+        )
+        .await?;
+        // A place counts from one, so a page that holds the first message has
+        // no older one to ask for.
+        let next_before = entries
+            .first()
+            .filter(|entry| entry.position > 1)
+            .map_or(0, |entry| entry.position);
         Ok(w::History {
-            messages,
-            next_before: if start == 0 { 0 } else { (start + 1) as u64 },
+            messages: entries
+                .iter()
+                .filter_map(|entry| {
+                    wire_message(&request.companion_id, &entry.message, entry.position)
+                })
+                .collect(),
+            next_before,
             ..Default::default()
         })
     }
+}
 
-    async fn maybe_reflect(
-        &mut self,
-        companion_id: &str,
-        usage: crate::model::TurnUsage,
-    ) -> Result<()> {
-        if self.conversations.reflecting.contains_key(companion_id)
-            || usage.tokens < usage.budget.saturating_mul(2) / 3
-        {
-            return Ok(());
-        }
-        let companion = self.companion(companion_id).await?;
-        let Ok((selection, connection)) = self
-            .selection(&companion, model_selection::Role::Reflection)
-            .await
-        else {
-            return Ok(());
-        };
-        let context = self.models.catalog.context(&connection, &selection.model);
-        let capacity = context.unwrap_or(16_000);
-        let mind = crate::memory::mind(self, companion_id).await?;
-        let journal = self.journal(companion_id).await?;
-        let reflection_budget = (capacity as usize).saturating_sub(6000).max(1000);
-        let (conversation, through) = journal.reflection_messages(reflection_budget).await?;
-        if conversation.is_empty() {
-            return Ok(());
-        }
-        let start = journal.unsummarized_start() as u64;
-        let through = through as u64;
-        let provenance = format!("conversation:{}:{}", start + 1, through);
-        let visible = journal.injected_for(&conversation).await?;
-        let previous_summary = journal.summary.as_ref().map(|summary| summary.text.clone());
-        let snippet = reflection::reflection_snippet(&conversation);
-        let existing = reflection_memories(self, companion_id, &snippet).await?;
-        let existing_revisions = existing
-            .iter()
-            .map(|memory| (memory.id.clone(), memory.revision))
-            .collect();
-        let existing: Vec<_> = existing
-            .iter()
-            .map(|memory| {
-                json!({
-                    "id": &memory.id,
-                    "revision": memory.revision,
-                    "importance": memory.importance,
-                    "text": &memory.text,
-                    "forgotten": memory.importance <= 1,
-                })
-            })
-            .collect();
-        let input = json!({
-            "previous_summary": previous_summary,
-            "mind": mind,
-            "injected_memory_ids": visible.keys().collect::<Vec<_>>(),
-            "existing_memories": existing,
-        });
-        let batches = ene_core::mind::reflection_batches(conversation, reflection_budget);
-        let mind_revision = mind.revision;
-        let models = self.models.clone();
-        let host = self.host.clone();
-        let companion = companion_id.to_owned();
-        self.conversations
-            .reflecting
-            .insert(companion.clone(), through);
-        self.jobs.spawn(async move {
-            let result = tokio::select! {
-                () = host.shutdown.cancelled() => return,
-                outcome = reflection::reflect(models.model(selection, connection), input, batches) => outcome,
-            };
-            let _closed = host
-                .call(move |actor| {
-                    Box::pin(async move {
-                        if actor.conversations.reflecting.remove(&companion) == Some(through)
-                            && let Ok(reflection) = result
-                        {
-                            crate::memory::commit_reflection(actor, &companion,
-                                    ReflectionProgress {
-                                        through,
-                                        mind_revision,
-                                        reflection,
-                                        visible,
-                                        existing_revisions,
-                                        provenance,
-                                    },
-                                )
-                                .await?;
-                        }
-                        Ok(())
-                    })
-                })
-                .await;
-        });
-        Ok(())
+/// A new message of `turn`, written now.
+fn new_message(turn: &str, role: Role, text: String) -> Message {
+    Message {
+        id: id(),
+        turn_id: turn.to_owned(),
+        role,
+        text,
+        time: now(),
     }
 }
 
 /// The message a client reads, or `None` for what only the prompt history
 /// keeps: the tool calls the turns made.
-fn wire_message(companion: &str, message: &Message, index: usize) -> Option<w::Message> {
+fn wire_message(companion: &str, message: &Message, position: u64) -> Option<w::Message> {
     let role = match message.role {
         Role::User => w::message::Role::User,
         Role::Assistant => w::message::Role::Assistant,
@@ -557,23 +486,16 @@ fn wire_message(companion: &str, message: &Message, index: usize) -> Option<w::M
         companion_id: companion.into(),
         text: message.text.clone(),
         created_at: message.time,
-        position: (index + 1) as u64,
+        position,
         ..Default::default()
     })
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Trigger {
-    #[default]
-    User,
-    Group,
-    Event,
-    Schedule,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{TestActor, heard};
+
     #[test]
     fn dialogue_input_limit_counts_utf16_units() {
         for (unit, limit) in [("a", 32000), ("あ", 32000), ("🙂", 16000)] {
@@ -581,5 +503,31 @@ mod tests {
             assert!(Actor::validate_input(&unit.repeat(limit + 1)).is_err());
         }
         assert!(Actor::validate_input("  \n ").is_err());
+    }
+
+    /// Several companions hear one spoken utterance, each in a turn of the same
+    /// id; the first that shows, says or does something keeps it and the others
+    /// are gone, so nothing has to remember a winner.
+    #[tokio::test]
+    async fn the_first_companion_to_answer_an_utterance_silences_the_others() -> Result<()> {
+        let actor = &mut TestActor::new().await?;
+        let cause = Cause::Spoken { alone: false };
+        let first = heard(actor, "first", "utterance", cause, "hello");
+        let second = heard(actor, "second", "utterance", cause, "hello");
+        assert!(actor.claim(&first).await, "the first keeps the utterance");
+        assert!(
+            second.cancel.is_cancelled(),
+            "the other companion is silenced"
+        );
+        assert!(!actor.conversations.turns.contains_key("second"));
+        assert!(
+            !actor.claim(&second).await,
+            "a silenced turn claims nothing"
+        );
+        assert!(
+            actor.conversations.turns["first"].answered,
+            "the winner has answered"
+        );
+        Ok(())
     }
 }

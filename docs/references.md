@@ -8,7 +8,7 @@
 <a id="alpha-rig"></a>
 ### Rigへの委譲
 
-[S01](research/mind-sources.md#s01)〜[S05](research/mind-sources.md#s05)を基に、調査基準版v0.46.0のrig-ecs、会話保存、ツール、モデル、拡張点を優先する。独自の第二カーネル・受信箱・履歴の複製を作らない。実装はv0.46.0から開始し、現在の採用版は`Cargo.lock`で管理する。接続、途中状態の記録、停止、待機時負荷は[全体アーキテクチャ](architecture.md)および[全体アーキテクチャ](architecture.md)を基準とする。
+[S01](research/mind-sources.md#s01)〜[S05](research/mind-sources.md#s05)を基に、調査基準版v0.46.0のrig-ecs、会話保存、ツール、モデル、拡張点を優先する。独自の第二カーネル・受信箱・履歴の複製を作らない。実装はv0.46.0から開始し、現在の採用版は`Cargo.lock`で管理する。接続、途中状態の記録、停止、待機時負荷は[全体アーキテクチャ](architecture.md)を基準とする。
 
 <a id="alpha-mind"></a>
 ### 人格・心
@@ -32,7 +32,7 @@
 
 [RisuAI](research/mind-sources.md#p17)の由来と複数の想起手掛かりを参考に、全文・意味・時間・関連を利用する。[Graphiti](research/mind-sources.md#m08)や[A-Mem](research/mind-sources.md#m10)は比較対象だが、初版で全記憶をグラフDBへ入れない。[MemoryBank](research/mind-sources.md#m12)等の時間・忘却の考え方を、固定の消去式へ変換しない。
 
-検索接続は[SQLite FTS5](https://www.sqlite.org/fts5.html)のtrigram全文検索と、SQLite BLOBに保存した埋め込みベクトルのRust内コサイン類似度計算によるハイブリッド検索を採用し、Rust側でRRF（Reciprocal Rank Fusion）統合する。日本語分割、索引更新、資源使用量を実測し、外部C拡張や重厚なベクトルDBを抱え込まず、最小・堅牢な構成とする。
+検索接続は[SQLite FTS5](https://www.sqlite.org/fts5.html)のtrigram全文検索と、SQLite BLOBに保存した埋め込みベクトルのRust内コサイン類似度計算によるハイブリッド検索を採用し、Rust側で順位を統合する。日本語分割、索引更新、資源使用量を実測し、外部C拡張や重厚なベクトルDBを抱え込まず、最小・堅牢な構成とする。
 
 <a id="alpha-permissions"></a>
 ### 権限・隔離
