@@ -1,306 +1,222 @@
-# プラグイン拡張の設計
+# プラグイン拡張の設計（`ene-plugin-abi`）
 
-この文書では [用語集](../terms.md) と [全体アーキテクチャ](../architecture.md) を前提に、ホストとクライアントそれぞれのプラグインの仕組みと、追加できる機能をまとめます。
-利用手順は [環境設定・権限・拡張](../features/setup.md)、操作の確認は [作業実行の設計](work.md)、端末能力と知覚は [クライアント設計](client.md) を参照してください。
+> **ステータス: 未実装（目標とする設計）**　ここに書くのは ene の理想の姿で、クレート名・API・画面は現行のコードにまだ存在しないものを含みます。現在の動作はソースコードとテストを確かめてください。
 
-## 基本方針
+この文書では、ene の拡張アーキテクチャと Host プラグイン契約（`ene-plugin-abi`）の正式仕様を定めます。
+全体構成は [全体アーキテクチャ](../architecture.md)、通信仕様は [ホスト API](../api.md)、セキュリティ境界の背景は [作業実行の設計](work.md) を参照してください。
 
-- **ホスト用とクライアント用は別物です。** ホスト用は「頭」と「手」、つまりコンパニオンの能力を増やし、クライアント用は「目」と「体」、つまりその端末でできることを増やします。保存場所・仕様・導入先をすべて分け、両方にまたがるパッケージは作りません。両者は既存の `端末能力` と知覚の報告だけでつながります。
-- **標準があるものは標準に合わせます。** ツールは MCP、ハーネスは ACP の上位互換、フックは Claude Code の hooks と同じ「JSON を受け取り JSON を返すコマンド」です。
-- **宣言で済むものにはコードを書かせません。** 既知の API 形式のプロバイダーや、モーション・3D オブジェクトなどの素材は `plugin.json` の宣言だけで追加できます。
-- **サンドボックスは設けません。** 導入時に利用者が内容を確認して信頼する方式で、OpenClaw・VS Code・Claude Code と同じ水準です。
+---
 
-```text
- ┌── クライアント（各 PC で動くデスクトップ） ───────────────────┐
- │  目：その端末で見たものを解釈する                              │
- │  体：アバター・3D・エフェクト・常駐の振る舞い・端末のツール    │
- └──────┬─────────────────────────────────────────┘
-        │ 知覚の要約（生データは端末に残る）／端末能力の申告と実行
-        ▼
- ┌── ホスト（自分の PC・VPS・自宅サーバー。1 か所） ──────────────┐
- │  プロバイダー：LLM・埋め込み・読み上げ・音声認識の接続先          │
- │  ツール：手が使う道具（MCP）                                      │
- │  ハーネス：手そのもの（ACP ＋ `_ene/*` 拡張）                     │
- │  フック：処理の途中で受け取って加工・観察・反応する                │
- └──────────────────────────────────────────────┘
-```
+## 1. 基本方針：プラグイン基盤は Host に 1 つだけ（完全差し替え可能な境界）
 
-## ホストプラグイン
+ene では **プラグイン基盤の入れ子（マトリョーシカ構造）を作らない** ことを原則とします。
 
-ホストのデータフォルダー（既定は OS 標準のデータ領域の `ene-host/`、`--state-dir` で変更）の `plugins/<id>/plugin.json` に置きます。
-設定画面でフォルダーを選ぶと、クライアントがそれを zip にして送り、ホストが `plugins/<id>/` に展開して導入します。リモートのホストにも入れられます。展開はアクターの外で行い、フォルダーの外へ出るパス、リンク、32 MiB を超える zip、展開して 128 MiB またはファイル 2,000 個を超えるものは断ります。入れ替えたプラグインは無効になり、その MCP サーバーへの許可は消えます。フォルダーを直接置いた場合も起動時と設定の読み込み時に見つけますが、利用者が有効にするまでは無効のままです。有効・無効はどの端末の設定画面からでも切り替えられ、変更すると動いている子プロセスは、使っている途中の呼び出しごと止まり、次の呼び出しで起動し直します。入れ替えと削除では、子プロセスと、動いている途中のフックが終わるのを待ってからフォルダーを動かします（Windows では、動いているプロセスの作業フォルダーを消せないためです）。フォルダーは丸ごと入れ替わるか消えるかで、できなかったときは元の中身がすべて残ります。
-
-本体に組み込んだプロバイダーはプラグインとしては扱わず、接続の `adapter` で選びます。
-
-| `adapter` | 接続先 |
+| 対象 | 拡張の考え方 |
 | --- | --- |
-| `openai` | OpenAI の API。モデルごとに Responses API と Chat Completions のどちらを使うかを Rig のカタログで決める（GPT-6 系は Responses）。URL を変えても OpenAI と同じ API を返すプロキシとして扱う |
-| `openai-compatible` | OpenAI のプロトコルを話すほかのサーバー（Ollama・vLLM など）。会話に使う API は接続の設定 `api`（`chat` が既定、`responses` も可）、読み上げの送り方は `speech`（下記）で選ぶ |
-| `openrouter`・`anthropic`・`gemini` | 各社の API |
-| `sakura` | さくらの AI Engine（読み上げは VOICEVOX 互換の `/tts/v1`） |
-| `voicevox` | VOICEVOX エンジン |
-| `raw` | 16 kHz WAV を POST して文字列を受け取る音声認識サーバー（接続の設定 `path`、既定は `/asr`） |
-| `local` | ホストが自分で導入して動かすモデル（[ローカル推論ランタイム](local-models.md)）。URL は持たない（実際のポートは起動のたびに変わる） |
+| **Host（`ene-host`）** | **唯一の統一プラグイン基盤（`ene-plugin-abi`）** を持つ。承認・記憶/心/成長・見守り選別・作業戦略・クラウドプロバイダー・ローカル推論（同梱 sidecar）・スケジュール・MCP ブリッジ・ホスト側ワークスペースなど、標準機能もサードパーティ拡張もまったく同じ契約で動き、公式バイナリのまま標準プラグインをサードパーティ製へ差し替えられる。 |
+| **Node（プロトコルロール）** | **プラグイン基盤を持たない。** `Node` は純粋な通信契約（型定義とメソッド）であり、端末アプリ（公式デスクトップ等）が複数のローカル `Node` 機能（ワークスペース・画面操作子プロセス等）を束ねて申告することも、別機器の単体 `Node` を追加接続することもできる。 |
+| **Presence（各 Client 実装）** | **各 Client 実装の自由**（Host は一切関知しない）。公式デスクトップ（`apps/ene-desktop`）が VRM モーションや WGSL シェーダー・ローカル観測フィルタの演出拡張を持つとしても、完全にデスクトップアプリ内部に閉じる。 |
 
-接続が指す先は、URL か、プラグインのプロバイダー（`plugin_id` と `provider`）のどちらか一方です。プラグインのプロバイダーを指す接続の住所は、プラグインの manifest が決めます。
+### 特定プラグイン専用 API を持たないクリーンなコア境界
+コア（`ene-host-kernel`）は「会話生ログ（FTS5 全文検索 `session_search` 付き）・バックグラウンド要約スナップショット・不変 `Profile`・`WorkSession`・統一 `Stimulus`/Attention・薄い安全不変条件・軽量 OS サンドボックス・基本 4 モダリティ窓口」だけを単一所有します。
+記憶や承認といった特定プラグイン専用の HTTP エンドポイントや裏口能力（旧 `memory_store` / `approval_store` / `summary_writer`）はコアに設けません。代わりにすべての Host プラグインが **汎用プラグイン HTTP API 3 本**（設定 `PUT /v1/plugins/{id}`、データ初期化 `DELETE /v1/plugins/{id}/data`、固有操作パススルー `POST /v1/plugins/{id}/action`）と **標準フック**（並列 `on_compact`・`before_turn`・`before_tool` 等）を対等に使えるようにすることで、サードパーティ製プラグインへの完全な差し替えや共存を保証します。
+
+---
+
+## 2. Host プラグインが宣言・提供できる能力（`PluginDescriptor`）
+
+すべての Host プラグイン（組み込み Rust・同梱/外部常駐 RPC・宣言型 MCP ラッパー）は、起動時に単一の `PluginDescriptor` を宣言します。ホストはこの宣言をメモリ上のレジストリに単一所有し、呼び出しごとのディスク走査は行いません。
 
 ```jsonc
 {
-  "id": "acme",                // 英小文字・数字・ハイフン。フォルダー名と同じ
-  "name": "Acme",
+  "id": "ene.approval",                         // 英小文字・数字・ドット・ハイフン
+  "name": "操作の確認と監査",
   "version": "1.0.0",
-  "description": "Acme の音声と調査エージェント",
-  "user_config": { "device": { "title": "使う装置", "choices": ["cpu", "gpu"], "default": "gpu" } },
-  "providers": [
-    // すでに動いているサーバー：話す API（openai / anthropic / gemini / voicevox）と住所だけ
-    { "id": "acme-llm", "name": "Acme", "kinds": ["language", "embedding"], "api": "openai",
-      "endpoint": "https://api.acme.ai/v1", "signup_url": "https://acme.ai/keys" },
-    // 同梱したサーバー：ホストが起動し、空いているポートを ${port} で渡す
-    { "id": "acme-tts", "name": "Acme 音声", "kinds": ["synthesis"], "api": "openai",
-      "endpoint": "http://127.0.0.1:${port}/v1",
-      "server": { "command": ["./acme-tts", "--port", "${port}", "--device", "${user_config.device}"] },
-      "settings": { "speech": "stream" },
-      "voice": { "speed": { "title": "速さ", "range": [0.5, 2.0], "default": "1" } } }
+  "description": "おまかせ自動通過・広い許可スコープ・MCP自動分類・監査ログでツール実行を見守ります。",
+  "settings": [                                 // SettingField 配列（構造化リスト/テーブル含む UI 自動生成・検証の単一ソース）
+    { "key": "mode", "label": "確認モード", "type": "choice", "choices": [...], "default_value": "auto" },
+    { "key": "policy_note", "label": "自由文ポリシー", "type": "text", "default_value": "" },
+    { "key": "rules", "label": "個別ルール一覧", "type": "list", "item_fields": [...] }
   ],
-  "mcp_servers": { "acme": { "command": ["./acme-mcp"], "env": { "ACME_MODE": "fast" } } },
-  "agents": [{ "name": "Acme 調査", "command": ["./agent"] }],
-  "hooks": { "perception": [["./mask"]], "before_speech": [["./tune"]], "after_tool": [["./log"]] }
+  "model_slots": [],                            // 任意で使うモデル用途枠（例: memory.reflection, work.deep 等）
+  "capabilities": [],                           // オプショナル能力（例: model_lifecycle）
+  "hooks": [
+    { "event": "before_tool", "critical": true, "priority": 100, "timeout_ms": 15000 },
+    { "event": "after_tool", "critical": false, "priority": 500, "timeout_ms": 3000 }
+  ],
+  "tools": [ ... ],                             // このプラグインが提供するツール定義
+  "providers": [ ... ],                         // このプラグインが提供するモデルプロバイダー種別
+  "work_harnesses": [ ... ],                    // このプラグインが提供する作業戦略（WorkHarness）
+  "stimulus_sources": false                     // 自発的に Stimulus を発行するか（例: スケジュール）
 }
 ```
 
-`kinds` は `language`・`embedding`・`synthesis`・`transcription` から選びます。`api` の `openai` は OpenAI のプロトコルを話すサーバーを表し、接続の `adapter` は `openai-compatible` になります。
-`command` は配列で、先頭がプラグインフォルダーからの相対パス（`./` などで始まる、`..` は不可）か、パスを含まないコマンド名（ホストの実行ファイルの隣、次に PATH から探す）です。OS ごとに分ける場合は `{"windows": [...], "linux": [...], "macos": [...]}` と書きます。
-`server` を持つプロバイダーのプログラムは、最初に使うときにプロバイダーごとに一つ起動し、ポートが開くのを待ってから使います（5 分まで）。落ちていたら次の呼び出しで起動し直し、プラグインの設定を変えるか無効にすると止めます。
-子プロセスはプラグインフォルダーで起動し、ホストのプロセスグループまたは Job Object の下で動き、ホストの終了とともに回収されます。プラグインのコードが各 OS で動くかは作者の責任で、MCP サーバーと同じ慣習（OS ごとのバイナリ、または `uvx`・`npx` などのランタイム）に従います。
-`settings` は、このプロバイダーの接続を作るときに最初から入れておく接続の設定です（`api` が宣言する項目だけ）。`voice` は読み上げの声ごとに利用者が決める値を `user_config` と同じ形で宣言し、答えを読み上げの要求にそのままの名前で加えます。`voice` は `api` が `openai` のときだけ書け、秘密の値（`sensitive`）は書けません。
+### オプショナル拡張能力（`capabilities`）
 
-`mcp_servers` は有効な間、ホストの作業に stdio の MCP サーバーとして加わります。`agents` は設定画面のプリセットに並び、選ぶとその ACP エージェントを動かす接続になります。
-手動で登録した MCP 接続とプラグインの MCP サーバーは、ホストの中で一つの一覧（受け手 `mcp/<接続 ID>` と `plugin/<プラグイン ID>.<サーバー名>`）として扱います。呼び出しの直前には、ツールの一覧を作ったときのサーバー（manifest・設定・有効かどうか）と今のサーバーが同じかを確かめ、変わっていれば呼び出しません。
-
-#### プラグインの設定（`user_config`）
-
-API キーや接続先のように利用者が決める値は、`user_config` に宣言します。設定画面は宣言から入力欄を作り、値を `${user_config.<キー>}` として、`mcp_servers` とプロバイダーの `server` の `env` と `command`、プロバイダーの `endpoint` に埋め込みます。
-
-```jsonc
-"user_config": {
-  "provider": { "title": "検索サービス", "choices": ["mwmbl", "brave"], "default": "mwmbl", "required": true },
-  "api_key":  { "title": "API キー", "sensitive": true }
-},
-"mcp_servers": { "search": { "command": ["ene-web-search"],
-  "env": { "PROVIDER": "${user_config.provider}", "API_KEY": "${user_config.api_key}" } } }
-```
-
-- キーは英小文字・数字・`_`。数を受け取る項目は `range` に下限と上限を書きます（`[0.5, 2.0]`）。`default` は `choices` の一つでなければならず、`sensitive` は `choices` とも `default` とも併用できません。宣言していないキーの参照は manifest の誤りです。
-- `sensitive` の値は OS のキーチェーン（`plugin/<ID>/<キー>`）に保存し、設定画面へは「設定済みかどうか」だけを返します。キーチェーンを読むのはサーバーを起動するときだけです。秘密の値は `env` にだけ埋め込めます（`command` や `endpoint` に書くと manifest の誤り。コマンドラインはほかのプロセスから見えるため）。
-- `required` の値が未入力のプラグインは、理由を設定画面に出し、サーバーを起動しません。
-- 値を変えると、そのプラグインへの許可（「次回から常に承認」と「この作業の間は許可」）と確認待ちのカードは取り消され、サーバーは新しい値で起動し直します。
-- ホストが保存するのは、利用者が決めたこと（有効かどうかと設定の値。秘密の値は「保存した」という目印だけ）です。名前や設定項目などの宣言は、使うたびにフォルダーの `plugin.json` から読みます。フォルダーがなくなったプラグインの記録は、次にホストを起動したときに消えます。
-
-形は MCPB（旧 DXT）の `user_config` に合わせました。比べたほかの方式は、VS Code の `inputs`（起動のたびに入力を求める。秘密を保存しない代わりに常駐サーバーと相性が悪い）、Goose の `env_keys`（キーリングに保存するが選択肢や説明を持てない）、Claude Code の `.mcp.json` の環境変数展開（利用者が自分で環境変数を用意する必要がある）です。MCPB の形は秘密の保存・選択肢・説明を一つの宣言で持て、既存の MCPB 拡張の manifest とも対応が取りやすいため選びました（選択肢 `choices` は ene で足したもの）。
-
-#### 同梱のホストプラグイン
-
-ホストの実行ファイルと同じ場所の `host-plugins/` に置いたものは同梱のホストプラグインです。状態フォルダーの `plugins/` と同じ処理で読み込み、違いは置き場所が読み取り専用であることだけです（同じ ID の取り込みと削除はできない）。同梱のプラグインは利用者が有効にするまで動きません。`command` の先頭がパスを含まない名前のときは、まずホストの実行ファイルの隣を、次に PATH を探します。同梱の例は [Web 検索](../../host-plugins/web-search/) です。
-
-| 種類 | 追加できるもの | 仕組み |
+| 能力名 | 宣言する代表プラグイン | 内容（コアとの明示契約） |
 | --- | --- | --- |
-| プロバイダー | LLM・埋め込み・読み上げ・音声認識の接続先 | 既知の API を話すサーバー。同梱すればホストが起動する（下記） |
-| ツール | 「手」が使う道具 | 同梱した MCP サーバー。既存の MCP サーバーもそのまま使える |
-| ハーネス | 「手」の進め方そのもの | ACP の上位互換（下記） |
-| フック | 処理の途中での加工・観察・反応 | イベントの JSON を標準入力で受け取り、判断の JSON を標準出力に返すコマンド |
+| `model_lifecycle` | `ene.local-runtime` | `POST /v1/providers/install`・`DELETE /v1/providers/install`・`DELETE /v1/providers/models` を受け持ち、カタログモデルの導入や任意ローカル GGUF の登録完了時に `model_assignments` 更新をコアへ依頼する。 |
 
-### 独自のプロバイダー
+---
 
-ene が知らない API やモデルは、既知の API を話す小さな HTTP サーバーとして同梱します。ene だけの通信形式は決めていないので、公開されているサーバーをそのまま使えますし、作ったサーバーはほかのアプリからも使えます。API キーは接続ごとにホストが保管し、その API の決まりどおりのヘッダーで送ります。
+## 3. フック契約と安全不変条件
 
-読み上げは、`api` が `openai` なら二つの送り方があり、接続の設定 `speech` で選びます。
+### 3-1. フック一覧と戻り値
 
-| `speech` | 送り方 |
-| --- | --- |
-| `sentence`（既定） | 一文ごとに `POST /audio/speech`（`response_format` は `pcm`）。答えの音声は届いた分から再生する |
-| `stream` | 発話全体を一つの WebSocket `/audio/speech/stream` で送る。文を書くそばから渡し、音声を受け取る。[vLLM-Omni の方式](https://docs.vllm.ai/projects/vllm-omni/en/latest/serving/speech_api/) |
-
-`stream` では、最初に `session.config`（`model`・`voice` と声の設定）を、文ができるたびに `input.text` を、終わりに `input.done` を送ります。サーバーは音声を 16 ビット little-endian モノラルの PCM のバイナリで返し、`audio.start` の `sample_rate` で標本化周波数を（省くと 24000）、`session.done` で終わりを知らせます。発話を止めると接続を閉じます。
-
-### ハーネス：ACP ＋ `_ene/*` 拡張
-
-ハーネスは ACP（Agent Client Protocol）と同じメソッドで動きます。ホストはクライアント側、ハーネスはエージェント側です。
-
-- ホスト → ハーネス：`initialize`、`session/new`、`session/prompt`、`session/cancel`
-- ハーネス → ホスト：`session/update`（進捗・本文・ツール呼び出しの報告）、`session/request_permission`（ene の承認につながる）
-
-ハーネスは接続として登録し、作業の依頼ごとに起動します。API キーを保存した場合は、接続に書いた環境変数（`secret_env_var`）で渡します。作業フォルダーは接続の `cwd`、空ならホストの `work/` です。対応していれば `session/load` で前回のセッションを続けます。
-
-次の二つは設計のみで、まだ実装していません。
-`session/new` では、ホストの組み込み作業ツール・MCP プラグイン・`端末能力` を一つの MCP サーバーとしてハーネスへ渡します。ハーネスからのツール呼び出しは、すべて ene の承認を通ります。
-自作のハーネスは、ACP が認める拡張メソッドの形でホストの機能も使えます。ハーネスは `initialize` で `_meta.ene` を宣言した場合にだけこれらを呼べます。
-
-| メソッド | 内容 |
-| --- | --- |
-| `_ene/generate` | コンパニオンの作業用モデルで生成する。ハーネスが API キーを持つ必要はない |
-| `_ene/memory/search` | コンパニオンの記憶を検索する |
-| `_ene/skills` | 依頼に関係するスキル記憶を取得する |
-| `_ene/report` | 「頭」へ途中経過を伝え、会話で報告させる |
-
-外部の ACP エージェントは拡張を使わない「機能を絞ったハーネス」としてそのまま動きます。利用規約で API を直接呼べないサービスを、その枠の中で使う選択肢として扱います。
-
-### フック
-
-| イベント | 受け取るもの | 返せるもの |
-| --- | --- | --- |
-| `perception` | `observation`・`interpretation` | 置き換えた `observation`・`interpretation`（個人情報の除去）。`observation` を空にするとその知覚を捨てる |
-| `before_speech` | `companion_id` | `{"speed": 1.2}`（0.5〜2 に丸める） |
-| `before_tool` | `companion_id`・`tool`・`receiver`・`arguments`（正規化済み・読み取り専用） | `{"deny": "理由"}` で拒否。`allow` などほかの項目は無視され、承認の前に動くのでルールを緩めることもカードを省くこともできない |
-| `after_tool` | `companion_id`・`tool`・`is_error` | なし（観察のみ） |
-| `activated`（コンパニオンが端末に来たとき）・`conversation_finished`（ターンが返事を残して終わったとき） | `companion_id`、終了時は最後の発話 `text` | `{"say": "本文"}` でキャラクターに話させる |
-
-入力には常に `event` が入ります。複数のフックはプラグインの ID 順に 1 つずつ動き、同じ項目は後の答えが優先します。
-フックの失敗・タイムアウト（5 秒）・空の答えは無視して処理を続けます。会話ログや記憶の本文はフックから変更できません。
-
-## クライアントプラグイン
-
-設定画面から取り込むと、デスクトップのデータフォルダー（既定は OS 標準のローカルデータ領域の `ene/`、`--config-dir` で変更）の `plugins/<id>/` に複写され、有効になります。そこへ直接置いたフォルダーは、設定画面で有効にするまで動きません。
-実行ファイルと同じ場所の `plugins/` に置いたものは同梱扱いで、無効にするまで動きます。`"enabled_by_default": false` を書いた同梱のプラグインは、利用者が有効にするまで動きません（`downloads` も取得しません）。設定画面は、有効にする前に何を取得するか（名前・版・大きさ）、見せるライセンス、ツールの結果が作業モデルの提供元へ送られることを並べます。同梱の例は [画面操作](../../plugins/computer-use/) です。`ene-client --plugin <フォルダー>` はその起動の間だけ、複写せずにそのフォルダーを動かします（開発用）。
-クライアントは組み込みの JavaScript エンジン（QuickJS）でプラグインを動かすため、同じプラグインが Windows と Linux で同じように動きます。
-スマホは別のクライアントとして作るため、このプラグインの対象外です。
-
-```jsonc
-// plugins/party/plugin.json
-{
-  "id": "party",               // 英小文字・数字・ハイフン
-  "name": "パーティー",
-  "version": "1.0.0",
-  "main": "main.js",           // 既定は main.js
-  "enabled_by_default": true,  // 同梱のときだけ効く。偽なら有効にするまで動かない
-  "motions": { "wave": "motions/wave.vrma" }
-}
-```
-
-```js
-// plugins/party/main.js
-export function start(ene) {
-  ene.tools.register({
-    name: "celebrate",
-    description: "手を振ってお祝いする",
-    run: async (args, { companion }) => {
-      ene.avatar.motion("wave", { character: companion });
-      ene.avatar.expression("happy", { character: companion });
-      return { done: true };
-    },
-  });
-  ene.on("touch", ({ character }) => ene.avatar.expression("surprised", { character }));
-}
-```
-
-| 領域 | API | 内容 | 状態 |
+| フック名 | 実行タイミング | 主な用途 | 許可される戻り値 |
 | --- | --- | --- | --- |
-| アバター | `ene.avatar.expression(name)`・`motion(name, {loop})`・`lookAt({yaw, pitch})` | 表情・モーション（`motions` に宣言したもの、または同梱のもの）・視線（度。`yaw` は -90〜90、`pitch` は -60〜60）。知らない名前と範囲の外は例外になる。どれも `{character}` で対象を選び、省くとこの端末の全キャラクター | 実装済み |
-| ツール | `ene.tools.register({name, description, parameters, confirm, dialogue, run})` | コンパニオンが使えるツールを `端末能力` として申告する。`run(args, {companion})` の戻り値（Promise 可）が結果になる。`confirm` なら承認が要り、`dialogue`（既定 true）が偽なら作業からだけ使える | 実装済み |
-| 目 | `ene.perception.interpret(fn)` | 見守りの観測 `{application, title, idle}` を受け取り、`{observation, interpretation}` を返す。返したものだけがホストへ送られる | 実装済み |
-| イベント | `ene.on(name, fn)` | `touch`（クリック。`{character, region}`）・`drag`（持ち上げと着地。`{character, active}`）・`frame`（毎秒 30 回。`{dt}`）・`lock`（画面のロック。`{locked}`。Windows では管理者の確認画面が出ている間もロックとして扱う）。戻り値の関数を呼ぶと止まる。前面ウィンドウは見守りを許可したときだけ `ene.perception.interpret` に届く | 実装済み |
-| その他 | `setTimeout`・`clearTimeout`・`console`・`ene.plugin.{id, dir}`、`./` で始まるモジュールの `import` | | 実装済み |
-| シーン | `ene.scene.add(model, options)`・`emit(options)`・`set(id, options)`・`remove(id)` | `add` はプラグインのフォルダーにある glTF（`.glb`/`.gltf`）を、`emit` はパーティクルをキャラクターの骨に付け、ID を返す（下記）。プラグインが止まると消える | 実装済み |
-| 発話 | `ene.speak(text, {character})` | キャラクターに話させる。ホストがそのキャラクターの声で読み上げるだけで、会話の履歴には残らず、LLM も見ない。`character` を省けるのは、この端末のキャラクターが 1 人のときだけ | 実装済み |
-| MCP | `ene.mcp.call(server, tool, args)`・`on(server, event, fn)`・`guard(server, fn)` | 自分の MCP サーバーを使う。`call` は `{text}` で解決する Promise を返す。`on` はサーバーが送る独自の通知をその `method` で、コンパニオンの呼び出しの結果を `"result"` で受け取る。`guard` はコンパニオンの呼び出しを直前に確かめる（下記） | 実装済み |
-| 端末 | `ene.desktop.ownsProcess(pid)`・`ene.desktop.awaitingUser()` | 相手のプロセスが ene 自身か（ene が起動した子プロセスを含む）、承認カード・設定・初回のセットアップを表示中かを確かめる。窓が変わるたびに状態から計算し直す | 実装済み |
+| `on_stimulus` | 刺激が Attention 層へ届いた直後 | プライバシーマスク、重複・頻度制御、軽量選別（見守り） | `Continue` / `Mutate(payload_only)` / `Drop` |
+| `before_turn` | 対話ターン（または `WorkSession`）のプロンプト構築時 | `Growth`・ユーザー前提メモ・`Mind`・想起 `Memory`・（「手」のみ）`Skill` / `context_memory`・`AmbientState` の注入 | `PromptContribution { static_prefix?, dynamic_tail? }` |
+| `before_tool` | **すべてのツール実行直前**（ホスト組み込み・Node・プラグイン共通） | 承認ゲート（自動スルー・広いスコープ許可・回答者を指定した `Interaction` 待機）、カスタム禁止ルール | `Continue` / `Deny(reason)` / `Suspend(InteractionRequest)` |
+| `after_tool` | ツール実行完了後 | 監査ログ、メトリクス、観察 | なし（通知のみ） |
+| `on_compact` | バックグラウンド会話圧縮の実行時（**コアの要約生成と並列に発火**）。対象メッセージ範囲 ID と生ログ断片を受け取る | エピソード記憶・`Mind`・ユーザー前提メモの抽出整理、長期熟成 `Slow Reflection`（ID 範囲に基づく冪等更新） | `Ok` / `Err` |
+| `on_action` | クライアントから `POST /v1/plugins/{id}/action` が呼ばれたとき | プラグイン固有のリソース取得・操作（`SKILL.md` 一覧編集、監査ログ取得、サードパーティ記憶 UI 等） | 任意の JSON 応答 |
+| `on_history_erased` | 履歴の全消去（`POST /v1/history/erase`）またはプラグインデータ初期化（`DELETE /v1/plugins/{id}/data`）のとき | プラグイン側ストレージからの物理消去 | `Ok` / `Err` |
+| `on_companion_deleted` | コンパニオン削除時（または `?companion_id=` 付きデータ初期化時） | 該当コンパニオンの個別データの物理消去 | `Ok` / `Err` |
 
-`main` のモジュールは `start(ene)` を書き出します。ツールは `start` の中で登録し、`start` が終わった時点の一覧をホストへ申告します。ホストは 1 つでも決まりを外れた能力があると申告全体を断るので、端末は同じ決まり（`ene-rpc` の `Capability::is_valid` と `DeviceHello::MAX_CAPABILITIES`）で先に確かめ、外れたツールだけを除いて利用者に知らせます。
-プラグインの起動・停止・取得はどれも専用の 1 つのタスクが順に行います。会話や端末の操作はその間も止まらず、動いているプラグインが変わるたびに申告し直します。変更できなかったときは設定を元に戻し、理由を設定画面に出します。
-`端末能力` の名前は `plugin.<プラグイン ID>.<ツール名>` で、スキーマにはプラグインのフォルダー全体のダイジェストが入ります。プラグインを書き換えると別の受け手になり、承認はやり直しになります。止めている間だけ申告から外れたプラグインは、同じ内容で戻れば許可を保ちます。
-許可は `plugin.<プラグイン ID>`（`group`）単位で、1 つのスイッチでそのプラグインのツールすべてを許可します。どのツールも `immediate` で、ホストとの接続が切れたらすぐ終わります。
+### 3-2. コアが強制する安全不変条件と軽量サンドボックス
 
-`plugin.json` の `mcp_servers` に書いた MCP サーバーのツールも、同じ名前の付け方で申告します。
+承認の方針自体はプラグインと「頭」の判断が担い、普段の利用者に承認を意識させません。その土台として、**`ene-host-kernel` は次の 5 つの不変条件を強制し、公式の `shell` は `ene-sidecar` の軽量サンドボックスの中で動きます**。フックは `priority` の小さい順（同値はプラグイン ID 昇順）に実行します。
 
-```jsonc
-"mcp_servers": {
-  "cua": {
-    "command": ["./bin/cua-driver", "mcp"],  // ./ はプラグインのフォルダーの中
-    "env": { "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false" },
-    "when": ["windows", "linux-x11"],          // 省くとどこでも。ほかに macos・linux・linux-wayland
-    "tools": {                                 // 申告するツール。ほかのツールはプラグイン自身だけが呼べる
-      "list_windows": {},                      // `{}` はサーバーが宣言したとおりに申告する
-      "click": {
-        "description": "…",                    // サーバーの説明を置き換える（省略可）
-        "arguments": {                         // 書くと、この引数だけを申告する
-          "pid": "…",                          // その引数の説明を置き換える
-          "x": null                            // null はサーバーの説明のまま
+1. **拒否権（Veto）**：`before_tool` の戻り値は `Continue` / `Deny` / `Suspend` のみです。1 つでも `Deny` が返った時点で即座に拒否確定となり、後続フックが許可へ上書きすることはできません。
+2. **Fail-Closed 区分**：利用者が有効にしているプラグインの `critical: true` フック（例：承認プラグイン）が応答できないときは処理を進めません（`before_tool` は `Deny`）。一方、見守り選別などの `critical: false`（`advisory`）フックは一時的な未起動やタイムアウト時も警告ログを出して続行します。詳細は [3-5](#3-5-有効な-critical-プラグインが落ちているときの扱い) に示します。
+3. **実行引数の凍結**：フック鎖へ入る前に「対象（Node / プラグイン ID）・ツール名・正規化済み引数・実行スコープ」を `FrozenCall` として固定し、フック通過後に引数が差し替わらないことを保証します。
+4. **プラグイン管理境界と `on_stimulus` 改ざん禁止**：プラグイン自体の導入・有効化・設定変更・データ消去は `presence` ロールの HTTP API のみが受け付け、AI のツールとしては公開しません。また `on_stimulus` の `Mutate` は本文のマスク・要約・メタデータ付与のみを許し、`kind`（`user.text` への偽装等）・`source`・`urgency` の上位昇格は拒否します。確認への返事は、フックを通す前の原文で受け取ります。
+5. **回答者の区別**：確認要求の `answerer` が `user` のものは、利用者本人のカード操作か、確認を出した後に届いた本人の発言（`user.text`）の ID がなければ通しません。`companion` のものは「頭」が代わりに答えられます。どちらにするかは、確認を出すフックが決めます。
+
+サンドボックスはコアの不変条件ではなく、公式の `shell` が使う部品です。OS ごとに防げる範囲と、作業フォルダーの外へ書くときの流れは [作業実行の設計](work.md#3-0-脅威モデルと軽量-os-サンドボックス) に定めます。
+
+### 3-3. 汎用 `Suspend`（`Interaction` 待機）と「頭」による文脈承認代行
+
+1. `before_tool` フックが、即通過できない操作について `Suspend(InteractionRequest)` を返す。要求には、誰が答えるべきか（`answerer: companion | user`）を付ける。カーネルは凍結した呼び出しと一緒に DB へ保存する。
+2. **`companion`**：カーネルは会話の文脈を持つ「頭」に、会話とは別の呼び出しで判断を求める。**利用者の直近の依頼に沿う妥当な範囲（例：頼まれた別フォルダーへのファイル整理や対象アプリの操作）であれば、「頭」が `answer_interaction` で裏で承認し、利用者を止めずに続行**させる。迷ったときや判断に失敗したときは `user` に切り替える。
+3. **`user`**：メール送信・投稿・決済・広範囲削除など取り返しがつかない操作、`ask` ルールに入れた操作、「慎重」モードの変更操作に使う。`approval_ui: true` の Presence へ `interaction.open` カードを出しつつ、コンパニオン自身の言葉で尋ねる（Node には `state.guard` `{ "interaction_pending": true }` のみを通知）。利用者はカードを押すか、声・文字で自由に答える。「頭」は返答の意味を読み取り、根拠にした発言の ID を添えて `answer_interaction` を呼ぶ。
+4. カーネルが回答者を確かめ、フックの `resume_interaction(interaction_id, outcome)` を呼ぶ。`outcome` には回答者と根拠の発言 ID が入り、フックは広いスコープ（フォルダー単位・コマンドプレフィックス単位・アプリ単位・MCP サーバー単位）の一時許可またはルール保存を行って再開する。
+
+確認待ちの保存、不在中の確認、「頭」自身が呼んだツールの扱いは [作業実行の設計](work.md#3-3-確認待ちの保存と再開) に定めます。
+
+### 3-4. `before_turn` の構造化 2 スロット（プロンプトキャッシュ保護）
+
+`before_turn` フックは会話履歴やユーザー入力を直接書き換えられません。以下の 2 スロットへの追記のみを許可し、プラグイン ID 昇順で決定的に結合することで LLM のプレフィックスキャッシュを維持します。
+- **`static_prefix`**：セッションをまたいでキャッシュされる静的先頭（`Profile` の直後に配置。例：`Growth` の長期成長メモ）。
+- **`dynamic_tail`**：ターンごとに変わり、会話ログへ保存されない動的末尾（例：`Mind`、想起 `Memory`、段階的 `Skill` 一覧、`AmbientState`、滞留通知）。
+
+### 3-5. 有効な critical プラグインが落ちているときの扱い
+
+「利用者がオンにしているか（設定）」と「いま動いているか（状態）」は別々に記録します。コアは最後に確認した `critical` フックの宣言を DB に保存し、プラグインを読み込めないときも、何を止めるべきかを判断できるようにします。
+
+| 設定 | 状態 | ツール実行 |
+| --- | --- | --- |
+| オフ、または未導入 | — | そのフックなしで進める。**承認プラグインをオフにすると、確認なしで実行する** |
+| オン | 正常 | フックの判断に従う |
+| オン | 起動中・クラッシュ・タイムアウト・読み込み失敗・再起動の中止 | **実行しない** |
+
+- オフにできるのは利用者だけです。コアが故障を理由に設定をオフへ変えることはありません。
+- 承認プラグインをオフにするときは、「以後すべての操作を確認なしで実行する」ことを示し、確かめてから反映します。
+- 障害中も会話は続けられます。コンパニオンと設定画面は障害を伝え、再起動するかオフにするかを利用者に選んでもらいます。
+
+---
+
+## 4. プラグイン専用ストレージ・秘密情報・確実な物理消去
+
+コアの `ene.sqlite` にプラグインごとのテーブルを混ぜず、次の 2 層を提供します。
+
+1. **Host 管理 KV API（`storage.get / set / delete / list`）**：プラグイン ID で隔離されたキー・バリュー領域。予定・承認ルール・小さな状態など大半のプラグインはこれだけで完結します。
+2. **専用データディレクトリ（`<state>/plugins-data/<plugin_id>/`）**：記憶プラグイン（FTS5 + Vector 用の独立 `memory.sqlite`）やローカル推論 sidecar プラグイン（エンジン・モデルの保存先）など高度な索引やファイル管理が必要なプラグイン向け。SQLite を使う場合は、プラグイン自身が WAL・`secure_delete` を設定し、消去時に `wal_checkpoint(TRUNCATE)` まで行います（`ene-store` には依存しません）。
+3. **秘密情報（`type: "secret"`）**：`SettingField` で `secret` と宣言された項目はホストのキーチェーンへ隔離保存され、設定一覧 API には「設定済みかどうか」しか返しません。外部プラグインへは起動時の `env` のみで渡し、コマンドライン引数への展開は禁止します。
+4. **物理消去の確実性（`DELETE /v1/plugins/{id}/data` / `on_history_erased` / `on_companion_deleted`）**：
+   - 設定画面から特定プラグインのデータ初期化（`DELETE /v1/plugins/{id}/data`）または履歴全消去（`POST /v1/history/erase`）を実行でき、無効中のプラグインについてもコアが KV 領域と専用データディレクトリ（`<state>/plugins-data/<plugin_id>/`）を直接削除できます。
+   - 稼働中のプラグインが `Err` またはタイムアウトを返した場合、コアは成功へ丸め込まず、未完了のプラグイン ID をエラー詳細（`ErrorReason::PartialEraseFailed`）で明示返却し、再試行を促します。コンパニオン削除時に無効中のプラグインがある場合は、丸ごと削除するか次回起動時に消すかを選べます。
+   - 会話データを持たないプラグイン（ローカル推論など）はマニフェストで `stores_conversation_data: false` を宣言し、履歴全消去の対象から外れます。プラグイン自体をアンインストールするときは専用データディレクトリも削除します。
+
+---
+
+## 5. 実行アダプター（組み込み Rust ＋ 同梱/外部常駐 RPC ＋ 宣言型 MCP ラッパー ＋ 将来 WASM 余地）
+
+`ene-plugin-abi` の内部契約を 1 つに固定したうえで、用途に応じた実行アダプターを提供します。
+
+### 5-1. 組み込み Rust プラグイン（標準同梱）
+標準のコア周辺機能はそれぞれ独立した Rust クレートとして `HostPlugin` trait を実装し、`apps/ene-host` で配線します。ワークスペース内で依存してよいのは `ene-plugin-abi` と、汎用インフラ部品の `ene-workspace` / `ene-sidecar` だけです。カーネル内部へ依存できないため、標準機能だけの近道は作れません。
+
+| 標準プラグインクレート | 主な役割 |
+| --- | --- |
+| `ene-plugin-approval` | Auto-First の `critical` `before_tool` 承認ゲート（おまかせ自動・慎重・全承認、広い許可スコープ、MCP 自動 3 分類とサーバー別プリセット、プラグイン `SettingField` ルール設定）＋ `after_tool` 監査ログ |
+| `ene-plugin-memory` | 3 層人格の `Growth` / `Mind`、2 枠のユーザー前提メモ、エピソード `Memory`（FTS5 + Vector）、Hermes 型 `SKILL.md` と `context_memory`、並列 `on_compact` 整理・長期熟成 `Slow Reflection`、`memory` / `skill_manage` / `context_memory` ツール |
+| `ene-plugin-perception` | `presence.observation` を対象とする `advisory`（`critical: false`）の `on_stimulus` 見守り選別（プライバシーマスク・重複/頻度制御・`attention.perception_triage` 枠宣言、選別モデル未稼働時はクールダウンのみで通過可） |
+| `ene-plugin-work` | 標準ツール実行ループ（Work 戦略）、複雑作業時の `skill_nudge`、作業の重さ別モデル枠（`work.light` / `work.standard` / `work.deep`）。外部 ACP ブリッジも同契約のプラグインとして提供可（[5-6](#5-6-作業戦略workharnessの契約)） |
+| `ene-plugin-providers` | クラウド・互換 API プロバイダー（OpenAI / OpenAI 互換 / OpenRouter / Anthropic / Gemini / さくらの AI Engine / VOICEVOX 互換 / Raw STT 等） |
+| `ene-plugin-host-tools` | 単発/定期スケジュール（`Stimulus(Queue)` 発行、任意の `ttl` 対応）、ホスト側作業フォルダー（`ene-workspace` ＋ 軽量サンドボックス）、外部 MCP サーバーブリッジ（宣言型 MCP ラッパーの実行基盤も兼ねる） |
+
+### 5-2. 同梱／外部の常駐 RPC プラグイン（制御 `stdio` JSON-RPC ＋ データ転送の分離）
+ローカル推論ランタイム（`apps/ene-plugin-local-runtime`）およびサードパーティの高機能 Host プラグインは、**常駐 sidecar プロセス**として起動し、`stdin` / `stdout` 上で **双方向の JSON-RPC 2.0（1 行 1 JSON の NDJSON）** を話します（`stderr` は構造化ログ専用）。従来の「イベントごとの OS プロセス起動」は廃止します。
+
+- **双方向 JSON-RPC 契約（制御プレーン）**：
+  - **Host → Plugin**：`plugin/initialize`, `plugin/shutdown`, `hook/invoke`, `hook/resume_interaction`, `tool/call`, `action/invoke`, `provider/open`, `provider/lifecycle`, `work/{start,input,cancel}`（`work_harnesses` を宣言したプラグインのみ）。
+  - **Plugin → Host（コアコールバック）**：`host/storage.{get,set,delete,list}`, `host/model.call`（宣言済み `model_slots` 経由の推論依頼）, `host/history.search`（読み取り専用過去会話検索）, `host/history.{conceal,reveal}`（会話の範囲を伏せる・戻す）, `host/stimulus.emit`（`stimulus_sources: true` のみ）, `host/model_assignments.apply`（`model_lifecycle` 能力のみ）, `host/tool.{search,load,call}` と `host/work.{report,ask,save_state,finish}`（実行中の作業を受け持つプラグインのみ）。
+- **制御とデータプレーンの分離（パイプ詰まり防止）**：
+  - LLM トークンストリーム・24 kHz TTS 音声・16 kHz STT 音声・画像埋め込みなどの連続データを単一の `stdio` NDJSON パイプへ詰め込むと Head-of-Line Blocking や Base64 変換負荷が生じるため、`ene-plugin-local-runtime` 等のプロバイダープラグインは `provider/open` で **`http://127.0.0.1:<port>`（一時 API キー付きのローカル HTTP エンドポイント）** を返し、実データのストリーミングはホストからローカル HTTP へ直接接続します（軽量テキストのみの独自外部プロバイダー向けに `stream/chunk` 通知も利用可能とします）。
+
+### 5-3. 宣言型 MCP ラッパー形式（`mcp_servers` ＋ `settings`）
+ツール提供だけをコードレスでパッケージ化したい場合（同梱の `host-plugins/web-search` や既存 MCP サーバーの配布等）は、`plugin.json` に `entry` の代わりに `mcp_servers` と `settings` を書く **宣言型 MCP ラッパー形式** をサポートします。ホストは `ene-plugin-host-tools` の MCP ブリッジ経由で同一のツールパイプライン・設定画面・秘密情報隔離へ統合します。
+
+- **配置と導入**：`<state>/plugins/<id>/plugin.json`（同梱は `<exe>/host-plugins/<id>/`）。`presence` ロールの管理 API（`POST /v1/plugins/install`）からリモート経由を含め zip で取り込み可能（パストラバーサル・シンボリックリンク・サイズ上限を検証）。最初から同梱されているオプションプラグイン（Web 検索等）は初期値オフですが、**利用者が能動的に追加導入したプラグインはその場で有効化**されます。
+- **ネイティブ常駐 RPC のマニフェスト例（`plugin.json`）**：
+  ```jsonc
+  {
+    "id": "ene.local-runtime",
+    "name": "ローカル推論ランタイム",
+    "version": "1.0.0",
+    "stores_conversation_data": false,
+    "entry": {
+      "command": ["./ene-plugin-local-runtime"], // OS 別の場合は { "windows": [...], "linux": [...], "macos": [...] }
+      "env": {}                                 // secret は env のみに展開（コマンドライン引数へは禁止）
+    }
+  }
+  ```
+- **宣言型 MCP ラッパーのマニフェスト例（`host-plugins/web-search/plugin.json` 互換）**：
+  ```jsonc
+  {
+    "id": "web-search",
+    "name": "Web 検索",
+    "version": "1.0.0",
+    "settings": [
+      { "key": "provider", "label": "検索サービス", "type": "choice", "choices": ["mwmbl", "searxng", "brave", "tavily", "exa"], "default_value": "mwmbl", "required": true },
+      { "key": "endpoint", "label": "接続先 URL", "type": "text" },
+      { "key": "api_key", "label": "API キー", "type": "secret" }
+    ],
+    "mcp_servers": {
+      "search": {
+        "command": ["./ene-web-search"],
+        "env": {
+          "ENE_WEB_SEARCH_PROVIDER": "${setting.provider}",
+          "ENE_WEB_SEARCH_ENDPOINT": "${setting.endpoint}",
+          "ENE_WEB_SEARCH_API_KEY": "${secret.api_key}"
         }
       }
-    },
-    "exclusive": true,                         // 呼び出しを 1 つずつ順番に行う
-    "max_line_chars": 400                      // 結果の長い行の先頭を残す長さ（文字）。省くとそのまま
-  },
-  "wayland": { "command": ["${download:computer-use-linux}/computer-use-linux-${arch}-unknown-linux-gnu", "mcp"],
-               "when": ["linux-wayland"], "tools": { "list_windows": {} },
-               "exclusive": true, "max_line_chars": 400 }
-}
-```
-
-- サーバーはプラグインと一緒に起動し、プラグインと一緒に止まります。プラグインをオフにする・入れ替える・外すときは、実行中の呼び出しを待たずにサーバーを終了し、終わってからフォルダーを動かします。サーバーの起動を待っていた呼び出しも送りません。起動できなければプラグインは動きません。環境変数は、パスや言語など決まったものと `env` に書いたものだけを渡します。
-- `tools` は、サーバーのツールのうち何を申告するかをツール名ごとに書きます。`{}` はサーバーが宣言したとおりに申告し、`description` はサーバーの説明を置き換え、`arguments` を書くとその引数だけを申告します（`null` はサーバーの説明のまま）。書いた順ではなく名前順に並ぶので、申告は毎回同じになります。
-- 引数の形はサーバーが申告した `inputSchema` から作ります。名前を書いた引数だけを残し、型・`enum`・範囲はサーバーのまま、`required` は残った引数だけに絞り、`additionalProperties` を false にします。書いた引数をサーバーが宣言していないとき、サーバーが必須にしている引数を申告しないとき、`anyOf` や `$ref` のように引数をまとめて扱う書き方と両立しないときは、**そのツールを申告せず**、理由をログに残します（失敗するしかないツールをモデルに見せないため）。
-- 申告していない引数で呼ばれたら、`guard` より前にその場で断り、断った引数と申告している引数を伝えます。モデルは形にない引数を作れてしまうので、引数を黙って落として実行することはありません（承認した引数と実行する引数は必ず同じ）。
-- `${data}` は、そのプラグインだけのデータフォルダー（クライアントのデータフォルダーの `plugins-data/<プラグイン ID>/`。起動したときに作る）に置き換わります。サーバーの設定や状態の置き場所を `env` で指定し、利用者が自分で入れた同じプログラムと混ざらないようにします。`command` でも使えます。`${arch}` は `x86_64` や `aarch64` に置き換わり、環境ごとにファイル名が違うプログラムを 1 つの書き方で指せます。使えるのはこの 2 つと、`downloads` に宣言した `${download:<名前>}` だけで、ほかの `${…}` があれば `plugin.json` を読む時点で断ります。
-- MCP のツールは作業でだけ使え（`dialogue` ではない）、サーバーが `readOnlyHint` を申告したものだけ確認なしで動きます。ツールの名前が JavaScript のツールやほかのサーバーと重なったら、そのプラグインは動きません。
-- 結果は `{"text": …}`（60 KiB まで。超えた分は省いたと伝える）で、最初の画像は大きさを変えずに JPEG にしてホストへ送ります。一辺が 1568 ピクセルを超える画像は送らず、その旨を文字で伝えます。
-- `max_line_chars`（省略可。80〜100,000 文字。範囲の外は起動できない理由にします）を書くと、結果の長い行を、ホストへ送る前に 1 行ずつ縮めます。行は `\n` だけで区切り、`\r` は行の中身としてそのまま残します。先頭の `max_line_chars` 文字と最後の 80 文字を残し、間を省いた文字数（`…[N chars omitted]`）に置き換えます。部品にできる操作は、行の最後に書かれるためです。要素の一覧では、開いている文書の全文が 1 つの部品の値として 1 つの行に入るため、これがないと後ろに並ぶタブやボタンがモデルに届きません（[画面操作](computer-use.md)）。縮めるのは結果の文字だけで、引数・画像・承認はそのままです。
-- 呼び出した後に答えがないまま止まったとき（60 秒の時間切れ・サーバーの停止）は、結果を「わからない」として返します。取り消された呼び出しは、サーバーに取り消しを伝えるだけで、結果は返しません。
-- `exclusive` を付けたサーバーの呼び出しは、1 つずつ届いた順に行います。
-- `ene.mcp.guard(server, fn)` はそのサーバーへの呼び出しの直前に `(tool, args)` で呼びます。例外を投げる、時間切れになる、プラグインが止まっている、のいずれかなら実行しません。`args` は凍結した複製なので、**承認した引数と実行する引数は必ず同じ**になります。`ene.mcp.on(server, "result", fn)` は結果を `(tool, args, result)` で見るだけで、結果は変えられません。
-- サーバーが落ちたら、実行中だった呼び出しは「わからない」として終え、やり直しません。次の呼び出しで起動し直します（1 秒・2 秒・4 秒…と間を空け、上限あり）。落ちている間も最後の一覧を使って、申告していない引数を断ります。起動し直したサーバーがもう出さないツールの呼び出しも断ります。続けて失敗したら（起動できないときも、呼び出すたびに落ちるときも数える）、そのプラグインは使えないものとして申告から外し、設定画面に理由を出します。
-- サーバーが `tools` に書いたツールを 1 つも申告できなかったら（名前が違う版を入れたとき、引数が合わないときなど）、黙って何も申告しないままにせず、理由を設定画面に出します。
-
-`downloads` は、プラグインを有効にしたときに取得するプログラムを宣言します。フォルダーの名前になるので、`<名前>` に使えるのは英小文字・数字・ハイフンだけです。必要なサーバーの分だけを、クライアントのデータフォルダーの `downloads/<プラグイン ID>/<名前>/<SHA-256>/` に置きます（同梱のフォルダーには書きません）。大きさと SHA-256 が合ったものだけを使い、合わなければ何も使いません。`${download:<名前>}` はそのフォルダーに置き換わります。`.zip` と `.tar.gz` は展開し、そうでないものは URL の最後の部分をそのままファイル名にして置きます（`command` にはその名前まで書きます）。この環境に合う版がないプラグインは使えないものとして、理由を設定画面に出します。
-
-```jsonc
-"downloads": {
-  "cua-driver": {
-    "version": "0.77.0",                       // 版を固定する
-    "license": "LICENSE-cua-driver.txt",       // 有効にする前に見せるライセンス
-    "windows-x86_64": { "url": "https://…", "sha256": "…", "size": 67108864 },
-    "linux-x86_64": { "url": "https://…", "sha256": "…", "size": 0 }
+    }
   }
-}
-```
+  ```
 
-描画はすべて ene のレンダラー（wgpu）が行い、プラグインは素材と命令を渡すだけなので、OS による違いはありません。重い計算はシェーダーで行います。
-JavaScript は本体のプロセスで、プラグインごとのスレッドと QuickJS のランタイム（メモリ上限 64 MiB）で動きます。1 回の同期的な実行が 1 秒を超えると例外で止め、呼び出しは失敗として扱うので、プラグインの誤りで本体が落ちたり固まったりすることはありません。
+### 5-4. ライフサイクルとサーキットブレーカー
+- **ライフサイクル**：有効化時に Host がプロセスグループ / Job Object 内で起動し、`plugin/initialize` で `PluginDescriptor` と設定を受け取ります。設定変更・無効化・削除時は `plugin/shutdown` を送って終了を待ち、タイムアウト時はプロセスツリーごと回収します（アップデートや設定変更で既存の承認ルールを自動剥奪することはしません）。
+- **クラッシュとサーキットブレーカー**：プロセスが予期せず終了した場合、実行中だった呼び出しは「成否不明」として終了（自動再実行しない）し、`critical` フックは即座に Fail-Closed（拒否）として機能します。再起動は指数バックオフ（1 秒・2 秒・4 秒…）で行い、**一定回数（例：5 分以内に 5 回）連続失敗した場合はサーキットブレーカーが発動して再起動を中止**し、「障害中」として理由を状態同期でクライアントへ通知します。設定は有効のまま変えないため、`critical` フックの対象は実行されません（[3-5](#3-5-有効な-critical-プラグインが落ちているときの扱い)）。
 
-### シーン
+### 5-5. 将来の WASM アダプター余地
+`ene-plugin-abi` のメッセージ型はすべてシリアライズ可能なスキーマ駆動データ型として定義するため、将来ポータブル配布や強いサンドボックスが求められた際は、カーネルや既存プラグインを一切変更せずに **WASM Component Model（WASI 0.3 / WIT）アダプター**を 1 クレート追加して同じ契約へ接続できます。
 
-どちらも `{character, bone, offset}` で場所を選びます。`bone` は `head`・`rightHand` などの VRM の骨名で、省くと足元です。`offset` は骨からの位置（m）です。`set` は指定した項目だけを変え、`duration`（秒）を付けると今の場所からなめらかに動きます（別の骨へはすぐに移ります）。毎フレームの細かい動きは `ene.on("frame")` で書けます。
+### 5-6. 作業戦略（`WorkHarness`）の契約
+「手」の進め方は、`work_harnesses` を宣言したプラグインが受け持ちます。標準の `ene-plugin-work` も外部の常駐 RPC プラグインも、使える窓口は次のものだけです。
 
-| 項目 | `add`（glTF） | `emit`（パーティクル） |
+| 向き | メソッド | 内容 |
 | --- | --- | --- |
-| 形 | `rotation`（XYZ の角度、度）・`scale`・`spin`（XYZ の毎秒の回転、度） | `size`（直径 m。数か `[生まれたとき, 消えるとき]`）・`color`（0〜1 の `[r, g, b, a]` か、その組） |
-| 動き | 骨に付いて動く | `rate`（毎秒の数）・`burst`（最初にまとめて出す数）・`lifetime`（秒）・`speed`（m/秒）・`direction`・`spread`（度）・`gravity`（m/秒²） |
-| 上限 | 合わせて 1 キャラクターに 32 個 | 同左。1 つにつき 512 粒 |
+| Host → Plugin | `work/start` | 1 回の `WorkRun` を始める。`run_id`・指示・使えるツール・モデル枠・`before_turn` が添えた手順書一覧と環境メモ・前回保存した継続状態を渡す |
+| Host → Plugin | `work/input` / `work/cancel` | 実行中の追加指示／中断 |
+| Plugin → Host | `host/tool.call` | ツールを実行する。Host プラグイン・MCP・`Node` のどれでも、フックと承認を通る |
+| Plugin → Host | `host/tool.search` / `host/tool.load` | 段階的開示で、必要なツールを探して読み込む |
+| Plugin → Host | `host/work.report` / `host/work.ask` | 途中経過を伝える／利用者へ質問する。どちらも「頭」がコンパニオンの言葉で伝える |
+| Plugin → Host | `host/work.save_state` | 次の `WorkRun` や再起動の後へ引き継ぐ状態を保存する |
+| Plugin → Host | `host/work.finish` | 結果を返して `WorkRun` を終える |
 
-`emit` の `shader` には、フォルダーにある WGSL ファイルを指定できます。ファイルには `fn shade(p: Particle) -> vec4f` だけを書き、各粒の色（sRGB、透明度は掛けない）を返します。`p` には `uv`（粒の中の位置 0〜1）・`color`・`age`（0〜1）・`seed`（粒ごとの乱数）・`time`（秒）が入ります。誤りがあると `emit` が例外を投げ、描画では丸い粒に戻ります。
-
-```wgsl
-fn shade(p: Particle) -> vec4f {
-    let star = max(0.0, 1.0 - abs(p.uv.x - 0.5) * abs(p.uv.y - 0.5) * 40.0);
-    let blink = 0.5 + 0.5 * sin(p.time * 8.0 + p.seed * 6.28);
-    return vec4f(p.color.rgb, p.color.a * star * blink);
-}
-```
-
-### 自分のプログラムを使う
-
-組み込みの JavaScript でできないこと（グローバルな入力イベント、特定アプリや機器との連携、重い処理）は、好きな言語で書いたプログラムを MCP サーバーとして同梱して足します。コンパニオンに見せないなら `tools` を省きます。
-
-```jsonc
-"mcp_servers": { "pad": { "command": ["./gamepad"] } }
-```
-
-```js
-ene.mcp.on("pad", "pad/pressed", ({ button }) => {
-  if (button === "a") ene.avatar.motion("wave");
-});
-await ene.mcp.call("pad", "rumble", { strength: 0.5 });
-```
-
-`call` はそのサーバーのどのツールも呼べ、失敗すると例外になります。サーバーから知らせるときは、独自の `method` の JSON-RPC 通知を送ると、`params` が `on` の関数に届きます。`start` の中で呼んだものはサーバーが起動してから届くので、`start` では結果を待たないでください。
-
-プラグインが自分の判断で行う演出には承認をかけません。コンパニオンがツールとして呼ぶ場合はほかの体の能力と同じ扱いで、プラグインが `confirm: true` を宣言したツール（キー入力やファイル削除など）は毎回 [操作の確認](work.md#操作の確認) の対象にします。
+- モデルは `host/model.call` で使います。API キーはプラグインへ渡しません。
+- 呼び出しはすべて `run_id` に結び付けます。受け持っていない、または終わった `WorkRun` からの呼び出しは断ります。
+- **外部の ACP エージェント**は、ACP ブリッジがこの契約へ読み替えます。ene のツールは 1 つの MCP サーバーとして `session/new` で渡し、エージェントからの `session/request_permission` は `before_tool` へ回します。どの ACP エージェントもそのまま動きます。ただし、エージェントが自前のツールを許可を求めずに使った分は、ene の承認にも監査にも現れません。接続の設定画面でそのことを示します。

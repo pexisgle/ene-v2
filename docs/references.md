@@ -1,52 +1,52 @@
 # 参考元
 
 <a id="alpha-design-sources"></a>
-## Alphaホスト設計の調査・採否（2026-11-03）
+## 現行設計の調査・採否（2026-12 改訂）
 
-現在の技術判断はこの節と[採用設計](architecture.md)を参照する。以前のMVP選定や製品比較は末尾に履歴として保持し、最新実装・完成機能と混同しない。一次資料67件のIDと確認範囲を[調査索引](research/mind-sources.md)に収録した。全文精読・実機検証を一律に実施したという意味ではない。
+現在の技術判断はこの節と[全体アーキテクチャ](architecture.md)・[中核概念モデル](design/core-concepts.md)を参照する。以前の MVP 選定や製品比較は末尾に履歴として保持し、最新設計と混同しない。一次資料 67 件の ID と確認範囲を[調査索引](research/mind-sources.md)に収録した。全文精読・実機検証を一律に実施したという意味ではない。
 
 <a id="alpha-rig"></a>
-### Rigへの委譲
+### ホストカーネルとプラグイン境界（`ene-host-kernel` ＋ `ene-plugin-abi`）
 
-[S01](research/mind-sources.md#s01)〜[S05](research/mind-sources.md#s05)を基に、調査基準版v0.46.0のrig-ecs、会話保存、ツール、モデル、拡張点を優先する。独自の第二カーネル・受信箱・履歴の複製を作らない。実装はv0.46.0から開始し、現在の採用版は`Cargo.lock`で管理する。接続、途中状態の記録、停止、待機時負荷は[全体アーキテクチャ](architecture.md)を基準とする。
+初期 Alpha 検討（2026-11）では `rig-ecs` への全面委譲を検討したが、物理（`Host` / `Client`）× 論理（`Presence` / `Node`）分離、統一 `Stimulus` / Attention、薄い安全不変条件＋軽量 OS サンドボックス、およびサードパーティ製と同一契約で完全差し替え可能な拡張性を実現するため、**型付き `CoreCommand` / `CoreEvent` 状態機械を持つ最小マイクロカーネル（`ene-host-kernel`）と汎用プラグイン境界（`ene-plugin-abi`）**を採用する。標準機能（承認・記憶・見守り選別・作業戦略・クラウドプロバイダー・ホストツール）とローカル推論 sidecar（`apps/ene-plugin-local-runtime`：制御 `stdio` と推論 HTTP ストリーミングを分離）は `ene-plugin-abi` 越しに分離し、コアに特定プラグイン専用エンドポイントや裏口を作らない。接続・状態同期・停止制御は[全体アーキテクチャ](architecture.md)および[ホスト API](api.md)を基準とする。
 
 <a id="alpha-mind"></a>
 ### 人格・心
 
-キャラクターの編集欄と推論時の扱いは、AIRI・SillyTavern・Kindroidの公式資料とMRBenchの評価方法を踏まえて[心・記憶・会話圧縮の設計](design/mind.md)にまとめた。
+キャラクターの編集欄と推論時の扱いは、AIRI・SillyTavern・Kindroid の公式資料と MRBench の評価方法を踏まえて[心・記憶・成長・会話圧縮の設計](design/mind.md)にまとめた。
 
 | 参照 | 取り入れるもの | そのまま採らないもの |
 | --- | --- | --- |
-| [AIRIのカード](research/mind-sources.md#p02)、[SillyTavern](research/mind-sources.md#p11)、[MRPrompt](research/mind-sources.md#r03) | 小さな人格の核、関連する側面・例・背景の利用 | 全設定の常時投入、固定台詞表、カードの指示を権限へ昇格させること |
-| [AIRIのADR・実装](research/mind-sources.md#p03)・[記憶ツール](research/mind-sources.md#p04) | 人格別の記憶、詳細の必要時参照、子の出所付き通知 | 親の保存ツールだけへの依存、eneと異なる削除・共有・履歴保持数 |
+| [AIRIのカード](research/mind-sources.md#p02)、[SillyTavern](research/mind-sources.md#p11)、[MRPrompt](research/mind-sources.md#r03) | 小さな人格の核（不変 `Profile`）、関連する側面・例・背景の利用 | 全設定の常時投入、固定台詞表、カードの指示を権限へ昇格させること |
+| [AIRIのADR・実装](research/mind-sources.md#p03)・[記憶ツール](research/mind-sources.md#p04) | 人格別の記憶、詳細の必要時参照、子の出所付き通知 | 親の保存ツールだけへの依存、ene と異なる削除・共有・履歴保持数 |
 | [SocioMind](research/mind-sources.md#r04)・[実装](research/mind-sources.md#r05) | 人格・感情・関係・経験の結合 | 心理尺度の固定採用、全社会シミュレーター、多数のモデル呼び出し |
-| [DualMem](research/mind-sources.md#r06) | 出来事と人格に沿う解釈を区別し、根拠で結ぶ | 学習手順・実験成績がeneでも成立するという推定 |
-| [AITuberKit](research/mind-sources.md#p07)、[OnAir](research/mind-sources.md#p09)、[表情分類](research/mind-sources.md#p14) | 応答と声・表情をつなぐ表現情報 | 表情タグを持続する感情・関係性そのものにすること |
+| [DualMem](research/mind-sources.md#r06) | 出来事と人格に沿う解釈を区別し、根拠で結ぶ | 学習手順・実験成績が ene でも成立するという推定 |
+| [AITuberKit](research/mind-sources.md#p07)、[OnAir](research/mind-sources.md#p09)、[表情分類](research/mind-sources.md#p14) | 応答と声・表情をつなぐインライン表現情報（`[[kind:name]]`） | 表情タグを持続する感情・関係性そのものにすること |
 
-作者が作った会話例・架空の背景は実体験ではない。共有された話を自分の直接経験にせず、想起・再整理を新しい経験として強化しない。これらはene側の設計判断であり、研究の心理モデルを科学的に確定した人間の心として実装するものではない。
+作者が作った会話例・架空の背景は実体験ではない。共有された話を自分の直接経験にせず、想起・再整理を新しい経験として強化しない。長期成長（`Growth`）は不変の `Profile` とは分離し、長期熟成（`Slow Reflection`）のみで更新する。これらは ene 側の設計判断であり、研究の心理モデルを科学的に確定した人間の心として実装するものではない。
 
 <a id="alpha-memory"></a>
 ### 自動記憶と検索
 
-[Letta](research/mind-sources.md#m01)、[LangMemの遅延処理](research/mind-sources.md#m04)から、会話中の更新と後続の増分整理を分ける。[Mem0](research/mind-sources.md#m06)の既存記憶との照合、[Nemori](research/mind-sources.md#m11)の経験をまとまりとして扱う考え方を参照する。これらの実行基盤を丸ごと重ねず、Rig上の有限の内部処理へ接続する。自動処理の起動機会と、正確な記憶を形成する品質は別に検証する。
+[Letta](research/mind-sources.md#m01)、[LangMemの遅延処理](research/mind-sources.md#m04)から、会話中の即時ツール更新と、裏側のバックグラウンド会話圧縮と並列に走る整理（`on_compact` による記憶・心の整理および長期熟成）を分ける。[Mem0](research/mind-sources.md#m06)の既存記憶との照合、[Nemori](research/mind-sources.md#m11)の経験をまとまりとして扱う考え方、[Hermes Agent](#hermes-agent)の上限付きプロンプトメモ・過去会話検索（`session_search`）・自律スキル管理（`SKILL.md` / `skill_manage` / `skill_nudge`）を組み合わせ、独立した差し替え可能プラグイン `ene-plugin-memory` と専用データ領域へ収める（「手」の `SKILL.md` と `context_memory` は「手」のみに隔離する）。自動処理の起動機会と、正確な記憶を形成する品質は別に検証する。
 
-[RisuAI](research/mind-sources.md#p17)の由来と複数の想起手掛かりを参考に、全文・意味・時間・関連を利用する。[Graphiti](research/mind-sources.md#m08)や[A-Mem](research/mind-sources.md#m10)は比較対象だが、初版で全記憶をグラフDBへ入れない。[MemoryBank](research/mind-sources.md#m12)等の時間・忘却の考え方を、固定の消去式へ変換しない。
+[RisuAI](research/mind-sources.md#p17)の由来と複数の想起手掛かりを参考に、全文・意味・時間・関連およびスコープ分離（`Companion` / `Shared`、および「手」専用の作業先 `Context`）を利用する。[Graphiti](research/mind-sources.md#m08)や[A-Mem](research/mind-sources.md#m10)は比較対象だが、初版で全記憶をグラフ DB へ入れない。[MemoryBank](research/mind-sources.md#m12)等の時間・忘却の考え方を、固定の消去式へ変換しない。
 
-検索接続は[SQLite FTS5](https://www.sqlite.org/fts5.html)のtrigram全文検索と、SQLite BLOBに保存した埋め込みベクトルのRust内コサイン類似度計算によるハイブリッド検索を採用し、Rust側で順位を統合する。日本語分割、索引更新、資源使用量を実測し、外部C拡張や重厚なベクトルDBを抱え込まず、最小・堅牢な構成とする。
+検索接続は[SQLite FTS5](https://www.sqlite.org/fts5.html)の trigram 全文検索と、SQLite BLOB に保存した埋め込みベクトルの Rust 内コサイン類似度計算によるハイブリッド検索を採用し、Rust 側で順位を統合する。日本語分割、索引更新、資源使用量を実測し、外部 C 拡張や重厚なベクトル DB を抱え込まず、最小・堅牢な構成とする。
 
 <a id="alpha-permissions"></a>
 ### 権限・隔離
 
-[Rigのガイド](research/mind-sources.md#s05)と[承認実装](research/mind-sources.md#s06)のGate・Hold・Ask・理由集約を再利用する。回答者不在で即拒否する既定動作は、eneの離席時保留へ接続を要する。[sandbox corpus](research/mind-sources.md#s07)は例であり汎用の安全性保証ではない。
+承認ロジック自体は差し替え可能なプラグイン `ene-plugin-approval` へ分離しつつ、カーネル側の 5 つの安全不変条件（拒否権・Fail-Closed 区分・`FrozenCall` 引数凍結・プラグイン管理境界と `on_stimulus` 改ざん禁止・回答者の区別）および `ene-sidecar` の非特権 OS 軽量サンドボックス（[Sandbox Runtime](research/mind-sources.md#s08) / [Codex](research/mind-sources.md#s11) を参考にした作業外誤書き込み防止と、OS が許す範囲の秘密情報パス保護）を土台とする。Codex が作業中の通信を既定で切るのに対し、ene は普段の作業を止めないことを優先して既定で許可する。そのうえで既定を Auto-First（「おまかせ」＋広い許可スコープ＋「頭」による文脈承認代行）とし、[Rig の承認設計](research/mind-sources.md#s06)の `Interaction(Suspend)` は外部送信など真に本人確認を要する場面に絞ることで、普段の利用者に承認を意識させない。
 
-[Sandbox Runtime](research/mind-sources.md#s08)等の既存隔離を比較する。既定の広い読取、配布依存、実行中に変更できる規則の制約を検証する。[Codex](research/mind-sources.md#s11)・[OpenCode](research/mind-sources.md#s13)からも、確認頻度と実効アクセス範囲を別軸として扱う。[MCPの注釈](research/mind-sources.md#s14)を未信頼ツールへの認可根拠にしない。[Cedar](research/mind-sources.md#s15)等のDSLは必要性のない段階では採用しない。
+MCP サーバーについては[MCPの注釈](research/mind-sources.md#s14)（`readOnlyHint` / `destructiveHint`）を尊重しつつ、未指定ツールも `tools/list` 取得時に「読み取り／通常更新／外部送信・破壊」へ自動分類してサーバー別プリセット（おまかせ／すべて許可／慎重）と組み合わせる。[Cedar](research/mind-sources.md#s15)等の DSL は必要性のない段階では採用しない。
 
 <a id="alpha-work"></a>
-### 作業相手とACP・MCP
+### 作業相手と ACP・MCP
 
-[ACPセッション](https://agentclientprotocol.com/protocol/session-setup)、[prompt turn](https://agentclientprotocol.com/protocol/prompt-turn)、[公式Rust SDK](https://agentclientprotocol.com/libraries/rust)を基準に、eneのsession・入力・更新・停止をアダプターへ写像する。ACP全機能をプラグインへ強制しないが、対応して公開する部分では要求ID・エラー・取消・完了の意味を守る。
+[ACPセッション](https://agentclientprotocol.com/protocol/session-setup)、[prompt turn](https://agentclientprotocol.com/protocol/prompt-turn)、[公式Rust SDK](https://agentclientprotocol.com/libraries/rust)を基準に、ene の `WorkSession`・入力・更新・停止を `WorkHarness` 契約のアダプターへ写像する。ACP 全機能をプラグインへ強制しないが、対応して公開する部分では要求 ID・エラー・取消・完了の意味を守る。
 
-ACP v1 の型は `agent-client-protocol-schema` を使い、ホストプラグインのハーネスは ACP の上位互換として扱う。`ene-host` のネイティブ ACP ブリッジは標準入出力の JSON-RPC を扱い、プロセスグループと kill-on-drop を `process-wrap` に委譲する。MCP は `rmcp` で接続する。採用版は `Cargo.lock` に記録する。
+ACP v1 の型は `agent-client-protocol-schema` を利用でき、ホストプラグインの `WorkHarness` として外部エージェントを差し替え可能とする。外部常駐 RPC プラグインおよび子プロセスの閉じ込め・kill-on-drop は `ene-sidecar`（`process-wrap`）に委譲し、MCP 接続および宣言型 MCP ラッパー（`mcp_servers`）は `ene-plugin-host-tools`（`rmcp`）が担う。採用版は `Cargo.lock` に記録する。
 
 共通ツールの外部公開は[MCP公式Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)を優先する。ACPのモデルや認証は接続先の能力に従う。独自機能は能力と名前空間で表し、未対応を成功や自動的な別動作へ変換しない。実際のアダプター版で双方向の最小互換性を検証する。
 

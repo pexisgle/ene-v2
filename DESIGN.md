@@ -1,20 +1,24 @@
 ---
-name: ene-client
-description: Strawberry Milk Capsule desktop companion UI for GPUI
+name: ene-desktop
+description: Strawberry Milk Capsule official desktop companion UI for GPUI
 world: grounded-milk
 ---
 
-# Design system: ene-client
+# Design system: ene-desktop
 
-`ene-client` is a warm strawberry-milk cutout that floats over whatever is on the desktop, and a plain settings window behind it. People talk in the first and rarely open the second.
+> **Status: not implemented yet (target design).** `apps/ene-desktop` does not exist yet; the current desktop is `apps/ene-client`.
+
+`ene-desktop` (`apps/ene-desktop`) is the official desktop client (`Presence` + bundled local `Node` capabilities such as workspace and optional screen control): a warm strawberry-milk cutout that floats over whatever is on the desktop, and a plain settings window behind it. People talk in the first and rarely open the second.
+
+> Note: While `ene-host` exposes clean generic plugin HTTP APIs (`/v1/plugins/{id}`, `/data`, `/action`) alongside core APIs so `SKILL.md` skills or third-party client UIs can inspect plugin resources openly, `ene-desktop` deliberately keeps its own everyday UI minimal, conversation-first, and free of intrusive approval popups.
 
 Three files hold what everything here is made of. Nothing else names a colour, a font or an icon file.
 
 | File | What it decides |
 | --- | --- |
-| `apps/ene-client/src/ui/theme.json` | The colours and the two corner radii, as a theme of `gpui::component` |
-| `apps/ene-client/src/ui/icons.rs` | The vector icons that ship in the program |
-| `apps/ene-client/src/ui.rs` | How the theme is applied, and the small parts every window shares |
+| `apps/ene-desktop/src/ui/theme.json` | The colours and the two corner radii, as a theme of `gpui::component` |
+| `apps/ene-desktop/src/ui/icons.rs` | The vector icons that ship in the program |
+| `apps/ene-desktop/src/ui.rs` | How the theme is applied, and the small parts every window shares |
 
 ## Principles
 
@@ -58,10 +62,11 @@ The window is as large as the pod may ever get, transparent, and only there wher
 - The companion's words are Markdown: they can be selected, links open in the browser, and remote images are never fetched. What the person wrote stays plain text.
 - The history loads a page at a time, from the newest. `以前の会話を表示` asks for the page before.
 
-### Approvals
+### Approvals (shown only when genuine human confirmation is needed)
 
-- `今回だけ承認` is the only filled button. `拒否` is an outline in the danger colour. The permission for this reply or this work sits between them when the host offers it.
-- `次回から常に承認` stands apart on its own line with what it would cover, because a slip there gives a lasting permission.
+- In the default `自動` mode, routine work and requests matching the conversation pass quietly without opening a card. A card appears only for irreversible external actions or out-of-scope steps that need the person's own word (which can also be answered aloud or in text).
+- `今回だけ承認` is the only filled button. `やめる` is an outline in the danger colour. Broad scoped permission (folder, command prefix, app, or MCP server for this work) sits between them when offered.
+- `次回から常に許可` stands apart on its own line with the broad scope it covers.
 - What the call would do may scroll. The answers never leave the window.
 
 ## The settings window
