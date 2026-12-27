@@ -3,22 +3,20 @@
 > **ステータス: 未実装（目標とする設計）**　ここに書くのは ene の理想の姿で、クレート名・API・画面は現行のコードにまだ存在しないものを含みます。現在の動作はソースコードとテストを確かめてください。
 
 この文書では ene の実行基盤、物理・論理の責務分離、マイクロカーネル構造、永続化とクレートの依存関係、採用技術の方針を示します。
-共通の言葉は [用語集](terms.md)、利用者から見た機能仕様は [機能仕様の一覧](README.md#機能仕様と利用イメージ)、中核の概念モデルは [中核概念モデル](design/core-concepts.md) を参照してください。
+最上位の設計思想と優先順位は [設計思想とシステム原則](principles.md)、共通の言葉は [用語集](terms.md)、利用者から見た機能仕様は [機能仕様の一覧](README.md#機能仕様と利用イメージ)、中核の概念モデルは [中核概念モデル](design/core-concepts.md) を参照してください。
 
 ---
 
 ## 物理と論理の分離（Host / Client × Presence / Node）
 
-ene は **物理的なプロセス配置**（`Host` と `Client`）と、**通信プロトコル上の論理ロール**（`Presence` と `Node`）を明確に分離します。
+ene は物理的なプロセス配置（`Host` と `Client`）と、通信プロトコル上の論理ロール（`Presence` と `Node`）を明確に分離します。
 
-- **物理**：
-  - **`Host`（公式バイナリ `ene-host`）**：脳・調停・状態管理・拡張基盤を担う常駐中枢（ローカル PC でも VPS でも 1 か所で稼働）。
-  - **`Client`（自由に変わりうる各端末・エッジ実装）**：公式デスクトップアプリ、スマホ、Web ブラウザ、CLI、ラズパイ常駐スクリプトなど、OS や言語を問わず Host に接続する実装。
-- **論理（通信上の型定義・メソッド契約）**：
-  - **`Presence`（対面の場）**：ユーザーと向き合う窓口（テキスト・音声入出力・承認 UI・`Body` 表現カタログ）。「今ユーザーがどこにいるか」に紐づく。
-  - **`Node`（手足とセンサー）**：ファイル操作・コマンド・画面操作・ハードウェアセンサーなど、現実世界や環境に対するツール実行と刺激（`Stimulus`）発生を担う。**複数同時にオンライン**で、会話中の Presence とは独立して横断利用できる。
+- 物理配置では、公式バイナリ `ene-host`（`Host`）が脳・調停・状態管理・拡張基盤を担う常駐中枢としてローカル PC や VPS の 1 か所で稼働し、公式デスクトップアプリ・スマホ・Web ブラウザ・CLI・ラズパイ常駐スクリプトなどの各端末実装（`Client`）が OS や言語を問わず Host に接続します。
+- 通信プロトコル上の論理ロールは 2 つに分かれます。
+  - `Presence`（対面の場）：ユーザーと向き合う窓口（テキスト・音声入出力・承認 UI・`Body` 表現カタログ・表示中コンパニオン集合）です。同じコンパニオンは同時に最大 1 つの `Presence` にのみ排他常駐し、別端末から呼び出すと後勝ちでその端末へ移動します。
+  - `Node`（手足とセンサー）：ファイル操作・コマンド・画面操作・ハードウェアセンサーなど、環境に対するツール実行と刺激（`Stimulus`）発生を担います。複数同時にオンラインになれ、どの `Presence` からでもホスト側の環境や接続中の別端末の `Node` を横断利用できます。
 
-`Presence` と `Node` はどちらもプロトコル上の純粋な契約であり、**Node に独自のプラグイン基盤を押し付けません**。ペアリングは物理端末（Client）ごとに 1 回だけ行い、公式デスクトップのように **1 台の端末が `Presence` と複数のローカル `Node` 機能（ワークスペース操作・画面操作子プロセス等）を束ねて動的に申告**することも、ラズパイ等の単体機器を独立した `Node` 端末として接続することもできます。
+`Presence` と `Node` はどちらもプロトコル上の純粋な仕様であり、Node に独自のプラグイン基盤を押し付けません。ペアリングは物理端末（Client）ごとに 1 回だけ行い、公式デスクトップのように 1 台の端末が `Presence` とローカル `Node` 機能（画面操作子プロセスや、リモートホスト接続時のローカルワークスペース操作等）を束ねて動的に申告することも、ラズパイ等の単体機器を独立した `Node` 端末として接続することもできます（同一 PC でローカルホストを自動起動した構成では、同じマシンのワークスペースが二重公開されないようホスト側 1 つに整理します）。
 
 ```mermaid
 flowchart TB
@@ -37,12 +35,12 @@ flowchart TB
 
   subgraph Host["公式 ene-host（唯一のマイクロカーネル & 統一プラグイン基盤）"]
     NET["Transport 境界<br/>Control WS / Voice WS / HTTP API"]
-    ATTN["統一 Stimulus & Attention 層<br/>4優先度 / 汎用Watch / 発話調停 & キャラ間リレー"]
-    CORE["Host Kernel（型付き Command/Event 状態機械）<br/>・会話ログ(FTS5検索) & 不変 Profile & 背景並列 Compact<br/>・WorkSession / キュー / 中断<br/>・統一ツール実行パイプライン & 軽量OSサンドボックス<br/>・インライン Expression 3分岐パーサ<br/>・基本4モダリティ窓口 & Progressive Disclosure"]
+    ATTN["統一 Stimulus & Attention 層<br/>時間経過・4優先度 / 汎用Watch / 排他Presence & キャラ間リレー"]
+    CORE["Host Kernel（型付き Command/Event 状態機械）<br/>・連続タイムライン(messages + companion_timeline) & 背景並列 Compact<br/>・頭と手の完全分業 & 並列 WorkSession / inbox / 中断<br/>・統一ツール実行パイプライン（観測文脈付き before_tool）<br/>・インライン Expression 3分岐パーサ & QuickReply<br/>・基本4モダリティ窓口（優先度制御）"]
     DB["永続化境界<br/>正規化コアDB + プラグイン専用ストレージ"]
 
     subgraph HPlugins["Host プラグイン群（標準同梱 Rust + 同梱/外部常駐RPC + 宣言型MCP）"]
-      P_APPR["承認 & 監査プラグイン<br/>（Auto-First・広い許可スコープ・MCP自動分類）"]
+      P_APPR["承認 & 監査プラグイン<br/>（静的ルール → Auto判断LLM → 頭/本人）"]
       P_MEM["記憶・心・成長・SKILL.md プラグイン<br/>（並列 on_compact・Hermes型スキル管理）"]
       P_PERC["見守り選別プラグイン<br/>（advisory on_stimulus）"]
       P_WORK["Work 戦略プラグイン（標準ループ / skill_nudge / ACP等）"]
@@ -65,37 +63,36 @@ flowchart TB
 
 ## Host マイクロカーネルと単一プラグイン基盤
 
-`ene-host` は最小のマイクロカーネルとして設計し、**統一プラグイン基盤を Host の 1 か所だけ**に集約します。
+`ene-host` は最小のマイクロカーネルとして設計し、統一プラグイン基盤を Host の 1 か所だけに集約します。
 
 ### コアが直接所有するもの（最小核）
-1. **型付き `CoreCommand` / `CoreEvent` 状態機械**：任意クロージャによる内部状態の直接操作を禁止し、すべての状態遷移を明示的なコマンドとイベントに限定します。プラグインの有効状態・マニフェスト・登録済みフック/ツールはメモリに単一所有し、呼び出しごとのディスク走査を行いません。
-2. **統一 `Stimulus` & Attention 層**：発話・テキスト・タッチ・画面観測・センサー・予定・作業完了/質問などあらゆる出来事を 1 つの入口 `Stimulus` で受け取り、4 段階の優先度（`Interrupt` / `Queue` / `DropIfBusy` / `Background`）、汎用 `Watch` 購読、複数コンパニオンのコンテキスト共有・実発話ベース発話権調停（無言の `Expression` は全員許容）および発話完了後のキャラクター間会話リレーを司ります。
-3. **会話ログ（FTS5 検索対応）・ゼロ待ちバックグラウンド圧縮・不変の `Profile`・`WorkSession` 状態管理**：会話の参加者と生ログ、過去会話全文検索（`session_search`）、会話の範囲を伏せる汎用操作、コンテキスト使用率に応じた裏側での非同期スライディング要約と並列 `on_compact` フック発火、受信箱（`inbox`）、作業セッションのキューと中断トークンをコアが管理します。
-4. **統一ツール実行パイプライン・薄い安全殻・軽量 OS サンドボックス**：Host プラグイン由来のツールもリモート `Node` 由来のツールもすべて 1 本のパイプラインを通り、**拒否権（Veto）・有効な `critical` フックの Fail-Closed・実行対象の凍結・プラグイン管理境界の分離と `on_stimulus` の改ざん禁止・回答者の区別**という薄い殻を強制します。`Interaction`（確認待ち）は DB に保存し、グレーゾーンは「頭」が会話文脈から代わりに答え、取り返しがつかない操作だけ利用者本人に尋ねることで、普段の利用者に承認を意識させません。公式の `shell` は `ene-sidecar` の非特権の軽量 OS サンドボックスで動き、作業フォルダー外への誤書き込みを防ぎます。
-5. **インライン `Expression` 3 分岐パーサ・任意の `QuickReply` 連結・Progressive Disclosure**：LLM 出力ストリームの `[[kind:name]]` タグ（`expr` / `motion` / `look` / `effect` の 4 種固定）を表示・TTS・Body 演出へリアルタイム分離し、任意の `QuickReply` 確定後に `dynamic_tail` 引き継ぎで本思考へ繋ぎます。ツール定義は利用可能コンテキスト予算に対する比率で段階的開示（`tool_search` / `tool_load`）へ自動切替し、「頭」には発話に関連するツールヒントを最大 1〜2 件動的提示します。
-6. **基本 4 モダリティのモデル呼び出し窓口とクリーンなプラグイン ABI**：コアは `Language` / `Embedding` / `Stt` / `Tts` の基本呼び出しと既定モデルだけを持ち、特定プラグイン専用の HTTP エンドポイントや裏口能力は持ちません。各プラグインの設定・データ初期化・固有アクションは汎用プラグイン API（`/v1/plugins/*`）と標準フック（`on_compact` 等）だけで完結するため、記憶や承認もサードパーティ製プラグインへ完全に差し替え可能です。
+1. 型付き `CoreCommand` / `CoreEvent` 状態機械：任意クロージャによる内部状態の直接操作を禁止し、すべての状態遷移を明示的なコマンドとイベントに限定します。プラグインの有効状態・マニフェスト・登録済みフック/ツールはメモリに単一所有し、呼び出しごとのディスク走査を行いません。
+2. 統一 `Stimulus` & Attention 層と排他 `Presence` 管理：発話・テキスト・タッチ・時間経過（ハートビート／アイドル）・画面観測・センサー・予定・作業完了などあらゆる出来事を単一の型 `Stimulus` として受け取り、4 段階の優先度（`Interrupt` / `Queue` / `DropIfBusy` / `Background`）、汎用 `Watch` 購読、コンパニオンごとの単一 `Presence` 排他常駐（後勝ち移動）、複数コンパニオン同席時の一斉推論・発話権調停（0.3 秒出力バッファ）およびキャラクター間会話リレーを司ります。
+3. 連続タイムライン（FTS5 検索対応）・ゼロ待ちバックグラウンド圧縮・不変の `Profile`・並列 `WorkSession` 状態管理：会話部屋で分けないマスター発言ログ（`messages`）とキャラ別タイムライン（`companion_timeline`、忘却はフラグなしの `DELETE`）、過去会話全文検索（`session_search`）、コンテキスト使用率に応じた裏側での非同期スライディング要約と並列 `on_compact` フック発火（世代番号による忘却競合防止付き）、受信箱（`inbox`：不在時も完了時点で履歴保存＋再接続時の声かけ）、独立して並列実行できる `WorkSession` と中断トークンをコアが管理します。
+4. 統一ツール実行パイプラインと薄い安全殻：「手（`WorkSession`）」が呼ぶ Host プラグイン由来のツールもリモート `Node` 由来のツールもすべて 1 本のパイプラインで処理し、拒否権（Veto）・有効な `critical` フックの Fail-Closed・実行対象の凍結（`FrozenCall`）＋作業目的と直前観測の読み取り文脈付与・プラグイン管理境界の分離と `on_stimulus` 改ざん禁止・回答者の区別を強制します。確認は `静的ルール → Auto判断LLM（DecisionModel・ポリシー設定可） → 頭/本人` の 3 段階で最小化し、`Interaction`（確認待ち）は `WorkSession` のチェックポイントと共に DB へ保存して不在・再起動をまたいで再開できます（軽量 OS サンドボックスは各ツール／`Node` 側の標準的な誤操作防止機構として備えます）。
+5. 「頭」と「手」の分業・インライン `Expression` 3 分岐パーサ・任意の `QuickReply` 連結：「頭」は内部即時ツール（`head_pinned` 宣言ツール＋コア操作）と非同期 `work` 委譲のみを持って対話の応答性を最優先し、外部ツールと段階的開示（`tool_search` / `tool_load`）はすべて「手（`WorkSession`）」へ隔離します。LLM 出力ストリームの `[[kind:name]]` タグ（`expr` / `motion` / `look` / `effect` の 4 種固定）は表示・TTS・Body 演出へリアルタイム分離し、任意の `QuickReply`（文途中のぶつ切り禁止）確定後に `dynamic_tail` 引き継ぎで本思考へ繋ぎます。
+6. 基本 4 モダリティのモデル呼び出し機能（優先度付き）とクリーンなプラグイン ABI：コアは `Language` / `Embedding` / `Stt` / `Tts` の基本呼び出し（対話と背景処理の優先度区別付き）と既定モデルだけを持ち、特定プラグイン専用の HTTP エンドポイントや専用経路は持ちません。普段の対面画面は没入感を保ちつつ、設定・管理画面やサードパーティ UI は汎用プラグイン API（`/v1/plugins/*`）とコア API から記憶・心・スキル・作業・ポリシーを確認・編集でき、記憶や承認も外部プロセス製プラグインへ差し替え可能です。
 
 ### 標準 Host プラグインへ分離するもの
-承認・監査（`ene-plugin-approval`）、記憶・心・成長・スキル（`ene-plugin-memory`）、見守り選別（`ene-plugin-perception`）、作業実行ループおよび外部 ACP ブリッジ（`ene-plugin-work`）、クラウドプロバイダー（`ene-plugin-providers`）、予定・ホスト側作業フォルダー・MCP ブリッジ（`ene-plugin-host-tools`）は組み込み Rust プラグインとして、ローカル推論ランタイム（`apps/ene-plugin-local-runtime`）は同梱の独立 sidecar（常駐 RPC）プラグインとして、**サードパーティ拡張とまったく同じ `ene-plugin-abi` 契約**で実装します（[プラグイン拡張の設計](design/plugins.md)）。
+承認・監査（`ene-plugin-approval`）、記憶・心・成長・スキル（`ene-plugin-memory`）、見守り選別（`ene-plugin-perception`）、作業実行ループおよび外部 ACP ブリッジ（`ene-plugin-work`）、クラウドプロバイダー（`ene-plugin-providers`）、予定・ホスト側作業フォルダー・MCP ブリッジ（`ene-plugin-host-tools`）は組み込み Rust プラグインとして、ローカル推論ランタイム（`apps/ene-plugin-local-runtime`）は同梱の独立 sidecar（常駐 RPC）プラグインとして、サードパーティ拡張とまったく同じ `ene-plugin-abi` 仕様で実装します（[プラグイン拡張の設計](design/plugins.md)）。
 
 ---
 
 ## データ境界と永続化（Domain / Wire / DB の 3 層分離）
 
-Wire 契約・内部ドメイン型・永続化スキーマを明確に分離し、通信形式の変更が DB を破壊する癒着を排除します。
+Wire 仕様・内部ドメイン型・永続化スキーマを明確に分離し、通信形式の変更が DB スキーマに影響する結合を排除します。
 
-- **`ene-domain`**：通信にも DB にも依存しない純粋なドメイン型と不変条件（`Stimulus`、`Expression` パーサ、安全不変条件の型など）。
-- **`ene-protocol`**：HTTP + WebSocket の Wire DTO と JSON Schema 自動生成。境界で `ene-domain` と明示変換します。
-- **`ene-store`**：
-  - **正規化コア SQLite DB（`ene.sqlite`）**：`companions`, `conversations`, `conversation_participants`, `messages`, `message_concealments`, `conversation_summaries`, `work_sessions`, `work_runs`, `inbox`, `interactions`, `plugin_states`, `connections`, `model_assignments` 等を正規化カラム・外部キー・楽観的ロック（`revision`）・明示マイグレーションで管理します。WAL モードと `secure_delete = ON` を有効化し、物理消去時は `PRAGMA wal_checkpoint(TRUNCATE)` まで確認します。
-  - **プラグイン専用ストレージ**：各 Host プラグインには、軽量な **Host 管理 KV API** と、高度な索引（例：記憶プラグインの FTS5 + Vector 用 `memory.sqlite`）を持てる **専用データディレクトリ（`<state>/plugins-data/<plugin_id>/`）** の 2 層を提供します。`on_erase` / `on_companion_deleted` ライフサイクルフックで物理消去を統一保証します。
-  - **資格情報隔離**：API キー等の秘密情報は OS キーチェーン（Windows では `ene-host` の状態フォルダーに置く DPAPI 暗号化ファイル、ヘッドレス環境では所有者限定ファイル／環境変数）へ隔離し、平文設定や SQLite へ残しません。
+- `ene-domain`：通信にも DB にも依存しない純粋なドメイン型と不変条件（`Stimulus`、`Expression` パーサ、安全不変条件の型など）です。
+- `ene-protocol`：HTTP + WebSocket の Wire DTO と JSON Schema 自動生成を担い、境界で `ene-domain` と明示変換します。
+- `ene-store`（正規化コア SQLite DB `ene.sqlite`）：`companions`, `messages`（マスター発言ログ）, `companion_timeline`（`(companion_id, message_id)` 複合ユニークによるキャラ別連続履歴。忘却はここからの `DELETE`）, `companion_forgotten_timeline`（復元用退避ペア）, `companion_summaries`（世代番号 `timeline_epoch` 付きキャラ別スライディング要約）, `work_sessions`, `work_runs`, `inbox`, `interactions`, `plugin_states`, `connections`, `model_assignments` 等を正規化カラム・外部キー・エンティティ単位の楽観的ロック（`revision`）・明示マイグレーションで管理します。WAL モードと `secure_delete = ON` を有効化し、物理消去時は `PRAGMA wal_checkpoint(TRUNCATE)` まで確認します。
+- プラグイン専用ストレージ：各 Host プラグインには軽量な Host 管理 KV API と、高度な索引（例：記憶プラグインの FTS5 + Vector 用 `memory.sqlite`）を持てる専用データディレクトリ（`<state>/plugins-data/<plugin_id>/`）の 2 層を提供します。`on_history_erased` / `on_companion_deleted` ライフサイクルフックで物理消去を統一保証します。
+- 資格情報隔離：API キー等の秘密情報は OS キーチェーン（Windows では `ene-host` の状態フォルダーに置く DPAPI 暗号化ファイル、ヘッドレス環境では所有者限定ファイル／環境変数）へ隔離し、平文設定や SQLite へ残しません。
 
 ---
 
 ## クレート構成と非循環依存グラフ
 
-ワークスペースの依存関係は完全に非循環とし、**「標準プラグインがカーネル内部へ裏口を持てないこと」**および**「クライアント SDK がホストに依存しないこと」**をコンパイラで強制します。
+ワークスペースの依存関係は完全に非循環とし、「標準プラグインがカーネル内部への専用経路を持てないこと」および「クライアント SDK がホストに依存しないこと」をコンパイラで強制します。
 
 ```mermaid
 flowchart TD
@@ -177,7 +174,7 @@ flowchart TD
 | `ene-client-sdk` | Rust で `Presence` や `Node` を実装するための薄い Trait ＋ WS/HTTP クライアント | `ene-protocol` のみ（ホスト非依存・プラグイン基盤なし） |
 | `ene-store` | 正規化 SQLite コア DB、マイグレーション、プラグイン専用ストレージ、キーチェーン境界 | `ene-domain` |
 | `ene-host-kernel` | 型付き `CoreCommand/CoreEvent` 状態機械、Attention 層、ツール安全パイプライン、`WorkSession`、モデル窓口 | `ene-domain`, `ene-plugin-abi`, `ene-store` |
-| `ene-plugin-*` | 標準同梱 Host プラグイン群（承認・記憶・見守り選別・作業・クラウドプロバイダー・ホストツール） | **`ene-plugin-abi` と汎用インフラ部品（`ene-workspace` / `ene-sidecar`）のみ**（カーネル内部・`ene-store`・他プラグインへの依存禁止） |
+| `ene-plugin-*` | 標準同梱 Host プラグイン群（承認・記憶・見守り選別・作業・クラウドプロバイダー・ホストツール） | `ene-plugin-abi` と汎用インフラ部品（`ene-workspace` / `ene-sidecar`）のみ（カーネル内部・`ene-store`・他プラグインへの依存禁止） |
 | `ene-workspace` / `ene-sidecar` | フォルダー限定ファイル操作、非特権 OS 軽量サンドボックスと子プロセス閉じ込め、検証付きダウンロード、常駐 RPC 基盤 | 汎用インフラ部品 |
 | `ene-platform-os` / `ene-vrm-wgpu` / `ene-audio` | OS 窓・トレイ・観測（`unsafe` 集約）、VRM 描画、OS ループバック参照 AEC 付き音声 DSP パイプライン | クライアント専用部品 |
 | `apps/ene-host` | HTTP/WS サーバーと標準プラグインの薄い配線バイナリ | 配線のみ（ビジネスロジックを持たない） |
@@ -189,7 +186,7 @@ flowchart TD
 
 ## 既存データの扱い
 
-以前の版の状態ディレクトリは読み込まず、移行もしません。新しい空の状態ディレクトリで始め、以前のものはバックアップとして残します。
+以前のバージョンの状態ディレクトリは読み込まず、移行もしません。新しい空の状態ディレクトリで始め、以前のものはバックアップとして残します。
 
 ---
 

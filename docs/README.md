@@ -6,10 +6,11 @@
 
 ## まず読む文書
 
-ene の目的と共通の言葉を押さえたいときは、まず次の 2 つから読んでください。
+ene の目的・設計原則・共通の言葉を押さえたいときは、まず次の 3 つから読んでください。
 
 | ドキュメント | 内容 |
 | --- | --- |
+| [設計思想とシステム原則](principles.md) | ene の本質、体験の 5 原則、トレードオフの優先順位、7 つの構造原則と役割分担 |
 | [構想](vision.md) | 目的、設計方針、想定ユーザー、主要な価値 |
 | [用語集](terms.md) | 姿・声・心、頭・手・目・体、記憶や作業の単位など共通の用語 |
 
@@ -33,11 +34,11 @@ ene の目的と共通の言葉を押さえたいときは、まず次の 2 つ�
 | ドキュメント | 内容 |
 | --- | --- |
 | [全体アーキテクチャ](architecture.md) | 物理（Host/Client）× 論理（Presence/Node）分離、端末によるローカル Node 束ね、最小マイクロカーネル、クレート依存グラフ |
-| [中核概念モデル](design/core-concepts.md) | `Presence`×`Node`、`Tool`×`Expression`（`[[kind:name]]`）、統一 `Stimulus`/Attention・キャラクター間会話リレー、ツールヒントと段階的開示、記憶と `SKILL.md` |
+| [中核概念モデル](design/core-concepts.md) | `Presence`（排他常駐）×`Node`、`Tool`×`Expression`（`[[kind:name]]`）、連続タイムラインと統一 `Stimulus`/Attention・キャラ間リレー、頭と手の完全分業 |
 | [ホスト API 仕様](api.md) | HTTP + WebSocket（純粋 JSON の Control WS / PCM・Opus 対応 Voice WS / 端末ペアリング・短命 Blob・汎用プラグイン HTTP API）の通信プロトコル詳細仕様 |
-| [プラグイン拡張（`ene-plugin-abi`）](design/plugins.md) | 完全差し替え可能な Host 単一プラグイン基盤、並列 `on_compact`・`before_tool` フック、軽量サンドボックス、制御 `stdio`＋ローカル HTTP 分離 sidecar、宣言型 MCP ラッパー |
-| [心・記憶・成長の設計](design/mind.md) | 不変 `Profile` と `ene-plugin-memory`（`Growth`/ユーザー前提メモ/`Mind`/`Memory`/`SKILL.md`）、ゼロ待ち背景圧縮と並列 `on_compact`、過去会話検索 `session_search`、4 層プロンプト配置 |
-| [作業実行・確認・接続保護の設計](design/work.md) | `WorkSession`、`inbox`、Auto-First 承認（広い許可スコープ・MCP 自動分類・「頭」による文脈承認）と軽量 OS サンドボックス、アクセス保護境界 |
+| [プラグイン拡張（`ene-plugin-abi`）](design/plugins.md) | 完全差し替え可能な Host 単一プラグイン基盤、並列 `on_compact`・観測文脈付き `before_tool` フック、制御 `stdio`＋ローカル HTTP 分離 sidecar、宣言型 MCP ラッパー |
+| [心・記憶・成長の設計](design/mind.md) | 不変 `Profile` と `ene-plugin-memory`（`Growth`/ユーザー前提メモ/`Mind`/`Memory`/`SKILL.md`）、フラグなしタイムライン忘却、ゼロ待ち並列 `on_compact`、4 層プロンプト配置 |
+| [作業実行・確認・接続保護の設計](design/work.md) | 並列 `WorkSession`、`inbox`（不在時完了保存＋再接続声かけ）、3 段 Auto-First 承認（静的ルール → Auto判断LLM → 頭/本人）、アクセス保護境界 |
 | [クライアント・音声・知覚・表現の設計](design/client.md) | `ene-client-sdk`、OS 再生音エコー除去（AEC）付き音声パイプライン、文章単位の音声×`Expression` 同期、公式デスクトップのローカル Node 束ね統合設計 |
 | [画面操作の設計](design/computer-use.md) | デスクトップが束ねる画面操作ヘルパー、前面/背面・ブラウザ・クリップボード・連続操作対応、誤操作防止ガードと緊急停止 |
 | [ローカル推論ランタイム](design/local-models.md) | 同梱 sidecar プラグイン `apps/ene-plugin-local-runtime`（制御 `stdio`＋推論 HTTP 分離）、カタログ検証導入と任意カスタム GGUF 対応、資源予算 |
@@ -49,5 +50,5 @@ ene の目的と共通の言葉を押さえたいときは、まず次の 2 つ�
 
 | ドキュメント | 内容 |
 | --- | --- |
-| [参考元](references.md)・[調査索引](research/mind-sources.md) | 設計時に参考にした既存サービス、論文、一次資料のまとめ |
+| [参考元](references.md) | 設計時に参考にした既存サービス、論文、一次資料のまとめ |
 | [Windows サンドボックスの試作結果](research/windows-sandbox.md) | コマンドを閉じ込める方式の比較、動いたツールと残る制約 |

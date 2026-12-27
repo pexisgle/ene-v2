@@ -9,45 +9,43 @@
 
 ## 1. 基本 4 モダリティとプラグイン宣言モデル用途（9 役割固定の廃止）
 
-従来の 9 種固定の `ModelSelection.Role` を廃止し、コア（`ene-host-kernel`）が知るのは **4 つの基本モダリティの呼び出し窓口** だけに絞ります。
+従来の 9 種固定の `ModelSelection.Role` を廃止し、コア（`ene-host-kernel`）が知るのは 4 つの基本モダリティの呼び出し機能だけに絞ります。
 
-| 基本モダリティ | コアが提供する窓口 | 既定の持ち方 |
+| 基本モダリティ | コアが提供する機能 | 既定の持ち方 |
 | --- | --- | --- |
-| **`Language`** | チャット生成（ストリーミング＋ツール呼び出し＋画像入力） | ホスト既定 1 件（必須）＋ コンパニオン上書き可 |
-| **`Embedding`** | テキスト埋め込みベクトル生成 | ホスト既定 1 件（任意） |
-| **`Stt`** | 16 kHz PCM からの音声認識（転写） | ホスト既定 1 件（任意） |
-| **`Tts`** | テキストからの音声合成（文単位ストリーム / 24 kHz PCM 出力） | ホスト既定 1 件（任意）＋ コンパニオン上書き可 |
+| `Language` | チャット生成（ストリーミング＋ツール呼び出し＋画像入力） | ホスト既定 1 件（必須）＋ コンパニオン上書き可 |
+| `Embedding` | テキスト埋め込みベクトル生成 | ホスト既定 1 件（任意） |
+| `Stt` | 16 kHz PCM からの音声認識（転写） | ホスト既定 1 件（任意） |
+| `Tts` | テキストからの音声合成（文単位ストリーム / 24 kHz PCM 出力） | ホスト既定 1 件（任意）＋ コンパニオン上書き可 |
 
 ### プラグインによる任意モデル用途枠（`model_slots`）の宣言
-各 Host プラグインは、自分の `PluginDescriptor.model_slots` で「任意の用途枠」を宣言できます。使わないプラグインを外せば、そのモデル設定欄も設定画面から自然に消えます。
+各 Host プラグインは自分の `PluginDescriptor.model_slots` で「任意の用途枠」を宣言できます。使わないプラグインを外せば、そのモデル設定欄も設定画面から自然に消えます。
 
 | 宣言する標準プラグイン | 宣言する用途枠（例） | モダリティ | 未設定時のフォールバック |
 | --- | --- | --- | --- |
 | コア（任意機能） | `dialogue.quick_reply`（オフ可） | `Language` | オフ、または有効時に未設定ならコンパニオン対話 → ホスト既定 `Language` |
+| `ene-plugin-approval` | `approval.decision` | `Language` | ホスト既定 `Language`。静的ルール通過後の Auto判断LLM（ポリシー＋直前観測参照）に使う |
 | `ene-plugin-work` | `work.standard`（コンパニオン上書き可） | `Language` | コンパニオン対話 → ホスト既定 `Language` |
 | `ene-plugin-work` | `work.light` / `work.deep` | `Language` | `work.standard` → ホスト既定 `Language` |
 | `ene-plugin-memory` | `memory.reflection` | `Language` | コンパニオン対話 → ホスト既定 `Language`。バックグラウンドの `on_compact`（記憶・心の整理）と長期熟成に使う |
 | `ene-plugin-perception` | `attention.perception_triage` | `Language` | ホスト既定 `Language`（画像必須時に非対応ならフォールバック） |
 
+- コアのモデル呼び出し窓口は実行優先度（`interactive` / `work` / `background`）を受け取り、同時処理数 1（`-np 1`）のローカル推論等で対話（`interactive`）が発生した際に背景整理（`background`）を譲歩させられるようにします。また `Embedding` 呼び出しは用途（`query` / `document`）を受け取り、ベクトル空間識別子を返します。
+
 ### 解決規則（単一の純粋関数）
-1. 要求された `slot` について、コンパニオンの上書き（許可された枠のみ）→ ホスト設定の順に探す。
-2. 未設定なら、その `slot` が宣言した `fallback` チェーンを順に辿り、最終的に該当モダリティのホスト既定へ到達する。
-3. 利用者は **ホスト既定の `Language` モデルを 1 つ設定するだけ** で、対話・作業・記憶整理・見守り選別のすべてが直ちに動き始めます。
+1. 要求された `slot` について、コンパニオンの上書き（許可された枠のみ）→ ホスト設定の順に探します。
+2. 未設定なら、その `slot` が宣言した `fallback` チェーンを順に辿り、最終的に該当モダリティのホスト既定へ到達します。
+3. 利用者はホスト既定の `Language` モデルを 1 つ設定するだけで、対話・作業・記憶整理・見守り選別のすべてが直ちに動き始めます。
 
 ---
 
 ## 2. プロバイダーのプラグイン化（クラウドもローカルも同じ契約）
 
-モデルの通信プロトコル実装はコアに持たず、`ene-plugin-abi` の **プロバイダー提供契約** を実装するプラグインとして分離します。
+モデルの通信プロトコル実装はコアに持たず、`ene-plugin-abi` のプロバイダー提供仕様を実装するプラグインとして分離します。
 
-- **`ene-plugin-providers`（標準組み込み・クラウド／互換 API プラグイン）**：
-  - OpenAI（Responses / Chat Completions）、OpenAI 互換（Ollama・vLLM 等）、OpenRouter、Anthropic、Gemini、さくらの AI Engine、VOICEVOX 互換、Raw STT などの標準アダプターをテーブル駆動で提供します。
-  - 読み上げ（OpenAI 互換）は `sentence`（文単位 `POST /audio/speech`）と `stream`（WebSocket `/audio/speech/stream`）を設定で切替可能です。
-- **`apps/ene-plugin-local-runtime`（同梱 sidecar プラグイン・ローカル推論ランタイム）**：
-  - `ene-host` 本体に静的結合せず、**同梱の外部常駐 RPC（sidecar）プラグイン（ID: `ene.local-runtime`）** として独立実行します。llama.cpp・whisper.cpp・speech.cpp・VOICEVOX の検証付きダウンロード（および任意カスタム GGUF の登録）、GPU 検出、資源予算管理、子プロセス起動を sidecar 側へ隔離し、`stdio` JSON-RPC 制御と `127.0.0.1` ローカル HTTP ストリーミングの分離によって詰まりなく Host と接続します（[ローカル推論ランタイムの設計](local-models.md)）。
-  - クラウド API のみの VPS 環境では有効化・配置しないことでホストを最小構成に保て、カーネルからは他の接続とまったく同じ 1 つのプロバイダー接続（`ene-local`）として見えます。
-- **サードパーティ独自プロバイダー**：
-  - 外部常駐 RPC プラグインが `providers` 能力（必要なら `model_lifecycle` 能力）を宣言することで、任意の独自 API や推論バックエンドを追加できます。
+- `ene-plugin-providers`（標準組み込み・クラウド／互換 API プラグイン）は OpenAI（Responses / Chat Completions）、OpenAI 互換（Ollama・vLLM 等）、OpenRouter、Anthropic、Gemini、さくらの AI Engine、VOICEVOX 互換、Raw STT などの標準アダプターをテーブル駆動で提供します。読み上げ（OpenAI 互換）は `sentence`（文単位 `POST /audio/speech`）と `stream`（WebSocket `/audio/speech/stream`）を設定で切替可能です。
+- `apps/ene-plugin-local-runtime`（同梱 sidecar プラグイン・ローカル推論ランタイム）は `ene-host` 本体に静的結合せず、同梱の外部常駐 RPC（sidecar）プラグイン（ID: `ene.local-runtime`）として独立実行します。llama.cpp・whisper.cpp・speech.cpp・VOICEVOX の検証付きダウンロード（および任意カスタム GGUF の登録）、GPU 検出、資源予算管理、子プロセス起動を sidecar 側へ隔離し、`stdio` JSON-RPC 制御と `127.0.0.1` ローカル HTTP ストリーミングの分離によって詰まりなく Host と接続します（[ローカル推論ランタイムの設計](local-models.md)）。クラウド API のみの VPS 環境では有効化・配置しないことでホストを最小構成に保て、カーネルからは他の接続とまったく同じ 1 つのプロバイダー接続（`ene-local`）として見えます。
+- サードパーティ独自プロバイダーでは、外部常駐 RPC プラグインが `providers` 能力（必要なら `model_lifecycle` 能力）を宣言することで任意の独自 API や推論バックエンドを追加できます。
 
 ---
 
@@ -63,7 +61,7 @@
 
 - `POST /v1/providers/describe-model` はエンジンを起動せずに使い方・声の `SettingField` を返します。エンジン起動が要るのは話者一覧（`POST /v1/providers/voices`）のみです。
 - 声の設定はキャラクターパッケージとして他ホストへ移動するため保存時に未知キーを拒否せず、エンジンが知る項目だけを読み取ります。
-- **声の書き方（`SpeechGuide`）**：`speech_guide` と `speech_markup` により TTS 固有の声タグ（`[laughs]`・`<happy>` 等）を指示・表示除去します。Body のインライン表現タグ（`[[expr:...]]`）とは構文が衝突しません。
+- 声の書き方（`SpeechGuide`）：`speech_guide` と `speech_markup` により TTS 固有の声タグ（`[laughs]`・`<happy>` 等）を指示・表示除去します。Body のインライン表現タグ（`[[expr:...]]`）とは構文が衝突しません。
 
 ---
 
@@ -87,7 +85,7 @@
 | `cascade` | `Stt` → `Language` → `Tts`。ターン制と任意の `QuickReply` | 標準。最初に作る |
 | `duplex` | [Shizuku-Duplex](../references.md#shizuku-duplex) のように音声を直接やり取りする全二重モデル。相槌・割り込み・間はモデルが決め、ツール実行や深い思考は裏の `Language` に任せる | 将来。枠だけを空けておく |
 
-- **受け取るもの**：マイク音声または確定した文字、組み立て済みのプロンプト、使えるツール。
-- **返すもの**：表示用の本文、音声、`Expression`、ツール呼び出し、発話の区切り、利用者の発言の転写。
+- 受け取るもの：マイク音声または確定した文字、組み立て済みのプロンプト、使えるツール。
+- 返すもの：表示用の本文、音声、`Expression`、ツール呼び出し、発話の区切り、利用者の発言の転写。
 - どのエンジンでも、会話ログ・記憶・承認・作業への委譲は同じ道を通ります。全二重でも、利用者の発言は転写を `user.text` として記録し、確認への返事の根拠に使えます。
 - 割り込みで止めるかどうかは、`cascade` では Host が（[クライアント設計](client.md#4-2-読み上げと割り込み判定)）、`duplex` ではモデルが決めます。Voice WS は音声を双方向に流し続けられるため、通信の形は変えません。

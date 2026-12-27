@@ -32,6 +32,8 @@ Read README.md and the specifications under docs/ for the area you touch before 
 
 ## Target design
 
+Read [principles](docs/principles.md) first when touching target design docs or resolving trade-offs.
+
 **Crate boundaries** ([architecture](docs/architecture.md))
 
 - Separate `ene-domain` (pure types and invariants), `ene-protocol` (HTTP + WebSocket DTOs and JSON Schema), `ene-plugin-abi` (Host plugin contract), `ene-store` and `ene-host-kernel`.
@@ -44,20 +46,21 @@ Read README.md and the specifications under docs/ for the area you touch before 
 - Change host state only through the typed `CoreCommand` / `CoreEvent` state machine.
 - Translate failures into typed HTTP / WebSocket `ErrorReason` responses.
 - Bind each paired device token to its `client_id` and to the `presence` / `node` roles.
+- Keep each companion on at most one `Presence` at a time (last-caller handoff) with one continuous timeline (`messages` + `companion_timeline`; forgetting deletes from `companion_timeline` without flags). Do not split history into chat rooms.
+- Keep "Head" (dialogue) unblocked: Head holds only pinned internal tools and non-blocking `work` delegation; all external/Node/MCP calls and `Interaction` waits run in concurrent `WorkSession`s.
 - Treat voice transcripts and typed text alike.
 
 **Safety invariants the kernel enforces** ([work](docs/design/work.md))
 
 1. Veto: one `Deny` from a `before_tool` hook is final.
 2. Fail-closed: a `critical` hook of a plugin the person has enabled blocks the call while it is down.
-3. `FrozenCall`: the target, tool, arguments and scope cannot change after the hooks start.
+3. `FrozenCall` + read-only `ToolApprovalContext`: the target, tool, arguments and scope cannot change after the hooks start, while hooks receive task goal and prior-step observation context for 1-roundtrip Auto screening (`static rules -> decision model -> companion / user`).
 4. Plugin management stays off the AI tool table, and `on_stimulus` cannot forge the person's words or raise urgency.
-5. A confirmation marked `answerer: user` passes only on the person's own answer. The companion may answer the ones marked `companion`.
+5. A confirmation marked `answerer: user` passes only on the person's own answer. The companion may absorb the ones marked `companion` when conversation context already authorizes them.
 
 **Sandbox**
 
-- `ene-sidecar` runs the official `shell` in an unprivileged OS sandbox. It guards against mistaken writes outside the work folder. It is not a kernel invariant or a boundary against hostile code.
-- Protection of secret paths differs by OS. Check the table in [work](docs/design/work.md) before relying on it, and [the Windows test results](docs/research/windows-sandbox.md) before changing the Windows part.
+- `ene-sidecar` runs the official `shell` in a lightweight unprivileged OS sandbox as a standard tool/Node-side guard against mistaken writes outside the dedicated work folder. It is not a kernel invariant, and on Windows it never recursively rewrites Low-Integrity labels onto broad parent user folders (see [the Windows test results](docs/research/windows-sandbox.md)).
 
 **Plugins** ([plugins](docs/design/plugins.md))
 
