@@ -2,7 +2,10 @@
 members = [
     "crates/ene-domain",
     "crates/ene-platform-os",
+    "crates/ene-plugin-abi",
+    "crates/ene-protocol",
     "crates/ene-sidecar",
+    "crates/ene-store",
     "crates/ene-vrm-wgpu",
     "crates/ene-workspace",
     "host-plugins/web-search",
@@ -76,11 +79,14 @@ directories = "6"
 dunce = "1"
 earshot = "2.0.0"
 embed-resource = "3"
-ene-domain = { path = "crates/ene-domain" }
 ene-core = { path = "legacy/ene-core" }
+ene-domain = { path = "crates/ene-domain" }
 ene-platform-os = { path = "crates/ene-platform-os" }
+ene-plugin-abi = { path = "crates/ene-plugin-abi" }
+ene-protocol = { path = "crates/ene-protocol" }
 ene-rpc = { path = "legacy/ene-rpc" }
 ene-sidecar = { path = "crates/ene-sidecar" }
+ene-store = { path = "crates/ene-store" }
 ene-vrm-wgpu = { path = "crates/ene-vrm-wgpu" }
 ene-workspace = { path = "crates/ene-workspace" }
 exwlshellev = "0.21.4"
