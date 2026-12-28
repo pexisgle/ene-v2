@@ -38,8 +38,8 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
     { "key": "policy_note", "label": "Auto判断ポリシー（自由文）", "type": "text", "default_value": "" },
     { "key": "rules", "label": "個別ルール一覧", "type": "list", "item_fields": [...] }
   ],
-  "model_slots": [                              // 任意で使うモデル用途枠（例: approval.decision, memory.reflection, work.deep 等）
-    { "id": "approval.decision", "modality": "language", "fallback": "default" }
+  "model_slots": [                              // 任意で使うモデル用途枠（fallback: "decision" で共通 Decision Model を経由）
+    { "id": "approval.decision", "modality": "language", "fallback": "decision" }
   ],
   "capabilities": [],                           // オプショナル能力（例: model_lifecycle）
   "hooks": [
@@ -88,7 +88,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 
 ### 3-3. 汎用 `Suspend`（`Interaction` 待機）と 3 段承認の連携
 
-1. `before_tool` フック（標準は `ene-plugin-approval`）が、①高速静的ルール と ②Auto判断LLM（`approval.decision` 枠、`policy_note` と `ToolApprovalContext` を参照）で即通過できない操作についてのみ `Suspend(InteractionRequest)` を返します。要求には誰が答えるべきか（`answerer: companion | user`）を付け、カーネルは `FrozenCall` と `WorkHarness` のチェックポイント状態と共に DB へ保存します。
+1. `before_tool` フック（標準は `ene-plugin-approval`）が、①高速静的ルール と ②Auto判断LLM（`approval.decision` → ホスト共通 `decision` → ホスト既定 `Language`、`policy_note` と `ToolApprovalContext` を参照）で即通過できない操作についてのみ `Suspend(InteractionRequest)` を返します。要求には誰が答えるべきか（`answerer: companion | user`）を付け、カーネルは `FrozenCall` と `WorkHarness` のチェックポイント状態と共に DB へ保存します。
 2. `companion` は Auto判断LLM が「確認が必要だが、会話文脈で既に指示・同意されている可能性がある」と判定したケースです。カーネルは会話文脈を持つ「頭」に別呼び出しで確認を求め、直近の会話ですでに利用者が同意していれば「頭」が `answer_interaction` で裏側承認して続行させます（「頭」へ判断が回る回数自体を最小化します）。同意が見当たらないか迷うときは `user` に切り替えます。
 3. `user` はメール送信・SNS 投稿・決済・重要削除など、必ず利用者本人の意思確認を要する操作に使います。`approval_ui: true` の Presence へ `interaction.open` カードを出しつつ、コンパニオン自身の言葉で尋ねます（Node には `state.guard` `{ "interaction_pending": true }` のみを通知します）。利用者はカードを押すか、声・文字で自由に答えます。「頭」は返答の意味を読み取り、根拠にした発言の ID を添えて `answer_interaction` を呼びます。
 4. カーネルが回答者を確かめ、フックの `resume_interaction(interaction_id, outcome)`（`FrozenCall` と `InteractionRequest` を含むため再起動後も復元可能）を呼びます。フックは広いスコープ（フォルダー単位・コマンドプレフィックス単位・アプリ単位・MCP サーバー単位）の一時許可またはルール保存を行って `WorkSession` を再開します。
@@ -138,9 +138,9 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 
 | 標準プラグインクレート | 主な役割 |
 | --- | --- |
-| `ene-plugin-approval` | Auto-First の `critical` `before_tool` 承認ゲート（おまかせ自動・慎重・全承認、広い許可スコープ、MCP 自動 3 分類とサーバー別プリセット、プラグイン `SettingField` ルール設定）＋ `after_tool` 監査ログ |
+| `ene-plugin-approval` | Auto-First の `critical` `before_tool` 承認ゲート（おまかせ自動・慎重・全承認、Decision Model `approval.decision` による Auto 安全確認と MCP ツール自動 3 分類、広い許可スコープ、サーバー別プリセット、プラグイン `SettingField` ルール設定）＋ `after_tool` 監査ログ |
 | `ene-plugin-memory` | 3 層人格の `Growth` / `Mind`、2 枠のユーザー前提メモ、エピソード `Memory`（FTS5 + Vector）、Hermes 型 `SKILL.md` と `context_memory`、並列 `on_compact` 整理・長期熟成 `Slow Reflection`、`memory` / `skill_manage` / `context_memory` ツール |
-| `ene-plugin-perception` | `presence.observation` を対象とする `advisory`（`critical: false`）の `on_stimulus` 見守り選別（プライバシーマスク・重複/頻度制御・`attention.perception_triage` 枠宣言、選別モデル未稼働時はクールダウンのみで通過可） |
+| `ene-plugin-perception` | `presence.observation`（画面・ウィンドウ見守り）・`node.event`（センサー・外部通知）・時間経過（ハートビート／アイドル）等の能動 `Stimulus` を対象とする `advisory`（`critical: false`）の `on_stimulus` 見守り・イベント選別（プライバシーマスク・重複/頻度制御・Decision Model `attention.triage` による軽量トリアージ、選別モデル未稼働時はクールダウンのみで通過可） |
 | `ene-plugin-work` | 標準ツール実行ループ（Work 戦略）、複雑作業時の `skill_nudge`、作業の重さ別モデル枠（`work.light` / `work.standard` / `work.deep`）。外部 ACP ブリッジも同契約のプラグインとして提供可（[5-6](#5-6-作業戦略workharnessの契約)） |
 | `ene-plugin-providers` | クラウド・互換 API プロバイダー（OpenAI / OpenAI 互換 / OpenRouter / Anthropic / Gemini / さくらの AI Engine / VOICEVOX 互換 / Raw STT 等） |
 | `ene-plugin-host-tools` | 単発/定期スケジュール（`Stimulus(Queue)` 発行、任意の `ttl` 対応）、ホスト側作業フォルダー（`ene-workspace` ＋ 軽量サンドボックス）、外部 MCP サーバーブリッジ（宣言型 MCP ラッパーの実行基盤も兼ねる） |

@@ -13,29 +13,32 @@
 
 | 基本モダリティ | コアが提供する機能 | 既定の持ち方 |
 | --- | --- | --- |
-| `Language` | チャット生成（ストリーミング＋ツール呼び出し＋画像入力） | ホスト既定 1 件（必須）＋ コンパニオン上書き可 |
+| `Language` | チャット生成（ストリーミング＋ツール呼び出し＋画像入力） | ホスト既定 1 件（必須）＋ コンパニオン上書き可（加えてホスト共通の任意判定枠 `decision` を設定可） |
 | `Embedding` | テキスト埋め込みベクトル生成 | ホスト既定 1 件（任意） |
 | `Stt` | 16 kHz PCM からの音声認識（転写） | ホスト既定 1 件（任意） |
 | `Tts` | テキストからの音声合成（文単位ストリーム / 24 kHz PCM 出力） | ホスト既定 1 件（任意）＋ コンパニオン上書き可 |
 
-### プラグインによる任意モデル用途枠（`model_slots`）の宣言
-各 Host プラグインは自分の `PluginDescriptor.model_slots` で「任意の用途枠」を宣言できます。使わないプラグインを外せば、そのモデル設定欄も設定画面から自然に消えます。
+### ホスト共通の判定枠（`decision`）とプラグイン宣言用途枠（`model_slots`）
+対話や本格作業に高性能モデルを使いつつ、裏側で頻繁に走る安全確認やイベント選別だけを高速・安価な軽量モデル（軽量クラウド LLM や常駐ローカル小規模モデル・カスタム GGUF 等）へまとめて逃がせるよう、ホスト共通の任意枠として **`decision`（Decision Model）** を設けます。
+さらに各 Host プラグインは自分の `PluginDescriptor.model_slots` で個別の用途枠と既定フォールバック先（`fallback: "decision"` 等）を宣言でき、使わないプラグインを外せばその個別設定欄も設定画面から自然に消えます。
 
-| 宣言する標準プラグイン | 宣言する用途枠（例） | モダリティ | 未設定時のフォールバック |
+| 宣言元 | 用途枠 ID | モダリティ | 未設定時のフォールバックと主な用途 |
 | --- | --- | --- | --- |
+| コア（共通判定枠・任意） | `decision` | `Language` | ホスト既定 `Language`。安全確認・MCP 分類・見守りや各種 `Stimulus` 選別など、裏側の軽量判定が共通参照する Decision Model 枠（既定で最小 reasoning・短出力） |
 | コア（任意機能） | `dialogue.quick_reply`（オフ可） | `Language` | オフ、または有効時に未設定ならコンパニオン対話 → ホスト既定 `Language` |
-| `ene-plugin-approval` | `approval.decision` | `Language` | ホスト既定 `Language`。静的ルール通過後の Auto判断LLM（ポリシー＋直前観測参照）に使う |
+| `ene-plugin-approval` | `approval.decision` | `Language` | `decision` → ホスト既定 `Language`。静的ルール通過後の Auto判断LLM（ポリシー＋直前観測参照）と MCP ツールの 3 段階リスク自動分類に使う |
+| `ene-plugin-perception` | `attention.triage` | `Language` | `decision` → ホスト既定 `Language`（画像添付時に非対応モデルなら上位へフォールバック）。画面見守り（`presence.observation`）・`Node` イベント（`node.event`）・時間経過等の `Stimulus` 選別に使う |
 | `ene-plugin-work` | `work.standard`（コンパニオン上書き可） | `Language` | コンパニオン対話 → ホスト既定 `Language` |
 | `ene-plugin-work` | `work.light` / `work.deep` | `Language` | `work.standard` → ホスト既定 `Language` |
 | `ene-plugin-memory` | `memory.reflection` | `Language` | コンパニオン対話 → ホスト既定 `Language`。バックグラウンドの `on_compact`（記憶・心の整理）と長期熟成に使う |
-| `ene-plugin-perception` | `attention.perception_triage` | `Language` | ホスト既定 `Language`（画像必須時に非対応ならフォールバック） |
 
-- コアのモデル呼び出し窓口は実行優先度（`interactive` / `work` / `background`）を受け取り、同時処理数 1（`-np 1`）のローカル推論等で対話（`interactive`）が発生した際に背景整理（`background`）を譲歩させられるようにします。また `Embedding` 呼び出しは用途（`query` / `document`）を受け取り、ベクトル空間識別子を返します。
+- コアのモデル呼び出し窓口は実行優先度（`interactive` / `work` / `background`）を受け取り、同時処理数 1（`-np 1`）のローカル推論等で対話（`interactive`）が発生した際に背景整理や選別（`background`）を譲歩させられるようにします（ツール実行前の安全確認は作業を止めない `work` 優先度、イベント選別は `background` 優先度で呼び出します）。また `Embedding` 呼び出しは用途（`query` / `document`）を受け取り、ベクトル空間識別子を返します。
+- `decision` および `fallback: "decision"` を持つ判定・選別枠は合否や分類を即座に返す用途であるため、既定で推論オフ（最小 reasoning / ローカル推論の `-rea off`）および短い出力上限で呼び出します（割り当ての `ModelAssignment.settings` で変更可）。
 
 ### 解決規則（単一の純粋関数）
 1. 要求された `slot` について、コンパニオンの上書き（許可された枠のみ）→ ホスト設定の順に探します。
-2. 未設定なら、その `slot` が宣言した `fallback` チェーンを順に辿り、最終的に該当モダリティのホスト既定へ到達します。
-3. 利用者はホスト既定の `Language` モデルを 1 つ設定するだけで、対話・作業・記憶整理・見守り選別のすべてが直ちに動き始めます。
+2. 未設定なら、その `slot` が宣言した `fallback` チェーン（例：`approval.decision → decision → ホスト既定 Language`）を順に辿り、最終的に該当モダリティのホスト既定へ到達します。画像入力（`blob_ids`）を伴う呼び出しで途中の割り当てモデルが画像非対応の場合は、そのままチェーン上位の画像対応モデルへフォールバックします（テキストのみのイベント選別や安全確認は画像非対応の軽量判定モデルでもそのまま処理できます）。
+3. 利用者はホスト既定の `Language` モデルを 1 つ設定するだけで全機能が直ちに動き始め、さらに Decision Model（`decision`）を 1 つ追加するだけで安全確認とイベント選別の両方をまとめて軽量化できます（必要な場合のみ `approval.decision` と `attention.triage` を別モデルへ個別上書きできます）。
 
 ---
 

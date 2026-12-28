@@ -64,7 +64,7 @@ The window is as large as the pod may ever get, transparent, and only there wher
 
 ### Approvals (shown only when genuine human confirmation is needed)
 
-- In the default `自動` mode, fast static rules, the configurable Auto decision model (`approval.decision`), and companion conversation context absorb routine work quietly without opening a card. A card appears only for genuinely irreversible external actions (such as sending mail or making a purchase) that need the person's own word (which can also be answered aloud or in text).
+- In the default `自動` mode, fast static rules, the configurable Auto decision model (`decision` / `approval.decision`), and companion conversation context absorb routine work quietly without opening a card. A card appears only for genuinely irreversible external actions (such as sending mail or making a purchase) that need the person's own word (which can also be answered aloud or in text).
 - `今回だけ承認` is the only filled button. `やめる` is an outline in the danger colour. Broad scoped permission (folder, command prefix, app, or MCP server for this work) sits between them when offered.
 - `次回から常に許可` stands apart on its own line with the broad scope it covers.
 - What the call would do may scroll. The answers never leave the window.

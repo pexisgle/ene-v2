@@ -157,6 +157,6 @@ flowchart TB
 
 9 種の固定 `Role` を廃止し、コアは 4 つの基本モダリティ（`Language` / `Embedding` / `Stt` / `Tts`）の呼び出し機能とホスト既定モデルのみを持ちます。
 
-- 既定の単純さ：利用者は既定の `Language` モデルを 1 つ割り当てるだけで全機能が動き始めます。コンパニオンごとの上書きは「対話・作業・声」など必要な範囲だけに留めます。
-- プラグイン宣言による拡張：各 Host プラグインが「自分はこの用途枠でモデルを使える（例：承認プラグインの `approval.decision`、Work プラグインの `work.light` / `work.standard` / `work.deep`、記憶プラグインの `memory.reflection`、見守り選別プラグイン `ene-plugin-perception` の `attention.perception_triage`、任意の即応 `dialogue.quick_reply`）」を宣言し、未設定時は宣言されたフォールバック先を辿ります（[モデルとプロバイダーの設計](models.md)）。
+- 既定の単純さ：利用者は既定の `Language` モデルを 1 つ割り当てるだけで全機能が動き始め、さらにホスト共通の判定モデル枠 `decision`（Decision Model）を 1 つ追加するだけで、裏側の安全確認と各種イベント選別の両方をまとめて軽量・高速なモデルへ逃がせます。コンパニオンごとの上書きは「対話・作業・声」などキャラクター性に直結する範囲だけに留めます。
+- プラグイン宣言による拡張：各 Host プラグインが「自分はこの用途枠でモデルを使える（例：承認プラグインの `approval.decision`、見守り・イベント選別プラグイン `ene-plugin-perception` の `attention.triage`、Work プラグインの `work.light` / `work.standard` / `work.deep`、記憶プラグインの `memory.reflection`、任意の即応 `dialogue.quick_reply`）」を宣言し、未設定時は `decision` やホスト既定モデルへ宣言されたフォールバック先を辿ります（[モデルとプロバイダーの設計](models.md)）。
 - 音声対話の差し替え点：聞く・考える・話すのつなぎ方は 4 モダリティの上に置く[対話エンジン](models.md#5-対話エンジン音声対話の差し替え点)が受け持ちます。最初は `Stt` → `Language` → `Tts` の `cascade` だけを作り、全二重の音声モデルを後から足せるようにします。

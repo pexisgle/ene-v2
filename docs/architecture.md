@@ -42,7 +42,7 @@ flowchart TB
     subgraph HPlugins["Host プラグイン群（標準同梱 Rust + 同梱/外部常駐RPC + 宣言型MCP）"]
       P_APPR["承認 & 監査プラグイン<br/>（静的ルール → Auto判断LLM → 頭/本人）"]
       P_MEM["記憶・心・成長・SKILL.md プラグイン<br/>（並列 on_compact・Hermes型スキル管理）"]
-      P_PERC["見守り選別プラグイン<br/>（advisory on_stimulus）"]
+      P_PERC["見守り・イベント選別プラグイン<br/>（advisory on_stimulus）"]
       P_WORK["Work 戦略プラグイン（標準ループ / skill_nudge / ACP等）"]
       P_MOD["クラウドプロバイダープラグイン<br/>+ 同梱 Sidecar: ローカル推論プラグイン（制御stdio + 推論HTTP）"]
       P_EXT["スケジュール / Host Workspace / MCPブリッジ等"]
@@ -74,7 +74,7 @@ flowchart TB
 6. 基本 4 モダリティのモデル呼び出し機能（優先度付き）とクリーンなプラグイン ABI：コアは `Language` / `Embedding` / `Stt` / `Tts` の基本呼び出し（対話と背景処理の優先度区別付き）と既定モデルだけを持ち、特定プラグイン専用の HTTP エンドポイントや専用経路は持ちません。普段の対面画面は没入感を保ちつつ、設定・管理画面やサードパーティ UI は汎用プラグイン API（`/v1/plugins/*`）とコア API から記憶・心・スキル・作業・ポリシーを確認・編集でき、記憶や承認も外部プロセス製プラグインへ差し替え可能です。
 
 ### 標準 Host プラグインへ分離するもの
-承認・監査（`ene-plugin-approval`）、記憶・心・成長・スキル（`ene-plugin-memory`）、見守り選別（`ene-plugin-perception`）、作業実行ループおよび外部 ACP ブリッジ（`ene-plugin-work`）、クラウドプロバイダー（`ene-plugin-providers`）、予定・ホスト側作業フォルダー・MCP ブリッジ（`ene-plugin-host-tools`）は組み込み Rust プラグインとして、ローカル推論ランタイム（`apps/ene-plugin-local-runtime`）は同梱の独立 sidecar（常駐 RPC）プラグインとして、サードパーティ拡張とまったく同じ `ene-plugin-abi` 仕様で実装します（[プラグイン拡張の設計](design/plugins.md)）。
+承認・監査（`ene-plugin-approval`）、記憶・心・成長・スキル（`ene-plugin-memory`）、見守り・イベント選別（`ene-plugin-perception`）、作業実行ループおよび外部 ACP ブリッジ（`ene-plugin-work`）、クラウドプロバイダー（`ene-plugin-providers`）、予定・ホスト側作業フォルダー・MCP ブリッジ（`ene-plugin-host-tools`）は組み込み Rust プラグインとして、ローカル推論ランタイム（`apps/ene-plugin-local-runtime`）は同梱の独立 sidecar（常駐 RPC）プラグインとして、サードパーティ拡張とまったく同じ `ene-plugin-abi` 仕様で実装します（[プラグイン拡張の設計](design/plugins.md)）。
 
 ---
 
@@ -109,7 +109,7 @@ flowchart TD
 
   PA["ene-plugin-approval<br/>承認・ルール・AI判定・監査"]
   PM["ene-plugin-memory<br/>記憶・心・Growth・スキル・振り返り"]
-  PPERC["ene-plugin-perception<br/>見守り選別・マスク・頻度制御"]
+  PPERC["ene-plugin-perception<br/>見守り・イベント選別 / マスク・頻度制御"]
   PW["ene-plugin-work<br/>標準Workループ (+任意ACPブリッジ)"]
   PP["ene-plugin-providers<br/>クラウド・互換APIプロバイダー"]
   PE["ene-plugin-host-tools<br/>スケジュール / Host Workspace / MCPブリッジ"]
@@ -174,7 +174,7 @@ flowchart TD
 | `ene-client-sdk` | Rust で `Presence` や `Node` を実装するための薄い Trait ＋ WS/HTTP クライアント | `ene-protocol` のみ（ホスト非依存・プラグイン基盤なし） |
 | `ene-store` | 正規化 SQLite コア DB、マイグレーション、プラグイン専用ストレージ、キーチェーン境界 | `ene-domain` |
 | `ene-host-kernel` | 型付き `CoreCommand/CoreEvent` 状態機械、Attention 層、ツール安全パイプライン、`WorkSession`、モデル窓口 | `ene-domain`, `ene-plugin-abi`, `ene-store` |
-| `ene-plugin-*` | 標準同梱 Host プラグイン群（承認・記憶・見守り選別・作業・クラウドプロバイダー・ホストツール） | `ene-plugin-abi` と汎用インフラ部品（`ene-workspace` / `ene-sidecar`）のみ（カーネル内部・`ene-store`・他プラグインへの依存禁止） |
+| `ene-plugin-*` | 標準同梱 Host プラグイン群（承認・記憶・見守り/イベント選別・作業・クラウドプロバイダー・ホストツール） | `ene-plugin-abi` と汎用インフラ部品（`ene-workspace` / `ene-sidecar`）のみ（カーネル内部・`ene-store`・他プラグインへの依存禁止） |
 | `ene-workspace` / `ene-sidecar` | フォルダー限定ファイル操作、非特権 OS 軽量サンドボックスと子プロセス閉じ込め、検証付きダウンロード、常駐 RPC 基盤 | 汎用インフラ部品 |
 | `ene-platform-os` / `ene-vrm-wgpu` / `ene-audio` | OS 窓・トレイ・観測（`unsafe` 集約）、VRM 描画、OS ループバック参照 AEC 付き音声 DSP パイプライン | クライアント専用部品 |
 | `apps/ene-host` | HTTP/WS サーバーと標準プラグインの薄い配線バイナリ | 配線のみ（ビジネスロジックを持たない） |
