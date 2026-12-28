@@ -23,10 +23,11 @@ Three files hold what everything here is made of. Nothing else names a colour, a
 ## Principles
 
 - **Use the component as it is.** Buttons, fields, pickers, dialogs, menus and notifications come from `gpui::component` and take their looks from the theme. A screen says which component and which variant, not which colour. Change the theme when a component looks wrong everywhere.
-- **Say the state in a word.** A colour never stands alone. A dot or a pill comes with a Japanese word such as `接続中`, `確認待ち` or `無効`.
+- **Say the state in a word.** A colour never stands alone. A dot or a pill comes with a word such as `接続中`, `確認待ち` or `無効`.
 - **Name what a control acts on.** Assistive tools read out `対話: 割り当てる`, not nine times `割り当てる`.
-- **Say why, where it was asked.** What the host or this device refuses is explained in the window the person used, in Japanese, next to what they did.
+- **Say why, where it was asked.** What the host or this device refuses is explained in the window the person used, in the language of the interface, next to what they did.
 - **Keep the pod immersive, and the settings window honest.** Internal tables, memory lists, tool execution trees and raw telemetry never appear on the floating pod—there, the companion tells about its progress and troubles in its own words. When the person opens the settings window, however, do not hide controls or state out of overprotection: keep defaults ready out of the box, and let people inspect or adjust memories, mind/growth, skills, running work, schedules, policies and plugins plainly.
+- **Keep the words out of the code.** Every fixed text comes from one table per language, looked up by name. Japanese ships first; English must need only a second table, so leave room for longer lines and never build a sentence from pieces. The Japanese texts in this file are the Japanese table's.
 - **Never lose what was typed.** A form closes only when it was saved. A message that could not be sent comes back to the field.
 
 ## Colours

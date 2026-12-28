@@ -44,6 +44,10 @@
 - HTTP API：すべての `/v1/*` リクエスト（ペアリングの申請・受け取りと `GET /v1/health` を除く）で `Authorization: Bearer <token>` を必須とします。
 - WebSocket（Control WS / Voice WS）の初回 `hello` フレーム認証：WS アップグレード後、クライアントは 3 秒以内に最初のメッセージとして `hello`（`auth.token` を含む）を送信します。期限超過・トークン不一致・未認証接続数の上限超過は即座にクローズ（WS ステータス `4001 Unauthorized` / `4003 Forbidden` / `4008 Timeout`）します。トークンは URL クエリに含めません。なおネイティブクライアントでは HTTP アップグレード時に `Authorization: Bearer <token>` ヘッダーを付与することも許可します（その場合 `hello.auth` は省略可）。
 - CORS / `Host` / `Origin` 保護：ループバック以外の待ち受け時も Bearer 認証に加え、`Host` ヘッダー（または `ENE_HOST_ALLOWED_HOSTS`）と `Origin` 検証を維持します。ブラウザクライアント向けには、同一オリジン配信または `ENE_HOST_ALLOWED_ORIGINS` に明示許可されたオリジンに対してのみ厳格な CORS ヘッダー（`Access-Control-Allow-Origin`、プリフライト `OPTIONS`、`Authorization` / `Content-Type` 許可、`Access-Control-Allow-Origin: *` 禁止）を返します。遠隔接続は Tailscale Serve や Cloudflare Tunnel + Access 等の外部認証付き HTTPS / WSS 経路を前提とします。
+- 同じ LAN からの直結（既定はオフ）：ラズパイなどの機器が Tailscale なしで直接つながれるよう、利用者がオンにしたときだけ LAN へ待ち受けます。
+  - 通信は必ず TLS で暗号化します。ホストは最初にオンにしたとき自己署名の証明書を作り、端末はペアリングのときにその指紋（SHA-256）を覚えます。次からは指紋が同じ相手にだけつながり、違えば接続をやめて、ペアリングのやり直しを案内します。
+  - 照合コードは証明書の指紋も材料にして作ります。途中で別の証明書に差し替えられていれば、両方の画面のコードが一致しません。
+  - ブラウザーは自己署名の証明書に警告を出すので、この経路では使えません。Tailscale Serve などを使います。
 
 ---
 
@@ -64,6 +68,10 @@ Control WS は **テキストフレーム（UTF-8 JSON）のみ** を送受信�
   "payload": { ... }            // 種別ごとの本文
 }
 ```
+
+#### 版の合わない接続
+
+1.0 までは、版をまたぐ互換を約束しません。`hello` の `v` にホストが対応していなければ、`reason: "unsupported_version"` とホストが対応する版の一覧を返して接続を閉じます。クライアントは、どちらを更新すればよいかを利用者に示します。`GET /v1/health` でも、つなぐ前に対応する版を確かめられます。
 
 ### 3-2. 接続確立（`hello` → `welcome`）とロール宣言
 
@@ -326,12 +334,13 @@ Presence のスピーカーは `(utterance_id, segment_id, caption, expressions,
 
 | 領域 | メソッド・パス | 用途 |
 | --- | --- | --- |
-| 基本・疎通 | `GET /v1/health` | ホスト稼働状態・プロトコルバージョンの確認 |
+| 基本・疎通 | `GET /v1/health` | ホスト稼働状態・対応するプロトコルの版の確認 |
+| 画面の配信 | `GET /` | 公式の Web 版を同一オリジンで配信するために空けておく。Web 版ができるまでは `404` |
 | ペアリング・端末 | `POST /v1/pairings` / `GET /v1/pairings/{id}` / `POST /v1/pairings/{id}/approve` / `DELETE /v1/pairings/{id}` | 新規端末・Node のペアリング申請、トークンの受け取り（1 回だけ）、`presence` による承認、取消 |
 | | `GET /v1/clients` / `DELETE /v1/clients/{client_id}` | ペアリング済み端末の一覧・トークン失効 |
 | | `GET /v1/nodes` / `PUT /v1/nodes/{client_id}` | ペアリング済み Node 端末の一覧・有効/一時無効の切替（ペアリング承認時は既定で有効） |
 | 短命 Blob | `POST /v1/blobs` / `GET /v1/blobs/{id}` | 画面キャプチャや画像添付の一時アップロード・取得（未参照 Blob は短時間 TTL、進行中ターン／`WorkSession` 参照分は実行終了＋猶予時間および総容量 LRU まで保持。会話ログには永続化しない） |
-| コンパニオン | `PUT /v1/companions/{id}` / `DELETE /v1/companions/{id}` | 作成・更新・削除（会話中・作業中は `409` で拒否、削除時は全プラグインへ `on_companion_deleted` を伝播） |
+| コンパニオン | `PUT /v1/companions/{id}` / `DELETE /v1/companions/{id}` | 作成・更新・削除（会話中・作業中は `409` で拒否、削除時は全プラグインへ `on_companion_deleted` を伝播）。複製は、姿・声・`Profile` を写した内容で新しい ID を作成する。同席した会話でのその子の発言は既定で残し、`?shared_messages=delete` を付けたときだけ消す（[消える範囲](design/core-concepts.md#コンパニオンの複製と削除)） |
 | | `POST /v1/companions/{id}/export` / `POST /v1/companions/import` | キャラクターパッケージの書き出し（形式バージョン付与・VRM 再配布ライセンス検査・`avatar_withheld`）／取り込み |
 | | `GET /v1/avatars/{sha256}` / `PUT /v1/avatars` | アバター VRM バイナリの取得・登録（内容の SHA-256 を ID とし、最大サイズ制限あり） |
 | **会話・確認** | `POST /v1/chat/send` | テキスト送信（`message_id` 冪等受付 → `202 Accepted` + `utterance_id`） |
@@ -342,11 +351,12 @@ Presence のスピーカーは `(utterance_id, segment_id, caption, expressions,
 | **設定・接続** | `PUT /v1/connections/{id}` / `DELETE /v1/connections/{id}` | プロバイダー接続と API キーの一括保存・削除（キーチェーンへ隔離） |
 | | `POST /v1/connections/{id}/probe` | 疎通確認（結果は `last_checks` に記録） |
 | | `PUT /v1/models/assignments` | 既定モデル割り当て（`context_length` 等の使い方設定を含む）と各プラグイン宣言モデル枠の保存 |
+| | `GET /v1/usage?from=&to=` | 日・用途・コンパニオン・モデルごとの[使用量](design/models.md#6-使用量の記録と表示)。金額は分かる分だけを、実際の費用か目安かの区別を付けて返す |
 | | `GET /v1/providers/{connection_id}/models` / `POST /v1/providers/describe-model` / `POST /v1/providers/voices` | モデル一覧・設定項目宣言（エンジン未起動）・話者一覧 |
 | | `POST /v1/providers/install` / `DELETE /v1/providers/install` / `DELETE /v1/providers/models` | `model_lifecycle` 能力を持つプロバイダープラグイン（ローカル推論のカタログ導入や任意 GGUF 登録等）へのモデル導入・中止・削除 |
 | **プラグイン（汎用）** | `GET /v1/plugins` / `PUT /v1/plugins/{id}` / `POST /v1/plugins/install` / `DELETE /v1/plugins/{id}` | Host プラグインの一覧・有効化/宣言的 `SettingField` 設定保存（承認モード・ルール・MCP プリセット・記憶設定・[`head_pinned` ツールの許可](design/plugins.md#頭に固定するツールhead_pinnedの条件)等を含む）・アーカイブ導入（導入時に即有効化可）・アンインストール |
 | | `DELETE /v1/plugins/{id}/data` | 指定プラグインが保存しているデータ（会話由来と設定の両方）の初期化・物理消去（任意の `?companion_id=` 指定可、無効中のプラグインにも有効） |
-| | `POST /v1/plugins/{id}/action` | プラグインが公開する固有リソース参照・管理操作（`SKILL.md` スキル一覧編集、監査ログ取得、記憶のサードパーティ UI 参照等）への汎用 JSON パススルー窓口 |
+| | `POST /v1/plugins/{id}/action` | プラグインが公開する固有リソース参照・管理操作（`SKILL.md` スキル一覧編集、監査ログ取得、記憶のサードパーティ UI 参照等）への汎用 JSON パススルー窓口。記憶・スキル・予定・監査ログには[標準の操作名](design/plugins.md#3-6-設定画面のための標準の操作名action_sets)がある |
 | **履歴消去** | `POST /v1/history/erase` | ホストを止めずに進行中処理を停止し、コア履歴と全プラグインの会話由来のデータを物理消去し（無効なプラグインの分はコアが直接削除）、`history.erased` を同報。予定・承認ルール・監査ログなど[設定に区分したデータ](design/plugins.md#4-プラグイン専用ストレージ秘密情報確実な物理消去)は残す |
 
 ### エラー応答フォーマット

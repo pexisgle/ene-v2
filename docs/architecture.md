@@ -84,7 +84,7 @@ Wire 仕様・内部ドメイン型・永続化スキーマを明確に分離し
 
 - `ene-domain`：通信にも DB にも依存しない純粋なドメイン型と不変条件（`Stimulus`、`Expression` パーサ、安全不変条件の型など）です。
 - `ene-protocol`：HTTP + WebSocket の Wire DTO と JSON Schema 自動生成を担い、境界で `ene-domain` と明示変換します。
-- `ene-store`（正規化コア SQLite DB `ene.sqlite`）：`companions`, `messages`（マスター発言ログ）, `companion_timeline`（`(companion_id, message_id)` 複合ユニークによるキャラ別連続履歴。忘却はここからの `DELETE`）, `companion_forgotten_timeline`（復元用退避ペア）, `companion_summaries`（世代番号 `timeline_epoch` 付きキャラ別スライディング要約）, `work_sessions`, `work_runs`, `inbox`, `interactions`, `plugin_states`, `connections`, `model_assignments` 等を正規化カラム・外部キー・エンティティ単位の楽観的ロック（`revision`）・明示マイグレーションで管理します。WAL モードと `secure_delete = ON` を有効化し、物理消去時は `PRAGMA wal_checkpoint(TRUNCATE)` まで確認します。
+- `ene-store`（正規化コア SQLite DB `ene.sqlite`）：`companions`, `messages`（マスター発言ログ。話者の名前も発言と一緒に保存）, `companion_timeline`（`(companion_id, message_id)` 複合ユニークによるキャラ別連続履歴。忘却はここからの `DELETE`）, `companion_forgotten_timeline`（復元用退避ペア）, `companion_summaries`（世代番号 `timeline_epoch` 付きキャラ別スライディング要約）, `work_sessions`, `work_runs`, `inbox`, `interactions`, `plugin_states`, `connections`, `model_assignments`, `model_usage` 等を正規化カラム・外部キー・エンティティ単位の楽観的ロック（`revision`）・明示マイグレーションで管理します。WAL モードと `secure_delete = ON` を有効化し、物理消去時は `PRAGMA wal_checkpoint(TRUNCATE)` まで確認します。
 - プラグイン専用ストレージ：各 Host プラグインには軽量な Host 管理 KV API と、高度な索引（例：記憶プラグインの FTS5 + Vector 用 `memory.sqlite`）を持てる専用データディレクトリ（`<state>/plugins-data/<plugin_id>/`）の 2 層を提供します。`on_history_erased` / `on_companion_deleted` ライフサイクルフックで物理消去を統一保証します。保存データは会話由来と設定に分け、履歴消去では会話由来だけを消します。
 - 資格情報隔離：API キー等の秘密情報は OS キーチェーン（Windows では `ene-host` の状態フォルダーに置く DPAPI 暗号化ファイル、ヘッドレス環境では所有者限定ファイル／環境変数）へ隔離し、平文設定や SQLite へ残しません。
 
@@ -184,9 +184,44 @@ flowchart TD
 
 ---
 
-## 既存データの扱い
+## 作り替えの進め方と範囲
+
+新しいクレートは現行版の横に作り、機能がそろってから乗り換えます。通信・DB・プラグインの契約が同時に変わるため、少しずつ置き換える途中の混在形は作りません。
+
+- 着手するときに、現行の `ene-host`・`ene-client`・`ene-core`・`ene-rpc` を `legacy/` へ移し、新しい `apps/ene-host` の名前を空けます。`ene-vrm-wgpu`・`ene-platform-os`・`ene-workspace`・`ene-sidecar`・`host-plugins/web-search` は今の場所に残し、新旧の両方から使います。
+- 乗り換えるまで、両方のビルドとテストを CI で通します。現行版は凍結し、開発者自身が困る不具合だけを直します。
+- 通信と DB の形は、最初から複数の端末と複数のコンパニオンを前提に作ります。
+
+| 段階 | 範囲 |
+| --- | --- |
+| 最初の到達点 | デスクトップ 1 台・コンパニオン 1 体・ローカルホスト。文字の会話 → 記憶 → 作業と承認 → 音声 → アバターの順に作る |
+| 乗り換えの条件 | 最初の到達点に加えて、複数のコンパニオン、離れたホスト、MCP（[ログイン](design/plugins.md#5-7-外部サービスへのログインリモート-mcp-の-oauth)を含む）、予定、画面操作、Web 検索、見守り |
+| 乗り換えの後 | コンパニオン同士の掛け合い、ACP、端末の JavaScript プラグイン、外部プラグインの公開、公式の Web 版、同じ LAN の機器の直結、Opus |
+
+### 既存データの扱い
 
 以前のバージョンの状態ディレクトリは読み込まず、移行もしません。新しい空の状態ディレクトリで始め、以前のものはバックアップとして残します。
+
+---
+
+## 対応する OS
+
+| OS | ホスト | 公式デスクトップ |
+| --- | --- | --- |
+| Windows | 対応 | 対応 |
+| Linux（Wayland） | 対応 | 対応 |
+| Linux（X11） | 対応 | 会話と画面操作だけ。アバターは表示しない。いま動いている部品を残せるあいだ続ける |
+| macOS | 未対応 | 未対応 |
+
+macOS は使う人が少ないからではなく、実機での確認と署名・公証の手間があるため、後で足す候補にとどめます。各文書にある macOS の記述は、足すときのための控えです。
+
+---
+
+## 公開とライセンス
+
+- コードは `MIT OR Apache-2.0` で公開します。使う人がどちらかを選べます。
+- 同梱キャラクターの姿（`ENE.vrm`）は開発者の自作で、コードのライセンスには含めません。モーションとあわせて、利用条件を `assets/` に別に書きます。
+- 1.0 までは、版をまたぐ互換を約束しません。[通信](api.md#版の合わない接続)と[プラグイン](design/plugins.md#契約の版と表示する文言)のどちらも契約の版を持ち、合わなければ理由と対応する版を示して断ります。
 
 ---
 
