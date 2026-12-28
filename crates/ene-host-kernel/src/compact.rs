@@ -3,8 +3,10 @@
 //! Once a reply is done and the raw history has grown past a soft threshold,
 //! the older half is folded into the summary behind the conversation. The core
 //! summary and every plugin's `on_compact` hook run together, and the summary is
-//! only committed while the timeline generation it was computed from still
-//! matches, so a `forget_messages` that lands in between discards it cleanly.
+//! only committed while the conversation still belongs to the generation the
+//! summary was computed from: an erase that lands in between bumps that
+//! generation, so the computed summary is thrown away instead of describing a
+//! history that no longer exists.
 
 use crate::{
     KernelInner,
@@ -15,9 +17,12 @@ use crate::{
 use ene_domain::{id::CompanionId, types::ModelPriority};
 use ene_plugin_abi::{
     hooks::{CompactMessage, OnCompactInput},
-    model::{ChatMessage, ChatRole},
+    model::{ChatMessage, ReasoningDepth, ToolChoice},
 };
-use ene_store::timeline::{StoredMessage, SummaryUpdate};
+use ene_store::{
+    StoreError,
+    timeline::{StoredMessage, SummaryUpdate},
+};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -95,14 +100,14 @@ pub(crate) async fn compact_now(inner: &Arc<KernelInner>, companion_id: &Compani
 
 /// The range one compaction folds, with the generation it was read at.
 struct FixedRange {
-    timeline_epoch: u64,
+    /// The conversation generation this range belongs to.
+    erase_generation: u64,
     input: OnCompactInput,
     up_to_message_seq: i64,
 }
 
 /// Fixes the older half of the timeline, or answers nothing when it is short.
 async fn fixed_range(inner: &Arc<KernelInner>, companion_id: &CompanionId) -> Option<FixedRange> {
-    let companion = inner.store.get_companion(companion_id).await.ok()??;
     let page = inner
         .store
         .list_history(Some(companion_id), None, None, COMPACT_PAGE)
@@ -115,10 +120,9 @@ async fn fixed_range(inner: &Arc<KernelInner>, companion_id: &CompanionId) -> Op
     let older = &page.messages[..page.messages.len() - keep];
     let last = older.last()?;
     Some(FixedRange {
-        timeline_epoch: companion.timeline_epoch,
+        erase_generation: inner.erase_generation(),
         input: OnCompactInput {
             companion_id: companion_id.clone(),
-            timeline_epoch: companion.timeline_epoch,
             start_message_id: older[0].id.clone(),
             end_message_id: last.id.clone(),
             messages: older.iter().map(compact_message).collect(),
@@ -127,27 +131,38 @@ async fn fixed_range(inner: &Arc<KernelInner>, companion_id: &CompanionId) -> Op
     })
 }
 
-/// Commits the summary only while the generation still matches.
+/// Commits the summary only while the conversation is still the one it
+/// describes.
 async fn commit(
     inner: &Arc<KernelInner>,
     companion_id: &CompanionId,
     range: &FixedRange,
     summary: &str,
 ) {
+    if inner.erase_generation() != range.erase_generation {
+        tracing::info!(
+            companion = %companion_id,
+            "the summary was discarded because the history was erased while it was written"
+        );
+        return;
+    }
     let update = SummaryUpdate {
+        companion_id: companion_id.clone(),
         up_to_message_id: range.input.end_message_id.clone(),
         up_to_message_seq: range.up_to_message_seq,
         summary_text: summary.to_owned(),
+        updated_at: now_iso8601(),
     };
-    match inner
-        .store
-        .save_summary_if_epoch_matches(companion_id, range.timeline_epoch, &update, &now_iso8601())
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => tracing::info!(
+    report_commit(inner.store.save_summary(&update).await, companion_id);
+}
+
+/// Records what became of one commit, without ever failing the job.
+fn report_commit(saved: Result<(), StoreError>, companion_id: &CompanionId) {
+    match saved {
+        Ok(()) => {}
+        Err(StoreError::NotFound(_)) => tracing::info!(
             companion = %companion_id,
-            "the summary was discarded because the timeline moved while it was written"
+            "the summary was discarded because the companion is gone"
         ),
         Err(error) => tracing::warn!(%error, "the summary was not saved"),
     }
@@ -159,32 +174,18 @@ async fn summarise(
     input: &OnCompactInput,
     previous: Option<&str>,
 ) -> KernelResult<String> {
-    let mut messages = vec![ChatMessage {
-        role: ChatRole::System,
-        text: "これまでの会話の古い部分を、あとで読み返すための要約にしてください。\
-               人物・約束・好み・決めたこと・未解決のことを残し、雑談の細部は落とします。\
-               推測は書かず、要約本文だけを返します。"
-            .to_owned(),
-        blob_ids: Vec::new(),
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    }];
+    let mut messages = vec![ChatMessage::system(
+        "これまでの会話の古い部分を、あとで読み返すための要約にしてください。\
+         人物・約束・好み・決めたこと・未解決のことを残し、雑談の細部は落とします。\
+         推測は書かず、要約本文だけを返します。",
+    )];
     if let Some(previous) = previous.filter(|text| !text.trim().is_empty()) {
-        messages.push(ChatMessage {
-            role: ChatRole::User,
-            text: format!("これまでの要約:\n{previous}"),
-            blob_ids: Vec::new(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        });
+        messages.push(ChatMessage::user(format!("これまでの要約:\n{previous}")));
     }
-    messages.push(ChatMessage {
-        role: ChatRole::User,
-        text: format!("続きの会話:\n{}", transcript(&input.messages)),
-        blob_ids: Vec::new(),
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    });
+    messages.push(ChatMessage::user(format!(
+        "続きの会話:\n{}",
+        transcript(&input.messages)
+    )));
     let response = inner
         .router
         .language(
@@ -193,6 +194,8 @@ async fn summarise(
                 companion_id: Some(&input.companion_id),
                 messages,
                 tools: Vec::new(),
+                tool_choice: ToolChoice::None,
+                reasoning: ReasoningDepth::Default,
                 max_tokens: Some(SUMMARY_TOKENS),
                 priority: ModelPriority::Background,
                 local_only: false,
@@ -201,7 +204,7 @@ async fn summarise(
             &CancellationToken::new(),
         )
         .await?;
-    Ok(response.text.trim().to_owned())
+    Ok(response.text().trim().to_owned())
 }
 
 /// The raw range as the summary model reads it.
@@ -226,9 +229,5 @@ fn compact_message(message: &StoredMessage) -> CompactMessage {
         speaker_name: message.speaker_name.clone(),
         text: message.text.clone(),
         created_at: message.created_at.clone(),
-        // A message still on this timeline was not forgotten here; whether
-        // another companion forgot it lives in the memory plugin's records,
-        // which the kernel does not keep.
-        forgotten_by_other: false,
     }
 }

@@ -12,7 +12,7 @@ use ene_domain::{
     expression::Expression,
     id::{ClientId, CompanionId, TurnId, UtteranceId},
     safety::{Stimulus, StimulusKind},
-    types::{BodyCatalog, ClientRole, ToolDef, Urgency},
+    types::{BodyCatalog, ClientRole, ToolDef},
 };
 use ene_store::timeline::StoredMessage;
 use serde::{Deserialize, Serialize};
@@ -121,6 +121,9 @@ pub enum TurnPhase {
     Completed,
     Stopped,
     Failed,
+    /// The turn stood aside for another companion. Nothing of it is recorded
+    /// in the timeline.
+    Yielded,
 }
 
 /// Which half of a reply a streamed delta belongs to.
@@ -150,7 +153,34 @@ pub struct ActiveTurn {
     pub buffered_text: String,
 }
 
+/// A reply that was in flight when the person called its companion to another
+/// presence. The turn keeps running; this is what the new presence needs to
+/// draw the part already produced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnHandoff {
+    pub turn_id: TurnId,
+    pub origin_utterance_id: Option<UtteranceId>,
+    /// The text the turn had already shown before it moved.
+    pub buffered_text: String,
+}
+
+/// What one `companion.call` changed: where the companion lives now and, when
+/// it was mid-reply, the turn that moved with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompanionCall {
+    pub presence_epoch: u64,
+    pub events: Vec<SequencedEvent>,
+    /// The turn that followed the companion, when one was running.
+    pub handoff: Option<TurnHandoff>,
+}
+
 /// One thing the host tells every connected client.
+///
+/// `ChatMessage` carries a whole stored message so a client can draw it without
+/// a second read; boxing it would allocate on every message and change the wire
+/// shape for no gain, since every event already travels through the ring and the
+/// broadcast channel by value.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum KernelEvent {
     ClientConnected {
@@ -280,7 +310,9 @@ impl CoreState {
             CoreCommand::CallCompanion {
                 client_id,
                 companion_id,
-            } => self.call_companion(&client_id, &companion_id),
+            } => self
+                .call_companion(&client_id, &companion_id)
+                .map(|call| call.events),
             CoreCommand::DismissCompanion {
                 client_id,
                 companion_id,
@@ -353,11 +385,15 @@ impl CoreState {
     }
 
     /// Moves a companion to the presence the person just called it to.
+    ///
+    /// A reply already in flight is never cut short: the turn continues on the
+    /// new presence, with its epoch moved over, and the part it had already
+    /// shown is handed back so the new presence can draw it.
     pub fn call_companion(
         &mut self,
         client_id: &ClientId,
         companion_id: &CompanionId,
-    ) -> KernelResult<Vec<SequencedEvent>> {
+    ) -> KernelResult<CompanionCall> {
         if !self.presences.contains_key(client_id) {
             return Err(KernelError::forbidden(format!(
                 "{client_id} holds no presence role"
@@ -368,11 +404,35 @@ impl CoreState {
         residency.dismissed = false;
         residency.presence_epoch = residency.presence_epoch.saturating_add(1);
         let epoch = residency.presence_epoch;
-        Ok(vec![self.push_event(KernelEvent::CompanionPlaced {
-            companion_id: companion_id.clone(),
-            presence_client_id: client_id.clone(),
+        let handoff = self.move_active_turn(companion_id, epoch);
+        Ok(CompanionCall {
             presence_epoch: epoch,
-        })])
+            events: vec![self.push_event(KernelEvent::CompanionPlaced {
+                companion_id: companion_id.clone(),
+                presence_client_id: client_id.clone(),
+                presence_epoch: epoch,
+            })],
+            handoff,
+        })
+    }
+
+    /// Points a running turn at the presence its companion just moved to and
+    /// answers what the new presence must be told, when a turn was running.
+    fn move_active_turn(
+        &mut self,
+        companion_id: &CompanionId,
+        presence_epoch: u64,
+    ) -> Option<TurnHandoff> {
+        let turn = self
+            .active_turns
+            .values_mut()
+            .find(|turn| &turn.companion_id == companion_id)?;
+        turn.presence_epoch = presence_epoch;
+        Some(TurnHandoff {
+            turn_id: turn.turn_id.clone(),
+            origin_utterance_id: turn.origin_utterance_id.clone(),
+            buffered_text: turn.buffered_text.clone(),
+        })
     }
 
     /// Puts a companion to rest: it appears on no presence until called again.
@@ -481,9 +541,9 @@ impl CoreState {
         self.voice_floor_client_id.as_ref()
     }
 
-    /// Enforces the sender rules of `docs/api.md` 3-4: only a `presence` may
-    /// speak, touch or observe, only a `node` may report node events, and the
-    /// kinds below a person's own words may not interrupt.
+    /// Enforces the sender rules of `docs/api.md` 3-4: a paired client may only
+    /// emit the kinds it actually speaks for, and no stimulus may ask for more
+    /// urgency than its kind allows.
     pub fn validate_client_stimulus(
         &self,
         client_id: &ClientId,
@@ -502,6 +562,12 @@ impl CoreState {
         }
         let presence = roles.contains(&ClientRole::Presence);
         let node = roles.contains(&ClientRole::Node);
+        if !stimulus.kind.client_emittable() {
+            return Err(KernelError::forbidden(format!(
+                "{client_id} may not send {:?}: only the host emits it",
+                stimulus.kind
+            )));
+        }
         match stimulus.kind {
             StimulusKind::UserText
             | StimulusKind::PresenceTouch
@@ -520,17 +586,14 @@ impl CoreState {
             }
             _ => {}
         }
-        let below_the_person = matches!(
-            stimulus.kind,
-            StimulusKind::NodeEvent
-                | StimulusKind::PresenceTouch
-                | StimulusKind::PresenceObservation
-                | StimulusKind::Heartbeat
-        );
-        if below_the_person && stimulus.urgency == Urgency::Interrupt {
+        if stimulus.urgency.rank() > stimulus.kind.max_urgency().rank() {
             return Err(KernelError::invalid(
                 "urgency",
-                format!("{:?} may not interrupt", stimulus.kind),
+                format!(
+                    "{:?} may not be more urgent than {:?}",
+                    stimulus.kind,
+                    stimulus.kind.max_urgency()
+                ),
             ));
         }
         Ok(())
@@ -722,6 +785,7 @@ impl CoreState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ene_domain::types::Urgency;
 
     fn hello(client_id: &str) -> ClientHello {
         ClientHello {
@@ -772,7 +836,8 @@ mod tests {
         assert_eq!(state.companions_on(&ClientId::from("phone")), Vec::new());
         let events = state
             .call_companion(&ClientId::from("phone"), &CompanionId::from("ene"))
-            .expect("presence may call");
+            .expect("presence may call")
+            .events;
         assert!(matches!(
             events[0].event,
             KernelEvent::CompanionPlaced {
@@ -1005,27 +1070,75 @@ mod tests {
     }
 
     #[test]
-    fn observation_and_node_events_may_not_interrupt() {
+    fn only_the_host_may_send_the_kinds_a_client_does_not_speak() {
         let mut state = CoreState::new("s");
         state.connect_client(&hello("desk"));
         let client = ClientId::from("desk");
         let roles = [ClientRole::Presence, ClientRole::Node];
 
         for kind in [
-            StimulusKind::PresenceObservation,
+            StimulusKind::PresenceReturned,
+            StimulusKind::TimeIdle,
+            StimulusKind::ScheduleDue,
+            StimulusKind::WorkFinished,
+            StimulusKind::WorkProgress,
+            StimulusKind::WorkAsked,
+            StimulusKind::InteractionOpened,
+            StimulusKind::CompanionRelay,
+            StimulusKind::PluginEvent,
+        ] {
+            assert!(!kind.client_emittable(), "{kind:?}");
+            let error = state
+                .validate_client_stimulus(&client, &roles, &stimulus(kind, Urgency::Queue))
+                .expect_err("only the host emits this kind");
+            assert_eq!(error.reason, ene_domain::types::ErrorReason::Forbidden);
+        }
+        for kind in [
+            StimulusKind::UserText,
             StimulusKind::PresenceTouch,
+            StimulusKind::PresenceObservation,
             StimulusKind::NodeEvent,
         ] {
+            assert!(kind.client_emittable(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_stimulus_may_not_be_more_urgent_than_its_kind_allows() {
+        let mut state = CoreState::new("s");
+        state.connect_client(&hello("desk"));
+        let client = ClientId::from("desk");
+        let roles = [ClientRole::Presence, ClientRole::Node];
+
+        for (kind, too_urgent, allowed) in [
+            (
+                StimulusKind::PresenceObservation,
+                Urgency::Interrupt,
+                Urgency::Queue,
+            ),
+            (
+                StimulusKind::PresenceTouch,
+                Urgency::Queue,
+                Urgency::DropIfBusy,
+            ),
+            (StimulusKind::NodeEvent, Urgency::Interrupt, Urgency::Queue),
+        ] {
             let error = state
-                .validate_client_stimulus(&client, &roles, &stimulus(kind, Urgency::Interrupt))
-                .expect_err("nothing below the person may interrupt");
-            assert_eq!(error.reason, ene_domain::types::ErrorReason::InvalidInput);
+                .validate_client_stimulus(&client, &roles, &stimulus(kind, too_urgent))
+                .expect_err("nothing below the person may ask for more");
+            assert_eq!(
+                error.reason,
+                ene_domain::types::ErrorReason::InvalidInput,
+                "{kind:?}"
+            );
             assert_eq!(error.field.as_deref(), Some("urgency"));
             assert!(
                 state
-                    .validate_client_stimulus(&client, &roles, &stimulus(kind, Urgency::Queue))
-                    .is_ok()
+                    .validate_client_stimulus(&client, &roles, &stimulus(kind, allowed))
+                    .is_ok(),
+                "{kind:?} may ask for {allowed:?}"
             );
+            assert_eq!(kind.max_urgency(), allowed, "{kind:?}");
         }
     }
 
@@ -1050,8 +1163,76 @@ mod tests {
             .expect("running");
         assert_eq!(active.phase, TurnPhase::Speaking);
         assert_eq!(active.buffered_text, "こんにちは");
+        assert_eq!(
+            state.set_turn_phase(&turn_id, TurnPhase::Yielded).len(),
+            1,
+            "a turn may stand aside for another companion"
+        );
+        assert_eq!(
+            state
+                .active_turn_for(&CompanionId::from("ene"))
+                .expect("running")
+                .phase,
+            TurnPhase::Yielded
+        );
         assert!(state.end_turn(&turn_id).is_some());
         assert!(state.active_turn_for(&CompanionId::from("ene")).is_none());
+    }
+
+    #[test]
+    fn calling_a_mid_reply_companion_hands_the_turn_over_instead_of_stopping_it() {
+        let mut state = CoreState::new("s");
+        state.set_residency(
+            CompanionId::from("ene"),
+            Some(ClientId::from("desk")),
+            1,
+            false,
+        );
+        state.connect_client(&hello("desk"));
+        state.connect_client(&hello("phone"));
+        let utterance_id = UtteranceId::new_uuid();
+        let turn = ActiveTurn {
+            turn_id: TurnId::new_uuid(),
+            companion_id: CompanionId::from("ene"),
+            origin_utterance_id: Some(utterance_id.clone()),
+            origin_client_id: Some(ClientId::from("desk")),
+            presence_epoch: 1,
+            phase: TurnPhase::Speaking,
+            buffered_text: String::new(),
+        };
+        let turn_id = turn.turn_id.clone();
+        state.begin_turn(turn);
+        state.buffer_turn_text(&turn_id, "途中まで話した");
+
+        let call = state
+            .call_companion(&ClientId::from("phone"), &CompanionId::from("ene"))
+            .expect("the phone calls the companion");
+        assert_eq!(call.presence_epoch, 2);
+        let handoff = call.handoff.expect("the running turn hands over");
+        assert_eq!(handoff.turn_id, turn_id);
+        assert_eq!(handoff.origin_utterance_id, Some(utterance_id));
+        assert_eq!(handoff.buffered_text, "途中まで話した");
+
+        let running = state
+            .active_turn_for(&CompanionId::from("ene"))
+            .expect("the turn keeps running");
+        assert_eq!(running.phase, TurnPhase::Speaking, "no phase was forced");
+        assert_eq!(running.presence_epoch, 2, "the turn follows its companion");
+        assert_eq!(
+            state.companions_on(&ClientId::from("phone")),
+            vec![CompanionId::from("ene")]
+        );
+    }
+
+    #[test]
+    fn calling_a_companion_that_is_not_replying_hands_nothing_over() {
+        let mut state = CoreState::new("s");
+        state.connect_client(&hello("desk"));
+        let call = state
+            .call_companion(&ClientId::from("desk"), &CompanionId::from("ene"))
+            .expect("the desk calls its companion");
+        assert_eq!(call.handoff, None);
+        assert_eq!(call.presence_epoch, 1);
     }
 
     #[test]

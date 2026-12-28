@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! 1. System  : base rules + Profile + plugin static_prefix   (cached)
-//! 2. history : optional summary + recent companion_timeline  (cached)
+//! 2. history : optional summary + the recorded turns replayed, or the
+//!              recent companion_timeline when nothing was recorded yet (cached)
 //! 3. System  : timestamp + Body catalog + SpeechGuide + plugin dynamic_tail
 //! 4. User    : the latest input
 //! ```
@@ -10,13 +11,19 @@
 //! Layers 1 and 2 never mention anything that changes with the device, so a
 //! presence that moves, or a reading voice that is switched off, leaves the
 //! cached prefix byte-identical: only layer 3 changes.
+//!
+//! When the head already recorded turns since the last compaction, layer 2 is
+//! the recorded `turn_steps` verbatim: the prompt that was sent, the model's
+//! own parts with their reasoning, and the tool results, in the order they
+//! were sent. Nothing of that prefix is rewritten, so the provider's reasoning
+//! carries over and the prefix cache holds.
 
 use ene_domain::{
     id::{CompanionId, PluginId},
     speech::SpeechGuide,
     types::{BodyCatalog, Profile, SpeakerKind},
 };
-use ene_plugin_abi::model::{ChatMessage, ChatRole};
+use ene_plugin_abi::model::{ChatMessage, MessagePart};
 use ene_store::timeline::StoredMessage;
 
 /// What the presence the companion is on can do.
@@ -44,6 +51,9 @@ pub struct DialoguePrompt<'a> {
     pub summary: Option<&'a str>,
     /// The recent raw timeline, oldest first.
     pub timeline: &'a [StoredMessage],
+    /// The recorded turns since the last compaction, replayed verbatim. When it
+    /// is empty the history is projected from `timeline` instead.
+    pub replay: &'a [ChatMessage],
 }
 
 /// What the plugin hooks and the QuickReply add to one turn.
@@ -63,7 +73,7 @@ pub fn build_dialogue_messages(
     context: &PromptContext<'_>,
     latest: &str,
 ) -> Vec<ChatMessage> {
-    let mut messages = vec![system(&format!(
+    let mut messages = vec![ChatMessage::system(format!(
         "{}\n\n{}",
         base_instructions(prompt.user_name),
         profile_block(prompt.profile)
@@ -71,12 +81,16 @@ pub fn build_dialogue_messages(
     push_static_prefixes(&mut messages, context.static_prefixes);
 
     if let Some(summary) = prompt.summary.filter(|text| !text.trim().is_empty()) {
-        messages.push(system(&format!(
+        messages.push(ChatMessage::system(format!(
             "これまでの会話の要約（古い出来事は薄れている）:\n{summary}"
         )));
     }
-    for message in prompt.timeline {
-        messages.push(history_message(prompt, message));
+    if prompt.replay.is_empty() {
+        for message in prompt.timeline {
+            messages.push(history_message(prompt, message));
+        }
+    } else {
+        messages.extend(prompt.replay.iter().cloned());
     }
 
     let mut dynamic = vec![format!("現在の日時: {}", prompt.now)];
@@ -100,8 +114,8 @@ pub fn build_dialogue_messages(
     {
         dynamic.push(note.trim().to_owned());
     }
-    messages.push(system(&dynamic.join("\n\n")));
-    messages.push(chat(ChatRole::User, latest, Vec::new()));
+    messages.push(ChatMessage::system(dynamic.join("\n\n")));
+    messages.push(ChatMessage::user(latest));
     messages
 }
 
@@ -154,12 +168,25 @@ fn push_static_prefixes(messages: &mut Vec<ChatMessage>, prefixes: &[(PluginId, 
             continue;
         }
         match messages.first_mut() {
-            Some(first) => {
-                first.text.push_str("\n\n");
-                first.text.push_str(prefix.trim());
-            }
-            None => messages.push(system(prefix.trim())),
+            Some(first) => append_text(first, prefix.trim()),
+            None => messages.push(ChatMessage::system(prefix.trim())),
         }
+    }
+}
+
+/// Appends one more paragraph to a message, keeping one part per paragraph.
+fn append_text(message: &mut ChatMessage, text: &str) {
+    match message.parts.last_mut() {
+        Some(MessagePart::Text {
+            text: part_text, ..
+        }) => {
+            part_text.push_str("\n\n");
+            part_text.push_str(text);
+        }
+        _ => message.parts.push(MessagePart::Text {
+            text: text.to_owned(),
+            provider_data: None,
+        }),
     }
 }
 
@@ -169,13 +196,9 @@ fn history_message(prompt: &DialoguePrompt<'_>, message: &StoredMessage) -> Chat
     let own = message.speaker_kind == SpeakerKind::Companion
         && message.companion_id.as_ref() == Some(prompt.companion_id);
     if own {
-        chat(ChatRole::Assistant, &message.text, Vec::new())
+        ChatMessage::assistant(message.text.clone())
     } else {
-        chat(
-            ChatRole::User,
-            &format!("[{}]: {}", message.speaker_name, message.text),
-            Vec::new(),
-        )
+        ChatMessage::user(format!("[{}]: {}", message.speaker_name, message.text))
     }
 }
 
@@ -209,20 +232,6 @@ fn body_instructions(body: &BodyCatalog) -> Option<String> {
     Some(text)
 }
 
-fn system(text: &str) -> ChatMessage {
-    chat(ChatRole::System, text, Vec::new())
-}
-
-fn chat(role: ChatRole, text: &str, blob_ids: Vec<ene_domain::id::BlobId>) -> ChatMessage {
-    ChatMessage {
-        role,
-        text: text.to_owned(),
-        blob_ids,
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +239,8 @@ mod tests {
         id::{MessageId, TurnId},
         types::MotionInfo,
     };
+    use ene_plugin_abi::model::ChatRole;
+    use serde_json::json;
 
     fn profile() -> Profile {
         Profile {
@@ -272,7 +283,11 @@ mod tests {
             turn_id: Some(TurnId::new_uuid()),
             origin_utterance_id: None,
             origin_client_id: None,
+            input: None,
             text: text.to_owned(),
+            attachments_json: "[]".to_owned(),
+            interrupted: false,
+            client_message_id: None,
             internal_tool_json: None,
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             witness_companion_ids: Vec::new(),
@@ -317,6 +332,7 @@ mod tests {
             now: "2026-01-01T09:00:00Z",
             summary: Some("enjoying a quiet morning"),
             timeline: &timeline,
+            replay: &[],
         };
         let company = ene_domain::id::PluginId::from("ene.memory");
         let prefixes = [(company.clone(), "育った距離感: 近い".to_owned())];
@@ -345,21 +361,23 @@ mod tests {
                 ChatRole::User,
             ]
         );
-        assert_eq!(messages[2].text, "[ユーザー]: おはよう");
+        assert_eq!(messages[2].text_content(), "[ユーザー]: おはよう");
         assert_eq!(
-            messages[3].text, "おはよう！",
+            messages[3].text_content(),
+            "おはよう！",
             "its own words are assistant"
         );
-        assert_eq!(messages[4].text, "[しずく]: おはようございます");
+        assert_eq!(messages[4].text_content(), "[しずく]: おはようございます");
         assert_eq!(
-            messages[6].text, "今日なにする？",
+            messages[6].text_content(),
+            "今日なにする？",
             "the latest input is last"
         );
     }
 
     #[test]
     fn the_first_layer_carries_the_profile_and_the_plugin_prefix() {
-        let first = &layered_messages()[0];
+        let first = layered_messages()[0].text_content();
         for expected in [
             "名前: エネ",
             "人格: 好奇心旺盛",
@@ -370,15 +388,19 @@ mod tests {
             "表現の語彙",
             "育った距離感: 近い",
         ] {
-            assert!(first.text.contains(expected), "{expected}\n{}", first.text);
+            assert!(first.contains(expected), "{expected}\n{first}");
         }
     }
 
     #[test]
     fn the_dynamic_tail_carries_the_device_and_the_turn() {
         let messages = layered_messages();
-        assert!(messages[1].text.contains("enjoying a quiet morning"));
-        let dynamic = &messages[5];
+        assert!(
+            messages[1]
+                .text_content()
+                .contains("enjoying a quiet morning")
+        );
+        let dynamic = messages[5].text_content();
         for expected in [
             "2026-01-01T09:00:00Z",
             "[[expr:<name>]]",
@@ -388,11 +410,7 @@ mod tests {
             "いまは機嫌がいい",
             "すでに「見てみるね」と即応済み",
         ] {
-            assert!(
-                dynamic.text.contains(expected),
-                "{expected}\n{}",
-                dynamic.text
-            );
+            assert!(dynamic.contains(expected), "{expected}\n{dynamic}");
         }
     }
 
@@ -407,15 +425,12 @@ mod tests {
             now: "2026-01-01T09:00:00Z",
             summary: None,
             timeline: &[],
+            replay: &[],
         };
         let messages = build_dialogue_messages(&prompt, &PromptContext::default(), "やあ");
-        let dynamic = &messages[1];
-        assert!(
-            !dynamic.text.contains("[[expr:<name>]]"),
-            "{}",
-            dynamic.text
-        );
-        assert!(!dynamic.text.contains("音声で読み上げられます"));
+        let dynamic = messages[1].text_content();
+        assert!(!dynamic.contains("[[expr:<name>]]"), "{dynamic}");
+        assert!(!dynamic.contains("音声で読み上げられます"));
         assert_eq!(messages.len(), 3);
     }
 
@@ -431,6 +446,7 @@ mod tests {
             now: "2026-01-01T09:00:00Z",
             summary: None,
             timeline: &[],
+            replay: &[],
         };
         let prompt_off = DialoguePrompt {
             presence: presence(&body, &wide, false),
@@ -438,9 +454,9 @@ mod tests {
         };
         let on = build_dialogue_messages(&prompt_on, &PromptContext::default(), "やあ");
         let off = build_dialogue_messages(&prompt_off, &PromptContext::default(), "やあ");
-        assert!(on[1].text.contains("ゆっくり朗読します"));
-        assert!(!off[1].text.contains("ゆっくり朗読します"));
-        assert_eq!(on[0].text, off[0].text);
+        assert!(on[1].text_content().contains("ゆっくり朗読します"));
+        assert!(!off[1].text_content().contains("ゆっくり朗読します"));
+        assert_eq!(on[0], off[0]);
     }
 
     #[test]
@@ -460,6 +476,7 @@ mod tests {
             now: "2026-01-01T09:00:00Z",
             summary: Some("a morning chat"),
             timeline: &timeline,
+            replay: &[],
         };
         let first = build_dialogue_messages(&prompt, &PromptContext::default(), "やあ");
         let moved = DialoguePrompt {
@@ -487,9 +504,67 @@ mod tests {
             now: "2026-01-01T09:00:00Z",
             summary: Some("   "),
             timeline: &[],
+            replay: &[],
         };
         let messages = build_dialogue_messages(&prompt, &PromptContext::default(), "やあ");
         assert_eq!(messages.len(), 3);
-        assert!(!messages.iter().any(|message| message.text.contains("要約")));
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.text_content().contains("要約"))
+        );
+    }
+
+    #[test]
+    fn recorded_turn_steps_replace_the_projected_history() {
+        let (profile, body, speech) = (profile(), catalog(), SpeechGuide::default());
+        let timeline = timeline();
+        let signature = json!({ "kind": "signature", "value": "abc" });
+        let replay = vec![
+            ChatMessage::user("おはよう"),
+            ChatMessage {
+                role: ChatRole::Assistant,
+                parts: vec![
+                    MessagePart::Reasoning {
+                        text: "あいさつを返そう".to_owned(),
+                        provider_data: Some(signature.clone()),
+                    },
+                    MessagePart::Text {
+                        text: "おはよう！".to_owned(),
+                        provider_data: Some(json!({ "finish": "stop" })),
+                    },
+                ],
+            },
+        ];
+        let prompt = DialoguePrompt {
+            companion_id: &CompanionId::from("ene"),
+            profile: &profile,
+            presence: presence(&body, &speech, false),
+            user_name: "ユーザー",
+            now: "2026-01-01T09:00:00Z",
+            summary: None,
+            timeline: &timeline,
+            replay: &replay,
+        };
+        let messages =
+            build_dialogue_messages(&prompt, &PromptContext::default(), "今日なにする？");
+
+        assert_eq!(messages[1], ChatMessage::user("おはよう"));
+        assert_eq!(
+            messages[2], replay[1],
+            "the response, its reasoning and its provider data are replayed verbatim"
+        );
+        assert_eq!(
+            messages[3].role,
+            ChatRole::System,
+            "the dynamic tail follows"
+        );
+        assert_eq!(messages[4], ChatMessage::user("今日なにする？"));
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.text_content().contains("しずく")),
+            "the projected timeline gives way to the recorded turns"
+        );
     }
 }

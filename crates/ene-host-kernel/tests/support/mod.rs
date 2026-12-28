@@ -30,7 +30,7 @@ use ene_plugin_abi::{
     },
     host::{BoxFuture, HostPlugin, LanguageDeltaSink, ProviderProbeResult},
     model::{
-        LanguageDelta, LanguageRequest, LanguageResponse, ModelToolCall, ProviderConnectionConfig,
+        LanguageDelta, LanguageRequest, LanguageResponse, MessagePart, ProviderConnectionConfig,
         ProviderModelInfo, StopReason, TokenUsage,
     },
 };
@@ -57,6 +57,12 @@ pub const CLIENT: &str = "desk";
 pub enum Step {
     /// Stream these pieces, as the model wrote them.
     Text(Vec<&'static str>),
+    /// Answer with reasoning (carrying provider data) and then text.
+    Reasoned {
+        reasoning: &'static str,
+        signature: &'static str,
+        text: &'static str,
+    },
     /// Ask for one tool call.
     Tool {
         name: &'static str,
@@ -153,15 +159,19 @@ impl FakePlugin {
     }
 
     pub fn registering_on(mut self, events: &[HookEvent], critical: bool, priority: i32) -> Self {
-        self.hooks = events
-            .iter()
-            .map(|event| HookSubscription {
-                event: *event,
-                critical,
-                priority,
-                timeout_ms: 1_000,
-            })
-            .collect();
+        self.hooks = subscriptions(events, &[], critical, priority);
+        self
+    }
+
+    /// Subscribes to `events`, asking for `on_stimulus` to run only on `kinds`.
+    pub fn registering_on_kinds(
+        mut self,
+        events: &[HookEvent],
+        kinds: &[StimulusKind],
+        critical: bool,
+        priority: i32,
+    ) -> Self {
+        self.hooks = subscriptions(events, kinds, critical, priority);
         self
     }
 
@@ -249,6 +259,24 @@ impl FakePlugin {
             gates.proceed.wait().await;
         }
     }
+}
+
+fn subscriptions(
+    events: &[HookEvent],
+    kinds: &[StimulusKind],
+    critical: bool,
+    priority: i32,
+) -> Vec<HookSubscription> {
+    events
+        .iter()
+        .map(|event| HookSubscription {
+            event: *event,
+            kinds: kinds.to_vec(),
+            critical,
+            priority,
+            timeout_ms: 1_000,
+        })
+        .collect()
 }
 
 impl HostPlugin for FakePlugin {
@@ -387,7 +415,7 @@ impl HostPlugin for FakePlugin {
             let summarising = request
                 .messages
                 .first()
-                .is_some_and(|message| message.text.contains("要約にしてください"));
+                .is_some_and(|message| message.text_content().contains("要約にしてください"));
             self.gate(summarising).await;
             let usage = Some(TokenUsage {
                 input_tokens: 21,
@@ -402,25 +430,57 @@ impl HostPlugin for FakePlugin {
                         if let Some(sink) = &sink {
                             sink.on_delta(LanguageDelta::Text {
                                 text: (*piece).to_owned(),
+                                provider_data: None,
                             });
                         }
                     }
                     Ok(LanguageResponse {
-                        text: pieces.concat(),
-                        tool_calls: Vec::new(),
+                        parts: vec![MessagePart::Text {
+                            text: pieces.concat(),
+                            provider_data: None,
+                        }],
                         usage,
-                        stop_reason: StopReason::EndTurn,
+                        stop_reason: StopReason::Stop,
+                        raw_stop_reason: Some("end_turn".to_owned()),
+                    })
+                }
+                Step::Reasoned {
+                    reasoning,
+                    signature,
+                    text,
+                } => {
+                    if let Some(sink) = &sink {
+                        sink.on_delta(LanguageDelta::Text {
+                            text: text.to_owned(),
+                            provider_data: None,
+                        });
+                    }
+                    Ok(LanguageResponse {
+                        parts: vec![
+                            MessagePart::Reasoning {
+                                text: reasoning.to_owned(),
+                                provider_data: Some(json!({ "signature": signature })),
+                            },
+                            MessagePart::Text {
+                                text: text.to_owned(),
+                                provider_data: Some(json!({ "finish": "stop" })),
+                            },
+                        ],
+                        usage,
+                        stop_reason: StopReason::Stop,
+                        raw_stop_reason: None,
                     })
                 }
                 Step::Tool { name, arguments } => Ok(LanguageResponse {
-                    text: String::new(),
-                    tool_calls: vec![ModelToolCall {
+                    parts: vec![MessagePart::ToolCall {
                         id: format!("call-{name}"),
                         name: name.to_owned(),
                         arguments,
+                        provider_data: None,
                     }],
                     usage,
-                    stop_reason: StopReason::ToolUse,
+                    stop_reason: StopReason::ToolCalls,
+                    raw_stop_reason: None,
                 }),
                 Step::Fail(reason) => Err(anyhow::anyhow!(reason)),
             }
@@ -486,11 +546,17 @@ impl Harness {
 
     /// Sends one typed message as the person and answers its utterance id.
     pub async fn send(&mut self, text: &str) -> String {
+        self.submit(StimulusKind::UserText, Urgency::Interrupt, text)
+            .await
+    }
+
+    /// Sends one stimulus of any kind as the connected presence.
+    pub async fn submit(&mut self, kind: StimulusKind, urgency: Urgency, text: &str) -> String {
         self.sent += 1;
         let stimulus = Stimulus {
             id: format!("client-{}", self.sent),
-            kind: StimulusKind::UserText,
-            urgency: Urgency::Interrupt,
+            kind,
+            urgency,
             source_client_id: Some(ClientId::from(CLIENT)),
             target_companion_id: None,
             text: Some(text.to_owned()),
@@ -510,20 +576,31 @@ impl Harness {
 
     /// Every event of one turn, up to its end.
     pub async fn turn_events(&mut self) -> Vec<KernelEvent> {
+        self.events_until(|event| {
+            matches!(
+                event,
+                KernelEvent::TurnState {
+                    phase: TurnPhase::Completed | TurnPhase::Failed | TurnPhase::Stopped,
+                    ..
+                }
+            )
+        })
+        .await
+    }
+
+    /// Every event up to the first one `finished` accepts.
+    pub async fn events_until(
+        &mut self,
+        finished: impl Fn(&KernelEvent) -> bool,
+    ) -> Vec<KernelEvent> {
         let mut events = Vec::new();
         loop {
             let received = tokio::time::timeout(Duration::from_secs(10), self.events.recv()).await;
             match received {
                 Ok(Ok(sequenced)) => {
-                    let finished = matches!(
-                        &sequenced.event,
-                        KernelEvent::TurnState {
-                            phase: TurnPhase::Completed | TurnPhase::Failed | TurnPhase::Stopped,
-                            ..
-                        }
-                    );
+                    let done = finished(&sequenced.event);
                     events.push(sequenced.event);
-                    if finished {
+                    if done {
                         return events;
                     }
                 }
@@ -617,6 +694,18 @@ pub fn presence() -> PresenceDeclaration {
 pub fn hello() -> ClientHello {
     ClientHello {
         client_id: ClientId::from(CLIENT),
+        session_id: "test-session".to_owned(),
+        label: "ユーザー".to_owned(),
+        roles: vec![ClientRole::Presence],
+        presence: Some(presence()),
+        node: None,
+    }
+}
+
+/// A second presence, so a companion can be called from another device.
+pub fn phone_hello() -> ClientHello {
+    ClientHello {
+        client_id: ClientId::from("phone"),
         session_id: "test-session".to_owned(),
         label: "ユーザー".to_owned(),
         roles: vec![ClientRole::Presence],

@@ -35,7 +35,9 @@ use crate::{
 use ene_domain::{
     character::BundledCharacter,
     id::{ClientId, CompanionId, ConnectionId, MessageId, PluginId, TurnId, UtteranceId},
-    safety::{Answerer, FrozenCall, InteractionRequest, Stimulus, ToolApprovalContext},
+    safety::{
+        Answerer, FrozenCall, InteractionRequest, Stimulus, StimulusKind, ToolApprovalContext,
+    },
     types::SpeakerKind,
 };
 use ene_plugin_abi::{
@@ -53,7 +55,10 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -65,8 +70,9 @@ pub use models::{
 pub use plugins::{BeforeToolDecision, PluginHealth, PluginView};
 pub use prompt::{DialoguePrompt, PresenceView, PromptContext, build_dialogue_messages};
 pub use state::{
-    ActiveTurn, ClientHello, CompanionResidency, CoreCommand, DeltaPhase, KernelEvent,
-    NodeDeclaration, PresenceDeclaration, SequencedEvent, TurnFailure, TurnPhase,
+    ActiveTurn, ClientHello, CompanionCall, CompanionResidency, CoreCommand, DeltaPhase,
+    KernelEvent, NodeDeclaration, PresenceDeclaration, SequencedEvent, TurnFailure, TurnHandoff,
+    TurnPhase,
 };
 
 /// How many events the broadcast channel keeps for slow subscribers.
@@ -85,6 +91,9 @@ pub(crate) struct KernelInner {
     turns: Mutex<BTreeMap<TurnId, RunningTurn>>,
     pub(crate) events: broadcast::Sender<SequencedEvent>,
     compacting: Mutex<BTreeSet<CompanionId>>,
+    /// Counts every erase of conversation data, so a summary computed before one
+    /// is thrown away instead of describing a history that no longer exists.
+    erase_generation: AtomicU64,
 }
 
 /// One dialogue turn in flight, and the token that stops it.
@@ -164,6 +173,17 @@ impl KernelInner {
 
     fn release_compaction(&self, companion_id: &CompanionId) {
         self.compacting.lock().remove(companion_id);
+    }
+
+    /// The generation of the conversation data: every erase moves it on.
+    pub(crate) fn erase_generation(&self) -> u64 {
+        self.erase_generation.load(Ordering::SeqCst)
+    }
+
+    /// Records that conversation data was erased, so work computed over the old
+    /// history discards itself.
+    fn bump_erase_generation(&self) {
+        self.erase_generation.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -246,6 +266,13 @@ impl Kernel {
                 companion.dismissed,
             );
         }
+        // After a restart no turn can still be in flight, so the ones the last
+        // run left open are closed as failed instead of hanging for ever.
+        match store.mark_running_turns_failed(&now_iso8601()).await {
+            Ok(0) => {}
+            Ok(marked) => tracing::info!(marked, "turns of the previous run were closed"),
+            Err(error) => tracing::warn!(%error, "the turns of the previous run stay open"),
+        }
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
         Ok(Self {
             inner: Arc::new(KernelInner {
@@ -257,6 +284,7 @@ impl Kernel {
                 turns: Mutex::new(BTreeMap::new()),
                 events,
                 compacting: Mutex::new(BTreeSet::new()),
+                erase_generation: AtomicU64::new(0),
             }),
         })
     }
@@ -354,22 +382,37 @@ impl Kernel {
 
     /// Moves a companion to the presence the person just called it to, and
     /// answers the new presence generation.
+    ///
+    /// A reply already in flight is not cut short: use
+    /// [`Kernel::call_companion_with_handoff`] to also learn how much of it the
+    /// new presence must draw.
     pub async fn call_companion(
         &self,
         client_id: &ClientId,
         companion_id: &CompanionId,
     ) -> KernelResult<u64> {
-        let events = self
+        Ok(self
+            .call_companion_with_handoff(client_id, companion_id)
+            .await?
+            .presence_epoch)
+    }
+
+    /// Moves a companion and answers the events it emitted, the new presence
+    /// generation, and the turn that moved with it when the companion was
+    /// mid-reply. The turn keeps running; the new presence clears what it shows
+    /// and redraws the buffered text.
+    pub async fn call_companion_with_handoff(
+        &self,
+        client_id: &ClientId,
+        companion_id: &CompanionId,
+    ) -> KernelResult<CompanionCall> {
+        let call = self
             .inner
             .with_state(|state| state.call_companion(client_id, companion_id))?;
         self.persist_residency(std::slice::from_ref(companion_id), Some(client_id), false)
             .await;
-        self.inner.emit_all(events);
-        Ok(self.inner.with_state(|state| {
-            state
-                .residency_of(companion_id)
-                .map_or(0, |residency| residency.presence_epoch)
-        }))
+        self.inner.emit_all(call.events.clone());
+        Ok(call)
     }
 
     /// Puts a companion to rest until it is called again.
@@ -464,6 +507,8 @@ impl Kernel {
             .store
             .delete_companion(companion_id, delete_shared_messages, &now_iso8601())
             .await?;
+        // A summary being written for the companion just now must not be saved.
+        self.inner.bump_erase_generation();
         self.inner
             .with_state(|state| state.forget_companion(companion_id));
         let unfinished = self
@@ -656,7 +701,12 @@ impl Kernel {
             turn_id: None,
             origin_utterance_id: Some(utterance_id.clone()),
             origin_client_id: Some(client_id.clone()),
+            input: message_input(&stimulus),
             text: text.clone(),
+            attachments_json: serde_json::to_string(&stimulus.attachments)
+                .unwrap_or_else(|_| "[]".to_owned()),
+            interrupted: false,
+            client_message_id: Some(stimulus.id.clone()),
             internal_tool_json: None,
             created_at: now_iso8601(),
         };
@@ -724,6 +774,9 @@ impl Kernel {
             .store
             .erase_conversation_history(companion_id)
             .await?;
+        // A compaction already running must not write a summary of the history
+        // that was just erased.
+        self.inner.bump_erase_generation();
         let unfinished = self
             .inner
             .plugins
@@ -900,7 +953,46 @@ impl StimulusRecord<'_> {
             user_message_seq: self.stored.seq,
             text: self.text.to_owned(),
             local_only: self.stimulus.local_only,
+            cause_kind: stimulus_kind_name(self.stimulus.kind).to_owned(),
+            cause_label: stimulus_label(self.stimulus),
         }
+    }
+}
+
+/// How the person's words arrived, when the stimulus declares it.
+fn message_input(stimulus: &Stimulus) -> Option<String> {
+    stimulus
+        .metadata
+        .get("input")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// The small heading a turn is shown under, when its cause carries one.
+fn stimulus_label(stimulus: &Stimulus) -> Option<String> {
+    stimulus
+        .metadata
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// The stored name of one stimulus kind, as the turn record keeps it.
+fn stimulus_kind_name(kind: StimulusKind) -> &'static str {
+    match kind {
+        StimulusKind::UserText => "user.text",
+        StimulusKind::PresenceTouch => "presence.touch",
+        StimulusKind::PresenceObservation => "presence.observation",
+        StimulusKind::PresenceReturned => "presence.returned",
+        StimulusKind::NodeEvent => "node.event",
+        StimulusKind::TimeIdle => "time.idle",
+        StimulusKind::ScheduleDue => "schedule.due",
+        StimulusKind::WorkFinished => "work.finished",
+        StimulusKind::WorkProgress => "work.progress",
+        StimulusKind::WorkAsked => "work.asked",
+        StimulusKind::InteractionOpened => "interaction.opened",
+        StimulusKind::CompanionRelay => "companion.relay",
+        StimulusKind::PluginEvent => "plugin.event",
     }
 }
 

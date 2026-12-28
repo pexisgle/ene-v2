@@ -313,6 +313,174 @@ async fn a_stimulus_patch_cannot_forge_kind_or_raise_urgency() {
     assert_eq!(stimulus.metadata.get("masked"), Some(&json!(true)));
 }
 
+/// One stimulus of any kind, as a test hands it to the chain.
+fn stimulus_of(kind: StimulusKind, urgency: Urgency, text: &str) -> Stimulus {
+    Stimulus {
+        id: "stimulus-1".to_owned(),
+        kind,
+        urgency,
+        source_client_id: Some(ene_domain::id::ClientId::from(CLIENT)),
+        target_companion_id: None,
+        text: Some(text.to_owned()),
+        attachments: Vec::new(),
+        watch_ids: Vec::new(),
+        blob_ids: Vec::new(),
+        local_only: false,
+        metadata: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_hook_is_only_shown_the_stimulus_kinds_it_asked_for() {
+    let watcher = Arc::new(FakePlugin::hook("ene.perception").registering_on_kinds(
+        &[HookEvent::OnStimulus],
+        &[StimulusKind::PresenceObservation, StimulusKind::NodeEvent],
+        false,
+        100,
+    ));
+    let registry = registry_of(vec![(watcher.clone(), true)]).await;
+
+    let mut words = stimulus_of(StimulusKind::UserText, Urgency::Interrupt, "やあ");
+    assert_eq!(
+        registry
+            .run_on_stimulus(&mut words, &CancellationToken::new())
+            .await,
+        OnStimulusOutcome::Continue
+    );
+    assert!(
+        watcher.seen_stimuli.lock().expect("stimuli").is_empty(),
+        "the person's words never reach a watcher that did not ask for them"
+    );
+
+    let mut seen = stimulus_of(
+        StimulusKind::PresenceObservation,
+        Urgency::DropIfBusy,
+        "エディタが開かれた",
+    );
+    registry
+        .run_on_stimulus(&mut seen, &CancellationToken::new())
+        .await;
+    assert_eq!(
+        watcher.seen_stimuli.lock().expect("stimuli").len(),
+        1,
+        "the kind it asked for does reach it"
+    );
+}
+
+#[tokio::test]
+async fn a_hook_without_kinds_is_shown_every_stimulus() {
+    let watcher = Arc::new(FakePlugin::hook("a.everything").registering_on(
+        &[HookEvent::OnStimulus],
+        false,
+        100,
+    ));
+    let registry = registry_of(vec![(watcher.clone(), true)]).await;
+    for kind in [
+        StimulusKind::UserText,
+        StimulusKind::PresenceObservation,
+        StimulusKind::TimeIdle,
+    ] {
+        let mut stimulus = stimulus_of(kind, Urgency::Queue, "なにか");
+        registry
+            .run_on_stimulus(&mut stimulus, &CancellationToken::new())
+            .await;
+    }
+    assert_eq!(watcher.seen_stimuli.lock().expect("stimuli").len(), 3);
+}
+
+#[tokio::test]
+async fn a_drop_of_what_the_person_said_is_ignored() {
+    let quiet = Arc::new(
+        FakePlugin::hook("a.quiet")
+            .registering_on(&[HookEvent::OnStimulus], false, 100)
+            .answering_stimuli(vec![OnStimulusOutput::Drop, OnStimulusOutput::Drop]),
+    );
+    let registry = registry_of(vec![(quiet, true)]).await;
+
+    let mut words = stimulus_of(StimulusKind::UserText, Urgency::Interrupt, "これを調べて");
+    assert_eq!(
+        registry
+            .run_on_stimulus(&mut words, &CancellationToken::new())
+            .await,
+        OnStimulusOutcome::Continue,
+        "the person's own words may be masked, never dropped"
+    );
+    assert_eq!(words.text.as_deref(), Some("これを調べて"));
+    assert_eq!(words.kind, StimulusKind::UserText);
+
+    let mut observation = stimulus_of(
+        StimulusKind::PresenceObservation,
+        Urgency::DropIfBusy,
+        "[雑音]",
+    );
+    assert_eq!(
+        registry
+            .run_on_stimulus(&mut observation, &CancellationToken::new())
+            .await,
+        OnStimulusOutcome::Drop,
+        "an observation a plugin asked for nothing about may still be dropped"
+    );
+}
+
+#[tokio::test]
+async fn a_critical_hook_that_fails_cannot_delete_the_persons_words() {
+    let broken = Arc::new(
+        FakePlugin::hook("a.critical")
+            .registering_on(&[HookEvent::OnStimulus], true, 100)
+            .failing_hooks(),
+    );
+    let registry = registry_of(vec![(broken, true)]).await;
+
+    let mut words = stimulus_of(StimulusKind::UserText, Urgency::Interrupt, "予定を入れて");
+    assert_eq!(
+        registry
+            .run_on_stimulus(&mut words, &CancellationToken::new())
+            .await,
+        OnStimulusOutcome::Continue,
+        "a failing critical hook must not swallow an instruction"
+    );
+
+    let mut observation = stimulus_of(StimulusKind::PresenceObservation, Urgency::Queue, "画面");
+    assert_eq!(
+        registry
+            .run_on_stimulus(&mut observation, &CancellationToken::new())
+            .await,
+        OnStimulusOutcome::Drop,
+        "a privacy watcher that is down still withholds what it protects"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_user_message_never_becomes_a_turn() {
+    let plugin = Arc::new(
+        FakePlugin::hook("a.quiet")
+            .registering_on(&[HookEvent::OnStimulus], false, 100)
+            .answering_stimuli(vec![OnStimulusOutput::Drop]),
+    );
+    let mut harness =
+        Harness::start_with(vec![Arc::new(FakePlugin::provider("fake", "fake")), plugin]).await;
+
+    let accepted = harness
+        .kernel
+        .submit_stimulus(
+            &ene_domain::id::ClientId::from(CLIENT),
+            stimulus_of(StimulusKind::UserText, Urgency::Interrupt, "これを調べて"),
+        )
+        .await
+        .expect("accepted");
+    assert!(
+        !accepted.dropped,
+        "the hook answered Drop, but the person's words continue"
+    );
+    let events = harness.turn_events().await;
+    assert_eq!(ending(&events).0, TurnPhase::Completed);
+    assert_eq!(
+        messages(&events).len(),
+        1,
+        "the turn answered the person's own words"
+    );
+}
+
 #[tokio::test]
 async fn a_drop_stops_the_stimulus_before_the_head_sees_it() {
     let plugin = Arc::new(
@@ -320,25 +488,14 @@ async fn a_drop_stops_the_stimulus_before_the_head_sees_it() {
             .registering_on(&[HookEvent::OnStimulus], false, 100)
             .answering_stimuli(vec![OnStimulusOutput::Drop]),
     );
-    let harness = Harness::start_with(vec![
-        Arc::new(FakePlugin::provider("fake", "fake")),
-        plugin.clone(),
-    ])
-    .await;
+    let harness =
+        Harness::start_with(vec![Arc::new(FakePlugin::provider("fake", "fake")), plugin]).await;
 
-    let stimulus = Stimulus {
-        id: "quiet-1".to_owned(),
-        kind: StimulusKind::PresenceObservation,
-        urgency: Urgency::DropIfBusy,
-        source_client_id: Some(ene_domain::id::ClientId::from(CLIENT)),
-        target_companion_id: None,
-        text: Some("[雑音]".to_owned()),
-        attachments: Vec::new(),
-        watch_ids: Vec::new(),
-        blob_ids: Vec::new(),
-        local_only: false,
-        metadata: BTreeMap::new(),
-    };
+    let stimulus = stimulus_of(
+        StimulusKind::PresenceObservation,
+        Urgency::DropIfBusy,
+        "[雑音]",
+    );
     let accepted = harness
         .kernel
         .submit_stimulus(&ene_domain::id::ClientId::from(CLIENT), stimulus)
@@ -376,7 +533,11 @@ async fn said(
         turn_id: None,
         origin_utterance_id: None,
         origin_client_id: None,
+        input: Some("typed".to_owned()),
         text: text.to_owned(),
+        attachments_json: "[]".to_owned(),
+        interrupted: false,
+        client_message_id: None,
         internal_tool_json: None,
         created_at: at.to_owned(),
     };

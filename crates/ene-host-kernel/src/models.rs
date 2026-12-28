@@ -18,8 +18,8 @@ use ene_plugin_abi::{
     host::{HostPlugin, LanguageDeltaSink, ProviderProbeResult},
     model::{
         ChatMessage, EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse,
-        ProviderConnectionConfig, ProviderModelInfo, SttRequest, SttResponse, TokenUsage,
-        TtsRequest, TtsResponse,
+        ProviderConnectionConfig, ProviderModelInfo, ReasoningDepth, SttRequest, SttResponse,
+        TokenUsage, ToolChoice, TtsRequest, TtsResponse,
     },
 };
 use ene_store::{
@@ -336,6 +336,10 @@ pub struct LanguageCall<'a> {
     pub companion_id: Option<&'a CompanionId>,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ene_domain::types::ToolDef>,
+    /// Kept next to `tools`: asking for no tool call never means dropping the
+    /// tool list, so the cached prefix holds.
+    pub tool_choice: ToolChoice,
+    pub reasoning: ReasoningDepth,
     pub max_tokens: Option<u32>,
     pub priority: ModelPriority,
     pub local_only: bool,
@@ -349,6 +353,7 @@ impl std::fmt::Debug for LanguageCall<'_> {
             .field("companion_id", &self.companion_id)
             .field("messages", &self.messages.len())
             .field("tools", &self.tools.len())
+            .field("tool_choice", &self.tool_choice)
             .field("priority", &self.priority)
             .field("local_only", &self.local_only)
             .finish()
@@ -443,12 +448,39 @@ impl ModelRouter {
         ))
     }
 
+    /// Resolves the model one slot would answer with now, without calling it.
+    pub async fn resolve_slot(
+        &self,
+        slot: &str,
+        companion_id: Option<&CompanionId>,
+        modality: Modality,
+        local_only: bool,
+    ) -> KernelResult<ResolvedModel> {
+        self.resolve(&SlotRequest {
+            slot,
+            companion_id,
+            modality,
+            local_only,
+        })
+        .await
+    }
+
     /// One language call on the slot's connection, streamed to `sink`.
     pub async fn language(
         &self,
         call: LanguageCall<'_>,
         cancel: &CancellationToken,
     ) -> KernelResult<LanguageResponse> {
+        Ok(self.language_with(call, cancel).await?.1)
+    }
+
+    /// One language call, answering the connection and model that served it so
+    /// the caller can record which provider produced the reply.
+    pub async fn language_with(
+        &self,
+        call: LanguageCall<'_>,
+        cancel: &CancellationToken,
+    ) -> KernelResult<(ResolvedModel, LanguageResponse)> {
         let resolved = self
             .resolve(&SlotRequest {
                 slot: call.slot,
@@ -463,8 +495,10 @@ impl ModelRouter {
             model: resolved.model_id.clone(),
             messages: call.messages,
             tools: call.tools,
+            tool_choice: call.tool_choice,
+            output_schema: None,
+            reasoning: call.reasoning,
             max_tokens: call.max_tokens,
-            reasoning_effort: None,
             temperature: None,
             priority: call.priority,
             local_only: call.local_only,
@@ -484,7 +518,7 @@ impl ModelRouter {
             Counts::from_tokens(response.usage.as_ref()),
         )
         .await;
-        Ok(response)
+        Ok((resolved, response))
     }
 
     /// One embedding call.

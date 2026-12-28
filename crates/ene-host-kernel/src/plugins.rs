@@ -11,7 +11,9 @@
 //! 3. `FrozenCall`: hooks see the call the kernel will run, never a copy they
 //!    could rewrite.
 //! 4. `on_stimulus`: only a `StimulusPatch` is applied, so `kind`, `source` and
-//!    `local_only` cannot be forged and `urgency` can never be raised.
+//!    `local_only` cannot be forged and `urgency` can never be raised. A kind the
+//!    host alone may raise is never dropped: a `Drop` for it is logged and the
+//!    stimulus continues, so a plugin bug cannot delete what the person said.
 //! 5. `head_pinned` tools are external-free and approved by the person.
 
 use crate::{
@@ -20,7 +22,7 @@ use crate::{
     models::{LanguageCall, ModelRouter, SLOT_DECISION},
 };
 use ene_domain::{
-    id::{CompanionId, MessageId, PluginId},
+    id::{CompanionId, PluginId},
     safety::{CallScope, FrozenCall, Stimulus, ToolApprovalContext},
     types::{Modality, Risk, ToolDef, ToolExposure},
 };
@@ -32,9 +34,8 @@ use ene_plugin_abi::{
         PromptContribution, ToolCallOutput,
     },
     host::{
-        BoxFuture, HistorySearchHit, HostContext, HostPlugin, HostToolCallRequest,
-        TimelineEditOutcome, ToolSearchHit, WorkAskInput, WorkAskOutput, WorkFinishInput,
-        WorkReportInput, WorkSaveStateInput,
+        BoxFuture, HistorySearchHit, HostContext, HostPlugin, HostToolCallRequest, ToolSearchHit,
+        WorkAskInput, WorkAskOutput, WorkFinishInput, WorkReportInput, WorkSaveStateInput,
     },
     model::{EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse},
 };
@@ -417,31 +418,27 @@ impl PluginRegistry {
     }
 
     /// Runs the `on_stimulus` chain and applies only what a patch may change.
+    ///
+    /// A hook is skipped when it declared `kinds` that do not cover this one, so
+    /// ordinary replies never wait on a watcher that has nothing to say about
+    /// them.
     pub async fn run_on_stimulus(
         &self,
         stimulus: &mut Stimulus,
         cancel: &CancellationToken,
     ) -> OnStimulusOutcome {
         for run in self.subscribers(HookEvent::OnStimulus) {
+            if !run.subscription.kinds.is_empty()
+                && !run.subscription.kinds.contains(&stimulus.kind)
+            {
+                continue;
+            }
             let input = HookInput::OnStimulus(OnStimulusInput {
                 stimulus: stimulus.clone(),
             });
-            match self.run_hook(&run, input, cancel).await {
-                Ok(HookOutput::OnStimulus(OnStimulusOutput::Continue)) => {}
-                Ok(HookOutput::OnStimulus(OnStimulusOutput::Mutate { patch })) => {
-                    stimulus.apply_patch(patch);
-                }
-                Ok(HookOutput::OnStimulus(OnStimulusOutput::Drop)) => {
-                    return OnStimulusOutcome::Drop;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    if run.subscription.critical {
-                        tracing::warn!(%error, plugin = %run.plugin_id, "a critical stimulus hook failed");
-                        return OnStimulusOutcome::Drop;
-                    }
-                    tracing::warn!(%error, plugin = %run.plugin_id, "an advisory stimulus hook failed");
-                }
+            let answer = self.run_hook(&run, input, cancel).await;
+            if apply_stimulus_answer(stimulus, &run, answer) == OnStimulusOutcome::Drop {
+                return OnStimulusOutcome::Drop;
             }
         }
         OnStimulusOutcome::Continue
@@ -746,11 +743,12 @@ impl PluginRegistry {
                     && persisted.get(*plugin_id).is_some_and(|state| state.enabled)
             })
             .filter_map(|(plugin_id, plugin)| {
-                let subscription = *plugin
+                let subscription = plugin
                     .descriptor
                     .hooks
                     .iter()
-                    .find(|hook| hook.event == event)?;
+                    .find(|hook| hook.event == event)?
+                    .clone();
                 Some(HookRun {
                     plugin_id: plugin_id.clone(),
                     subscription,
@@ -829,12 +827,57 @@ fn push_text(slot: &mut Vec<(PluginId, String)>, plugin_id: &PluginId, text: Opt
     }
 }
 
-/// A companion's messages between two ids, as the timeline edits need them.
-struct MessageRange {
-    messages: Vec<MessageId>,
-    timeline_epoch: u64,
+/// Applies one `on_stimulus` answer and answers what it did to the stimulus.
+///
+/// The kinds the host alone may raise (`user.text`, `schedule.due`, `work.*`,
+/// `interaction.opened`, `companion.relay`, `presence.returned`) can be masked
+/// or annotated but never dropped: what the person said, or what a plugin was
+/// asked to deliver, may not disappear because a hook broke or misbehaved.
+fn apply_stimulus_answer(
+    stimulus: &mut Stimulus,
+    run: &HookRun,
+    answer: anyhow::Result<HookOutput>,
+) -> OnStimulusOutcome {
+    match answer {
+        Ok(HookOutput::OnStimulus(OnStimulusOutput::Mutate { patch })) => {
+            stimulus.apply_patch(patch);
+            OnStimulusOutcome::Continue
+        }
+        Ok(HookOutput::OnStimulus(OnStimulusOutput::Drop)) => dropped(stimulus, run),
+        Ok(_) => OnStimulusOutcome::Continue,
+        Err(error) => failed_hook(stimulus, run, &error),
+    }
 }
 
+/// What one `Drop` answer does: only a kind that may be dropped goes.
+fn dropped(stimulus: &Stimulus, run: &HookRun) -> OnStimulusOutcome {
+    if stimulus.kind.can_drop() {
+        return OnStimulusOutcome::Drop;
+    }
+    tracing::warn!(
+        plugin = %run.plugin_id,
+        kind = ?stimulus.kind,
+        "the hook asked to drop a stimulus that may never be dropped; it continues"
+    );
+    OnStimulusOutcome::Continue
+}
+
+/// What a failing hook does: a critical one still drops a kind that may be
+/// dropped, so a privacy watcher that is down cannot leak what it protects.
+fn failed_hook(stimulus: &Stimulus, run: &HookRun, error: &anyhow::Error) -> OnStimulusOutcome {
+    if run.subscription.critical && stimulus.kind.can_drop() {
+        tracing::warn!(%error, plugin = %run.plugin_id, "a critical stimulus hook failed");
+        return OnStimulusOutcome::Drop;
+    }
+    tracing::warn!(
+        %error,
+        plugin = %run.plugin_id,
+        kind = ?stimulus.kind,
+        critical = run.subscription.critical,
+        "a stimulus hook failed; the stimulus continues"
+    );
+    OnStimulusOutcome::Continue
+}
 /// The callback surface one plugin gets: its own KV area, its companion's
 /// history, and the model router.
 pub struct KernelHostContext {
@@ -947,6 +990,8 @@ impl HostContext for KernelHostContext {
                 companion_id: None,
                 messages: request.messages,
                 tools: request.tools,
+                tool_choice: request.tool_choice,
+                reasoning: request.reasoning,
                 max_tokens: request.max_tokens,
                 priority: request.priority,
                 local_only: request.local_only,
@@ -1014,52 +1059,19 @@ impl HostContext for KernelHostContext {
         })
     }
 
-    fn timeline_forget(
-        &self,
-        companion_id: &CompanionId,
-        start_message_id: &MessageId,
-        end_message_id: &MessageId,
-    ) -> BoxFuture<'_, anyhow::Result<TimelineEditOutcome>> {
-        let companion_id = companion_id.clone();
-        let start = start_message_id.clone();
-        let end = end_message_id.clone();
+    /// A plugin may only raise the kinds of stimulus the host leaves to plugins:
+    /// a schedule coming due, or an event of its own. What the person said, and
+    /// what the host itself observed, cannot be forged through this call.
+    fn emit_stimulus(&self, stimulus: Stimulus) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
-            let range = self.message_range(&companion_id, &start, &end).await?;
-            let epoch = self
-                .store
-                .forget_messages(&companion_id, &range.messages, &now_iso8601())
-                .await?;
-            Ok(TimelineEditOutcome {
-                timeline_epoch: epoch,
-                affected_messages: range.messages.len() as u64,
-            })
+            if !stimulus.kind.plugin_emittable() {
+                return Err(anyhow::anyhow!(
+                    "a plugin may not emit {:?}: only the host raises that kind",
+                    stimulus.kind
+                ));
+            }
+            Err(unsupported("host/stimulus.emit"))
         })
-    }
-
-    fn timeline_restore(
-        &self,
-        companion_id: &CompanionId,
-        start_message_id: &MessageId,
-        end_message_id: &MessageId,
-    ) -> BoxFuture<'_, anyhow::Result<TimelineEditOutcome>> {
-        let companion_id = companion_id.clone();
-        let start = start_message_id.clone();
-        let end = end_message_id.clone();
-        Box::pin(async move {
-            let range = self.message_range(&companion_id, &start, &end).await?;
-            let restored = self
-                .store
-                .restore_messages(&companion_id, &range.messages)
-                .await?;
-            Ok(TimelineEditOutcome {
-                timeline_epoch: range.timeline_epoch,
-                affected_messages: restored as u64,
-            })
-        })
-    }
-
-    fn emit_stimulus(&self, _stimulus: Stimulus) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async { Err(unsupported("host/stimulus.emit")) })
     }
 
     fn tool_call(
@@ -1099,51 +1111,5 @@ impl HostContext for KernelHostContext {
 
     fn data_dir(&self) -> Option<&std::path::Path> {
         self.data_dir.as_deref()
-    }
-}
-
-impl KernelHostContext {
-    async fn message_range(
-        &self,
-        companion_id: &CompanionId,
-        start_message_id: &MessageId,
-        end_message_id: &MessageId,
-    ) -> anyhow::Result<MessageRange> {
-        let page = self
-            .store
-            .list_history(Some(companion_id), None, None, 500)
-            .await?;
-        let start = page
-            .messages
-            .iter()
-            .position(|message| &message.id == start_message_id)
-            .ok_or_else(|| anyhow::anyhow!("{start_message_id} is not in the timeline"))?;
-        let end = page
-            .messages
-            .iter()
-            .position(|message| &message.id == end_message_id)
-            .ok_or_else(|| anyhow::anyhow!("{end_message_id} is not in the timeline"))?;
-        let (start, end) = if start <= end {
-            (start, end)
-        } else {
-            (end, start)
-        };
-        let timeline_epoch = self.timeline_epoch(companion_id).await?;
-        Ok(MessageRange {
-            messages: page.messages[start..=end]
-                .iter()
-                .map(|message| message.id.clone())
-                .collect(),
-            timeline_epoch,
-        })
-    }
-
-    async fn timeline_epoch(&self, companion_id: &CompanionId) -> anyhow::Result<u64> {
-        let companion = self
-            .store
-            .get_companion(companion_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("companion {companion_id} is gone"))?;
-        Ok(companion.timeline_epoch)
     }
 }

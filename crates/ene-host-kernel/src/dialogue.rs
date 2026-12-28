@@ -2,14 +2,17 @@
 //!
 //! A turn is a plan fixed before any IO, a prompt assembled from the four
 //! layers, a streamed reply split by [`ExpressionParser`], a bounded internal
-//! tool loop, and one stored message. A failure before anything was heard
-//! retracts the person's message so they can try again.
+//! tool loop, and one stored message. Everything sent to the model and
+//! everything it answered is recorded as `turn_steps`, so the next turn sends
+//! the same prefix back with its reasoning intact instead of rebuilding it. A
+//! failure before anything was heard retracts the person's trailing message so
+//! they can try again.
 
 use crate::{
     KernelInner,
     clock::now_iso8601,
     error::{KernelError, KernelResult},
-    models::{LanguageCall, SLOT_LANGUAGE, SLOT_QUICK_REPLY},
+    models::{LanguageCall, ResolvedModel, SLOT_LANGUAGE, SLOT_QUICK_REPLY},
     prompt::{DialoguePrompt, PresenceView, PromptContext, build_dialogue_messages},
     state::{ActiveTurn, DeltaPhase, KernelEvent, TurnFailure, TurnPhase},
 };
@@ -18,24 +21,37 @@ use ene_domain::{
     id::{ClientId, CompanionId, MessageId, PluginId, TurnId, UtteranceId},
     safety::{CallScope, CallTarget, FrozenCall},
     speech::SpeechGuide,
-    types::{BodyCatalog, LocalizedText, ModelPriority, Risk, ToolDef, ToolExposure},
+    types::{
+        BodyCatalog, LocalizedText, Modality, ModelPriority, Risk, SpeakerKind, ToolDef,
+        ToolExposure,
+    },
 };
 use ene_plugin_abi::{
     hooks::{AfterToolInput, ToolCallOutput},
     host::LanguageDeltaSink,
-    model::{ChatMessage, ChatRole, LanguageDelta, ModelToolCall},
+    model::{
+        ChatMessage, ChatRole, LanguageDelta, MessagePart, ModelToolCall, ReasoningDepth,
+        ToolChoice,
+    },
 };
-use ene_store::timeline::{NewMessage, StoredMessage};
+use ene_store::{
+    timeline::{NewMessage, StoredMessage},
+    turns::{NewTurn, NewTurnStep, TurnRecord, TurnStepKind, TurnStepRecord},
+};
 use parking_lot::Mutex;
+use serde::Serialize;
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-/// How much raw history one turn is shown.
+/// How much raw history one turn is shown when no turn was recorded yet.
 const HISTORY_MESSAGES: u32 = 40;
 /// How many tool round trips a turn may take before it must answer.
 const MAX_TOOL_ROUNDS: u32 = 8;
@@ -62,6 +78,10 @@ pub(crate) struct TurnPlan {
     pub user_message_seq: i64,
     pub text: String,
     pub local_only: bool,
+    /// The stimulus kind that caused the turn, as the turn record keeps it.
+    pub cause_kind: String,
+    /// The heading the answer is shown under, when the cause has one.
+    pub cause_label: Option<String>,
 }
 
 /// What the prompt, the parser and the tools are built from.
@@ -69,6 +89,11 @@ struct PreparedTurn {
     companion: ene_store::companions::StoredCompanion,
     summary: Option<String>,
     timeline: Vec<StoredMessage>,
+    /// The turns recorded since the last compaction, replayed verbatim.
+    replay: Vec<ChatMessage>,
+    /// The model this turn will speak with, so a recorded reply from another
+    /// one is replayed without its foreign provider data.
+    model: ResolvedModel,
     body: BodyCatalog,
     speech: SpeechGuide,
     audio_output: bool,
@@ -119,6 +144,7 @@ pub(crate) async fn run_turn(
     turn_id: TurnId,
     cancel: CancellationToken,
 ) {
+    open_record(&inner, &plan, &turn_id).await;
     let presence_epoch = plan.presence_epoch;
     let started = inner.with_state(|state| {
         state.begin_turn(ActiveTurn {
@@ -168,6 +194,81 @@ pub(crate) async fn run_turn(
     }
 }
 
+/// Writes the turn's own row before anything else, so a restart can tell what
+/// was in flight.
+async fn open_record(inner: &Arc<KernelInner>, plan: &TurnPlan, turn_id: &TurnId) {
+    let turn = NewTurn {
+        id: turn_id.clone(),
+        companion_id: plan.companion_id.clone(),
+        cause_kind: plan.cause_kind.clone(),
+        cause_label: plan.cause_label.clone(),
+        cause_text: Some(plan.text.clone()).filter(|text| !text.trim().is_empty()),
+        utterance_id: Some(plan.utterance_id.clone()),
+        client_id: Some(plan.client_id.clone()),
+        state: phase_word(TurnPhase::Thinking).to_owned(),
+        started_at: now_iso8601(),
+    };
+    if let Err(error) = inner.store.create_turn(&turn).await {
+        tracing::warn!(%error, companion = %plan.companion_id, "the turn was not recorded");
+    }
+}
+
+/// Closes the turn's row with what it became.
+async fn close_record(
+    inner: &Arc<KernelInner>,
+    turn_id: &TurnId,
+    phase: TurnPhase,
+    reason: Option<&str>,
+) {
+    if let Err(error) = inner
+        .store
+        .finish_turn(turn_id, phase_word(phase), reason, &now_iso8601())
+        .await
+    {
+        tracing::warn!(%error, "the turn record was not closed");
+    }
+}
+
+/// The word the store keeps for one phase. `yielded` is written when a turn
+/// stands aside for another companion instead of answering.
+fn phase_word(phase: TurnPhase) -> &'static str {
+    match phase {
+        TurnPhase::QuickReply | TurnPhase::Thinking | TurnPhase::Speaking => "thinking",
+        TurnPhase::Completed => "completed",
+        TurnPhase::Stopped => "stopped",
+        TurnPhase::Failed => "failed",
+        TurnPhase::Yielded => "yielded",
+    }
+}
+
+/// Appends one step of a turn, best effort: a lost step costs the reasoning of
+/// a later turn, never the reply the person is waiting for.
+async fn record_step(
+    inner: &Arc<KernelInner>,
+    turn_id: &TurnId,
+    position: i64,
+    kind: TurnStepKind,
+    parts_json: String,
+    model: Option<&ResolvedModel>,
+) {
+    let step = NewTurnStep {
+        turn_id: turn_id.clone(),
+        position,
+        kind,
+        parts_json,
+        connection_id: model.map(|resolved| resolved.connection.id.clone()),
+        model: model.map(|resolved| resolved.model_id.clone()),
+    };
+    if let Err(error) = inner.store.append_turn_step(&step).await {
+        tracing::warn!(%error, "a turn step was not recorded");
+    }
+}
+
+/// One step's JSON, or an empty list when it cannot be written.
+fn step_json<T: Serialize + ?Sized>(value: &T) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "[]".to_owned())
+}
+
 /// Reads everything one turn needs before the model is called.
 async fn prepare(
     inner: &Arc<KernelInner>,
@@ -187,11 +288,10 @@ async fn prepare(
         )
     });
     let shared_presence = inner.with_state(|state| state.companions_on(&plan.client_id).len() > 1);
-    let summary = inner
-        .store
-        .get_summary(&plan.companion_id)
-        .await?
-        .map(|record| record.summary_text);
+    let summary_record = inner.store.get_summary(&plan.companion_id).await?;
+    let summary = summary_record
+        .as_ref()
+        .map(|record| record.summary_text.clone());
     let timeline = inner
         .store
         .list_history(
@@ -202,6 +302,25 @@ async fn prepare(
         )
         .await?
         .messages;
+    let model = inner
+        .router
+        .resolve_slot(
+            SLOT_LANGUAGE,
+            Some(&plan.companion_id),
+            Modality::Language,
+            plan.local_only,
+        )
+        .await?;
+    let turns = inner
+        .store
+        .list_turns_with_steps(
+            &plan.companion_id,
+            summary_record
+                .as_ref()
+                .map(|record| record.updated_at.as_str()),
+        )
+        .await?;
+    let replay = replay_messages(&turns, &model);
     let input = ene_plugin_abi::hooks::BeforeTurnInput {
         companion_id: plan.companion_id.clone(),
         is_work_session: false,
@@ -214,6 +333,8 @@ async fn prepare(
         companion,
         summary,
         timeline,
+        replay,
+        model,
         body,
         speech: SpeechGuide::default(),
         audio_output,
@@ -222,6 +343,86 @@ async fn prepare(
         static_prefixes,
         dynamic_tails,
     })
+}
+
+/// The messages of one recorded turn as they were sent, so the provider sees
+/// the same prefix and its own reasoning again.
+///
+/// Only the newest turn that answered is replayed: its input already holds every
+/// earlier turn. A failed turn is skipped, because the message it was answering
+/// was taken back out of the timeline and replaying its input would bring it
+/// back. Parts written by another connection or model keep their readable text
+/// but lose their `provider_data`, which only the provider that produced it may
+/// read.
+fn replay_messages(
+    turns: &[(TurnRecord, Vec<TurnStepRecord>)],
+    current: &ResolvedModel,
+) -> Vec<ChatMessage> {
+    let Some((_, steps)) = turns.iter().rev().find(|(turn, steps)| {
+        turn.state != "failed"
+            && steps.iter().any(|step| step.kind == TurnStepKind::Input)
+            && steps.iter().any(|step| step.kind == TurnStepKind::Response)
+    }) else {
+        return Vec::new();
+    };
+    let mut messages = Vec::new();
+    for step in steps {
+        let foreign = step.connection_id.as_ref() != Some(&current.connection.id)
+            || step.model.as_deref() != Some(current.model_id.as_str());
+        match step.kind {
+            TurnStepKind::Input | TurnStepKind::ToolResult => {
+                let Ok(mut decoded) = serde_json::from_str::<Vec<ChatMessage>>(&step.parts_json)
+                else {
+                    continue;
+                };
+                if foreign {
+                    for message in &mut decoded {
+                        message.strip_provider_data();
+                    }
+                }
+                messages.extend(decoded);
+            }
+            TurnStepKind::Response => {
+                let Ok(parts) = serde_json::from_str::<Vec<MessagePart>>(&step.parts_json) else {
+                    continue;
+                };
+                let mut message = ChatMessage {
+                    role: ChatRole::Assistant,
+                    parts,
+                };
+                if foreign {
+                    message.strip_provider_data();
+                }
+                messages.push(message);
+            }
+        }
+    }
+    drop_dangling_tool_calls(&mut messages);
+    messages
+}
+
+/// Removes tool calls that never got a result, and the messages left empty by
+/// it.
+///
+/// A round that hit the tool limit, or a turn the person stopped, may have
+/// recorded a call the head never ran. Sending it back would hand the provider a
+/// call with no answer, which several of them refuse outright.
+fn drop_dangling_tool_calls(messages: &mut Vec<ChatMessage>) {
+    let answered: BTreeSet<String> = messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::ToolResult { tool_call_id, .. } => Some(tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    for message in &mut *messages {
+        message.parts.retain(|part| match part {
+            MessagePart::ToolCall { id, .. } => answered.contains(id),
+            _ => true,
+        });
+    }
+    messages.retain(|message| !message.parts.is_empty());
 }
 
 /// The tools the head keeps: the built-in search and the approved pinned ones.
@@ -292,6 +493,7 @@ fn dialogue_prompt<'a>(
         now,
         summary: prepared.summary.as_deref(),
         timeline: &prepared.timeline,
+        replay: &prepared.replay,
     }
 }
 
@@ -320,7 +522,7 @@ struct TurnSink {
 
 impl LanguageDeltaSink for TurnSink {
     fn on_delta(&self, delta: LanguageDelta) {
-        let LanguageDelta::Text { text } = delta else {
+        let LanguageDelta::Text { text, .. } = delta else {
             return;
         };
         if !text.is_empty()
@@ -422,6 +624,8 @@ async fn quick_reply(
                     companion_id: Some(&companion_id),
                     messages,
                     tools: Vec::new(),
+                    tool_choice: ToolChoice::None,
+                    reasoning: ReasoningDepth::Minimal,
                     max_tokens: Some(QUICK_REPLY_TOKENS),
                     priority: ModelPriority::Interactive,
                     local_only,
@@ -484,16 +688,36 @@ async fn stream_reply(
         first_text: None,
         seen_text: AtomicBool::new(false),
     });
+    let mut position = 0;
+    record_step(
+        inner,
+        context.turn_id,
+        position,
+        TurnStepKind::Input,
+        step_json(&messages),
+        Some(&prepared.model),
+    )
+    .await;
     let mut runs = Vec::new();
     for round in 0..=MAX_TOOL_ROUNDS {
-        let response = inner
+        // The tool list stays in place and only the choice changes, so the
+        // prefix cache survives the last round.
+        let final_round = round == MAX_TOOL_ROUNDS;
+        position += 1;
+        let (model, response) = inner
             .router
-            .language(
+            .language_with(
                 LanguageCall {
                     slot: SLOT_LANGUAGE,
                     companion_id: Some(&plan.companion_id),
                     messages: messages.clone(),
                     tools: prepared.tools.clone(),
+                    tool_choice: if final_round {
+                        ToolChoice::None
+                    } else {
+                        ToolChoice::Auto
+                    },
+                    reasoning: ReasoningDepth::Default,
                     max_tokens: Some(MAX_TOKENS),
                     priority: ModelPriority::Interactive,
                     local_only: plan.local_only,
@@ -502,55 +726,53 @@ async fn stream_reply(
                 cancel,
             )
             .await?;
-        if !sink.take_streamed() && !response.text.is_empty() {
+        if !sink.take_streamed() && !response.text().is_empty() {
             sink.on_delta(LanguageDelta::Text {
-                text: response.text.clone(),
+                text: response.text(),
+                provider_data: None,
             });
         }
-        if response.tool_calls.is_empty() {
-            break;
-        }
-        if round == MAX_TOOL_ROUNDS {
-            messages.push(user_note(
-                "道具の往復はここまでです。やったことと残っていることを、確かめた範囲だけで答えてください。",
-            ));
+        record_step(
+            inner,
+            context.turn_id,
+            position,
+            TurnStepKind::Response,
+            step_json(&response.parts),
+            Some(&model),
+        )
+        .await;
+        let calls = response.tool_calls();
+        if calls.is_empty() || final_round {
             break;
         }
         messages.push(ChatMessage {
             role: ChatRole::Assistant,
-            text: context.spoken(),
-            blob_ids: Vec::new(),
-            tool_calls: response.tool_calls.clone(),
-            tool_call_id: None,
+            parts: response.parts.clone(),
         });
-        for call in &response.tool_calls {
+        for call in &calls {
+            position += 1;
             let output = run_tool(inner, context, call, cancel).await;
             runs.push(ToolRun {
                 name: call.name.clone(),
                 arguments: call.arguments.clone(),
                 output: output.text.clone(),
             });
-            messages.push(ChatMessage {
-                role: ChatRole::Tool,
-                text: output.text,
-                blob_ids: Vec::new(),
-                tool_calls: Vec::new(),
-                tool_call_id: Some(call.id.clone()),
-            });
+            let tool_message =
+                ChatMessage::tool_result(call.id.clone(), output.text, output.is_error);
+            record_step(
+                inner,
+                context.turn_id,
+                position,
+                TurnStepKind::ToolResult,
+                step_json(std::slice::from_ref(&tool_message)),
+                Some(&model),
+            )
+            .await;
+            messages.push(tool_message);
         }
     }
     sink.flush();
     Ok(runs)
-}
-
-fn user_note(text: &str) -> ChatMessage {
-    ChatMessage {
-        role: ChatRole::User,
-        text: text.to_owned(),
-        blob_ids: Vec::new(),
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    }
 }
 
 /// Runs one internal tool call and audits it.
@@ -670,6 +892,7 @@ async fn complete(inner: Arc<KernelInner>, context: &TurnContext<'_>, runs: Vec<
         phase: TurnPhase::Completed,
         failure: None,
     });
+    close_record(&inner, context.turn_id, TurnPhase::Completed, None).await;
     inner.finish_turn(context.turn_id);
     crate::compact::spawn_if_needed(inner, context.plan.companion_id.clone());
 }
@@ -696,13 +919,17 @@ async fn save_reply(
     });
     let message = NewMessage {
         id: MessageId::new_uuid(),
-        speaker_kind: ene_domain::types::SpeakerKind::Companion,
+        speaker_kind: SpeakerKind::Companion,
         companion_id: Some(plan.companion_id.clone()),
         speaker_name: context.prepared.companion.profile.name.clone(),
         turn_id: Some(context.turn_id.clone()),
         origin_utterance_id: Some(plan.utterance_id.clone()),
         origin_client_id: Some(plan.client_id.clone()),
+        input: None,
         text: text.to_owned(),
+        attachments_json: "[]".to_owned(),
+        interrupted: false,
+        client_message_id: None,
         internal_tool_json,
         created_at: now_iso8601(),
     };
@@ -725,6 +952,7 @@ async fn end_with(
             phase: TurnPhase::Stopped,
             failure: None,
         });
+        close_record(inner, turn_id, TurnPhase::Stopped, None).await;
         inner.finish_turn(turn_id);
     } else {
         fail(inner, plan, turn_id, error, emitted).await;
@@ -739,34 +967,47 @@ async fn fail(
     error: KernelError,
     emitted: bool,
 ) {
-    let mut retracted_text = None;
-    if !emitted {
-        // Nothing was heard, so the message is taken back out of the timeline
-        // and the client puts the text back in the input box.
-        match inner
-            .store
-            .forget_messages(
-                &plan.companion_id,
-                std::slice::from_ref(&plan.user_message_id),
-                &now_iso8601(),
-            )
-            .await
-        {
-            Ok(_) => retracted_text = Some(plan.text.clone()),
-            Err(failure) => {
-                tracing::warn!(%failure, "the unanswered message was not retracted");
-            }
-        }
-    }
+    let retracted_text = if emitted {
+        None
+    } else {
+        retract(inner, plan).await
+    };
     tracing::warn!(reason = %error, companion = %plan.companion_id, "the turn failed");
     inner.emit(KernelEvent::TurnState {
         companion_id: plan.companion_id.clone(),
         turn_id: turn_id.clone(),
         phase: TurnPhase::Failed,
         failure: Some(TurnFailure {
-            reason: error.message,
+            reason: error.message.clone(),
             retracted_text,
         }),
     });
+    close_record(inner, turn_id, TurnPhase::Failed, Some(&error.message)).await;
     inner.finish_turn(turn_id);
+}
+
+/// Takes an unanswered message back out of the companion's timeline, and
+/// answers the text the person may resend.
+///
+/// Only the trailing message is retracted: a message another turn already
+/// answered is behind this one, so history is left alone rather than rewritten.
+async fn retract(inner: &Arc<KernelInner>, plan: &TurnPlan) -> Option<String> {
+    match inner
+        .store
+        .delete_message_if_trailing(&plan.companion_id, &plan.user_message_id)
+        .await
+    {
+        Ok(true) => Some(plan.text.clone()),
+        Ok(false) => {
+            tracing::info!(
+                companion = %plan.companion_id,
+                "the unanswered message was not the trailing one, so it stays"
+            );
+            None
+        }
+        Err(failure) => {
+            tracing::warn!(%failure, "the unanswered message was not retracted");
+            None
+        }
+    }
 }
