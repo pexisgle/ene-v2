@@ -1,0 +1,455 @@
+//! The HTTP `/v1/*` DTOs, per `docs/api.md` section 5.
+//!
+//! Bodies that update saved state carry a `revision` for optimistic locking
+//! (new entities are created at `0`; a mismatch answers `409` with
+//! `reason: "changed_elsewhere"`). Deletes are idempotent. Timestamps are
+//! RFC 3339 strings. Types shared with the Control WS `state.*` frames —
+//! [`ConnectionRecordView`], [`ModelAssignmentEntry`], [`ErrorPayload`] and
+//! [`ChatMessagePayload`] — are defined once in [`crate::control`] and reused
+//! here, so both transports name one type.
+
+use crate::control::ChatMessagePayload;
+use ene_domain::id::{
+    BlobId, ClientId, CompanionId, ConnectionId, MessageId, PluginId, UtteranceId,
+};
+use ene_domain::safety::Attachment;
+use ene_domain::types::{ClientRole, Modality, Profile};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub use crate::control::{ConnectionRecordView, ErrorPayload, ModelAssignmentEntry};
+
+/// `GET /v1/health`: the host is up and which protocol versions it speaks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HealthResponse {
+    /// Always `"ok"` when the host answers at all.
+    pub status: String,
+    /// The host's own version.
+    pub version: String,
+    pub supported_versions: Vec<u32>,
+}
+
+/// The error body every refused `/v1/*` request returns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ErrorResponse {
+    pub error: ErrorPayload,
+}
+
+/// `POST /v1/pairings`: a device asks for a token bound to its `client_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CreatePairingRequest {
+    pub client_id: ClientId,
+    pub label: String,
+    pub roles: Vec<ClientRole>,
+}
+
+/// What a pairing application hands back: the id to poll, the code the
+/// person compares on both screens, and the secret the poll authenticates
+/// with. The application expires after ten minutes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CreatePairingResponse {
+    pub pairing_id: String,
+    pub code: String,
+    pub secret: String,
+    /// RFC 3339 expiry of the application.
+    pub expires_at: String,
+}
+
+/// Where a pairing application stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingStatus {
+    Pending,
+    Approved,
+    /// The token was already handed out; polling again returns nothing.
+    Consumed,
+    Expired,
+    Cancelled,
+}
+
+/// `GET /v1/pairings/{id}`: the application status and, once approved and
+/// only once, the token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PairingPollResponse {
+    pub status: PairingStatus,
+    #[serde(default)]
+    pub roles: Vec<ClientRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// One paired device in `GET /v1/clients`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClientSummary {
+    pub client_id: ClientId,
+    pub label: String,
+    pub roles: Vec<ClientRole>,
+    /// RFC 3339 when the device was paired.
+    pub paired_at: String,
+    pub revision: u64,
+}
+
+/// `PUT /v1/nodes/{client_id}`: pause or resume a node's tool publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SetNodeEnabledRequest {
+    pub enabled: bool,
+    pub revision: u64,
+}
+
+/// `POST /v1/blobs`: the short-lived id an uploaded binary got.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlobUploadResponse {
+    pub blob_id: BlobId,
+    /// RFC 3339 until when an unreferenced blob is kept.
+    pub expires_at: String,
+}
+
+/// `PUT /v1/companions/{id}`: create or replace a companion. The id comes
+/// from the path; a work-in-progress companion answers `409`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PutCompanionRequest {
+    pub profile: Profile,
+    /// The SHA-256 id of an avatar registered through `PUT /v1/avatars`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_sha256: Option<String>,
+    pub revision: u64,
+}
+
+/// `POST /v1/chat/send`: a typed sentence. `message_id` is the client-chosen
+/// idempotency key; a re-send with the same key is accepted once.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ChatSendRequest {
+    pub message_id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_id: Option<CompanionId>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub blob_ids: Vec<BlobId>,
+}
+
+/// The `202 Accepted` answer to [`ChatSendRequest`]: the utterance the turn
+/// will carry as its `origin_utterance_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ChatSendResponse {
+    pub utterance_id: UtteranceId,
+}
+
+/// The default page size of `GET /v1/history`.
+fn default_history_limit() -> u32 {
+    50
+}
+
+/// `GET /v1/history` query parameters. With `companion_id`, the companion's
+/// continuous timeline; without, the user-view master log. `before` /
+/// `after` page by message id, so a resumed client can fill the gap since
+/// its last known message without gaps or duplicates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_id: Option<CompanionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<MessageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<MessageId>,
+    #[serde(default = "default_history_limit")]
+    pub limit: u32,
+}
+
+/// One page of history, in the same normalized shape as the live
+/// `chat.message` frames.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryResponse {
+    pub messages: Vec<ChatMessagePayload>,
+    /// Pass as `before` to read the next older page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<MessageId>,
+}
+
+/// `POST /v1/interactions/{id}/answer`: the HTTP equivalent of the Control
+/// WS `interaction.answer` frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InteractionAnswerRequest {
+    pub choice_id: String,
+}
+
+/// `PUT /v1/connections/{id}`: save a provider connection and its API key in
+/// one request. `settings` holds the values of the provider's declared
+/// [`SettingField`](ene_domain::settings::SettingField)s; secret values move
+/// to the keychain and are redacted in every view.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PutConnectionRequest {
+    pub display_name: String,
+    pub provider: PluginId,
+    #[serde(default)]
+    pub settings: BTreeMap<String, serde_json::Value>,
+    pub revision: u64,
+}
+
+/// `PUT /v1/models/assignments`: replace the whole set of model assignments
+/// (the defaults and each plugin-declared slot). Every entry carries its own
+/// `revision`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PutModelAssignmentsRequest {
+    pub assignments: Vec<ModelAssignmentEntry>,
+}
+
+/// `GET /v1/usage` query parameters: the day range to sum, as RFC 3339 dates.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct UsageQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+/// Whether a cost figure came from the provider or was estimated from a
+/// unit price the person entered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageCostKind {
+    Actual,
+    Estimate,
+}
+
+/// A cost figure, only present when it is known. An estimate is not a bill.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageCost {
+    pub amount: f64,
+    pub currency: String,
+    pub kind: UsageCostKind,
+}
+
+/// One day's usage for one purpose, companion, connection and model. The
+/// unit of the counters follows `modality`: tokens for `language` and
+/// `embedding`, seconds for `stt`, characters for `tts`. Calls whose provider
+/// returned no usage count in `unknown_calls`, never as guessed numbers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageRowView {
+    /// The day, as `YYYY-MM-DD`.
+    pub date: String,
+    /// The usage slot: `dialogue`, `decision`, or a plugin-declared slot.
+    pub purpose: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_id: Option<CompanionId>,
+    pub connection_id: ConnectionId,
+    pub model: String,
+    pub modality: Modality,
+    pub input_units: u64,
+    pub cached_units: u64,
+    pub output_units: u64,
+    pub unknown_calls: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<UsageCost>,
+}
+
+/// `GET /v1/usage`: the summed rows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageResponse {
+    pub rows: Vec<UsageRowView>,
+}
+
+/// `PUT /v1/plugins/{id}`: enable or disable a host plugin and save its
+/// declarative settings in one request. A plugin is never turned off on the
+/// person's behalf; this body is only what the person explicitly saved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PutPluginRequest {
+    pub enabled: bool,
+    #[serde(default)]
+    pub settings: BTreeMap<String, serde_json::Value>,
+    pub revision: u64,
+}
+
+/// `POST /v1/plugins/{id}/action`: the generic JSON pass-through to an
+/// action a plugin publishes (skill list edits, audit log reads, ...).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginActionRequest {
+    pub action: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+/// The plugin's answer to a [`PluginActionRequest`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginActionResponse {
+    pub result: serde_json::Value,
+}
+
+/// `POST /v1/history/erase`: what was physically erased. Settings-class
+/// data (schedules, approval rules, audit logs) is kept; a plugin that
+/// failed to erase its conversation-derived data is named, and the request
+/// answers with `reason: "partial_erase_failed"`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryEraseResponse {
+    pub erased: bool,
+    #[serde(default)]
+    pub failed_plugins: Vec<PluginId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ene_domain::types::ErrorReason;
+    use serde_json::json;
+
+    #[test]
+    fn the_error_body_matches_the_doc_shape() -> anyhow::Result<()> {
+        let body = ErrorResponse {
+            error: ErrorPayload {
+                reason: ErrorReason::ChangedElsewhere,
+                message: "setting revision mismatch".to_owned(),
+                field: Some("endpoint".to_owned()),
+                supported_versions: None,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&body)?,
+            json!({
+                "error": {
+                    "reason": "changed_elsewhere",
+                    "message": "setting revision mismatch",
+                    "field": "endpoint"
+                }
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn history_query_defaults_and_round_trips() -> anyhow::Result<()> {
+        let query: HistoryQuery = serde_json::from_value(json!({}))?;
+        assert_eq!(query.limit, 50);
+        assert_eq!(query.companion_id, None);
+        assert_eq!(query.before, None);
+        assert_eq!(query.after, None);
+
+        let query: HistoryQuery = serde_json::from_value(json!({
+            "companion_id": "ene",
+            "after": "msg_01J",
+            "limit": 10
+        }))?;
+        assert_eq!(query.companion_id, Some(CompanionId::from("ene")));
+        assert_eq!(query.after, Some(MessageId::from("msg_01J")));
+        assert_eq!(query.limit, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_send_round_trips_and_answers_with_the_utterance_id() -> anyhow::Result<()> {
+        let request = ChatSendRequest {
+            message_id: "msg_01J".to_owned(),
+            text: "hello".to_owned(),
+            companion_id: Some(CompanionId::from("ene")),
+            attachments: Vec::new(),
+            blob_ids: vec![BlobId::from("blob_1")],
+        };
+        let value = serde_json::to_value(&request)?;
+        assert_eq!(
+            value,
+            json!({
+                "message_id": "msg_01J",
+                "text": "hello",
+                "companion_id": "ene",
+                "attachments": [],
+                "blob_ids": ["blob_1"]
+            })
+        );
+        let parsed: ChatSendRequest = serde_json::from_value(value)?;
+        assert_eq!(parsed, request);
+
+        let response = ChatSendResponse {
+            utterance_id: UtteranceId::from("utt_1"),
+        };
+        assert_eq!(
+            serde_json::to_value(&response)?,
+            json!({ "utterance_id": "utt_1" })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pairing_statuses_use_snake_case_names() -> anyhow::Result<()> {
+        assert_eq!(
+            serde_json::to_value(PairingStatus::Pending)?,
+            json!("pending")
+        );
+        assert_eq!(
+            serde_json::to_value(PairingStatus::Consumed)?,
+            json!("consumed")
+        );
+        let poll = PairingPollResponse {
+            status: PairingStatus::Approved,
+            roles: vec![ClientRole::Presence],
+            token: Some("token".to_owned()),
+            expires_at: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&poll)?,
+            json!({
+                "status": "approved",
+                "roles": ["presence"],
+                "token": "token"
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_rows_distinguish_actual_costs_from_estimates() -> anyhow::Result<()> {
+        let row = UsageRowView {
+            date: "2026-01-01".to_owned(),
+            purpose: "dialogue".to_owned(),
+            companion_id: Some(CompanionId::from("ene")),
+            connection_id: ConnectionId::from("conn_1"),
+            model: "some-model".to_owned(),
+            modality: Modality::Language,
+            input_units: 100,
+            cached_units: 40,
+            output_units: 20,
+            unknown_calls: 1,
+            cost: Some(UsageCost {
+                amount: 0.01,
+                currency: "USD".to_owned(),
+                kind: UsageCostKind::Estimate,
+            }),
+        };
+        let value = serde_json::to_value(&row)?;
+        assert_eq!(value["modality"], json!("language"));
+        assert_eq!(value["cost"]["kind"], json!("estimate"));
+        let parsed: UsageRowView = serde_json::from_value(value)?;
+        assert_eq!(parsed, row);
+        Ok(())
+    }
+
+    #[test]
+    fn history_responses_reuse_the_chat_message_shape() -> anyhow::Result<()> {
+        let response = HistoryResponse {
+            messages: vec![ChatMessagePayload {
+                id: MessageId::from("msg_01J"),
+                seq: 42,
+                speaker_kind: ene_domain::types::SpeakerKind::User,
+                companion_id: None,
+                speaker_name: None,
+                turn_id: None,
+                origin_utterance_id: Some(UtteranceId::from("utt_1")),
+                origin_client_id: Some(ClientId::from("desk-main-01")),
+                witness_companion_ids: vec![CompanionId::from("ene")],
+                text: "hello".to_owned(),
+                created_at: "2026-01-01T00:00:00Z".to_owned(),
+            }],
+            next_before: Some(MessageId::from("msg_01J")),
+        };
+        let value = serde_json::to_value(&response)?;
+        assert_eq!(value["messages"][0]["speaker_kind"], json!("user"));
+        assert_eq!(value["messages"][0]["seq"], json!(42));
+        assert_eq!(value["next_before"], json!("msg_01J"));
+        let parsed: HistoryResponse = serde_json::from_value(value)?;
+        assert_eq!(parsed, response);
+        Ok(())
+    }
+}

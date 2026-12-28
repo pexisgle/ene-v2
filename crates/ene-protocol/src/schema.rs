@@ -1,0 +1,202 @@
+//! JSON Schema generation for the top-level protocol contracts.
+//!
+//! [`protocol_schemas`] is the single definition source `docs/api.md`
+//! asks for: every schema is generated from the same Rust types the host and
+//! the clients serialize, so a schema can never drift from the wire format.
+
+use crate::control::{ClientControlMessage, ServerControlMessage};
+use crate::envelope::RawEnvelope;
+use crate::http::{
+    BlobUploadResponse, ChatSendRequest, ChatSendResponse, ClientSummary, CreatePairingRequest,
+    CreatePairingResponse, ErrorResponse, HealthResponse, HistoryEraseResponse, HistoryQuery,
+    HistoryResponse, InteractionAnswerRequest, PairingPollResponse, PluginActionRequest,
+    PluginActionResponse, PutCompanionRequest, PutConnectionRequest, PutModelAssignmentsRequest,
+    PutPluginRequest, SetNodeEnabledRequest, UsageQuery, UsageResponse,
+};
+use crate::voice::{ClientVoiceMessage, ServerVoiceMessage};
+use schemars::JsonSchema;
+
+/// The JSON Schemas of the top-level protocol contracts, keyed by contract
+/// name: the common envelope, the four WebSocket message directions, and
+/// every `/v1/*` request and response body.
+pub fn protocol_schemas() -> serde_json::Value {
+    let mut schemas = serde_json::Map::new();
+    schemas.insert("envelope".to_owned(), schema_of::<RawEnvelope>());
+    schemas.insert(
+        "control.client".to_owned(),
+        schema_of::<ClientControlMessage>(),
+    );
+    schemas.insert(
+        "control.server".to_owned(),
+        schema_of::<ServerControlMessage>(),
+    );
+    schemas.insert("voice.client".to_owned(), schema_of::<ClientVoiceMessage>());
+    schemas.insert("voice.server".to_owned(), schema_of::<ServerVoiceMessage>());
+    schemas.insert("http.health".to_owned(), schema_of::<HealthResponse>());
+    schemas.insert("http.error".to_owned(), schema_of::<ErrorResponse>());
+    schemas.insert(
+        "http.pairing.create_request".to_owned(),
+        schema_of::<CreatePairingRequest>(),
+    );
+    schemas.insert(
+        "http.pairing.create_response".to_owned(),
+        schema_of::<CreatePairingResponse>(),
+    );
+    schemas.insert(
+        "http.pairing.poll_response".to_owned(),
+        schema_of::<PairingPollResponse>(),
+    );
+    schemas.insert("http.clients".to_owned(), schema_of::<ClientSummary>());
+    schemas.insert(
+        "http.nodes.set_enabled_request".to_owned(),
+        schema_of::<SetNodeEnabledRequest>(),
+    );
+    schemas.insert(
+        "http.blobs.upload_response".to_owned(),
+        schema_of::<BlobUploadResponse>(),
+    );
+    schemas.insert(
+        "http.companions.put_request".to_owned(),
+        schema_of::<PutCompanionRequest>(),
+    );
+    schemas.insert(
+        "http.chat.send_request".to_owned(),
+        schema_of::<ChatSendRequest>(),
+    );
+    schemas.insert(
+        "http.chat.send_response".to_owned(),
+        schema_of::<ChatSendResponse>(),
+    );
+    schemas.insert("http.history.query".to_owned(), schema_of::<HistoryQuery>());
+    schemas.insert(
+        "http.history.response".to_owned(),
+        schema_of::<HistoryResponse>(),
+    );
+    schemas.insert(
+        "http.interactions.answer_request".to_owned(),
+        schema_of::<InteractionAnswerRequest>(),
+    );
+    schemas.insert(
+        "http.connections.put_request".to_owned(),
+        schema_of::<PutConnectionRequest>(),
+    );
+    schemas.insert(
+        "http.models.put_assignments_request".to_owned(),
+        schema_of::<PutModelAssignmentsRequest>(),
+    );
+    schemas.insert("http.usage.query".to_owned(), schema_of::<UsageQuery>());
+    schemas.insert(
+        "http.usage.response".to_owned(),
+        schema_of::<UsageResponse>(),
+    );
+    schemas.insert(
+        "http.plugins.put_request".to_owned(),
+        schema_of::<PutPluginRequest>(),
+    );
+    schemas.insert(
+        "http.plugins.action_request".to_owned(),
+        schema_of::<PluginActionRequest>(),
+    );
+    schemas.insert(
+        "http.plugins.action_response".to_owned(),
+        schema_of::<PluginActionResponse>(),
+    );
+    schemas.insert(
+        "http.history.erase_response".to_owned(),
+        schema_of::<HistoryEraseResponse>(),
+    );
+    serde_json::Value::Object(schemas)
+}
+
+/// The schema of one contract, or `null` if it cannot be serialized.
+fn schema_of<T: JsonSchema>() -> serde_json::Value {
+    match serde_json::to_value(schemars::schema_for!(T)) {
+        Ok(schema) => schema,
+        Err(_) => serde_json::Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schemas_cover_the_top_level_contracts() {
+        let schemas = protocol_schemas();
+        let object = schemas.as_object().expect("schemas are an object");
+        for key in [
+            "envelope",
+            "control.client",
+            "control.server",
+            "voice.client",
+            "voice.server",
+            "http.health",
+            "http.error",
+            "http.chat.send_request",
+            "http.history.response",
+            "http.usage.response",
+            "http.plugins.action_request",
+            "http.history.erase_response",
+        ] {
+            let schema = object.get(key).unwrap_or_else(|| panic!("missing {key}"));
+            assert!(schema.is_object(), "{key} is not a schema object");
+        }
+    }
+
+    #[test]
+    fn the_control_schemas_name_the_doc_kinds() {
+        let schemas = protocol_schemas();
+        let client = schemas["control.client"].to_string();
+        for kind in [
+            "hello",
+            "client.update",
+            "companion.call",
+            "companion.dismiss",
+            "stimulus.emit",
+            "interaction.answer",
+            "interaction.defer",
+            "node.result",
+            "ping",
+            "pong",
+        ] {
+            assert!(client.contains(kind), "control.client misses {kind}");
+        }
+        let server = schemas["control.server"].to_string();
+        for kind in [
+            "welcome",
+            "error",
+            "state.snapshot",
+            "state.settings",
+            "state.companions",
+            "state.presences",
+            "state.nodes",
+            "state.work_sessions",
+            "state.guard",
+            "stimulus.accepted",
+            "turn.state",
+            "turn.delta",
+            "turn.expression",
+            "chat.message",
+            "interaction.open",
+            "interaction.closed",
+            "node.invoke",
+            "node.cancel",
+            "watch.set",
+            "history.erased",
+        ] {
+            assert!(server.contains(kind), "control.server misses {kind}");
+        }
+        let voice = schemas["voice.server"].to_string();
+        for kind in [
+            "welcome",
+            "error",
+            "voice.transcript",
+            "voice.segment_start",
+            "voice.segment_end",
+            "voice.end",
+            "voice.stop",
+        ] {
+            assert!(voice.contains(kind), "voice.server misses {kind}");
+        }
+    }
+}
