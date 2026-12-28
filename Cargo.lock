@@ -2623,6 +2623,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "ene-host"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "directories",
+ "ene-client-sdk",
+ "ene-domain",
+ "ene-host-kernel",
+ "ene-plugin-abi",
+ "ene-plugin-providers",
+ "ene-protocol",
+ "ene-store",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "http",
+ "jiff 1.1.0",
+ "parking_lot 0.13.0",
+ "private-fs",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ene-host-kernel"
 version = "0.1.8"
 dependencies = [

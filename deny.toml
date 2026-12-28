@@ -37,7 +37,17 @@ wildcards = "allow"
 [[bans.deny]]
 name = "ene-rpc"
 wrappers = ["ene-client", "legacy-ene-host"]
-reason = "only the two programs speak the wire protocol"
+reason = "only the two legacy programs speak the legacy wire protocol"
+
+[[bans.deny]]
+name = "ene-host-kernel"
+wrappers = ["ene-host"]
+reason = "only apps/ene-host wires ene-host-kernel; plugins and clients cannot depend on it"
+
+[[bans.deny]]
+name = "ene-store"
+wrappers = ["ene-host", "ene-host-kernel"]
+reason = "plugins and clients cannot access the core SQLite store directly"
 
 [sources]
 unknown-registry = "deny"

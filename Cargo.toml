@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "apps/ene-host",
     "crates/ene-client-sdk",
     "crates/ene-domain",
     "crates/ene-host-kernel",
