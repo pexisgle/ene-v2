@@ -4,6 +4,12 @@
 
 このディレクトリには ene が目指す構想・用語・機能仕様・設計を置きます。現状を説明する文書は作らず、現在の動作は各パッケージのソースコードとテストで確かめます。
 
+## 決まったことと、変えてよいこと
+
+[設計思想とシステム原則](principles.md)と、[コアが強制する 5 つの安全不変条件](design/work.md#3-1-コアが強制する-5-つの安全不変条件)は、実装の都合では変えません。
+
+それ以外の細かい仕様（型、DB の列、状態、通信のフレーム、数の上限など）は、実装前の案です。作っていて問題に気づいたら、その場で変えてかまいません。変えたときは、同じ変更の中で文書も直します。
+
 ## まず読む文書
 
 ene の目的・設計原則・共通の言葉を押さえたいときは、まず次の 3 つから読んでください。
@@ -37,12 +43,12 @@ ene の目的・設計原則・共通の言葉を押さえたいときは、ま�
 | [中核概念モデル](design/core-concepts.md) | `Presence`（排他常駐）×`Node`、`Tool`×`Expression`（`[[kind:name]]`）、連続タイムラインと統一 `Stimulus`/Attention・キャラ間リレー、頭と手の完全分業 |
 | [ホスト API 仕様](api.md) | HTTP + WebSocket（純粋 JSON の Control WS / PCM・Opus 対応 Voice WS / 端末ペアリング・短命 Blob・汎用プラグイン HTTP API）の通信プロトコル詳細仕様 |
 | [プラグイン拡張（`ene-plugin-abi`）](design/plugins.md) | 完全差し替え可能な Host 単一プラグイン基盤、並列 `on_compact`・観測文脈付き `before_tool` フック、制御 `stdio`＋ローカル HTTP 分離 sidecar、宣言型 MCP ラッパー |
-| [心・記憶・成長の設計](design/mind.md) | 不変 `Profile` と `ene-plugin-memory`（`Growth`/ユーザー前提メモ/`Mind`/`Memory`/`SKILL.md`）、フラグなしタイムライン忘却、ゼロ待ち並列 `on_compact`、4 層プロンプト配置 |
+| [心・記憶・成長の設計](design/mind.md) | 不変 `Profile` と `ene-plugin-memory`（`Growth`/ユーザー前提メモ/`Mind`/`Memory`/`SKILL.md`）、ゼロ待ち並列 `on_compact`、4 層プロンプト配置 |
 | [作業実行・確認・接続保護の設計](design/work.md) | 並列 `WorkSession`、`inbox`（不在時完了保存＋再接続声かけ）、3 段 Auto-First 承認（静的ルール → Auto判断LLM → 頭/本人）、アクセス保護境界 |
 | [クライアント・音声・知覚・表現の設計](design/client.md) | `ene-client-sdk`、OS 再生音エコー除去（AEC）付き音声パイプライン、文章単位の音声×`Expression` 同期、公式デスクトップのローカル Node 束ね統合設計 |
 | [画面操作の設計](design/computer-use.md) | デスクトップが束ねる画面操作ヘルパー、前面/背面・ブラウザ・クリップボード・連続操作対応、誤操作防止ガードと緊急停止 |
 | [ローカル推論ランタイム](design/local-models.md) | 同梱 sidecar プラグイン `apps/ene-plugin-local-runtime`（制御 `stdio`＋推論 HTTP 分離）、カタログ検証導入と任意カスタム GGUF 対応、資源予算 |
-| [モデルとプロバイダー](design/models.md) | 基本 4 モダリティとプラグイン宣言モデル用途（9 役割固定の廃止）、コンテキスト長設定連携、設定 3 層、プロバイダーのプラグイン化 |
+| [モデルとプロバイダー](design/models.md) | 基本 4 モダリティとプラグイン宣言モデル用途（9 役割固定の廃止）、コンテキスト長設定連携、設定 3 層、プロバイダーのプラグイン化、言語モデルの共通の型と推論の持ち回り |
 
 ## 調査資料
 

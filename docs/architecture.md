@@ -68,7 +68,7 @@ flowchart TB
 ### コアが直接所有するもの（最小核）
 1. 型付き `CoreCommand` / `CoreEvent` 状態機械：任意クロージャによる内部状態の直接操作を禁止し、すべての状態遷移を明示的なコマンドとイベントに限定します。プラグインの有効状態・マニフェスト・登録済みフック/ツールはメモリに単一所有し、呼び出しごとのディスク走査を行いません。
 2. 統一 `Stimulus` & Attention 層と排他 `Presence` 管理：発話・テキスト・タッチ・時間経過（ハートビート／アイドル）・画面観測・センサー・予定・作業完了などあらゆる出来事を単一の型 `Stimulus` として受け取り、4 段階の優先度（`Interrupt` / `Queue` / `DropIfBusy` / `Background`）、汎用 `Watch` 購読、コンパニオンごとの単一 `Presence` 排他常駐（後勝ち移動）、複数コンパニオン同席時の一斉推論・発話権調停（0.3 秒出力バッファ）およびキャラクター間会話リレーを司ります。
-3. 連続タイムライン（FTS5 検索対応）・ゼロ待ちバックグラウンド圧縮・不変の `Profile`・並列 `WorkSession` 状態管理：会話部屋で分けないマスター発言ログ（`messages`）とキャラ別タイムライン（`companion_timeline`、忘却はフラグなしの `DELETE`）、過去会話全文検索（`session_search`）、コンテキスト使用率に応じた裏側での非同期スライディング要約と並列 `on_compact` フック発火（世代番号による忘却競合防止付き）、受信箱（`inbox`：不在時も完了時点で履歴保存＋再接続時の声かけ）、独立して並列実行できる `WorkSession` と中断トークンをコアが管理します。
+3. 連続タイムライン（FTS5 検索対応）・ゼロ待ちバックグラウンド圧縮・不変の `Profile`・並列 `WorkSession` 状態管理：会話部屋で分けないマスター発言ログ（`messages`）とキャラ別タイムライン（`companion_timeline`）、過去会話全文検索（`session_search`）、コンテキスト使用率に応じた裏側での非同期スライディング要約と並列 `on_compact` フック発火、受信箱（`inbox`：不在時も完了時点で履歴保存＋再接続時の声かけ）、独立して並列実行できる `WorkSession` と中断トークンをコアが管理します。
 4. 統一ツール実行パイプラインと薄い安全殻：「手（`WorkSession`）」が呼ぶ Host プラグイン由来のツールもリモート `Node` 由来のツールもすべて 1 本のパイプラインで処理し、拒否権（Veto）・有効な `critical` フックの Fail-Closed・実行対象の凍結（`FrozenCall`）＋作業の目的・発端と直前観測の読み取り文脈付与・プラグイン管理境界の分離と `on_stimulus` 改ざん禁止・回答者の区別を強制します。確認は `静的ルール → Auto判断LLM（DecisionModel・ポリシー設定可） → 頭/本人` の 3 段階で最小化し、`Interaction`（確認待ち）は `WorkSession` のチェックポイントと共に DB へ保存して不在・再起動をまたいで再開できます（軽量 OS サンドボックスは各ツール／`Node` 側の標準的な誤操作防止機構として備えます）。
 5. 「頭」と「手」の分業・インライン `Expression` 3 分岐パーサ・任意の `QuickReply` 連結：「頭」は内部即時ツール（外部へ出ないと宣言し利用者が認めた `head_pinned` ツール＋コア操作）と非同期 `work` 委譲のみを持って対話の応答性を最優先し、外部ツールと段階的開示（`tool_search` / `tool_load`）はすべて「手（`WorkSession`）」へ隔離します。LLM 出力ストリームの `[[kind:name]]` タグ（`expr` / `motion` / `look` / `effect` の 4 種固定）は表示・TTS・Body 演出へリアルタイム分離し、任意の `QuickReply`（文途中のぶつ切り禁止）確定後に `dynamic_tail` 引き継ぎで本思考へ繋ぎます。
 6. 基本 4 モダリティのモデル呼び出し機能（優先度付き）とクリーンなプラグイン ABI：コアは `Language` / `Embedding` / `Stt` / `Tts` の基本呼び出し（対話と背景処理の優先度区別付き）と既定モデルだけを持ち、特定プラグイン専用の HTTP エンドポイントや専用経路は持ちません。普段の対面画面は没入感を保ちつつ、設定・管理画面やサードパーティ UI は汎用プラグイン API（`/v1/plugins/*`）とコア API から記憶・心・スキル・作業・ポリシーを確認・編集でき、記憶や承認も外部プロセス製プラグインへ差し替え可能です。
@@ -84,9 +84,42 @@ Wire 仕様・内部ドメイン型・永続化スキーマを明確に分離し
 
 - `ene-domain`：通信にも DB にも依存しない純粋なドメイン型と不変条件（`Stimulus`、`Expression` パーサ、安全不変条件の型など）です。
 - `ene-protocol`：HTTP + WebSocket の Wire DTO と JSON Schema 自動生成を担い、境界で `ene-domain` と明示変換します。
-- `ene-store`（正規化コア SQLite DB `ene.sqlite`）：`companions`, `messages`（マスター発言ログ。話者の名前も発言と一緒に保存）, `companion_timeline`（`(companion_id, message_id)` 複合ユニークによるキャラ別連続履歴。忘却はここからの `DELETE`）, `companion_forgotten_timeline`（復元用退避ペア）, `companion_summaries`（世代番号 `timeline_epoch` 付きキャラ別スライディング要約）, `work_sessions`, `work_runs`, `inbox`, `interactions`, `plugin_states`, `connections`, `model_assignments`, `model_usage` 等を正規化カラム・外部キー・エンティティ単位の楽観的ロック（`revision`）・明示マイグレーションで管理します。WAL モードと `secure_delete = ON` を有効化し、物理消去時は `PRAGMA wal_checkpoint(TRUNCATE)` まで確認します。
+- `ene-store`（正規化コア SQLite DB `ene.sqlite`）：[コア DB の表](#コア-db-の表)を、正規化カラム・外部キー・エンティティ単位の楽観的ロック（`revision`）・明示マイグレーションで管理します。WAL モードと `secure_delete = ON` を有効化し、物理消去時は `PRAGMA wal_checkpoint(TRUNCATE)` まで確認します。
 - プラグイン専用ストレージ：各 Host プラグインには軽量な Host 管理 KV API と、高度な索引（例：記憶プラグインの FTS5 + Vector 用 `memory.sqlite`）を持てる専用データディレクトリ（`<state>/plugins-data/<plugin_id>/`）の 2 層を提供します。`on_history_erased` / `on_companion_deleted` ライフサイクルフックで物理消去を統一保証します。保存データは会話由来と設定に分け、履歴消去では会話由来だけを消します。
 - 資格情報隔離：API キー等の秘密情報は OS キーチェーン（Windows では `ene-host` の状態フォルダーに置く DPAPI 暗号化ファイル、ヘッドレス環境では所有者限定ファイル／環境変数）へ隔離し、平文設定や SQLite へ残しません。
+
+### コア DB の表
+
+表の名前と役割は先に決め、列はその表を使う段階で決めます。後の段階の表は、マイグレーションで足します。どの表も `STRICT` とし、時刻は Unix 時間のミリ秒、設定の表は `revision` を持ちます。
+
+| 段階 | 表 | 役割 |
+| --- | --- | --- |
+| 文字の会話 | `clients` | 端末。表示名・ロール・トークンのハッシュ・最後に見た時刻・`Node` の有効と無効 |
+| | `pairings` | ペアリングの申請。照合コード・秘密値のハッシュ・期限 |
+| | `companions` | コンパニオン。`Profile`・声・アバター |
+| | `companion_places` | 居場所。端末・休み中か・世代番号 |
+| | `messages` | 人とコンパニオンが実際に言ったこと（マスター発言ログ） |
+| | `messages_fts` | 過去の会話の全文検索 |
+| | `companion_timeline` | どの子がどの発言を知っているか。`(companion_id, message_id)` の複合ユニーク |
+| | `companion_summaries` | キャラ別の要約と、どの発言まで含むか |
+| | `turns` | ターンの発端・状態・結果 |
+| | `turn_steps` | ターンの中でモデルへ送った入力と、モデルが返した部品（推論とツール呼び出しを含む） |
+| | `connections`・`connection_checks` | 接続と、最後の疎通確認の結果。鍵は入れない |
+| | `model_assignments`・`model_usage` | モデルの割り当てと使用量 |
+| 記憶 | `plugin_states`・`plugin_kv` | プラグインの設定と小さなデータ。記憶の中身はプラグイン専用の DB に置く |
+| 作業と承認 | `work_sessions`・`work_runs` | 作業と、その途中の保存 |
+| | `interactions`・`inbox`・`notices` | 確認、受信箱、未読の報告 |
+| 乗り換えまで | `watches`・`companion_quiet` | 見守りの条件と、「静かにして」の期限 |
+
+最初に要る 3 つの表の列は次のとおりです。
+
+| 表 | 列 |
+| --- | --- |
+| `messages` | `position`（通し番号）、`id`、`speaker_kind`（`user`・`companion`）、`companion_id`、`speaker_name`（記録が消えても出せるように一緒に持つ）、`turn_id`、`utterance_id`、`client_id`、`input`（`typed`・`voice`。利用者の発言だけ）、`text`、`attachments`、`interrupted`、`client_message_id`（送り直しを 1 回だけ受け取るため）、`created_at` |
+| `turns` | `id`、`companion_id`、`cause_kind`（発端の `Stimulus` の種類）、`cause_label`（画面の見出し）、`cause_text`（モデルへ見せる文）、`utterance_id`、`client_id`、`state`、`failure_reason`、`started_at`、`ended_at` |
+| `turn_steps` | `turn_id`、`position`、`kind`（`input`・`response`・`tool_result`）、`parts`（[共通の型](design/models.md#7-1-呼び出しと応答)の部品）、`connection_id`、`model` |
+
+`turns` と `turn_steps` はそのコンパニオンだけの記録です。履歴 API・過去会話検索・ほかのコンパニオンには出しません（画面の見出しに使う `cause_kind` と `cause_label` を除く）。
 
 ---
 

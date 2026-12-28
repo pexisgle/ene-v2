@@ -32,6 +32,17 @@
 
 [RisuAI](https://github.com/kwaroran/Risuai/blob/main/src/ts/process/memory/hypav3.ts) の複数の想起手掛かりを参考に、全文・意味・時間・関連およびスコープ分離（`Companion` / `Shared`、および「手」専用の作業先 `Context`）を利用します。[Graphiti](https://help.getzep.com/v2/graphiti/getting-started/overview) や [A-Mem](https://arxiv.org/html/2502.12110) は比較対象にとどめ、全記憶をグラフ DB へは入れません。[MemoryBank](https://arxiv.org/abs/2305.10250) 等の時間減衰の考え方も固定の自動消去式には変換しません。検索基盤には [SQLite FTS5](https://www.sqlite.org/fts5.html) の trigram 全文検索と、SQLite BLOB に保存した埋め込みベクトルの Rust 内コサイン類似度計算によるハイブリッド検索を採用します。
 
+<a id="alpha-reasoning"></a>
+### 推論の持ち回り
+
+[OpenCode](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/session/runner/to-llm-message.ts)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/llm/llm-pi-ai/src/prefix-binding.ts)、[Hermes Agent](https://github.com/NousResearch/hermes-agent/blob/main/agent/turn_context.py) は、どれも推論と提供元の署名を会話と一緒に保存し、ターンをまたいで返します。ene も同じ形にします（[設計](design/models.md#7-2-推論の持ち回り)）。
+
+- OpenCode：別のモデルや別の鍵へは署名を送らず、読める推論の文だけを渡します。
+- DeepSeek Harness：推論を作ったときに送った内容の照合値を保存し、次に送る内容と合わない推論を外します。
+- Hermes Agent：想起した記憶などを足した「送ったままの文」を発言と一緒に保存し、次のターンでも同じ文を送ります。提供元が署名を断ったら、その推論を外して送り直します。
+
+提供元の決まりは [Claude](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)、[OpenAI](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged.md)、[Gemini](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures)、[DeepSeek](https://api-docs.deepseek.com/guides/thinking_mode) の文書で確かめました。
+
 <a id="alpha-permissions"></a>
 ### 権限・隔離
 
