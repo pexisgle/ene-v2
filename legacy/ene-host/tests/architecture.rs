@@ -8,12 +8,12 @@ use std::path::Path;
 
 const RULES: &[(&str, &str, &str)] = &[
     (
-        "crates/ene-core",
+        "legacy/ene-core",
         r"\bene_(?:rpc|host|client)\b",
         "core cannot depend on the wire protocol or an app",
     ),
     (
-        "apps/ene-host/src/server",
+        "legacy/ene-host/src/server",
         r"\bArc\s*<\s*(?:tokio::sync::|std::sync::)?(?:Mutex|RwLock)\b|\b(?:static\s+mut|OnceLock|LazyLock)\b",
         "RPC must use the actor handle for mutable state",
     ),
@@ -38,14 +38,13 @@ fn the_workspace_holds_its_boundaries() -> Result<()> {
             Ok((scope, Regex::new(pattern)?, reason))
         })
         .collect::<Result<Vec<_>>>()?;
-    let store = Path::new("apps/ene-host/src/store.rs");
+    let store = Path::new("legacy/ene-host/src/store.rs");
     ensure!(root.join(store).is_file(), "missing {}", store.display());
     let module = Regex::new(r"\bcrate::([a-z_][a-z0-9_]*)")?;
     // A record is only named by the module that keeps all of them.
     let records = Regex::new(r"(?i)\b(?:FROM|INTO|UPDATE)\s+records\b")?;
     let mut failures = Vec::new();
-    let walker = WalkBuilder::new(root.join("apps"))
-        .add(root.join("crates"))
+    let walker = WalkBuilder::new(root.join("legacy"))
         .standard_filters(false)
         .build();
     for entry in walker {

@@ -2591,65 +2591,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ene-host"
-version = "0.1.8"
-dependencies = [
- "agent-client-protocol",
- "anyhow",
- "apple-native-keyring-store",
- "async-stream",
- "axum",
- "base64 0.23.1",
- "bytes",
- "clap",
- "connectrpc",
- "croner",
- "directories",
- "dunce",
- "ene-core",
- "ene-rpc",
- "ene-sidecar",
- "ene-workspace",
- "futures-util",
- "getrandom 0.4.3",
- "hex",
- "http",
- "http-body-util",
- "ignore",
- "image",
- "io-lifetimes 3.0.2",
- "jiff 1.1.0",
- "jsonschema",
- "keyring-core",
- "parking_lot 0.13.0",
- "private-fs",
- "regex",
- "reqwest 0.13.5",
- "reqwest-websocket",
- "rig-core",
- "rig-reqwest",
- "rmcp",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "subtle",
- "sysinfo 0.40.5",
- "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "walkdir",
- "windows-native-keyring-store",
- "zbus-secret-service-keyring-store",
- "zip",
-]
-
-[[package]]
 name = "ene-platform-os"
 version = "0.1.8"
 dependencies = [
@@ -5682,6 +5623,65 @@ name = "lebe"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
+
+[[package]]
+name = "legacy-ene-host"
+version = "0.1.8"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "apple-native-keyring-store",
+ "async-stream",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "clap",
+ "connectrpc",
+ "croner",
+ "directories",
+ "dunce",
+ "ene-core",
+ "ene-rpc",
+ "ene-sidecar",
+ "ene-workspace",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "http",
+ "http-body-util",
+ "ignore",
+ "image",
+ "io-lifetimes 3.0.2",
+ "jiff 1.1.0",
+ "jsonschema",
+ "keyring-core",
+ "parking_lot 0.13.0",
+ "private-fs",
+ "regex",
+ "reqwest 0.13.5",
+ "reqwest-websocket",
+ "rig-core",
+ "rig-reqwest",
+ "rmcp",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "subtle",
+ "sysinfo 0.40.5",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "walkdir",
+ "windows-native-keyring-store",
+ "zbus-secret-service-keyring-store",
+ "zip",
+]
 
 [[package]]
 name = "libc"

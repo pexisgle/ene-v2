@@ -1,14 +1,14 @@
 [workspace]
 members = [
-    "apps/ene-client",
-    "apps/ene-host",
-    "crates/ene-core",
     "crates/ene-platform-os",
-    "crates/ene-rpc",
     "crates/ene-sidecar",
     "crates/ene-vrm-wgpu",
     "crates/ene-workspace",
     "host-plugins/web-search",
+    "legacy/ene-client",
+    "legacy/ene-core",
+    "legacy/ene-host",
+    "legacy/ene-rpc",
 ]
 resolver = "3"
 
@@ -75,9 +75,9 @@ directories = "6"
 dunce = "1"
 earshot = "2.0.0"
 embed-resource = "3"
-ene-core = { path = "crates/ene-core" }
+ene-core = { path = "legacy/ene-core" }
 ene-platform-os = { path = "crates/ene-platform-os" }
-ene-rpc = { path = "crates/ene-rpc" }
+ene-rpc = { path = "legacy/ene-rpc" }
 ene-sidecar = { path = "crates/ene-sidecar" }
 ene-vrm-wgpu = { path = "crates/ene-vrm-wgpu" }
 ene-workspace = { path = "crates/ene-workspace" }

@@ -36,7 +36,7 @@ wildcards = "allow"
 # reach `ene-rpc` through another one.
 [[bans.deny]]
 name = "ene-rpc"
-wrappers = ["ene-client", "ene-host"]
+wrappers = ["ene-client", "legacy-ene-host"]
 reason = "only the two programs speak the wire protocol"
 
 [sources]

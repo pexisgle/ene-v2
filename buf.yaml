@@ -1,6 +1,6 @@
 version: v2
 modules:
-  - path: crates/ene-rpc
+  - path: legacy/ene-rpc
 lint:
   use:
     - STANDARD
