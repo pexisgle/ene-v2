@@ -34,6 +34,8 @@ Read README.md and the specifications under docs/ for the area you touch before 
 
 Read [principles](docs/principles.md) first when touching target design docs or resolving trade-offs.
 
+The detailed specs (types, DB columns, states, frames, limits) are a starting point. When the implementation shows a problem with one, change it and update docs/ in the same change. This does not cover the principles or the safety invariants below.
+
 **Crate boundaries** ([architecture](docs/architecture.md))
 
 - Separate `ene-domain` (pure types and invariants), `ene-protocol` (HTTP + WebSocket DTOs and JSON Schema), `ene-plugin-abi` (Host plugin contract), `ene-store` and `ene-host-kernel`.
@@ -46,7 +48,7 @@ Read [principles](docs/principles.md) first when touching target design docs or 
 - Change host state only through the typed `CoreCommand` / `CoreEvent` state machine.
 - Translate failures into typed HTTP / WebSocket `ErrorReason` responses.
 - Bind each paired device token to its `client_id` and to the `presence` / `node` roles.
-- Keep each companion on at most one `Presence` at a time (last-caller handoff) with one continuous timeline (`messages` + `companion_timeline`; forgetting deletes from `companion_timeline` without flags). Do not split history into chat rooms.
+- Keep each companion on at most one `Presence` at a time (last-caller handoff) with one continuous timeline (`messages` + `companion_timeline`). Do not split history into chat rooms.
 - Keep "Head" (dialogue) unblocked: Head holds only pinned internal tools and non-blocking `work` delegation; all external/Node/MCP calls and `Interaction` waits run in concurrent `WorkSession`s.
 - Treat voice transcripts and typed text alike.
 

@@ -19,7 +19,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 
 ### 特定プラグイン専用 API を持たないクリーンなコア境界
 コア（`ene-host-kernel`）は「連続タイムライン（`messages` + `companion_timeline`、FTS5 全文検索 `session_search` 付き）・バックグラウンド要約スナップショット・不変 `Profile`・並列 `WorkSession`・統一 `Stimulus`/Attention・薄い安全不変条件・基本 4 モダリティ呼び出し（優先度付き）」だけを単一所有します。
-記憶や承認といった特定プラグイン専用の HTTP エンドポイントや非公開経路（旧 `memory_store` / `approval_store` / `summary_writer`）はコアに設けません。代わりにすべての Host プラグインが汎用プラグイン HTTP API 3 本（設定 `PUT /v1/plugins/{id}`、データ初期化 `DELETE /v1/plugins/{id}/data`、固有リソース参照・操作パススルー `POST /v1/plugins/{id}/action`）と標準フック・コアコールバック（並列 `on_compact`・`before_turn`・観測文脈付き `before_tool`・タイムライン忘却等）を対等に使えるようにすることで、設定・管理画面からの確認・編集と外部プロセス製プラグインへの差し替えを両立します。
+記憶や承認といった特定プラグイン専用の HTTP エンドポイントや非公開経路（旧 `memory_store` / `approval_store` / `summary_writer`）はコアに設けません。代わりにすべての Host プラグインが汎用プラグイン HTTP API 3 本（設定 `PUT /v1/plugins/{id}`、データ初期化 `DELETE /v1/plugins/{id}/data`、固有リソース参照・操作パススルー `POST /v1/plugins/{id}/action`）と標準フック・コアコールバック（並列 `on_compact`・`before_turn`・観測文脈付き `before_tool` 等）を対等に使えるようにすることで、設定・管理画面からの確認・編集と外部プロセス製プラグインへの差し替えを両立します。
 
 ---
 
@@ -51,7 +51,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
   "tools": [ ... ],                             // このプラグインが提供するツール定義（各ツールは exposure: "head_pinned"|"work"［省略時］、risk: "read_only"|"mutating"|"external"、command: bool を宣言）
   "providers": [ ... ],                         // このプラグインが提供するモデルプロバイダー種別
   "work_harnesses": [ ... ],                    // このプラグインが提供する作業戦略（WorkHarness）
-  "stimulus_sources": false                     // 自発的に Stimulus を発行するか（例: スケジュール）
+  "stimulus_sources": false                     // 自発的に Stimulus を発行するか（送れるのは schedule.due と plugin.event だけ）
 }
 ```
 
@@ -86,14 +86,20 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 
 | フック名 | 実行タイミング | 主な用途 | 許可される戻り値 |
 | --- | --- | --- | --- |
-| `on_stimulus` | 刺激が Attention 層へ届いた直後 | プライバシーマスク、重複・頻度制御、軽量選別（見守り） | `Continue` / `Mutate(payload_only)` / `Drop` |
+| `on_stimulus` | 刺激が Attention 層へ届いた直後 | プライバシーマスク、重複・頻度制御、軽量選別（見守り） | `Continue` / `Mutate(payload_only)` / `Drop`（[捨ててよい種類](core-concepts.md#stimulus-の種類)だけ） |
 | `before_turn` | 対話ターン（または `WorkSession`）のプロンプト構築時 | `Growth`・ユーザー前提メモ・`Mind`・想起 `Memory`・（「手」のみ）`Skill` / `context_memory`・`AmbientState` の注入 | `PromptContribution { static_prefix?, dynamic_tail? }` |
 | `before_tool` | **「手（`WorkSession`）」のすべての外部ツール実行直前**（ホストプラグイン・MCP・Node 共通）。`FrozenCall` に加え読み取り専用の `ToolApprovalContext`（作業セッションの目的と発端 `origin`・直前ステップの観測テキスト／最新 `blob_ids`）を受け取る。「頭」の `head_pinned` ツールでは呼ばれない | 3段承認ゲート（静的ルール → Auto判断LLM → 回答者指定 `Interaction` 待機）、カスタム禁止ルール | `Continue` / `Deny(reason)` / `Suspend(InteractionRequest)` |
 | `after_tool` | ツール実行完了後（「頭」の `head_pinned` ツールを含む） | 監査ログ、メトリクス、観察 | なし（通知のみ） |
-| `on_compact` | バックグラウンド会話圧縮の実行時（**コアの要約生成と並列に発火**）。対象メッセージ範囲 ID・タイムライン世代番号 `timeline_epoch`・生ログ断片（発言ごとの ID と、ほかのコンパニオンが忘れた発言の印付き）を受け取る | エピソード記憶・`Mind`・ユーザー前提メモの抽出整理、長期熟成 `Slow Reflection`（ID 範囲と世代番号に基づく冪等更新） | `Ok` / `Err` |
+| `on_compact` | バックグラウンド会話圧縮の実行時（**コアの要約生成と並列に発火**）。対象メッセージ範囲 ID と、発言ごとの ID を付けた生ログ断片を受け取る | エピソード記憶・`Mind`・ユーザー前提メモの抽出整理、長期熟成 `Slow Reflection`（ID 範囲に基づく冪等更新） | `Ok` / `Err` |
 | `on_action` | 設定・管理画面やクライアントから `POST /v1/plugins/{id}/action` が呼ばれたとき | プラグイン固有のリソース取得・編集（記憶・心・`SKILL.md` 一覧管理、監査ログ取得等） | 任意の JSON 応答 |
 | `on_history_erased` | 履歴の全消去（`POST /v1/history/erase`）またはプラグインデータ初期化（`DELETE /v1/plugins/{id}/data`）のとき | プラグイン側ストレージからの物理消去。`scope` が `conversation`（履歴の全消去）なら会話由来のデータだけ、`all`（データ初期化）ならすべてを消す | `Ok` / `Err` |
 | `on_companion_deleted` | コンパニオン削除時（または `?companion_id=` 付きデータ初期化時） | 該当コンパニオンの個別データの物理消去。全員で使う `Shared` の記憶と監査ログは残す | `Ok` / `Err` |
+
+#### `on_stimulus` の決まり
+
+- 受け取る種類を `kinds` に宣言します（例：`{ "event": "on_stimulus", "kinds": ["presence.observation", "node.event"], "critical": false }`）。宣言していない種類では呼ばないので、普段の返事は遅くなりません。
+- 捨ててよくない種類に `Drop` を返したときは、`Continue` として扱い、警告を記録します。
+- `Mutate` で書き換えた本文は、履歴・検索・モデルのすべてに使います。
 
 ### 3-2. コアが強制する安全不変条件
 
@@ -115,8 +121,8 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 ### 3-4. `before_turn` の構造化 2 スロット（プロンプトキャッシュ保護）
 
 `before_turn` フックは会話履歴やユーザー入力を直接書き換えられません。以下の 2 スロットへの追記のみを許可し、プラグイン ID 昇順で決定的に結合することで LLM のプレフィックスキャッシュを維持します。
-- `static_prefix`：セッションや端末切り替えをまたいでキャッシュされる静的先頭です（`Profile` の直後に配置。例：`Growth`・ユーザー前提メモ）。
-- `dynamic_tail`：ターンごとに変わり、会話ログへ保存されない動的末尾です（会話履歴の後ろに配置。Presence の `body` カタログ・`SpeechGuide` に加え、`Mind`、想起 `Memory`、「手」専用の `Skill` 一覧・`context_memory`、`AmbientState`、滞留通知など）。
+- `static_prefix`：端末切り替えをまたいでキャッシュされる静的先頭です（`Profile` の直後に配置。例：`Growth`・ユーザー前提メモ）。途中で変わっても、先頭は次の会話圧縮まで書き換えず、新しい本文を次のターンの末尾に 1 回載せます。
+- `dynamic_tail`：ターンごとに変わる動的末尾です。送った内容はターンの記録に残し、次のターンからは履歴の一部として同じ文のまま送ります。前に送ったものと同じ本文は、コアが省きます（会話履歴の後ろに配置。Presence の `body` カタログ・`SpeechGuide` に加え、`Mind`、想起 `Memory`、「手」専用の `Skill` 一覧・`context_memory`、`AmbientState`、滞留通知など）。
 
 ### 3-5. 有効な critical プラグインが落ちているときの扱い
 
@@ -196,7 +202,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 
 - 双方向 JSON-RPC 契約（制御プレーン）では次のメソッドを使います。
   - Host → Plugin：`plugin/initialize`, `plugin/shutdown`, `hook/invoke`, `hook/resume_interaction`, `tool/call`, `action/invoke`, `provider/open`, `provider/lifecycle`, `work/{start,input,cancel}`（`work_harnesses` を宣言したプラグインのみ）。
-  - Plugin → Host（コアコールバック）：`host/storage.{get,set,delete,list}`, `host/model.call`（宣言済み `model_slots` 経由の推論依頼。`priority: "interactive"|"work"|"background"` 埋め込み時の `purpose: "query"|"document"`、ローカルの接続だけを使う `local_only` を指定可）, `host/history.search`（該当キャラの `companion_timeline` 上の読み取り専用過去会話検索）, `host/timeline.{forget,restore}`（`companion_timeline` からの指定メッセージ範囲 `DELETE` と退避ペアからの復元、および `timeline_epoch` 更新）, `host/stimulus.emit`（`stimulus_sources: true` のみ）, `host/model_assignments.apply`（`model_lifecycle` 能力のみ）, `host/tool.{search,load,call}` と `host/work.{report,ask,save_state,finish}`（実行中の作業を受け持つプラグインのみ）。
+  - Plugin → Host（コアコールバック）：`host/storage.{get,set,delete,list}`, `host/model.call`（宣言済み `model_slots` 経由の推論依頼。[共通の型](models.md#7-1-呼び出しと応答)でやり取りする。`priority: "interactive"|"work"|"background"` 埋め込み時の `purpose: "query"|"document"`、ローカルの接続だけを使う `local_only` を指定可）, `host/history.search`（該当キャラの `companion_timeline` 上の読み取り専用過去会話検索）, `host/stimulus.emit`（`stimulus_sources: true` のみ）, `host/model_assignments.apply`（`model_lifecycle` 能力のみ）, `host/tool.{search,load,call}` と `host/work.{report,ask,save_state,finish}`（実行中の作業を受け持つプラグインのみ）。
 - 制御とデータプレーンの分離（パイプ詰まり防止）のため、LLM トークンストリーム・24 kHz TTS 音声・16 kHz STT 音声・画像埋め込みなどの連続データを単一の `stdio` NDJSON パイプへ詰め込む Head-of-Line Blocking や Base64 変換負荷を避け、`ene-plugin-local-runtime` 等のプロバイダープラグインは `provider/open` で `http://127.0.0.1:<port>`（一時 API キー付きのローカル HTTP エンドポイント）を返し、実データのストリーミングはホストからローカル HTTP へ直接接続します（軽量テキストのみの独自外部プロバイダー向けに `stream/chunk` 通知も利用可能とします）。
 
 ### 5-3. 宣言型 MCP ラッパー形式（`mcp_servers` ＋ `settings`）
@@ -269,7 +275,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 | Plugin → Host | `host/work.save_state` | 次の `WorkRun` や再起動の後へ引き継ぐ状態を保存する（`host/tool.call` が `Suspend` 確認待ちに入った際は、同一ステップ内の確定済み並列 `tool_calls` 結果を含むチェックポイント保存を必須とする） |
 | Plugin → Host | `host/work.finish` | 結果を返して `WorkRun` を終える |
 
-- モデルは `host/model.call` で使います。API キーはプラグインへ渡しません。
+- モデルは `host/model.call` で使います。API キーはプラグインへ渡しません。応答で受け取った部品は、推論と `provider_data` も含めて、そのまま次の呼び出しへ渡します（[推論の持ち回り](models.md#7-2-推論の持ち回り)）。
 - 呼び出しはすべて `run_id` に結び付けます。受け持っていない、または終わった `WorkRun` からの呼び出しは断ります。
 - **外部の ACP エージェント**は、ACP ブリッジがこの契約へ読み替えます。ene のツールは 1 つの MCP サーバーとして `session/new` で渡し、エージェントからの `session/request_permission` は `before_tool` へ回します。どの ACP エージェントもそのまま動きます。ただし、エージェントが自前のツールを許可を求めずに使った分は、ene の承認にも監査にも現れません。接続の設定画面でそのことを示します。
 

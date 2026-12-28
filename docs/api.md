@@ -63,19 +63,59 @@ Control WS は **テキストフレーム（UTF-8 JSON）のみ** を送受信�
 {
   "v": 1,                       // プロトコルバージョン
   "type": "turn.delta",         // メッセージ種別（dot 区切り）
-  "id": "msg_01J...",           // 任意の相関 ID（応答対応・冪等性用）
-  "seq": 42,                    // Host → Client 配信の単調増加連番（差分レジューム用。Client → Host は省略）
+  "id": "<uuid>",               // 送り手が付ける ID。Client → Host では、付けると返事（reply）が返る
+  "seq": 42,                    // Host → Client 配信の連番。session_id ごとに 1 から数える（差分レジューム用。Client → Host と reply では省略）
   "payload": { ... }            // 種別ごとの本文
 }
 ```
 
+#### ID と順序
+
+- 発言・ターン・作業・確認・呼び出しなどの ID は、すべて標準の書き方の UUIDv7 です。クライアントが ID を作るときも同じです。コンパニオン・端末・プラグインの ID は、`ene` や `desk-main-01` のような文字列のままです。
+- 順序は ID や時刻では決めません。発言は、ホストが保存するときに振る通し番号の順に並べます。時計が戻っても並びは崩れません。
+- `GET /v1/history` の `before` と `after` には発言の ID を渡し、ホストが通し番号に直します。その発言がもうないときは `410 Gone`（`reason: "cursor_gone"`）を返すので、クライアントは履歴を読み直します。
+
+#### 返事（`reply`）
+
+クライアントが `id` を付けて送ったフレームには、ホストが必ず `reply` を 1 つ返します。
+
+```jsonc
+{ "v": 1, "type": "reply", "id": "<送った ID>", "payload": { "ok": true, "result": { "utterance_id": "<uuid>" } } }
+{ "v": 1, "type": "reply", "id": "<送った ID>", "payload": { "ok": false, "error": { "reason": "changed_elsewhere", "message": "..." } } }
+```
+
+- `result` の中身は送った種別ごとに決めます。断るときの `error` は [HTTP のエラー](#エラー応答フォーマット)と同じ形です。
+- `reply` が表すのは、受け付けたかどうかです。ターンや作業の結末は、それぞれのイベントで知らせます。
+- 返事が届かなかったら、同じ `id` で送り直します。ホストは二重に実行せず、同じ返事を返します。
+- 生存確認や見守りの観測のように、返事の要らないものは `id` を付けずに送ります。`hello` には `reply` ではなく `welcome` を返します。
+
+#### 上限と切断
+
+値は仮のもので、試してから決めます。
+
+| 項目 | 値 |
+| --- | --- |
+| 1 フレームの大きさ | 1 MiB まで |
+| 再送用に持つイベント | 1,000 件または 4 MiB まで。切断から 5 分間 |
+
+| 切断の番号 | 理由 | 自動でつなぎ直すか |
+| --- | --- | --- |
+| `4001`・`4003` | 認証の失敗・許可がない | いいえ。ペアリングを案内する |
+| `4004` | 同じ端末の新しい接続に置き換えた | いいえ |
+| `4006` | 版が合わない | いいえ。更新を案内する |
+| `4008` | 最初の `hello` が来ない | はい |
+| `4009` | 受け取りが遅く、再送用の上限を超えた | はい。今の状態を受け取り直す |
+| `1003` | Binary フレームを送った | いいえ |
+| `1009` | フレームが大きすぎる | はい。同じものは送らない |
+| `1012` | ホストの再起動 | はい |
+
 #### 版の合わない接続
 
-1.0 までは、版をまたぐ互換を約束しません。`hello` の `v` にホストが対応していなければ、`reason: "unsupported_version"` とホストが対応する版の一覧を返して接続を閉じます。クライアントは、どちらを更新すればよいかを利用者に示します。`GET /v1/health` でも、つなぐ前に対応する版を確かめられます。
+1.0 までは、版をまたぐ互換を約束しません。`hello` の `v` にホストが対応していなければ、`reason: "unsupported_version"` とホストが対応する版の一覧を返し、`4006` で接続を閉じます。クライアントは、どちらを更新すればよいかを利用者に示します。`GET /v1/health` でも、つなぐ前に対応する版を確かめられます。
 
 ### 3-2. 接続確立（`hello` → `welcome`）とロール宣言
 
-1 つの接続はトークンに許可された範囲内で `presence` と `node` の **片方または両方** を宣言します。宣言内容が変わった場合は同じ接続上で `client.update` を送り直します。
+1 つの接続はトークンに許可された範囲内で `presence` と `node` の **片方または両方** を宣言します。宣言内容が変わった場合は同じ接続上で `client.update` を送ります。変わった所だけでなく `presence`・`node`・`watch_kinds` の全体を送り、Host は丸ごと置き換えます。
 
 **Client → Host: `hello`**
 ```jsonc
@@ -86,7 +126,7 @@ Control WS は **テキストフレーム（UTF-8 JSON）のみ** を送受信�
     "auth": { "token": "..." },                 // HTTP Bearer 済みなら省略可
     "client_id": "desk-main-01",                // トークンに束縛された安定 ID と一致必須
     "label": "My Windows PC",                   // 表示名（最大 256 文字）
-    "session_id": "sess_...",                   // 任意：直前セッションからの復帰時
+    "session_id": "<uuid>",                     // 任意：直前セッションからの復帰時
     "last_seq": 41,                             // 任意：差分レジューム要求
     "watch_kinds": ["window.focus", "window.blur", "window.title_change"], // 任意：見張れる出来事。どちらのロールでも宣言できる
     "presence": {                               // Presence ロールを持たない場合は null/省略
@@ -117,7 +157,7 @@ Control WS は **テキストフレーム（UTF-8 JSON）のみ** を送受信�
         }
       ],
       "unfinished": [                           // 実行中または結果を渡し損ねた call_id 一覧
-        { "call_id": "call_01J...", "state": "running" }
+        { "call_id": "<uuid>", "state": "running" }
       ]
     }
   }
@@ -136,7 +176,7 @@ Control WS は **テキストフレーム（UTF-8 JSON）のみ** を送受信�
 | `effects` | `[[effect:<name> ...]]` | `"effect"` |
 
 Host → Client: `welcome`
-- `last_seq` が指定され、かつ `session_id` が有効で Host のリングバッファ内に収まっていれば `mode: "resumed"` を返し、`last_seq + 1` 以降のイベントを順に配信します。
+- `last_seq` が指定され、かつ `session_id` が有効で Host の[再送用のバッファ](#上限と切断)内に収まっていれば `mode: "resumed"` を返し、`last_seq + 1` 以降のイベントを順に配信します。
 - それ以外なら `mode: "snapshot"` を返し、直後にフル状態（`state.snapshot`、Presence 向けには `state.settings`）を送信します。
 - `node` ロールのみの接続には確認カード詳細などの機密を含む `interactions` や `state.settings` を配信せず、安全ガード用の最小フラグ `state.guard`（`{ "interaction_pending": bool }`）のみを配信します（最小権限）。
 
@@ -145,6 +185,7 @@ Host → Client: `welcome`
 コンパニオンがどの端末にいるかは Host が決めて持ちます。`hello` と `client.update` は居場所を変えず、接続した端末は `state.presences` の `active_companion_ids` で今の居場所を知るだけです。スリープから戻った PC が自動で再接続しても、外出先の端末からコンパニオンを連れ戻すことはありません。
 
 - Presence → Host: `companion.call` `{ "companion_id": "ene" }`：利用者が「呼び出す」「呼び戻す」を選んだときだけ送ります。後勝ちでこの端末へ移り、元の端末には `state.presences` で知らせます。
+  - 話している途中なら、返事は止めません。Host は新しい端末へ、`turn.delta` の `cleared: true` に続けてそこまでの全文を送り、その後の文字も新しい端末へ送ります。声は元の端末へ `voice.stop` を送って止め、次の文から新しい端末で話します。
 - Presence → Host: `companion.dismiss` `{ "companion_id": "ene" }`：この端末にいるコンパニオンを休ませます。次に呼び出されるまで、どの端末にも現れません。
 - まだ居場所のないコンパニオンと、居た端末の切断が確定した（[3-3](#3-3-状態同期stateと生存確認)）コンパニオンは、次につながった Presence へ Host が置きます。休ませたコンパニオンは対象にしません。
 - Host は居場所を世代番号付きで保存します。番号は居場所が変わるたびに進み、移る前の端末あてに始まった出力や操作を見分けるのに使います。
@@ -162,14 +203,14 @@ Presence からのテキスト入力・タッチ・画面見守り、および N
 
 `watch_kinds` で宣言した出来事は、`presence` ロールを持つ端末なら画面とウィンドウの変化を `presence.observation` で、それ以外（センサーや外部通知、および `node` だけの端末）は `node.event` で送ります。`watch_ids` はどちらにも付けられます。
 
-`user.text` を受け付けた Host は、同じ `id` を付けた `stimulus.accepted` `{ "utterance_id": "<uuid>" }` を返します。値の意味は [3-5](#3-5-対話ストリームと-expressionhost--presence) のとおりで、同じ `id` の再送には同じ値を返します。
+`user.text` には必ず `id` を付けます。受け付けた Host は、[`reply`](#返事reply) の `result` で `utterance_id` を返します。値の意味は [3-5](#3-5-対話ストリームと-expressionhost--presence) のとおりで、同じ `id` の再送には同じ値を返します。
 
 ```jsonc
 {
   "type": "stimulus.emit",
-  "id": "client_msg_01J...",                    // ユーザー入力の冪等 ID（再送を 1 回だけ受理）
+  "id": "<uuid>",                               // ユーザー入力の冪等 ID（再送を 1 回だけ受理）
   "payload": {
-    "kind": "user.text",                        // user.text | presence.touch | presence.observation | node.event
+    "kind": "user.text",                        // user.text | presence.touch | presence.observation | node.event（ホストの中で生まれる種類は送れない）
     "urgency": "interrupt",                     // interrupt | queue | drop_if_busy | background
     "target_companion_id": "ene",               // 答える相手。省略時はこの Presence の active_companion_ids 内で発言権を調停
     "content": {
@@ -187,11 +228,12 @@ Presence からのテキスト入力・タッチ・画面見守り、および N
 
 利用者の発言 1 つに、Host は `utterance_id`（UUID。音声入力では `voice.start` の値）を 1 つ対応させます。その発言から始まったターンは、すべて `origin_utterance_id` にこの値を持ちます。複数のコンパニオンが同席していれば 1 つの発言から複数のターンが始まり、掛け合いで続いたターンも同じ値を引き継ぎます。予定や自発の声かけのように、利用者の発言から始まっていないターンでは省略します。
 
-- `turn.state`：`{ companion_id, turn_id, origin_utterance_id?, origin_client_id?, phase: "quick_reply"|"thinking"|"speaking"|"completed"|"stopped"|"failed", failure?: { reason, retracted_text? } }`
+- `turn.state`：`{ companion_id, turn_id, origin_utterance_id?, origin_client_id?, phase: "quick_reply"|"thinking"|"speaking"|"completed"|"stopped"|"failed"|"yielded", failure?: { reason, retracted_text? } }`
   - `QuickReply` を使うターン（相手が 1 体に決まっているときだけ）では `phase: "quick_reply"`（TTFT 待ちは思考モーション、即応発話中は指定モーション）→ `phase: "thinking"`（本思考）→ `phase: "speaking"` の順に遷移します。
+  - 各状態の意味は[ターンの状態](design/core-concepts.md#ターンの状態)に定めます。
 - `turn.delta`：`{ companion_id, turn_id, origin_utterance_id?, phase: "quick_reply"|"main", text }` または `{ ..., cleared: true }`（表示用テキストのみ。許可 4 種の `[[...]]` タグは除去済み）
 - `turn.expression`：音声出力 OFF（または音声なしターン／無言反応）のときに配信される身体表現イベント `{ companion_id, turn_id, origin_utterance_id?, expressions: [{ kind, name, params }] }`。音声 ON のときは Voice WS の `voice.segment_start` へ文章単位で載せて再生開始と同期します。
-- `chat.message`：確定して SQLite に保存されたメッセージ `{ id, speaker_kind, companion_id?, turn_id?, origin_utterance_id?, origin_client_id?, witness_companion_ids, text, created_at }`（キャラ視点の連続表示にも、別端末で同時並行した会話の並列 UI 表示にもそのまま使える正規化ペイロード）。
+- `chat.message`：確定して SQLite に保存されたメッセージ `{ id, speaker_kind: "user"|"companion", companion_id?, speaker_name, turn_id?, cause?: { kind, label }, origin_utterance_id?, origin_client_id?, witness_companion_ids, input?: "typed"|"voice", text, attachments, interrupted, created_at }`（`cause` は、利用者の発言ではないきっかけで話したときの見出し。キャラ視点の連続表示にも、別端末で同時並行した会話の並列 UI 表示にもそのまま使える正規化ペイロード）。
 
 ### 3-6. 汎用確認 `Interaction`（承認カード等のやり取り）
 
@@ -200,9 +242,10 @@ Presence からのテキスト入力・タッチ・画面見守り、および N
   {
     "type": "interaction.open",
     "payload": {
-      "interaction_id": "int_01J...",
+      "interaction_id": "<uuid>",
+      "display": "open",                        // open（カードを開く） | badge（印だけを出す）
       "companion_id": "ene",
-      "scope": { "kind": "run", "id": "run_01J..." },
+      "scope": { "kind": "run", "id": "<uuid>" },
       "title": "メールを送信",
       "source_label": "Mail MCP",
       "operation": "mail.send",
@@ -220,11 +263,11 @@ Presence からのテキスト入力・タッチ・画面見守り、および N
   }
   ```
 - **Presence → Host: `interaction.answer`**
-  `{ "interaction_id": "int_01J...", "choice_id": "allow_once" }`
+  `{ "interaction_id": "<uuid>", "choice_id": "allow_once" }`
 - **Presence → Host: `interaction.defer`**
-  `{ "interaction_id": "int_01J..." }`（カードを「あとで答える」で閉じた。確認は保留のまま残り、声・文字でも後から答えられる。`state.guard` の `interaction_pending` は、カードを表示している Presence がある間だけ `true` になる）
+  `{ "interaction_id": "<uuid>" }`（カードを「あとで答える」で閉じた。確認は保留のまま残り、声・文字でも後から答えられる。`state.guard` の `interaction_pending` は、カードを表示している Presence がある間だけ `true` になる）
 - **Host → Presence: `interaction.closed`**
-  `{ "interaction_id": "int_01J...", "reason": "answered"|"cancelled"|"expired" }`
+  `{ "interaction_id": "<uuid>", "reason": "answered"|"cancelled"|"expired" }`
 - `interaction.open` は利用者本人の答えが要る確認（`answerer: user`）にだけ送ります。普段の「自動」モードでは `① 高速静的ルール → ② Auto判断LLM（DecisionModel・ポリシー設定可） → ③ 頭（会話文脈で既に同意済みなら `answer_interaction` で裏側承認）` の 3 段階で大半が自動処理されるため、メール送信や決済など本当に重要な操作以外でカードは出ません。
 - 本人の答えはカード（`interaction.answer`）でも声・文字でも受け付けます。声・文字のときは「頭」が意味を読み取り、確認より後に届いた本人の発言の ID を添えて回答します。Host はその ID を確かめてから再開します。
 
@@ -233,11 +276,11 @@ Presence からのテキスト入力・タッチ・画面見守り、および N
 有効な Node に対し、フック鎖を通過した呼び出しを Host から Node へ送ります。
 
 - Host → Node: `node.invoke`
-  `{ "call_id": "call_01J...", "companion_id": "ene", "tool": "workspace.edit", "arguments": { ... }, "readable_blob_ids": [], "timeout_ms": 180000 }`（`readable_blob_ids` に明示された Blob のみ、その Node トークンでの `GET /v1/blobs/{id}` を認可します）
+  `{ "call_id": "<uuid>", "companion_id": "ene", "tool": "workspace.edit", "arguments": { ... }, "readable_blob_ids": [], "timeout_ms": 180000 }`（`readable_blob_ids` に明示された Blob のみ、その Node トークンでの `GET /v1/blobs/{id}` を認可します）
 - Host → Node: `node.cancel`
-  `{ "call_id": "call_01J..." }`（ターン/作業中断、タイムアウト時。Node は子プロセスごと停止し結果は送りません）
+  `{ "call_id": "<uuid>" }`（ターン/作業中断、タイムアウト時。Node は子プロセスごと停止し結果は送りません）
 - Node → Host: `node.result`
-  `{ "call_id": "call_01J...", "outcome": "completed"|"failed"|"cancelled", "output": { "text": "...", "is_error": false, "blob_ids": [] } }`（画面キャプチャ等の画像結果は事前に `POST /v1/blobs` で登録して `blob_ids` で渡します）
+  `{ "call_id": "<uuid>", "outcome": "completed"|"failed"|"cancelled", "output": { "text": "...", "is_error": false, "blob_ids": [] } }`（画面キャプチャ等の画像結果は事前に `POST /v1/blobs` で登録して `blob_ids` で渡します）
 
 Node 側は二重実行を防ぐため次の 2 つの規約を守ります。
 1. 同じ `call_id` は 1 回しか実行しません。実行中または完了後 300 秒（5 分）以内の `call_id` を記憶し、再送を受けたら再実行せず現在の状態または保存済みの結果を返します。
@@ -259,7 +302,7 @@ Host は接続中 Client の `watch_kinds` に合致する監視条件の最新�
   "payload": {
     "rules": [
       {
-        "watch_id": "w_01J...",
+        "watch_id": "<uuid>",
         "kind": "window.focus",                 // 端末が宣言した watch_kinds のいずれか
         "filter": { "match": "app_id", "pattern": "code" }
       }
@@ -267,6 +310,22 @@ Host は接続中 Client の `watch_kinds` に合致する監視条件の最新�
   }
 }
 ```
+
+### 3-9. 配る先
+
+どの端末も同じ人のものなので、配る先は秘密を守るためではなく、通信量と気の散りやすさで決めます。
+
+| 配るもの | コンパニオンが居る `presence` | ほかの `presence` | `node` だけの端末 |
+| --- | --- | --- | --- |
+| 確定した発言（`chat.message`）・ターンの状態（`turn.state`） | ○ | ○ | — |
+| 途中の文字（`turn.delta`）・表情（`turn.expression`） | ○ | — | — |
+| 確認（`interaction.open`・`interaction.closed`） | `display: "open"` | `display: "badge"` | — |
+| 一覧・居場所・設定（`state.*`） | ○ | ○ | — |
+| 確認待ちの印（`state.guard`） | ○ | ○ | ○ |
+
+- 確認は `approval_ui: true` の端末だけに配ります。コンパニオンがどこにも居ないときと、居る端末がカードを出せないときは、配る全端末を `open` にします。
+- 居場所が変わったら、新しい `display` で `interaction.open` を送り直します。
+- 1 か所で答えたら、`interaction.closed` でほかの端末のカードと印も消します。
 
 ---
 
@@ -309,7 +368,7 @@ Host は日本語のアクセント・抑揚を崩さないよう、返答を **
        "utterance_id": "<uuid>",                 // この読み上げの ID（利用者の発言の ID とは別）
        "segment_id": 1,
        "companion_id": "ene",
-       "turn_id": "turn_01J...",
+       "turn_id": "<uuid>",
        "phase": "quick_reply",                   // quick_reply | main
        "sample_rate": 24000,
        "format": "pcm_s16le",                    // pcm_s16le | opus
