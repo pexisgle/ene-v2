@@ -50,7 +50,8 @@ The font is the one the system uses for its own interface, so Japanese looks as 
 
 The pod is a fixed dock at the bottom right until the person drags it elsewhere by its name tag. The field stays at the bottom and never moves while someone types. Everything else opens above it: a notice, what is missing, an approval, the files that go along, the last words, the history.
 
-- **Name tag.** The companion's name and what is most urgent, in one of nine words: `接続中`, `未接続`, `確認待ち`, `初期設定`, `発話中`, `送信中`, `返答を考え中`, `音声入力中`, `待機中`.
+- **Name tag.** The companion's name and what is most urgent, in one of ten words: `接続中`, `未接続`, `確認待ち`, `初期設定`, `別端末へ移動中`, `発話中`, `送信中`, `返答を考え中`, `音声入力中`, `待機中`.
+- **Elsewhere.** While the companion is on another device (`別端末へ移動中`), the avatar and the bubble are gone and a `呼び戻す` button takes the place of the field. Pressing it calls the companion back; reconnecting alone never does. What was typed is kept and comes back with the field, and the history can still be read.
 - **Field.** One capsule with the microphone, the text and the send button. The microphone is held to talk, or mutes while listening is automatic. What is heard appears where text is typed, so it is never mistaken for something that was sent.
 - **Menu.** One menu for switching companions, listening, reading aloud, the size and place of the avatar, the history and the settings.
 - **Bubble.** On Windows the words stand beside the avatar's head, on the side with room, with the corner towards the head cut sharper. The bubble never takes the focus. It stays as long as it takes to read it, and a click closes it for the rest of that reply. Elsewhere the pod shows the words itself.
@@ -60,7 +61,7 @@ The window is as large as the pod may ever get, transparent, and only there wher
 ### Conversation
 
 - The companion's words are Markdown: they can be selected, links open in the browser, and remote images are never fetched. What the person wrote stays plain text.
-- Each companion resides on at most one `Presence` at a time (opening it elsewhere moves it there, leaving a one-click recall state). History loads a page at a time from the newest, supporting both a companion's single continuous timeline and a side-by-side user view when conversations ran in parallel across devices. `以前の会話を表示` asks for the page before.
+- Each companion resides on at most one `Presence` at a time (calling it elsewhere moves it there and leaves the pod in `別端末へ移動中`, with one button to call it back). History loads a page at a time from the newest, supporting both a companion's single continuous timeline and a side-by-side user view when conversations ran in parallel across devices. `以前の会話を表示` asks for the page before.
 
 ### Approvals (shown only when genuine human confirmation is needed)
 

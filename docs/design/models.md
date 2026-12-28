@@ -27,7 +27,7 @@
 | コア（共通判定枠・任意） | `decision` | `Language` | ホスト既定 `Language`。安全確認・MCP 分類・見守りや各種 `Stimulus` 選別など、裏側の軽量判定が共通参照する Decision Model 枠（既定で最小 reasoning・短出力） |
 | コア（任意機能） | `dialogue.quick_reply`（オフ可） | `Language` | オフ、または有効時に未設定ならコンパニオン対話 → ホスト既定 `Language` |
 | `ene-plugin-approval` | `approval.decision` | `Language` | `decision` → ホスト既定 `Language`。静的ルール通過後の Auto判断LLM（ポリシー＋直前観測参照）と MCP ツールの 3 段階リスク自動分類に使う |
-| `ene-plugin-perception` | `attention.triage` | `Language` | `decision` → ホスト既定 `Language`（画像添付時に非対応モデルなら上位へフォールバック）。画面見守り（`presence.observation`）・`Node` イベント（`node.event`）・時間経過等の `Stimulus` 選別に使う |
+| `ene-plugin-perception` | `attention.triage` | `Language` | `decision` → ホスト既定 `Language`（画像添付時に非対応モデルなら上位へフォールバック。`local_only` の観測ではローカルの接続だけを使う）。画面見守り（`presence.observation`）・`Node` イベント（`node.event`）・時間経過等の `Stimulus` 選別に使う |
 | `ene-plugin-work` | `work.standard`（コンパニオン上書き可） | `Language` | コンパニオン対話 → ホスト既定 `Language` |
 | `ene-plugin-work` | `work.light` / `work.deep` | `Language` | `work.standard` → ホスト既定 `Language` |
 | `ene-plugin-memory` | `memory.reflection` | `Language` | コンパニオン対話 → ホスト既定 `Language`。バックグラウンドの `on_compact`（記憶・心の整理）と長期熟成に使う |
@@ -38,7 +38,8 @@
 ### 解決規則（単一の純粋関数）
 1. 要求された `slot` について、コンパニオンの上書き（許可された枠のみ）→ ホスト設定の順に探します。
 2. 未設定なら、その `slot` が宣言した `fallback` チェーン（例：`approval.decision → decision → ホスト既定 Language`）を順に辿り、最終的に該当モダリティのホスト既定へ到達します。画像入力（`blob_ids`）を伴う呼び出しで途中の割り当てモデルが画像非対応の場合は、そのままチェーン上位の画像対応モデルへフォールバックします（テキストのみのイベント選別や安全確認は画像非対応の軽量判定モデルでもそのまま処理できます）。
-3. 利用者はホスト既定の `Language` モデルを 1 つ設定するだけで全機能が直ちに動き始め、さらに Decision Model（`decision`）を 1 つ追加するだけで安全確認とイベント選別の両方をまとめて軽量化できます（必要な場合のみ `approval.decision` と `attention.triage` を別モデルへ個別上書きできます）。
+3. `local_only` の付いた呼び出し（「ローカル軽量モデルで見守る」の観測）は、チェーンのうちローカルの接続だけを候補にし、なければ「使えるモデルなし」を返します。クラウドのモデルへは移りません（[見守り方式](client.md#2-知覚目能動イベントと汎用-watch)）。
+4. 利用者はホスト既定の `Language` モデルを 1 つ設定するだけで全機能が直ちに動き始め、さらに Decision Model（`decision`）を 1 つ追加するだけで安全確認とイベント選別の両方をまとめて軽量化できます（必要な場合のみ `approval.decision` と `attention.triage` を別モデルへ個別上書きできます）。
 
 ---
 
@@ -54,7 +55,17 @@
 
 ## 3. 設定の 3 層構造（`SettingField` 単一宣言）
 
-接続・モデル使い方・声の設定はすべて同じ `SettingField`（`text` / `choice` / `number` / `secret` / `object`）宣言から UI 描画・保存時バリデーション・既定値解決を行います。
+接続・モデル使い方・声の設定はすべて同じ `SettingField` 宣言から UI 描画・保存時バリデーション・既定値解決を行います。Host プラグインの設定も同じ型を使います。
+
+| `type` | 値 | 型ごとの項目 |
+| --- | --- | --- |
+| `text` | 文字列 | — |
+| `number` | 数値 | — |
+| `boolean` | 真偽値（スイッチ） | — |
+| `choice` | `choices` のどれか 1 つの `value` | `choices: [{ "value", "label", "description"? }]` |
+| `secret` | キーチェーンに隔離する文字列 | — |
+| `object` | 決まった項目の組 | `fields: [SettingField]` |
+| `list` | 同じ形の行の並び | `item_fields: [SettingField]` |
 
 | 層 | 問い | 宣言元 | 保存先 |
 | --- | --- | --- | --- |

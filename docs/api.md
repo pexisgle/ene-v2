@@ -35,8 +35,8 @@
 
   | ロール | できること | できないこと |
   | --- | --- | --- |
-  | `presence` | すべての HTTP API（設定・プラグイン導入と操作・端末の追加と失効・履歴消去を含む）、会話、確認への回答、Voice WS、`user.text` / `presence.*` の送信 | ツールの提供、`node.event` の送信 |
-  | `node` | Control WS でのツール宣言と結果の返却、`node.event` の送信、`POST /v1/blobs`、自分が受け取った Blob の取得 | 会話・記憶・設定・監査の閲覧と変更、確認への回答、`user.text` / `presence.*` の送信 |
+  | `presence` | すべての HTTP API（設定・プラグイン導入と操作・端末の追加と失効・履歴消去を含む）、会話、確認への回答、Voice WS、`user.text` / `presence.*` / `companion.*` の送信 | ツールの提供、`node.event` の送信 |
+  | `node` | Control WS でのツール宣言と結果の返却、`node.event` の送信、`POST /v1/blobs`、自分が受け取った Blob の取得 | 会話・記憶・設定・監査の閲覧と変更、確認への回答、`user.text` / `presence.*` / `companion.*` の送信 |
 
 - 紛失と失効・一時無効化：端末を失くしたときは別の `presence` かホストのコマンドラインからトークンを失効させます。ペアリング承認済みの `node` 端末は二重の許可手続きなしで即利用可能とし、一時的にツール公開を止めたいときだけ `PUT /v1/nodes/{client_id}`（`enabled: false`）で切り替えられます。
 
@@ -80,8 +80,8 @@ Control WS は **テキストフレーム（UTF-8 JSON）のみ** を送受信�
     "label": "My Windows PC",                   // 表示名（最大 256 文字）
     "session_id": "sess_...",                   // 任意：直前セッションからの復帰時
     "last_seq": 41,                             // 任意：差分レジューム要求
+    "watch_kinds": ["window.focus", "window.blur", "window.title_change"], // 任意：見張れる出来事。どちらのロールでも宣言できる
     "presence": {                               // Presence ロールを持たない場合は null/省略
-      "active_companion_ids": ["ene"],          // この端末の画面に呼び出すコンパニオン（後勝ちで他 Presence から自動移動）。client.update で変更可
       "audio": { "input": true, "output": true, "interruptible": true },
       "approval_ui": true,
       "body": {                                 // 表現カタログ。空なら Body タグ指示を出さない
@@ -102,12 +102,12 @@ Control WS は **テキストフレーム（UTF-8 JSON）のみ** を送受信�
           "title": "ファイルを読み取る",
           "description": "Read a UTF-8 text file in the configured workspace.",
           "input_schema": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] },
-          "kind": "read_only",                  // read_only | mutating | command（Node の申告を信頼）
+          "risk": "read_only",                  // read_only | mutating | external（Node の申告を信頼）
+          "command": false,                     // 任意のコマンドを実行するツールなら true（危険度とは別の印）
           "subjects": [{ "argument": "path", "kind": "path" }],
           "immediate": false                    // true なら切断時に再接続を待たず即終了
         }
       ],
-      "watch_kinds": ["window.focus", "window.blur", "window.title_change"],
       "unfinished": [                           // 実行中または結果を渡し損ねた call_id 一覧
         { "call_id": "call_01J...", "state": "running" }
       ]
@@ -115,6 +115,8 @@ Control WS は **テキストフレーム（UTF-8 JSON）のみ** を送受信�
   }
 }
 ```
+
+ツールの `risk` の 3 区分は [作業実行の設計](design/work.md#危険度の区分) に定めます。
 
 `hello.presence.body` とインライン `Expression` タグは次のとおり 1 対 1 で対応します。
 
@@ -130,9 +132,18 @@ Host → Client: `welcome`
 - それ以外なら `mode: "snapshot"` を返し、直後にフル状態（`state.snapshot`、Presence 向けには `state.settings`）を送信します。
 - `node` ロールのみの接続には確認カード詳細などの機密を含む `interactions` や `state.settings` を配信せず、安全ガード用の最小フラグ `state.guard`（`{ "interaction_pending": bool }`）のみを配信します（最小権限）。
 
+#### コンパニオンの居場所（`companion.call` / `companion.dismiss`）
+
+コンパニオンがどの端末にいるかは Host が決めて持ちます。`hello` と `client.update` は居場所を変えず、接続した端末は `state.presences` の `active_companion_ids` で今の居場所を知るだけです。スリープから戻った PC が自動で再接続しても、外出先の端末からコンパニオンを連れ戻すことはありません。
+
+- Presence → Host: `companion.call` `{ "companion_id": "ene" }`：利用者が「呼び出す」「呼び戻す」を選んだときだけ送ります。後勝ちでこの端末へ移り、元の端末には `state.presences` で知らせます。
+- Presence → Host: `companion.dismiss` `{ "companion_id": "ene" }`：この端末にいるコンパニオンを休ませます。次に呼び出されるまで、どの端末にも現れません。
+- まだ居場所のないコンパニオンと、居た端末の切断が確定した（[3-3](#3-3-状態同期stateと生存確認)）コンパニオンは、次につながった Presence へ Host が置きます。休ませたコンパニオンは対象にしません。
+- Host は居場所を世代番号付きで保存します。番号は居場所が変わるたびに進み、移る前の端末あてに始まった出力や操作を見分けるのに使います。
+
 ### 3-3. 状態同期（`state.*`）と生存確認
 
-- 初回同期：`state.snapshot`（`host_version`, `latest_message_id`［履歴差分補完のウォーターマーク］, `companions`［各 `revision` 付き］, `presences`［各端末の排他 `active_companion_ids` と音声出力の床 `voice_floor_client_id` を含む］, `nodes`［有効状態・`revision` を含む］, `work_sessions`［進行中・確認待ちの概要］, `unread_notices`［不在中に完了した報告や保留確認の要約］, `interactions`［Presence 向け］, `active_turns`［発話途中のターンはそこまでの確定済み出力 `buffered_text` を含む］）と `state.settings`（`connections`, `model_assignments`, `plugins`, `last_checks`, `presets`。各エンティティに楽観ロック用 `revision: u64` を付与）を配信します。`snapshot` 復帰時に切断中に増えた確定メッセージがある場合は、`latest_message_id` を上限基準として `GET /v1/history?after=<last_known_msg_id>` で欠落・重複なく前方差分を補完できます。
+- 初回同期：`state.snapshot`（`host_version`, `latest_message_id`［履歴差分補完のウォーターマーク］, `companions`［各 `revision` 付き］, `presences`［各端末の排他 `active_companion_ids` と音声出力の床 `voice_floor_client_id` を含む］, `nodes`［有効状態・`revision` を含む］, `work_sessions`［進行中・確認待ちの概要。発端 `origin` を含む］, `unread_notices`［不在中に完了した報告や保留確認の要約］, `interactions`［Presence 向け］, `active_turns`［`origin_utterance_id` と、発話途中のターンはそこまでの確定済み出力 `buffered_text` を含む］）と `state.settings`（`connections`, `model_assignments`, `plugins`, `last_checks`, `presets`。各エンティティに楽観ロック用 `revision: u64` を付与）を配信します。`snapshot` 復帰時に切断中に増えた確定メッセージがある場合は、`latest_message_id` を上限基準として `GET /v1/history?after=<last_known_msg_id>` で欠落・重複なく前方差分を補完できます。
 - 変更時の領域再送：コンパニオン一覧・接続中 Presence（排他移動による `active_companion_ids` の変化を含む）/Node・音声 Floor・作業セッション概要・設定が変わったときは該当領域全体（例：`state.companions`, `state.presences`, `state.nodes`, `state.work_sessions`, `state.settings`）を再送してズレを防ぎます。
 - 高頻度イベント：テキスト生成（`turn.delta`）、無音声時の身体表現（`turn.expression`）、ターン状態（`turn.state`）、確定メッセージ（`chat.message`）、確認カード（`interaction.open` / `interaction.closed`）、確認待ち最小フラグ（`state.guard`）、履歴消去（`history.erased`）は差分イベントとして配信します。
 - 生存確認と切断猶予：10 秒ごとに `ping` / `pong` を行い、25 秒無応答で切断とみなします。切断後 30 秒（猶予期間）は Node と、その Node で実行中の操作を保持し、30 秒経過で切断確定とします。利用者への確認は端末の切断では失効せず、回答されるか元の作業が終わるまで残り、次につながった Presence へ `state.snapshot` の `interactions` で届きます。
@@ -140,6 +151,10 @@ Host → Client: `welcome`
 ### 3-4. 統一 `Stimulus`（Client → Host: `stimulus.emit`）
 
 Presence からのテキスト入力・タッチ・画面見守り、および Node からのセンサー発火・外部通知は、すべて `stimulus.emit` に統一します（テキスト入力は HTTP `POST /v1/chat/send` でも可）。`kind` は送信元のロールと照合し、`node` からの `user.text` や `presence.*` は拒否します。利用者の発言より下の扱いにすべき `node.event` と `presence.*` には `interrupt` を認めません。画像や画面キャプチャを伴う場合は、事前に `POST /v1/blobs` でアップロードして得た短命 `blob_id` を指定します。
+
+`watch_kinds` で宣言した出来事は、`presence` ロールを持つ端末なら画面とウィンドウの変化を `presence.observation` で、それ以外（センサーや外部通知、および `node` だけの端末）は `node.event` で送ります。`watch_ids` はどちらにも付けられます。
+
+`user.text` を受け付けた Host は、同じ `id` を付けた `stimulus.accepted` `{ "utterance_id": "<uuid>" }` を返します。値の意味は [3-5](#3-5-対話ストリームと-expressionhost--presence) のとおりで、同じ `id` の再送には同じ値を返します。
 
 ```jsonc
 {
@@ -153,19 +168,22 @@ Presence からのテキスト入力・タッチ・画面見守り、および N
       "text": "昨日のメモを整理しておいて",
       "attachments": []                         // UTF-8 テキスト添付（1 件 3 KiB / 最大 3 件）
     },
-    "watch_ids": [],                            // 一致した Watch ID（ある場合）
-    "blob_ids": []                              // 事前 HTTP アップロード済みの短命画像/バイナリ参照 ID
+    "watch_ids": [],                            // 一致した Watch ID（ある場合。presence.observation と node.event）
+    "blob_ids": [],                             // 事前 HTTP アップロード済みの短命画像/バイナリ参照 ID
+    "local_only": false                         // presence.observation 用。true なら画像と元の本文をローカル以外のモデルへ渡さない
   }
 }
 ```
 
 ### 3-5. 対話ストリームと Expression（Host → Presence）
 
-- `turn.state`：`{ companion_id, turn_id, origin_client_id?, phase: "quick_reply"|"thinking"|"speaking"|"completed"|"stopped"|"failed", failure?: { reason, retracted_text? } }`
+利用者の発言 1 つに、Host は `utterance_id`（UUID。音声入力では `voice.start` の値）を 1 つ対応させます。その発言から始まったターンは、すべて `origin_utterance_id` にこの値を持ちます。複数のコンパニオンが同席していれば 1 つの発言から複数のターンが始まり、掛け合いで続いたターンも同じ値を引き継ぎます。予定や自発の声かけのように、利用者の発言から始まっていないターンでは省略します。
+
+- `turn.state`：`{ companion_id, turn_id, origin_utterance_id?, origin_client_id?, phase: "quick_reply"|"thinking"|"speaking"|"completed"|"stopped"|"failed", failure?: { reason, retracted_text? } }`
   - `QuickReply` を使うターン（相手が 1 体に決まっているときだけ）では `phase: "quick_reply"`（TTFT 待ちは思考モーション、即応発話中は指定モーション）→ `phase: "thinking"`（本思考）→ `phase: "speaking"` の順に遷移します。
-- `turn.delta`：`{ companion_id, turn_id, phase: "quick_reply"|"main", text }` または `{ ..., cleared: true }`（表示用テキストのみ。許可 4 種の `[[...]]` タグは除去済み）
-- `turn.expression`：音声出力 OFF（または音声なしターン／無言反応）のときに配信される身体表現イベント `{ companion_id, turn_id, expressions: [{ kind, name, params }] }`。音声 ON のときは Voice WS の `voice.segment_start` へ文章単位で載せて再生開始と同期します。
-- `chat.message`：確定して SQLite に保存されたメッセージ `{ id, speaker_kind, companion_id?, turn_id?, origin_client_id?, witness_companion_ids, text, created_at }`（キャラ視点の連続表示にも、別端末で同時並行した会話の並列 UI 表示にもそのまま使える正規化ペイロード）。
+- `turn.delta`：`{ companion_id, turn_id, origin_utterance_id?, phase: "quick_reply"|"main", text }` または `{ ..., cleared: true }`（表示用テキストのみ。許可 4 種の `[[...]]` タグは除去済み）
+- `turn.expression`：音声出力 OFF（または音声なしターン／無言反応）のときに配信される身体表現イベント `{ companion_id, turn_id, origin_utterance_id?, expressions: [{ kind, name, params }] }`。音声 ON のときは Voice WS の `voice.segment_start` へ文章単位で載せて再生開始と同期します。
+- `chat.message`：確定して SQLite に保存されたメッセージ `{ id, speaker_kind, companion_id?, turn_id?, origin_utterance_id?, origin_client_id?, witness_companion_ids, text, created_at }`（キャラ視点の連続表示にも、別端末で同時並行した会話の並列 UI 表示にもそのまま使える正規化ペイロード）。
 
 ### 3-6. 汎用確認 `Interaction`（承認カード等のやり取り）
 
@@ -182,7 +200,8 @@ Presence からのテキスト入力・タッチ・画面見守り、および N
       "operation": "mail.send",
       "subjects": ["client@example.com"],
       "arguments_json": "{...}",
-      "risk": "change",                         // read_only | change | command
+      "risk": "external",                       // read_only | mutating | external（この呼び出しの危険度）
+      "command": false,                         // コマンドの実行なら true
       "choices": [
         { "id": "allow_once", "label": "今回だけ承認", "style": "primary" },
         { "id": "allow_scope", "label": "この作業の間まとめて許可", "style": "secondary" },
@@ -269,7 +288,7 @@ Host は接続中 Client の `watch_kinds` に合致する監視条件の最新�
 1. JSON `voice.start`：`{ "utterance_id": "<uuid>", "sample_rate": 16000, "channels": 1, "format": "pcm_s16le", "push_to_talk": false }`（モバイル等では `"format": "opus"` も指定可）
 2. Binary フレーム：上記固定ヘッダ付き音声チャンク（PCM または Opus）を連続送信。
 3. JSON `voice.pause`：発話の区切り（間が空いた）。Host はそこまでの音声を転写し、JSON `voice.transcript`（`is_final: false`）を返す。
-4. JSON `voice.end`：話し終わり確定。Host は確定転写 `voice.transcript`（`is_final: true`, `turn_id`）を返し、対話ターンを開始する。`voice.end` 前に回線が瞬断した場合は、自動送信はせず、直前の `voice.pause` までに転写済みのテキストをクライアント入力欄の下書き候補として残せるようにする。
+4. JSON `voice.end`：話し終わり確定。Host は確定転写 `voice.transcript`（`is_final: true`）を返し、対話ターンを開始する。始まったターンは `origin_utterance_id` にこの `utterance_id` を持つ。`voice.end` 前に回線が瞬断した場合は、自動送信はせず、直前の `voice.pause` までに転写済みのテキストをクライアント入力欄の下書き候補として残せるようにする。
 
 ### 4-4. 音声出力と Expression の文章単位同期（Host → Presence）
 Host は日本語のアクセント・抑揚を崩さないよう、返答を **文章単位（文頭・句点単位）** で区切って TTS 合成し、次の順序で配信します（文の途中で現れた表現タグは TTS をぶつ切りにせず、次文頭または即時演出へ寄せます）。
@@ -279,9 +298,10 @@ Host は日本語のアクセント・抑揚を崩さないよう、返答を **
    {
      "type": "voice.segment_start",
      "payload": {
-       "utterance_id": "<uuid>",
+       "utterance_id": "<uuid>",                 // この読み上げの ID（利用者の発言の ID とは別）
        "segment_id": 1,
        "companion_id": "ene",
+       "turn_id": "turn_01J...",
        "phase": "quick_reply",                   // quick_reply | main
        "sample_rate": 24000,
        "format": "pcm_s16le",                    // pcm_s16le | opus
@@ -314,7 +334,8 @@ Presence のスピーカーは `(utterance_id, segment_id, caption, expressions,
 | コンパニオン | `PUT /v1/companions/{id}` / `DELETE /v1/companions/{id}` | 作成・更新・削除（会話中・作業中は `409` で拒否、削除時は全プラグインへ `on_companion_deleted` を伝播） |
 | | `POST /v1/companions/{id}/export` / `POST /v1/companions/import` | キャラクターパッケージの書き出し（形式バージョン付与・VRM 再配布ライセンス検査・`avatar_withheld`）／取り込み |
 | | `GET /v1/avatars/{sha256}` / `PUT /v1/avatars` | アバター VRM バイナリの取得・登録（内容の SHA-256 を ID とし、最大サイズ制限あり） |
-| **会話・確認** | `POST /v1/chat/send` / `POST /v1/turns/{turn_id}/stop` | テキスト送信（`message_id` 冪等受付 → `202 Accepted` + `turn_id`）／進行中ターンの明示停止 |
+| **会話・確認** | `POST /v1/chat/send` | テキスト送信（`message_id` 冪等受付 → `202 Accepted` + `utterance_id`） |
+| | `POST /v1/utterances/{utterance_id}/stop` / `POST /v1/turns/{turn_id}/stop` | その発言から始まったターンを掛け合いの続きも含めてすべて停止／1 つのターンだけを停止 |
 | | `GET /v1/history?companion_id=&before=&after=&limit=` | 履歴のページ取得および再接続時の前方差分取得。`companion_id` 指定時はそのキャラの連続タイムライン（`companion_timeline` 結合）、省略時はユーザー視点のマスター発言ログ（`witness_companion_ids`・`origin_client_id` 付き。内部ツール呼び出しや動的末尾は含めない） |
 | | `POST /v1/interactions/{id}/answer` | 汎用確認への回答（Control WS 経由と等価） |
 | **作業** | `GET /v1/work/sessions` / `POST /v1/work/sessions/{id}/stop` | 作業セッション一覧の参照・作業の明示中断 |
@@ -323,10 +344,10 @@ Presence のスピーカーは `(utterance_id, segment_id, caption, expressions,
 | | `PUT /v1/models/assignments` | 既定モデル割り当て（`context_length` 等の使い方設定を含む）と各プラグイン宣言モデル枠の保存 |
 | | `GET /v1/providers/{connection_id}/models` / `POST /v1/providers/describe-model` / `POST /v1/providers/voices` | モデル一覧・設定項目宣言（エンジン未起動）・話者一覧 |
 | | `POST /v1/providers/install` / `DELETE /v1/providers/install` / `DELETE /v1/providers/models` | `model_lifecycle` 能力を持つプロバイダープラグイン（ローカル推論のカタログ導入や任意 GGUF 登録等）へのモデル導入・中止・削除 |
-| **プラグイン（汎用）** | `GET /v1/plugins` / `PUT /v1/plugins/{id}` / `POST /v1/plugins/install` / `DELETE /v1/plugins/{id}` | Host プラグインの一覧・有効化/宣言的 `SettingField` 設定保存（承認モード・ルール・MCP プリセット・記憶設定等を含む）・アーカイブ導入（導入時に即有効化可）・アンインストール |
-| | `DELETE /v1/plugins/{id}/data` | 指定プラグインが保存しているデータの初期化・物理消去（任意の `?companion_id=` 指定可、無効中のプラグインにも有効） |
+| **プラグイン（汎用）** | `GET /v1/plugins` / `PUT /v1/plugins/{id}` / `POST /v1/plugins/install` / `DELETE /v1/plugins/{id}` | Host プラグインの一覧・有効化/宣言的 `SettingField` 設定保存（承認モード・ルール・MCP プリセット・記憶設定・[`head_pinned` ツールの許可](design/plugins.md#頭に固定するツールhead_pinnedの条件)等を含む）・アーカイブ導入（導入時に即有効化可）・アンインストール |
+| | `DELETE /v1/plugins/{id}/data` | 指定プラグインが保存しているデータ（会話由来と設定の両方）の初期化・物理消去（任意の `?companion_id=` 指定可、無効中のプラグインにも有効） |
 | | `POST /v1/plugins/{id}/action` | プラグインが公開する固有リソース参照・管理操作（`SKILL.md` スキル一覧編集、監査ログ取得、記憶のサードパーティ UI 参照等）への汎用 JSON パススルー窓口 |
-| **履歴消去** | `POST /v1/history/erase` | ホストを止めずに進行中処理を停止し、コア履歴と全プラグインの会話データを物理消去し（無効なプラグインの分は、コアが専用フォルダーごと削除）、`history.erased` を同報 |
+| **履歴消去** | `POST /v1/history/erase` | ホストを止めずに進行中処理を停止し、コア履歴と全プラグインの会話由来のデータを物理消去し（無効なプラグインの分はコアが直接削除）、`history.erased` を同報。予定・承認ルール・監査ログなど[設定に区分したデータ](design/plugins.md#4-プラグイン専用ストレージ秘密情報確実な物理消去)は残す |
 
 ### エラー応答フォーマット
 
