@@ -2591,6 +2591,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ene-domain"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "hex",
+ "lazy-regex",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml 1.2.3+spec-1.1.0",
+ "uuid",
+]
+
+[[package]]
 name = "ene-platform-os"
 version = "0.1.8"
 dependencies = [

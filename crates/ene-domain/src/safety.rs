@@ -1,0 +1,351 @@
+//! The data behind the safety invariants: the unified `Stimulus` and what a
+//! hook may change about it, the `FrozenCall` a tool pipeline fixes before its
+//! hooks start, and the `InteractionRequest` a confirmation asks with.
+
+use crate::{
+    id::{BlobId, ClientId, CompanionId, PluginId, TurnId, WatchId, WorkRunId, WorkSessionId},
+    types::{LocalizedText, Risk, Urgency, WorkOrigin},
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
+
+/// A UTF-8 text attachment that came with a stimulus.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Attachment {
+    pub name: String,
+    pub content: String,
+}
+
+/// Where a stimulus came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum StimulusKind {
+    #[serde(rename = "user.text")]
+    UserText,
+    #[serde(rename = "presence.touch")]
+    PresenceTouch,
+    #[serde(rename = "presence.observation")]
+    PresenceObservation,
+    #[serde(rename = "node.event")]
+    NodeEvent,
+    #[serde(rename = "heartbeat")]
+    Heartbeat,
+    #[serde(rename = "schedule")]
+    Schedule,
+    #[serde(rename = "work.update")]
+    WorkUpdate,
+    #[serde(rename = "relay")]
+    Relay,
+}
+
+/// One event from the world or the host, delivered to the attention layer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Stimulus {
+    pub id: String,
+    pub kind: StimulusKind,
+    pub urgency: Urgency,
+    #[serde(default)]
+    pub source_client_id: Option<ClientId>,
+    #[serde(default)]
+    pub target_companion_id: Option<CompanionId>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub watch_ids: Vec<WatchId>,
+    #[serde(default)]
+    pub blob_ids: Vec<BlobId>,
+    #[serde(default)]
+    pub local_only: bool,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+/// What an `on_stimulus` hook may change about a stimulus. The kind, the
+/// source, the target and `local_only` are deliberately absent: a hook cannot
+/// forge the person's words or raise urgency.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StimulusPatch {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub drop_blobs: bool,
+    #[serde(default)]
+    pub urgency_downgrade: Option<Urgency>,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+impl Stimulus {
+    /// Applies a hook's patch. The urgency only ever moves down: a downgrade
+    /// is applied when its rank is at most the current one.
+    pub fn apply_patch(&mut self, patch: StimulusPatch) {
+        if let Some(text) = patch.text {
+            self.text = Some(text);
+        }
+        if patch.drop_blobs {
+            self.blob_ids.clear();
+        }
+        if let Some(downgrade) = patch.urgency_downgrade
+            && downgrade.rank() <= self.urgency.rank()
+        {
+            self.urgency = downgrade;
+        }
+        self.metadata.extend(patch.metadata);
+    }
+}
+
+/// Who or what a tool call targets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CallTarget {
+    Plugin { plugin_id: PluginId },
+    Node { client_id: ClientId },
+    Core,
+}
+
+/// The run or turn a tool call belongs to.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CallScope {
+    WorkRun {
+        session_id: WorkSessionId,
+        run_id: WorkRunId,
+    },
+    DialogueTurn {
+        turn_id: TurnId,
+    },
+}
+
+/// A tool call fixed before the hook chain starts. The target, tool, arguments
+/// and scope cannot change afterwards, so what the hooks approved is what runs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FrozenCall {
+    target: CallTarget,
+    tool_name: String,
+    arguments: serde_json::Value,
+    scope: CallScope,
+}
+
+impl FrozenCall {
+    /// Fixes one call. Normalize the arguments before freezing them.
+    pub fn new(
+        target: CallTarget,
+        tool_name: String,
+        arguments: serde_json::Value,
+        scope: CallScope,
+    ) -> Self {
+        Self {
+            target,
+            tool_name,
+            arguments,
+            scope,
+        }
+    }
+
+    pub fn target(&self) -> &CallTarget {
+        &self.target
+    }
+
+    pub fn tool_name(&self) -> &str {
+        &self.tool_name
+    }
+
+    pub fn arguments(&self) -> &serde_json::Value {
+        &self.arguments
+    }
+
+    pub fn scope(&self) -> &CallScope {
+        &self.scope
+    }
+
+    /// The canonical SHA-256 of the arguments, hex encoded: equal arguments
+    /// digest equal however their keys were ordered.
+    pub fn arguments_digest(&self) -> String {
+        let mut canonical = self.arguments.clone();
+        canonical.sort_all_objects();
+        hex::encode(Sha256::digest(canonical.to_string().as_bytes()))
+    }
+}
+
+/// What a `before_tool` hook may read about the call's context: the work
+/// session's goal and origin, and the previous step's observation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolApprovalContext {
+    pub work_session_id: WorkSessionId,
+    pub goal: String,
+    pub origin: WorkOrigin,
+    #[serde(default)]
+    pub recent_observation_text: Option<String>,
+    #[serde(default)]
+    pub recent_blob_ids: Vec<BlobId>,
+}
+
+/// Who may answer a confirmation request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Answerer {
+    /// The head may absorb it when the conversation already authorizes it.
+    Companion,
+    /// Only the person's own answer passes.
+    User,
+}
+
+/// How a choice button is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionChoiceStyle {
+    Primary,
+    Secondary,
+    Danger,
+    LastingWarning,
+}
+
+/// One way to answer an interaction request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct InteractionChoice {
+    pub id: String,
+    pub label: LocalizedText,
+    pub style: InteractionChoiceStyle,
+    #[serde(default)]
+    pub detail: Option<LocalizedText>,
+}
+
+/// A confirmation request, saved with its `FrozenCall` until it is answered.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct InteractionRequest {
+    pub answerer: Answerer,
+    pub title: LocalizedText,
+    pub source_label: String,
+    pub operation: String,
+    #[serde(default)]
+    pub subjects: Vec<String>,
+    pub arguments_json: String,
+    pub risk: Risk,
+    #[serde(default)]
+    pub command: bool,
+    #[serde(default)]
+    pub choices: Vec<InteractionChoice>,
+    #[serde(default)]
+    pub ttl_seconds: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn stimulus(urgency: Urgency) -> Stimulus {
+        Stimulus {
+            id: "s1".to_owned(),
+            kind: StimulusKind::UserText,
+            urgency,
+            source_client_id: Some(ClientId::from("desk-01")),
+            target_companion_id: None,
+            text: Some("hello".to_owned()),
+            attachments: Vec::new(),
+            watch_ids: Vec::new(),
+            blob_ids: vec![BlobId::new_uuid()],
+            local_only: false,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_patch_never_raises_urgency() {
+        let mut s = stimulus(Urgency::Queue);
+        s.apply_patch(StimulusPatch {
+            urgency_downgrade: Some(Urgency::Interrupt),
+            ..StimulusPatch::default()
+        });
+        assert_eq!(s.urgency, Urgency::Queue, "an upgrade is refused");
+
+        s.apply_patch(StimulusPatch {
+            urgency_downgrade: Some(Urgency::Background),
+            ..StimulusPatch::default()
+        });
+        assert_eq!(s.urgency, Urgency::Background);
+
+        s.apply_patch(StimulusPatch {
+            urgency_downgrade: Some(Urgency::DropIfBusy),
+            ..StimulusPatch::default()
+        });
+        assert_eq!(s.urgency, Urgency::Background, "no raise after a downgrade");
+    }
+
+    #[test]
+    fn a_patch_changes_only_what_it_may() {
+        let mut s = stimulus(Urgency::Interrupt);
+        let blobs = s.blob_ids.clone();
+        s.apply_patch(StimulusPatch {
+            text: Some("masked".to_owned()),
+            drop_blobs: true,
+            urgency_downgrade: None,
+            metadata: BTreeMap::from([("k".to_owned(), json!(1))]),
+        });
+        assert_eq!(s.text.as_deref(), Some("masked"));
+        assert_eq!(s.blob_ids, Vec::<BlobId>::new());
+        assert_eq!(s.kind, StimulusKind::UserText);
+        assert_eq!(s.source_client_id, Some(ClientId::from("desk-01")));
+        assert!(!s.local_only);
+        assert_eq!(s.metadata.get("k"), Some(&json!(1)));
+        assert_eq!(blobs.len(), 1);
+    }
+
+    #[test]
+    fn the_arguments_digest_is_canonical() {
+        let scope = CallScope::DialogueTurn {
+            turn_id: TurnId::new_uuid(),
+        };
+        let a = FrozenCall::new(
+            CallTarget::Core,
+            "memory".to_owned(),
+            json!({"b": 2, "a": {"y": 1, "x": 0}}),
+            scope.clone(),
+        );
+        let b = FrozenCall::new(
+            CallTarget::Core,
+            "memory".to_owned(),
+            json!({"a": {"x": 0, "y": 1}, "b": 2}),
+            scope,
+        );
+        assert_eq!(a.arguments_digest(), b.arguments_digest());
+        assert_eq!(a.arguments_digest().len(), 64);
+
+        let c = FrozenCall::new(
+            CallTarget::Core,
+            "memory".to_owned(),
+            json!({"a": 1}),
+            CallScope::DialogueTurn {
+                turn_id: TurnId::new_uuid(),
+            },
+        );
+        assert_ne!(a.arguments_digest(), c.arguments_digest());
+    }
+
+    #[test]
+    fn call_types_are_tagged() -> anyhow::Result<()> {
+        let target = CallTarget::Plugin {
+            plugin_id: PluginId::from("ene.approval"),
+        };
+        assert_eq!(
+            serde_json::to_value(&target)?,
+            json!({"type": "plugin", "plugin_id": "ene.approval"})
+        );
+        assert_eq!(
+            serde_json::to_value(CallTarget::Core)?,
+            json!({"type": "core"})
+        );
+        let scope = CallScope::WorkRun {
+            session_id: WorkSessionId::from("s"),
+            run_id: WorkRunId::from("r"),
+        };
+        assert_eq!(
+            serde_json::to_value(&scope)?,
+            json!({"type": "work_run", "session_id": "s", "run_id": "r"})
+        );
+        Ok(())
+    }
+}

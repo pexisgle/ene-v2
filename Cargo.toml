@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/ene-domain",
     "crates/ene-platform-os",
     "crates/ene-sidecar",
     "crates/ene-vrm-wgpu",
@@ -75,6 +76,7 @@ directories = "6"
 dunce = "1"
 earshot = "2.0.0"
 embed-resource = "3"
+ene-domain = { path = "crates/ene-domain" }
 ene-core = { path = "legacy/ene-core" }
 ene-platform-os = { path = "crates/ene-platform-os" }
 ene-rpc = { path = "legacy/ene-rpc" }
