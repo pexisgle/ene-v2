@@ -1,8 +1,10 @@
 [workspace]
 members = [
+    "crates/ene-client-sdk",
     "crates/ene-domain",
     "crates/ene-platform-os",
     "crates/ene-plugin-abi",
+    "crates/ene-plugin-providers",
     "crates/ene-protocol",
     "crates/ene-sidecar",
     "crates/ene-store",
@@ -79,10 +81,12 @@ directories = "6"
 dunce = "1"
 earshot = "2.0.0"
 embed-resource = "3"
+ene-client-sdk = { path = "crates/ene-client-sdk" }
 ene-core = { path = "legacy/ene-core" }
 ene-domain = { path = "crates/ene-domain" }
 ene-platform-os = { path = "crates/ene-platform-os" }
 ene-plugin-abi = { path = "crates/ene-plugin-abi" }
+ene-plugin-providers = { path = "crates/ene-plugin-providers" }
 ene-protocol = { path = "crates/ene-protocol" }
 ene-rpc = { path = "legacy/ene-rpc" }
 ene-sidecar = { path = "crates/ene-sidecar" }

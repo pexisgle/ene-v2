@@ -2576,6 +2576,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ene-client-sdk"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "axum",
+ "ene-domain",
+ "ene-protocol",
+ "futures-util",
+ "reqwest 0.13.5",
+ "reqwest-websocket",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "ene-core"
 version = "0.1.8"
 dependencies = [
@@ -2635,6 +2653,26 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ene-plugin-providers"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "axum",
+ "ene-domain",
+ "ene-plugin-abi",
+ "futures-util",
+ "http",
+ "reqwest 0.13.5",
+ "rig-core",
+ "rig-reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
