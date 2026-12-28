@@ -293,6 +293,7 @@ pub enum ErrorReason {
     Unauthorized,
     Forbidden,
     NotFound,
+    CursorGone,
     InvalidInput,
     ChangedElsewhere,
     Conflict,

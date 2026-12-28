@@ -91,9 +91,9 @@ macro_rules! uuid_id {
         id_type!($(#[$meta])* $name);
 
         impl $name {
-            /// A new random identifier.
+            /// A new time-ordered identifier.
             pub fn new_uuid() -> Self {
-                Self(uuid::Uuid::new_v4().to_string())
+                Self(uuid::Uuid::now_v7().to_string())
             }
         }
     };
@@ -193,6 +193,15 @@ mod tests {
         let b = MessageId::new_uuid();
         assert_ne!(a, b);
         validate_slug(a.as_str())?;
+        Ok(())
+    }
+
+    #[test]
+    fn uuid_ids_are_version_7() -> anyhow::Result<()> {
+        let id = MessageId::new_uuid();
+        let uuid = uuid::Uuid::parse_str(id.as_str())?;
+        assert_eq!(uuid.get_version_num(), 7);
+        assert_eq!(uuid.get_version(), Some(uuid::Version::SortRand));
         Ok(())
     }
 

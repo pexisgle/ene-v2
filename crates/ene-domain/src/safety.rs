@@ -27,16 +27,62 @@ pub enum StimulusKind {
     PresenceTouch,
     #[serde(rename = "presence.observation")]
     PresenceObservation,
+    #[serde(rename = "presence.returned")]
+    PresenceReturned,
     #[serde(rename = "node.event")]
     NodeEvent,
-    #[serde(rename = "heartbeat")]
-    Heartbeat,
-    #[serde(rename = "schedule")]
-    Schedule,
-    #[serde(rename = "work.update")]
-    WorkUpdate,
-    #[serde(rename = "relay")]
-    Relay,
+    #[serde(rename = "time.idle")]
+    TimeIdle,
+    #[serde(rename = "schedule.due")]
+    ScheduleDue,
+    #[serde(rename = "work.finished")]
+    WorkFinished,
+    #[serde(rename = "work.progress")]
+    WorkProgress,
+    #[serde(rename = "work.asked")]
+    WorkAsked,
+    #[serde(rename = "interaction.opened")]
+    InteractionOpened,
+    #[serde(rename = "companion.relay")]
+    CompanionRelay,
+    #[serde(rename = "plugin.event")]
+    PluginEvent,
+}
+
+impl StimulusKind {
+    /// Whether the attention layer may drop this stimulus when it is busy.
+    pub fn can_drop(self) -> bool {
+        matches!(
+            self,
+            Self::PresenceTouch
+                | Self::PresenceObservation
+                | Self::NodeEvent
+                | Self::TimeIdle
+                | Self::PluginEvent
+        )
+    }
+
+    /// The highest urgency this kind of stimulus may ask for.
+    pub fn max_urgency(self) -> Urgency {
+        match self {
+            Self::UserText => Urgency::Interrupt,
+            Self::PresenceTouch | Self::TimeIdle | Self::CompanionRelay => Urgency::DropIfBusy,
+            _ => Urgency::Queue,
+        }
+    }
+
+    /// Whether a paired client may emit this kind of stimulus.
+    pub fn client_emittable(self) -> bool {
+        matches!(
+            self,
+            Self::UserText | Self::PresenceTouch | Self::PresenceObservation | Self::NodeEvent
+        )
+    }
+
+    /// Whether a host plugin may emit this kind of stimulus.
+    pub fn plugin_emittable(self) -> bool {
+        matches!(self, Self::ScheduleDue | Self::PluginEvent)
+    }
 }
 
 /// One event from the world or the host, delivered to the attention layer.
@@ -323,6 +369,123 @@ mod tests {
             },
         );
         assert_ne!(a.arguments_digest(), c.arguments_digest());
+    }
+
+    #[test]
+    fn stimulus_kinds_have_stable_serde_names() -> anyhow::Result<()> {
+        let cases = [
+            (StimulusKind::UserText, "user.text"),
+            (StimulusKind::PresenceTouch, "presence.touch"),
+            (StimulusKind::PresenceObservation, "presence.observation"),
+            (StimulusKind::PresenceReturned, "presence.returned"),
+            (StimulusKind::NodeEvent, "node.event"),
+            (StimulusKind::TimeIdle, "time.idle"),
+            (StimulusKind::ScheduleDue, "schedule.due"),
+            (StimulusKind::WorkFinished, "work.finished"),
+            (StimulusKind::WorkProgress, "work.progress"),
+            (StimulusKind::WorkAsked, "work.asked"),
+            (StimulusKind::InteractionOpened, "interaction.opened"),
+            (StimulusKind::CompanionRelay, "companion.relay"),
+            (StimulusKind::PluginEvent, "plugin.event"),
+        ];
+        assert_eq!(cases.len(), 13);
+        for (kind, name) in cases {
+            assert_eq!(serde_json::to_value(kind)?, json!(name));
+            assert_eq!(serde_json::from_value::<StimulusKind>(json!(name))?, kind);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stimulus_kind_drop_rules() {
+        let droppable = [
+            StimulusKind::PresenceTouch,
+            StimulusKind::PresenceObservation,
+            StimulusKind::NodeEvent,
+            StimulusKind::TimeIdle,
+            StimulusKind::PluginEvent,
+        ];
+        let all = [
+            StimulusKind::UserText,
+            StimulusKind::PresenceTouch,
+            StimulusKind::PresenceObservation,
+            StimulusKind::PresenceReturned,
+            StimulusKind::NodeEvent,
+            StimulusKind::TimeIdle,
+            StimulusKind::ScheduleDue,
+            StimulusKind::WorkFinished,
+            StimulusKind::WorkProgress,
+            StimulusKind::WorkAsked,
+            StimulusKind::InteractionOpened,
+            StimulusKind::CompanionRelay,
+            StimulusKind::PluginEvent,
+        ];
+        for kind in all {
+            assert_eq!(kind.can_drop(), droppable.contains(&kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn stimulus_kind_max_urgency() {
+        assert_eq!(StimulusKind::UserText.max_urgency(), Urgency::Interrupt);
+        for kind in [
+            StimulusKind::PresenceObservation,
+            StimulusKind::PresenceReturned,
+            StimulusKind::NodeEvent,
+            StimulusKind::ScheduleDue,
+            StimulusKind::WorkFinished,
+            StimulusKind::WorkProgress,
+            StimulusKind::WorkAsked,
+            StimulusKind::InteractionOpened,
+            StimulusKind::PluginEvent,
+        ] {
+            assert_eq!(kind.max_urgency(), Urgency::Queue, "{kind:?}");
+        }
+        for kind in [
+            StimulusKind::PresenceTouch,
+            StimulusKind::TimeIdle,
+            StimulusKind::CompanionRelay,
+        ] {
+            assert_eq!(kind.max_urgency(), Urgency::DropIfBusy, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn stimulus_kind_emittable_by_clients_and_plugins() {
+        let client_kinds = [
+            StimulusKind::UserText,
+            StimulusKind::PresenceTouch,
+            StimulusKind::PresenceObservation,
+            StimulusKind::NodeEvent,
+        ];
+        let plugin_kinds = [StimulusKind::ScheduleDue, StimulusKind::PluginEvent];
+        let all = [
+            StimulusKind::UserText,
+            StimulusKind::PresenceTouch,
+            StimulusKind::PresenceObservation,
+            StimulusKind::PresenceReturned,
+            StimulusKind::NodeEvent,
+            StimulusKind::TimeIdle,
+            StimulusKind::ScheduleDue,
+            StimulusKind::WorkFinished,
+            StimulusKind::WorkProgress,
+            StimulusKind::WorkAsked,
+            StimulusKind::InteractionOpened,
+            StimulusKind::CompanionRelay,
+            StimulusKind::PluginEvent,
+        ];
+        for kind in all {
+            assert_eq!(
+                kind.client_emittable(),
+                client_kinds.contains(&kind),
+                "{kind:?}"
+            );
+            assert_eq!(
+                kind.plugin_emittable(),
+                plugin_kinds.contains(&kind),
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
