@@ -16,7 +16,7 @@ use axum::{
     extract::{Extension, Path, Query, State},
     http::StatusCode,
 };
-use ene_domain::id::{InteractionId, TurnId, UtteranceId, WorkSessionId};
+use ene_domain::id::{InteractionId, MessageId, TurnId, UtteranceId, WorkSessionId};
 use ene_domain::safety::{Stimulus, StimulusKind};
 use ene_domain::types::Urgency;
 use ene_protocol::http::{
@@ -95,23 +95,15 @@ pub async fn stop_turn(
 
 /// `GET /v1/history`: one page of a companion's timeline, or of the person's
 /// master log. `before` / `after` name a message id, so a resumed client fills
-/// its gap without duplicates.
+/// its gap without duplicates. A message that is no longer in the log is a
+/// `410 Gone` (`reason: "cursor_gone"`), telling the client to read the history
+/// again rather than to stop (docs/api.md 3-1).
 pub async fn history(
     State(state): State<Arc<HostState>>,
     Query(query): Query<HistoryQuery>,
 ) -> ApiResult<Json<HistoryResponse>> {
-    let before_seq = match &query.before {
-        Some(message_id) => Some(state.store.message_seq(message_id).await?.ok_or_else(|| {
-            ApiError::not_found(format!("message {message_id} is not known to this host"))
-        })?),
-        None => None,
-    };
-    let after_seq = match &query.after {
-        Some(message_id) => Some(state.store.message_seq(message_id).await?.ok_or_else(|| {
-            ApiError::not_found(format!("message {message_id} is not known to this host"))
-        })?),
-        None => None,
-    };
+    let before_seq = resolve_cursor(&state, query.before.as_ref()).await?;
+    let after_seq = resolve_cursor(&state, query.after.as_ref()).await?;
     Ok(Json(
         state
             .history(
@@ -122,6 +114,27 @@ pub async fn history(
             )
             .await?,
     ))
+}
+
+/// The stored sequence one `before` / `after` cursor names, or the `410` that
+/// tells the client its cursor has gone.
+async fn resolve_cursor(
+    state: &Arc<HostState>,
+    cursor: Option<&MessageId>,
+) -> ApiResult<Option<i64>> {
+    let Some(message_id) = cursor else {
+        return Ok(None);
+    };
+    state
+        .store
+        .message_seq(message_id)
+        .await?
+        .map(Some)
+        .ok_or_else(|| {
+            ApiError::cursor_gone(format!(
+                "message {message_id} is no longer in this host's history"
+            ))
+        })
 }
 
 /// `POST /v1/interactions/{id}/answer`: the HTTP twin of `interaction.answer`.

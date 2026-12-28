@@ -90,34 +90,32 @@ Wire 仕様・内部ドメイン型・永続化スキーマを明確に分離し
 
 ### コア DB の表
 
-表の名前と役割は先に決め、列はその表を使う段階で決めます。後の段階の表は、マイグレーションで足します。どの表も `STRICT` とし、時刻は Unix 時間のミリ秒、設定の表は `revision` を持ちます。
+表の名前と役割は先に決め、列はその表を使う段階で決めます。後の段階の表は、マイグレーションで足します。どの表も `STRICT` とし、時刻は API と共通の RFC 3339（UTC）文字列、設定エンティティは `revision` による楽観的ロックを持ちます。
+
+検索・結合・外部キー・原子トランザクションが必要な領域は正規化テーブルに置き、件数が少なく丸ごと読み書きする設定系エンティティ（`clients`・`pairings`・`connections`・`connection_checks`・`model_assignments`・`plugin_states`・`watches` 等）は `revision` 楽観ロック付きの汎用 `records(kind, id, revision, body_json, updated_at)` へ集約してスキーマと保守を最小限に保ちます。
 
 | 段階 | 表 | 役割 |
 | --- | --- | --- |
-| 文字の会話 | `clients` | 端末。表示名・ロール・トークンのハッシュ・最後に見た時刻・`Node` の有効と無効 |
-| | `pairings` | ペアリングの申請。照合コード・秘密値のハッシュ・期限 |
-| | `companions` | コンパニオン。`Profile`・声・アバター |
-| | `companion_places` | 居場所。端末・休み中か・世代番号 |
+| 文字の会話 | `records` | 端末・ペアリング申請・接続・疎通結果・モデル割り当て・プラグイン状態などの設定エンティティ（`kind` 別、`revision` 楽観ロック付き） |
+| | `companions` | コンパニオン。`Profile`・声・アバター・居場所（端末・休み中か・世代番号）・「静かにして」の期限 |
 | | `messages` | 人とコンパニオンが実際に言ったこと（マスター発言ログ） |
-| | `messages_fts` | 過去の会話の全文検索 |
+| | `messages_fts` | 過去の会話の全文検索（trigram） |
 | | `companion_timeline` | どの子がどの発言を知っているか。`(companion_id, message_id)` の複合ユニーク |
 | | `companion_summaries` | キャラ別の要約と、どの発言まで含むか |
 | | `turns` | ターンの発端・状態・結果 |
 | | `turn_steps` | ターンの中でモデルへ送った入力と、モデルが返した部品（推論とツール呼び出しを含む） |
-| | `connections`・`connection_checks` | 接続と、最後の疎通確認の結果。鍵は入れない |
-| | `model_assignments`・`model_usage` | モデルの割り当てと使用量 |
-| 記憶 | `plugin_states`・`plugin_kv` | プラグインの設定と小さなデータ。記憶の中身はプラグイン専用の DB に置く |
+| | `model_usage` | 日・用途・コンパニオン・モデルごとの使用量 |
+| 記憶 | `plugin_kv` | プラグインの小さなデータ（`data_class` で会話由来と設定を区分）。記憶の中身はプラグイン専用の DB に置く |
 | 作業と承認 | `work_sessions`・`work_runs` | 作業と、その途中の保存 |
-| | `interactions`・`inbox`・`notices` | 確認、受信箱、未読の報告 |
-| 乗り換えまで | `watches`・`companion_quiet` | 見守りの条件と、「静かにして」の期限 |
+| | `interactions`・`inbox` | 確認、受信箱（未読通知を含む） |
 
 最初に要る 3 つの表の列は次のとおりです。
 
 | 表 | 列 |
 | --- | --- |
-| `messages` | `position`（通し番号）、`id`、`speaker_kind`（`user`・`companion`）、`companion_id`、`speaker_name`（記録が消えても出せるように一緒に持つ）、`turn_id`、`utterance_id`、`client_id`、`input`（`typed`・`voice`。利用者の発言だけ）、`text`、`attachments`、`interrupted`、`client_message_id`（送り直しを 1 回だけ受け取るため）、`created_at` |
+| `messages` | `seq`（通し番号）、`id`、`speaker_kind`（`user`・`companion`）、`companion_id`、`speaker_name`（記録が消えても出せるように一緒に持つ）、`turn_id`、`origin_utterance_id`、`origin_client_id`、`input`（`typed`・`voice`。利用者の発言だけ）、`text`、`attachments_json`、`interrupted`、`client_message_id`（送り直しを 1 回だけ受け取るため）、`internal_tool_json`、`created_at` |
 | `turns` | `id`、`companion_id`、`cause_kind`（発端の `Stimulus` の種類）、`cause_label`（画面の見出し）、`cause_text`（モデルへ見せる文）、`utterance_id`、`client_id`、`state`、`failure_reason`、`started_at`、`ended_at` |
-| `turn_steps` | `turn_id`、`position`、`kind`（`input`・`response`・`tool_result`）、`parts`（[共通の型](design/models.md#7-1-呼び出しと応答)の部品）、`connection_id`、`model` |
+| `turn_steps` | `turn_id`、`position`、`kind`（`input`・`response`・`tool_result`）、`parts_json`（[共通の型](design/models.md#7-1-呼び出しと応答)の部品）、`connection_id`、`model` |
 
 `turns` と `turn_steps` はそのコンパニオンだけの記録です。履歴 API・過去会話検索・ほかのコンパニオンには出しません（画面の見出しに使う `cause_kind` と `cause_label` を除く）。
 

@@ -19,23 +19,28 @@ use axum::{
     http::HeaderMap,
     response::Response,
 };
-use ene_domain::id::ClientId;
-use ene_domain::safety::Stimulus;
+use ene_domain::id::{ClientId, CompanionId};
+use ene_domain::safety::{Stimulus, StimulusKind};
 use ene_domain::types::{ClientRole, ErrorReason};
 use ene_host_kernel::{
     ClientHello, DeltaPhase, EventResume, KernelEvent, NodeDeclaration, PresenceDeclaration,
-    SequencedEvent, TurnFailure, TurnPhase,
+    SequencedEvent, TurnFailure, TurnHandoff, TurnPhase,
 };
 use ene_protocol::control::{
-    ClientControlMessage, ErrorPayload, HelloPayload, NodeCaps, PresenceCaps, ServerControlMessage,
-    TurnDeltaPayload, TurnExpressionPayload, TurnFailure as WireFailure, TurnPhase as WirePhase,
-    TurnStatePayload, TurnStreamPhase, WelcomeMode, WelcomePayload,
+    ClientControlMessage, ClientUpdatePayload, CompanionTarget, ErrorPayload, HelloPayload,
+    NodeCaps, PresenceCaps, ReplyPayload, ServerControlMessage, StimulusAcceptedResult,
+    StimulusEmitPayload, TurnDeltaPayload, TurnExpressionPayload, TurnFailure as WireFailure,
+    TurnPhase as WirePhase, TurnStatePayload, TurnStreamPhase, WelcomeMode, WelcomePayload,
 };
-use ene_protocol::envelope::{RawEnvelope, SUPPORTED_VERSIONS};
+use ene_protocol::envelope::{
+    CLOSE_FORBIDDEN, CLOSE_LAGGED, CLOSE_MESSAGE_TOO_BIG, CLOSE_REPLACED, CLOSE_SERVICE_RESTART,
+    CLOSE_TIMEOUT, CLOSE_UNAUTHORIZED, CLOSE_UNSUPPORTED_DATA, CLOSE_UNSUPPORTED_VERSION,
+    MAX_CONTROL_FRAME_BYTES, RawEnvelope, SUPPORTED_VERSIONS,
+};
 use ene_protocol::voice::{
     ClientVoiceMessage, ServerVoiceMessage, VoiceBinaryHeader, VoiceWelcomePayload,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -47,13 +52,10 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a silent connection lives before it counts as gone.
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(25);
-
-/// The close code a refused token closes with (`docs/api.md` 2-2).
-const CLOSE_UNAUTHORIZED: u16 = 4001;
-/// The close code a device claiming another's id or role closes with.
-const CLOSE_FORBIDDEN: u16 = 4003;
-/// The close code a connection that sent no `hello` in time closes with.
-const CLOSE_TIMEOUT: u16 = 4008;
+/// How many `reply` frames one connection remembers so a resend of the same
+/// `id` is answered from the map instead of being run twice
+/// (`docs/api.md` 3-1, 返事（`reply`）).
+const REMEMBERED_REPLIES: usize = 256;
 
 /// `GET /v1/ws/control`: the Control WS.
 pub async fn control(
@@ -126,6 +128,39 @@ struct Session {
     presence: Option<PresenceCaps>,
     node: Option<NodeCaps>,
     events: broadcast::Receiver<SequencedEvent>,
+    /// Cancelled when a newer connection of the same device replaces this one,
+    /// or when this session is closed for good.
+    closed: CancellationToken,
+    /// The `reply` this connection already gave for each `id` it was sent.
+    replies: Replies,
+}
+
+/// A bounded memory of the `reply` frames one connection has handed out, so a
+/// client that resends a frame after a lost answer is answered from here and
+/// the host does not run the frame twice (`docs/api.md` 3-1).
+#[derive(Debug, Default)]
+struct Replies {
+    by_id: BTreeMap<String, ReplyPayload>,
+    order: VecDeque<String>,
+}
+
+impl Replies {
+    /// The reply already given for `id`, if this connection still remembers it.
+    fn get(&self, id: &str) -> Option<ReplyPayload> {
+        self.by_id.get(id).cloned()
+    }
+
+    /// Remembers one reply, forgetting the oldest once the map is full.
+    fn insert(&mut self, id: String, reply: ReplyPayload) {
+        if self.by_id.insert(id.clone(), reply).is_none() {
+            self.order.push_back(id);
+        }
+        while self.order.len() > REMEMBERED_REPLIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.by_id.remove(&oldest);
+            }
+        }
+    }
 }
 
 /// Reads the `hello`, authenticates the device, answers `welcome` and syncs.
@@ -149,13 +184,19 @@ async fn serve_control(state: Arc<HostState>, mut socket: WebSocket, bearer: Opt
         roles: declaration.roles,
         presence: declaration.presence,
         node: declaration.node,
+        closed: CancellationToken::new(),
+        replies: Replies::default(),
     };
     if let Err(refusal) = session.start().await {
         refuse_control(session.socket, refusal).await;
         return;
     }
-    session.run().await;
-    session.depart().await;
+    match session.run().await {
+        // A replaced session says nothing on the way out: the newer connection
+        // of the same device has already taken its place.
+        Departure::Replaced => {}
+        Departure::Closed => session.depart().await,
+    }
 }
 
 /// Logs one refusal and closes the socket with the typed `error` frame.
@@ -177,7 +218,7 @@ async fn read_hello(
     let envelope = next_envelope(socket, HELLO_TIMEOUT).await?;
     envelope.check_version().map_err(|error| {
         Refusal::of(
-            CLOSE_UNAUTHORIZED,
+            CLOSE_UNSUPPORTED_VERSION,
             ErrorReason::UnsupportedVersion,
             error.to_string(),
         )
@@ -256,13 +297,7 @@ fn declared_roles(
     hello: &HelloPayload,
     principal: &AuthPrincipal,
 ) -> Result<Vec<ClientRole>, Refusal> {
-    let mut roles = Vec::new();
-    if hello.presence.is_some() {
-        roles.push(ClientRole::Presence);
-    }
-    if hello.node.is_some() {
-        roles.push(ClientRole::Node);
-    }
+    let roles = roles_of(hello.presence.as_ref(), hello.node.as_ref());
     if roles.is_empty() {
         return Err(Refusal::of(
             CLOSE_FORBIDDEN,
@@ -278,6 +313,28 @@ fn declared_roles(
         ));
     }
     Ok(roles)
+}
+
+/// The roles a presence and node declaration amount to.
+fn roles_of(presence: Option<&PresenceCaps>, node: Option<&NodeCaps>) -> Vec<ClientRole> {
+    let mut roles = Vec::new();
+    if presence.is_some() {
+        roles.push(ClientRole::Presence);
+    }
+    if node.is_some() {
+        roles.push(ClientRole::Node);
+    }
+    roles
+}
+
+/// A refusal as the typed payload both the `error` frame and a `reply` carry.
+fn error_payload(reason: ErrorReason, message: impl Into<String>) -> ErrorPayload {
+    ErrorPayload {
+        reason,
+        message: message.into(),
+        field: None,
+        supported_versions: None,
+    }
 }
 
 impl Session {
@@ -327,7 +384,7 @@ impl Session {
             .connect_client(self.hello())
             .await
             .map_err(|error| Refusal::of(CLOSE_FORBIDDEN, error.reason, error.message))?;
-        self.state.connections.open(Connection {
+        self.closed = self.state.connections.open(Connection {
             client_id: self.principal.client_id.clone(),
             label: self.label.clone(),
             roles: self.roles.clone(),
@@ -405,23 +462,60 @@ impl Session {
         self.roles.contains(&ClientRole::Presence)
     }
 
-    /// The main loop: client frames, kernel events and the keepalive.
-    async fn run(&mut self) {
+    /// The main loop: client frames, kernel events, replacement, shutdown and
+    /// the keepalive.
+    async fn run(&mut self) -> Departure {
         let mut ticker = tokio::time::interval(PING_INTERVAL);
         let mut last_seen = tokio::time::Instant::now();
         loop {
-            let step = tokio::select! {
-                incoming = self.socket.recv() => {
-                    last_seen = tokio::time::Instant::now();
-                    self.client_step(incoming).await
-                }
-                event = self.events.recv() => self.event_step(event).await,
-                _ = ticker.tick() => self.keepalive_step(last_seen).await,
-            };
-            if !step.keep_going() {
-                return;
+            if let Some(departure) = self.next_step(&mut ticker, &mut last_seen).await {
+                return departure;
             }
         }
+    }
+
+    /// Waits for the next thing that happens and applies it; `Some` once the
+    /// connection is over.
+    async fn next_step(
+        &mut self,
+        ticker: &mut tokio::time::Interval,
+        last_seen: &mut tokio::time::Instant,
+    ) -> Option<Departure> {
+        let step = tokio::select! {
+            incoming = self.socket.recv() => {
+                *last_seen = tokio::time::Instant::now();
+                self.client_step(incoming).await
+            }
+            event = self.events.recv() => self.event_step(event).await,
+            () = self.closed.cancelled() => return Some(self.replaced().await),
+            () = self.state.shutdown.cancelled() => return Some(self.restarting().await),
+            _ = ticker.tick() => self.keepalive_step(*last_seen).await,
+        };
+        if step.keep_going() {
+            None
+        } else {
+            Some(Departure::Closed)
+        }
+    }
+
+    /// Closes because a newer connection of the same device took this one's
+    /// place (`docs/api.md` 3-1, `4004`).
+    async fn replaced(&mut self) -> Departure {
+        tracing::info!(
+            client = %self.principal.client_id,
+            "a newer connection of this device replaced this one"
+        );
+        self.close_with(CLOSE_REPLACED, "replaced by a newer connection")
+            .await;
+        Departure::Replaced
+    }
+
+    /// Closes because the host is going away (`docs/api.md` 3-1, `1012`).
+    async fn restarting(&mut self) -> Departure {
+        tracing::info!(client = %self.principal.client_id, "the host is stopping");
+        self.close_with(CLOSE_SERVICE_RESTART, "the host is restarting")
+            .await;
+        Departure::Closed
     }
 
     /// One incoming client frame.
@@ -442,10 +536,18 @@ impl Session {
                 self.forward(&sequenced).await;
                 Step::Continue
             }
+            // The resend buffer is gone, so the frames after this point cannot
+            // be reconstructed: close with `4009` and let the client reconnect
+            // and take a fresh snapshot (`docs/api.md` 3-1).
             Err(broadcast::error::RecvError::Lagged(missed)) => {
-                tracing::warn!(missed, client = %self.principal.client_id, "a client missed events; sending a snapshot");
-                self.send_snapshot().await;
-                Step::Continue
+                tracing::warn!(
+                    missed,
+                    client = %self.principal.client_id,
+                    "a client fell behind the resend buffer; asking it to reconnect"
+                );
+                self.close_with(CLOSE_LAGGED, "the client fell behind the resend buffer")
+                    .await;
+                Step::Stop
             }
             Err(broadcast::error::RecvError::Closed) => Step::Stop,
         }
@@ -466,7 +568,7 @@ impl Session {
             Message::Text(text) => text,
             Message::Binary(_) => {
                 self.close_with(
-                    close_code::UNSUPPORTED,
+                    CLOSE_UNSUPPORTED_DATA,
                     "the control socket carries JSON only",
                 )
                 .await;
@@ -475,6 +577,16 @@ impl Session {
             Message::Ping(_) | Message::Pong(_) => return true,
             Message::Close(_) => return false,
         };
+        if text.len() > MAX_CONTROL_FRAME_BYTES {
+            tracing::info!(
+                client = %self.principal.client_id,
+                bytes = text.len(),
+                "a control frame was too large"
+            );
+            self.close_with(CLOSE_MESSAGE_TOO_BIG, "the frame is larger than 1 MiB")
+                .await;
+            return false;
+        }
         let envelope: RawEnvelope = match serde_json::from_str(text.as_str()) {
             Ok(envelope) => envelope,
             Err(error) => {
@@ -491,85 +603,152 @@ impl Session {
                 supported_versions: Some(SUPPORTED_VERSIONS.to_vec()),
             }))
             .await;
-            self.close_with(close_code::PROTOCOL, "unsupported protocol version")
+            self.close_with(CLOSE_UNSUPPORTED_VERSION, "unsupported protocol version")
                 .await;
             return false;
         }
         let id = envelope.id.clone();
-        match ClientControlMessage::from_envelope(envelope) {
-            Ok(message) => self.dispatch(message, id).await,
-            Err(error) => {
-                self.send_error(ErrorReason::InvalidInput, error.to_string())
-                    .await
-            }
+        // A frame resent under the same `id` is answered from memory and never
+        // run a second time.
+        if let Some(remembered) = id.as_deref().and_then(|id| self.replies.get(id)) {
+            return self
+                .send_with(&ServerControlMessage::Reply(remembered), id)
+                .await;
         }
+        let message = match ClientControlMessage::from_envelope(envelope) {
+            Ok(message) => message,
+            Err(error) => {
+                let refusal = self
+                    .reject(id.as_deref(), ErrorReason::InvalidInput, error.to_string())
+                    .await;
+                return self.answer(id, refusal).await;
+            }
+        };
+        let outcome = self.dispatch(message, id.as_deref()).await;
+        self.answer(id, outcome).await
     }
 
-    /// Applies one client message; `false` ends the connection.
-    async fn dispatch(&mut self, message: ClientControlMessage, id: Option<String>) -> bool {
+    /// Carries out one client message and answers what it was accepted with.
+    ///
+    /// Every frame in the table of `docs/api.md` 3-1 is handled here; `hello`
+    /// is answered by `welcome` before this loop runs, so a second one is a
+    /// refusal like any other.
+    async fn dispatch(&mut self, message: ClientControlMessage, id: Option<&str>) -> Outcome {
         match message {
-            ClientControlMessage::ClientUpdate(update) => self.on_update(update).await,
-            ClientControlMessage::CompanionCall(target) => {
-                let client_id = self.principal.client_id.clone();
-                match self
-                    .state
-                    .kernel
-                    .call_companion(&client_id, &target.companion_id)
-                    .await
-                {
-                    Ok(_) => true,
-                    Err(error) => self.send_error(error.reason, error.message).await,
-                }
-            }
-            ClientControlMessage::CompanionDismiss(target) => {
-                let client_id = self.principal.client_id.clone();
-                match self
-                    .state
-                    .kernel
-                    .dismiss_companion(&client_id, &target.companion_id)
-                    .await
-                {
-                    Ok(_) => true,
-                    Err(error) => self.send_error(error.reason, error.message).await,
-                }
-            }
+            ClientControlMessage::ClientUpdate(update) => self.on_update(update, id).await,
+            ClientControlMessage::CompanionCall(target) => self.on_call(target, id).await,
+            ClientControlMessage::CompanionDismiss(target) => self.on_dismiss(target, id).await,
             ClientControlMessage::StimulusEmit(stimulus) => self.on_stimulus(stimulus, id).await,
-            ClientControlMessage::InteractionAnswer { .. }
-            | ClientControlMessage::InteractionDefer { .. } => {
-                self.send_error(
+            ClientControlMessage::InteractionAnswer { interaction_id, .. }
+            | ClientControlMessage::InteractionDefer { interaction_id } => {
+                self.reject(
+                    id,
                     ErrorReason::NotFound,
-                    "no confirmation is waiting on this host",
+                    format!("interaction {interaction_id} is not waiting on this host"),
                 )
                 .await
             }
-            ClientControlMessage::NodeResult { .. } => true,
-            ClientControlMessage::Ping => self.send(&ServerControlMessage::Pong).await,
-            ClientControlMessage::Pong => true,
+            ClientControlMessage::NodeResult { call_id, .. } => {
+                tracing::debug!(%call_id, client = %self.principal.client_id, "a node result arrived");
+                Ok(serde_json::json!({}))
+            }
+            ClientControlMessage::Ping => {
+                self.send(&ServerControlMessage::Pong).await;
+                Ok(serde_json::json!({}))
+            }
+            ClientControlMessage::Pong => Ok(serde_json::json!({})),
             ClientControlMessage::Hello(_) => {
-                self.send_error(ErrorReason::InvalidInput, "`hello` may only be sent once")
-                    .await
+                self.reject(
+                    id,
+                    ErrorReason::InvalidInput,
+                    "`hello` may only be sent once",
+                )
+                .await
             }
         }
     }
 
+    /// Answers one id-carrying frame with exactly one `reply`, or with nothing
+    /// at all when the client attached no `id` (`docs/api.md` 3-1).
+    async fn answer(&mut self, id: Option<String>, outcome: Outcome) -> bool {
+        let Some(id) = id else {
+            return true;
+        };
+        let reply = match outcome {
+            Ok(result) => ReplyPayload {
+                ok: true,
+                result: Some(result),
+                error: None,
+            },
+            Err(error) => ReplyPayload::err(error),
+        };
+        self.replies.insert(id.clone(), reply.clone());
+        self.send_with(&ServerControlMessage::Reply(reply), Some(id))
+            .await
+    }
+
+    /// Refuses one frame. A frame that carried an `id` is refused through the
+    /// `reply` that `answer` sends; one that carried none gets the refusal as
+    /// its own `error` frame, since nothing else would carry it.
+    async fn reject(
+        &mut self,
+        id: Option<&str>,
+        reason: ErrorReason,
+        message: impl Into<String>,
+    ) -> Outcome {
+        let refusal = error_payload(reason, message);
+        if id.is_none() {
+            self.send(&ServerControlMessage::Error(refusal.clone()))
+                .await;
+        }
+        Err(refusal)
+    }
+
     /// Re-declares what this device holds without moving a companion.
-    async fn on_update(&mut self, update: ene_protocol::control::ClientUpdatePayload) -> bool {
-        if let Some(label) = update.label {
+    ///
+    /// `presence`, `node` and `watch_kinds` replace what came before wholesale
+    /// rather than being merged onto it; an omitted `label` keeps the current
+    /// one (`docs/api.md` 3-2).
+    async fn on_update(&mut self, update: ClientUpdatePayload, id: Option<&str>) -> Outcome {
+        let ClientUpdatePayload {
+            label,
+            watch_kinds,
+            presence,
+            node,
+        } = update;
+        let roles = roles_of(presence.as_ref(), node.as_ref());
+        if roles.is_empty() {
+            return self
+                .reject(
+                    id,
+                    ErrorReason::InvalidInput,
+                    "a connection must keep the `presence` or `node` role",
+                )
+                .await;
+        }
+        if let Some(extra) = roles
+            .iter()
+            .find(|role| !self.principal.roles.contains(role))
+        {
+            return self
+                .reject(
+                    id,
+                    ErrorReason::Forbidden,
+                    format!("the token does not grant the {extra:?} role"),
+                )
+                .await;
+        }
+        self.presence = presence;
+        self.node = node;
+        self.roles = roles;
+        self.watch_kinds = watch_kinds.unwrap_or_default();
+        if let Some(label) = label {
             self.label = label;
-        }
-        if let Some(watch_kinds) = update.watch_kinds {
-            self.watch_kinds = watch_kinds;
-        }
-        if let Some(presence) = update.presence {
-            self.presence = Some(presence);
-        }
-        if let Some(node) = update.node {
-            self.node = Some(node);
         }
         let hello = self.hello();
         let client_id = hello.client_id.clone();
         if let Err(error) = self.state.kernel.update_client(hello).await {
-            return self.send_error(error.reason, error.message).await;
+            return self.reject(id, error.reason, error.message).await;
         }
         let label = self.label.clone();
         let roles = self.roles.clone();
@@ -582,22 +761,93 @@ impl Session {
             connection.roles = roles;
             connection.audio_output = audio_output;
         });
-        true
+        Ok(serde_json::json!({}))
     }
 
-    /// Accepts one stimulus, answering `stimulus.accepted` with its own id.
-    async fn on_stimulus(
-        &mut self,
-        stimulus: ene_protocol::control::StimulusEmitPayload,
-        id: Option<String>,
-    ) -> bool {
-        let kind = stimulus.kind;
-        let client_message_id = id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    /// Moves a companion onto this presence, drawing the part of a reply that
+    /// was already in flight (`docs/api.md` 3-2, コンパニオンの居場所).
+    async fn on_call(&mut self, target: CompanionTarget, id: Option<&str>) -> Outcome {
+        let client_id = self.principal.client_id.clone();
+        let call = match self
+            .state
+            .kernel
+            .call_companion_with_handoff(&client_id, &target.companion_id)
+            .await
+        {
+            Ok(call) => call,
+            Err(error) => return self.reject(id, error.reason, error.message).await,
+        };
+        self.state.place_companion(&target.companion_id, &client_id);
+        if let Some(handoff) = call.handoff {
+            self.send_handoff(&target.companion_id, handoff).await;
+        }
+        Ok(serde_json::json!({}))
+    }
+
+    /// Draws on this presence what a turn had already shown before it moved
+    /// here: the display is cleared first, then the text produced so far.
+    async fn send_handoff(&mut self, companion_id: &CompanionId, handoff: TurnHandoff) {
+        let cleared = TurnDeltaPayload {
+            companion_id: companion_id.clone(),
+            turn_id: handoff.turn_id.clone(),
+            origin_utterance_id: handoff.origin_utterance_id.clone(),
+            phase: TurnStreamPhase::Main,
+            text: String::new(),
+            cleared: true,
+        };
+        self.send(&ServerControlMessage::TurnDelta(cleared)).await;
+        if handoff.buffered_text.is_empty() {
+            return;
+        }
+        let buffered = TurnDeltaPayload {
+            companion_id: companion_id.clone(),
+            turn_id: handoff.turn_id,
+            origin_utterance_id: handoff.origin_utterance_id,
+            phase: TurnStreamPhase::Main,
+            text: handoff.buffered_text,
+            cleared: false,
+        };
+        self.send(&ServerControlMessage::TurnDelta(buffered)).await;
+    }
+
+    /// Puts a companion to rest until the person calls it again.
+    async fn on_dismiss(&mut self, target: CompanionTarget, id: Option<&str>) -> Outcome {
+        let client_id = self.principal.client_id.clone();
+        match self
+            .state
+            .kernel
+            .dismiss_companion(&client_id, &target.companion_id)
+            .await
+        {
+            Ok(_) => {
+                self.state.release_companion(&target.companion_id);
+                Ok(serde_json::json!({}))
+            }
+            Err(error) => self.reject(id, error.reason, error.message).await,
+        }
+    }
+
+    /// Accepts one stimulus, answering the utterance it was stored as.
+    ///
+    /// `user.text` must carry an `id`, because resending it has to be accepted
+    /// exactly once (`docs/api.md` 3-4).
+    async fn on_stimulus(&mut self, stimulus: StimulusEmitPayload, id: Option<&str>) -> Outcome {
+        let client_message_id = match id {
+            Some(id) => id.to_owned(),
+            None if stimulus.kind == StimulusKind::UserText => {
+                return self
+                    .reject(
+                        id,
+                        ErrorReason::InvalidInput,
+                        "`user.text` must carry an `id` so a resend is accepted once",
+                    )
+                    .await;
+            }
+            None => uuid::Uuid::new_v4().to_string(),
+        };
         let request = Stimulus {
             id: client_message_id.clone(),
-            kind,
+            kind: stimulus.kind,
             urgency: stimulus.urgency,
             source_client_id: Some(self.principal.client_id.clone()),
             target_companion_id: stimulus.target_companion_id,
@@ -615,17 +865,16 @@ impl Session {
             .await
         {
             Ok(accepted) => accepted,
-            Err(error) => return self.send_error(error.reason, error.message).await,
+            Err(error) => return self.reject(id, error.reason, error.message).await,
         };
         self.state
             .remember_utterance(&accepted.utterance_id, &client_message_id);
-        self.send_with(
-            &ServerControlMessage::StimulusAccepted {
-                utterance_id: accepted.utterance_id,
-            },
-            id,
-        )
-        .await
+        match serde_json::to_value(StimulusAcceptedResult {
+            utterance_id: accepted.utterance_id,
+        }) {
+            Ok(result) => Ok(result),
+            Err(error) => Err(error_payload(ErrorReason::Internal, error.to_string())),
+        }
     }
 
     /// Sends one `error` frame; the connection stays open.
@@ -641,6 +890,9 @@ impl Session {
 
     /// Passes one kernel event on, unless this connection may not see it.
     async fn forward(&mut self, sequenced: &SequencedEvent) {
+        if !self.may_see(&sequenced.event) {
+            return;
+        }
         let Some(message) = self.convert(&sequenced.event).await else {
             return;
         };
@@ -651,6 +903,22 @@ impl Session {
         match serde_json::to_string(&envelope) {
             Ok(text) => send_frame(&mut self.socket, Message::Text(text.into())).await,
             Err(error) => tracing::warn!(%error, "an event frame was not serialized"),
+        }
+    }
+
+    /// Whether this connection is one `docs/api.md` 3-9 delivers this event to.
+    ///
+    /// A reply in progress is drawn by the presence holding that companion
+    /// alone; the confirmed message, the turn's state, the whole areas and an
+    /// erasure go to every presence.
+    fn may_see(&self, event: &KernelEvent) -> bool {
+        match event {
+            KernelEvent::TurnDelta { companion_id, .. }
+            | KernelEvent::TurnExpression { companion_id, .. } => self
+                .state
+                .resident_of(companion_id)
+                .is_some_and(|holder| holder == self.principal.client_id),
+            _ => true,
         }
     }
 
@@ -753,6 +1021,20 @@ impl Session {
     }
 }
 
+/// What one client frame was accepted as: the `result` its `reply` carries, or
+/// the typed refusal that goes back instead (`docs/api.md` 3-1).
+type Outcome = Result<serde_json::Value, ErrorPayload>;
+
+/// How a Control WS connection ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Departure {
+    /// The socket closed, the client went silent, or the host is stopping.
+    Closed,
+    /// A newer connection of the same device took this one's place, so this
+    /// session must not unregister the device the newer one now holds.
+    Replaced,
+}
+
 /// Whether a handshake or a loop step keeps the connection open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -795,7 +1077,6 @@ fn visible_to_node(message: &ServerControlMessage) -> bool {
             | ServerControlMessage::NodeInvoke(_)
             | ServerControlMessage::NodeCancel { .. }
             | ServerControlMessage::WatchSet { .. }
-            | ServerControlMessage::StimulusAccepted { .. }
             | ServerControlMessage::Ping
             | ServerControlMessage::Pong
     )
@@ -810,6 +1091,7 @@ fn wire_phase(phase: TurnPhase) -> WirePhase {
         TurnPhase::Completed => WirePhase::Completed,
         TurnPhase::Stopped => WirePhase::Stopped,
         TurnPhase::Failed => WirePhase::Failed,
+        TurnPhase::Yielded => WirePhase::Yielded,
     }
 }
 
@@ -1023,7 +1305,7 @@ async fn read_voice_hello(
     let envelope = next_envelope(socket, HELLO_TIMEOUT).await?;
     envelope.check_version().map_err(|error| {
         Refusal::of(
-            CLOSE_UNAUTHORIZED,
+            CLOSE_UNSUPPORTED_VERSION,
             ErrorReason::UnsupportedVersion,
             error.to_string(),
         )
@@ -1123,9 +1405,40 @@ mod tests {
     }
 
     #[test]
-    fn the_refusal_codes_match_the_documented_ones() {
+    fn the_close_codes_are_the_shared_ones() {
         assert_eq!(CLOSE_UNAUTHORIZED, 4001);
         assert_eq!(CLOSE_FORBIDDEN, 4003);
+        assert_eq!(CLOSE_REPLACED, 4004);
+        assert_eq!(CLOSE_UNSUPPORTED_VERSION, 4006);
         assert_eq!(CLOSE_TIMEOUT, 4008);
+        assert_eq!(CLOSE_LAGGED, 4009);
+        assert_eq!(CLOSE_UNSUPPORTED_DATA, 1003);
+        assert_eq!(CLOSE_MESSAGE_TOO_BIG, 1009);
+        assert_eq!(CLOSE_SERVICE_RESTART, 1012);
+        assert_eq!(MAX_CONTROL_FRAME_BYTES, 1024 * 1024);
+    }
+
+    #[test]
+    fn a_remembered_reply_is_answered_from_the_map_and_the_map_stays_bounded() {
+        let mut replies = Replies::default();
+        let first = ReplyPayload::err(error_payload(ErrorReason::NotFound, "no"));
+        replies.insert("first".to_owned(), first.clone());
+        assert_eq!(replies.get("first"), Some(first));
+        for index in 0..REMEMBERED_REPLIES + 8 {
+            replies.insert(
+                format!("id-{index}"),
+                ReplyPayload::err(error_payload(ErrorReason::Internal, "later")),
+            );
+        }
+        assert!(
+            replies.get("first").is_none(),
+            "the oldest reply is forgotten first"
+        );
+        assert!(replies.order.len() <= REMEMBERED_REPLIES);
+        assert_eq!(
+            replies.by_id.len(),
+            replies.order.len(),
+            "the order and the map never drift apart"
+        );
     }
 }

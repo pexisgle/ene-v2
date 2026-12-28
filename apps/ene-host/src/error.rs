@@ -57,6 +57,12 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, ErrorReason::NotFound, message)
     }
 
+    /// A page cursor named a message that is no longer in the log, so the
+    /// client reads the history again (`docs/api.md` 3-1).
+    pub fn cursor_gone(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::GONE, ErrorReason::CursorGone, message)
+    }
+
     /// A value broke its declaration; `field` names it.
     pub fn invalid(field: impl Into<String>, message: impl Into<String>) -> Self {
         let mut error = Self::new(StatusCode::BAD_REQUEST, ErrorReason::InvalidInput, message);
@@ -164,6 +170,7 @@ pub fn status_of(reason: ErrorReason) -> StatusCode {
         ErrorReason::Unauthorized => StatusCode::UNAUTHORIZED,
         ErrorReason::Forbidden => StatusCode::FORBIDDEN,
         ErrorReason::NotFound => StatusCode::NOT_FOUND,
+        ErrorReason::CursorGone => StatusCode::GONE,
         ErrorReason::InvalidInput | ErrorReason::UnsupportedVersion => StatusCode::BAD_REQUEST,
         ErrorReason::ChangedElsewhere | ErrorReason::Conflict => StatusCode::CONFLICT,
         ErrorReason::RateLimited => StatusCode::TOO_MANY_REQUESTS,
@@ -203,19 +210,38 @@ mod tests {
 
     #[test]
     fn every_reason_has_one_status() {
-        assert_eq!(status_of(ErrorReason::NotFound), StatusCode::NOT_FOUND);
+        let expected = [
+            (ErrorReason::Unauthorized, StatusCode::UNAUTHORIZED),
+            (ErrorReason::Forbidden, StatusCode::FORBIDDEN),
+            (ErrorReason::NotFound, StatusCode::NOT_FOUND),
+            (ErrorReason::CursorGone, StatusCode::GONE),
+            (ErrorReason::InvalidInput, StatusCode::BAD_REQUEST),
+            (ErrorReason::UnsupportedVersion, StatusCode::BAD_REQUEST),
+            (ErrorReason::ChangedElsewhere, StatusCode::CONFLICT),
+            (ErrorReason::Conflict, StatusCode::CONFLICT),
+            (ErrorReason::RateLimited, StatusCode::TOO_MANY_REQUESTS),
+            (ErrorReason::Unavailable, StatusCode::SERVICE_UNAVAILABLE),
+            (ErrorReason::Timeout, StatusCode::GATEWAY_TIMEOUT),
+            (
+                ErrorReason::PartialEraseFailed,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (ErrorReason::Internal, StatusCode::INTERNAL_SERVER_ERROR),
+        ];
+        for (reason, status) in expected {
+            assert_eq!(status_of(reason), status, "{reason:?} answers {status}");
+        }
         assert_eq!(
-            status_of(ErrorReason::RateLimited),
-            StatusCode::TOO_MANY_REQUESTS
+            ErrorReason::CursorGone,
+            serde_json::from_value::<ErrorReason>(serde_json::json!("cursor_gone"))
+                .expect("the reason travels as its snake_case name")
         );
-        assert_eq!(
-            status_of(ErrorReason::Unavailable),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(status_of(ErrorReason::Timeout), StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(
-            status_of(ErrorReason::PartialEraseFailed),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
+    }
+
+    #[test]
+    fn a_gone_cursor_is_a_410_rather_than_a_404() {
+        let error = ApiError::cursor_gone("the message is no longer in the log");
+        assert_eq!(error.status, StatusCode::GONE);
+        assert_eq!(error.payload.reason, ErrorReason::CursorGone);
     }
 }

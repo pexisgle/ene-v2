@@ -12,14 +12,14 @@ use anyhow::{bail, ensure};
 use ene_client_sdk::control::ControlSession;
 use ene_client_sdk::http::SdkError;
 use ene_domain::id::{
-    BlobId, ClientId, CompanionId, ConnectionId, InteractionId, PluginId, TurnId, UtteranceId,
-    WorkSessionId,
+    BlobId, ClientId, CompanionId, ConnectionId, InteractionId, MessageId, PluginId, TurnId,
+    UtteranceId, WorkSessionId,
 };
 use ene_domain::types::{ClientRole, ErrorReason, Profile};
 use ene_host::{HostConfig, HostServer};
 use ene_protocol::control::ModelAssignmentEntry;
 use ene_protocol::http::{
-    CreatePairingRequest, PairingStatus, PluginActionRequest, PutCompanionRequest,
+    CreatePairingRequest, HistoryQuery, PairingStatus, PluginActionRequest, PutCompanionRequest,
     PutModelAssignmentsRequest, PutPluginRequest,
 };
 use ene_store::credentials::SecretStore;
@@ -326,6 +326,46 @@ async fn unknown_targets_and_impossible_assignments_answer_typed_refusals() -> a
         ErrorReason::NotFound,
         "an assignment on a connection that does not exist",
     )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_history_cursor_that_is_gone_answers_410() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let unknown = MessageId::new_uuid();
+
+    for (before, after) in [(Some(unknown.clone()), None), (None, Some(unknown.clone()))] {
+        expect_refusal(
+            host.http
+                .history(&HistoryQuery {
+                    companion_id: Some(CompanionId::from(COMPANION)),
+                    before,
+                    after,
+                    limit: 10,
+                })
+                .await,
+            410,
+            ErrorReason::CursorGone,
+            "a message id this host no longer holds",
+        )?;
+    }
+
+    // A cursor that is still in the log keeps working, so the 410 is about the
+    // cursor and not about the route.
+    let page = host
+        .http
+        .history(&HistoryQuery {
+            companion_id: None,
+            before: None,
+            after: None,
+            limit: 10,
+        })
+        .await?;
+    ensure!(
+        page.messages.is_empty(),
+        "a fresh host has nothing to read: {:?}",
+        page.messages
+    );
     Ok(())
 }
 

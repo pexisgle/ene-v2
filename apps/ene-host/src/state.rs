@@ -12,6 +12,7 @@
 use crate::auth::{AuthStore, HostGuard};
 use crate::blobs::{AvatarStore, BlobStore};
 use ene_domain::id::{ClientId, CompanionId, TurnId, UtteranceId};
+use ene_domain::safety::Attachment;
 use ene_domain::types::ClientRole;
 use ene_host_kernel::{
     Kernel, KernelEvent, PluginView, TurnPhase, models::StoredConnection,
@@ -19,8 +20,9 @@ use ene_host_kernel::{
 };
 use ene_protocol::control::{
     ActiveTurnState, ChatMessagePayload, CompanionState, ConnectionCheckView, ConnectionRecordView,
-    ModelAssignmentEntry, NodeState, PluginSettingsView, PresenceState, StateSettingsPayload,
-    StateSnapshotPayload, TurnPhase as WireTurnPhase, UnreadNotice, WorkSessionSummary,
+    MessageInput, ModelAssignmentEntry, NodeState, PluginSettingsView, PresenceState,
+    StateSettingsPayload, StateSnapshotPayload, TurnPhase as WireTurnPhase, UnreadNotice,
+    WorkSessionSummary,
 };
 use ene_store::timeline::StoredMessage;
 use parking_lot::RwLock;
@@ -59,11 +61,17 @@ pub struct Connections {
 impl Connections {
     /// Registers (or replaces) one session and answers the token its Voice WS
     /// watches.
+    ///
+    /// A device that reconnects replaces its previous session: that session's
+    /// token is cancelled here, so its Control WS closes with `4004`
+    /// (`docs/api.md` 3-1, `CLOSE_REPLACED`) and its Voice WS follows.
     pub fn open(&self, connection: Connection) -> CancellationToken {
         let closed = connection.closed.clone();
-        self.open
-            .write()
-            .insert(connection.client_id.clone(), connection);
+        let mut open = self.open.write();
+        if let Some(previous) = open.get(&connection.client_id) {
+            previous.closed.cancel();
+        }
+        open.insert(connection.client_id.clone(), connection);
         closed
     }
 
@@ -150,9 +158,13 @@ pub struct HostState {
     pub guard: HostGuard,
     /// The Control WS sessions.
     pub connections: Connections,
+    /// Cancelled when the host stops serving, so every open socket closes with
+    /// `1012` (`docs/api.md` 3-1, `CLOSE_SERVICE_RESTART`).
+    pub shutdown: CancellationToken,
     version: AtomicU64,
     utterances: RwLock<BTreeMap<UtteranceId, String>>,
     turns: RwLock<BTreeMap<TurnId, TurnView>>,
+    residency: RwLock<BTreeMap<CompanionId, ClientId>>,
 }
 
 impl HostState {
@@ -163,6 +175,7 @@ impl HostState {
         state_dir: &std::path::Path,
         runtime_dir: &std::path::Path,
         guard: HostGuard,
+        shutdown: CancellationToken,
     ) -> Self {
         Self {
             auth: AuthStore::with_token_dir(store.clone(), runtime_dir),
@@ -172,9 +185,11 @@ impl HostState {
             store,
             guard,
             connections: Connections::default(),
+            shutdown,
             version: AtomicU64::new(1),
             utterances: RwLock::new(BTreeMap::new()),
             turns: RwLock::new(BTreeMap::new()),
+            residency: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -199,6 +214,27 @@ impl HostState {
     /// The client message id one utterance came from.
     pub fn client_message_of(&self, utterance_id: &UtteranceId) -> Option<String> {
         self.utterances.read().get(utterance_id).cloned()
+    }
+
+    /// The presence one companion is currently on, if any.
+    ///
+    /// This mirror is what the `docs/api.md` 3-9 fan-out asks before it sends a
+    /// `turn.delta` or a `turn.expression`: only the presence holding the
+    /// companion draws a reply in progress.
+    pub fn resident_of(&self, companion_id: &CompanionId) -> Option<ClientId> {
+        self.residency.read().get(companion_id).cloned()
+    }
+
+    /// Records that a companion now lives on `client_id`.
+    pub fn place_companion(&self, companion_id: &CompanionId, client_id: &ClientId) {
+        self.residency
+            .write()
+            .insert(companion_id.clone(), client_id.clone());
+    }
+
+    /// Records that a companion lives nowhere any more.
+    pub fn release_companion(&self, companion_id: &CompanionId) {
+        self.residency.write().remove(companion_id);
     }
 
     /// The turn one companion is streaming right now.
@@ -232,7 +268,12 @@ impl HostState {
             } => {
                 let mut turns = self.turns.write();
                 match phase {
-                    TurnPhase::Completed | TurnPhase::Stopped | TurnPhase::Failed => {
+                    // A yielded turn stood aside for another companion: nothing
+                    // of it is kept, so it is no longer in flight either.
+                    TurnPhase::Completed
+                    | TurnPhase::Stopped
+                    | TurnPhase::Failed
+                    | TurnPhase::Yielded => {
                         turns.remove(turn_id);
                     }
                     _ => {
@@ -254,6 +295,19 @@ impl HostState {
                 if let Some(turn) = self.turns.write().get_mut(turn_id) {
                     turn.buffered_text.push_str(text);
                 }
+            }
+            KernelEvent::CompanionPlaced {
+                companion_id,
+                presence_client_id,
+                ..
+            } => self.place_companion(companion_id, presence_client_id),
+            KernelEvent::CompanionDismissed { companion_id, .. } => {
+                self.release_companion(companion_id);
+            }
+            KernelEvent::ClientDisconnected { client_id } => {
+                self.residency
+                    .write()
+                    .retain(|_, holder| holder != client_id);
             }
             _ => {}
         }
@@ -518,12 +572,33 @@ pub fn chat_payload(message: &StoredMessage) -> ChatMessagePayload {
         companion_id: message.companion_id.clone(),
         speaker_name: Some(message.speaker_name.clone()).filter(|name| !name.is_empty()),
         turn_id: message.turn_id.clone(),
+        // The stored message keeps the full cause in its turn record; the
+        // heading it shows above the text is not one of the columns here.
+        cause: None,
         origin_utterance_id: message.origin_utterance_id.clone(),
         origin_client_id: message.origin_client_id.clone(),
         witness_companion_ids: message.witness_companion_ids.clone(),
+        input: message.input.as_deref().and_then(message_input),
         text: message.text.clone(),
+        attachments: attachments_of(&message.attachments_json),
+        interrupted: message.interrupted,
         created_at: message.created_at.clone(),
     }
+}
+
+/// How the person's message reached the host, when the column says it.
+fn message_input(input: &str) -> Option<MessageInput> {
+    match input {
+        "typed" => Some(MessageInput::Typed),
+        "voice" => Some(MessageInput::Voice),
+        _ => None,
+    }
+}
+
+/// The attachments one stored row carries, or none when the column is not a
+/// list this host understands.
+fn attachments_of(attachments_json: &str) -> Vec<Attachment> {
+    serde_json::from_str(attachments_json).unwrap_or_default()
 }
 
 /// One plugin as the settings frame names it.
@@ -564,6 +639,7 @@ fn wire_phase(phase: TurnPhase) -> WireTurnPhase {
         TurnPhase::Completed => WireTurnPhase::Completed,
         TurnPhase::Stopped => WireTurnPhase::Stopped,
         TurnPhase::Failed => WireTurnPhase::Failed,
+        TurnPhase::Yielded => WireTurnPhase::Yielded,
     }
 }
 

@@ -174,12 +174,14 @@ impl HostServer {
         let addr = listener.local_addr()?;
         let base_url = Url::parse(&format!("http://{addr}/"))?;
         let guard = HostGuard::new(config.allowed_hosts.clone(), config.allowed_origins.clone());
+        let shutdown = CancellationToken::new();
         let state = Arc::new(HostState::new(
             kernel.clone(),
             store.clone(),
             &config.state_dir,
             &config.runtime_dir,
             guard,
+            shutdown.clone(),
         ));
         let issued = state
             .auth
@@ -197,7 +199,7 @@ impl HostServer {
             "ene-host is listening"
         );
         spawn_event_mirror(state.clone());
-        let (shutdown, join_handle) = serve_listener(listener, crate::http::router(state));
+        let join_handle = serve_listener(listener, crate::http::router(state), &shutdown);
         Ok(RunningHost {
             addr,
             base_url,
@@ -240,22 +242,22 @@ async fn seed_characters(kernel: &Kernel, assets_dir: Option<&Path>) -> anyhow::
     Ok(())
 }
 
-/// Serves `router` on `listener` until the returned token is cancelled.
+/// Serves `router` on `listener` until `shutdown` is cancelled. The same token
+/// is what closes every open WebSocket with `1012` (`docs/api.md` 3-1).
 fn serve_listener(
     listener: tokio::net::TcpListener,
     router: axum::Router,
-) -> (CancellationToken, JoinHandle<()>) {
-    let shutdown = CancellationToken::new();
+    shutdown: &CancellationToken,
+) -> JoinHandle<()> {
     let stop = shutdown.clone();
-    let join_handle = tokio::spawn(async move {
+    tokio::spawn(async move {
         let served = axum::serve(listener, router)
             .with_graceful_shutdown(async move { stop.cancelled().await })
             .await;
         if let Err(error) = served {
             tracing::warn!(%error, "the listener stopped");
         }
-    });
-    (shutdown, join_handle)
+    })
 }
 
 /// Creates the folders a host keeps its state in.

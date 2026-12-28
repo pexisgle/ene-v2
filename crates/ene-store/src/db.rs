@@ -134,13 +134,20 @@ impl CoreStore {
     /// Opens (creating when missing) the database in `state_dir` and runs the
     /// migrations. Every connection keeps WAL journaling, FULL synchronous,
     /// foreign keys, secure delete and a 5s busy timeout.
+    ///
+    /// A single pooled connection serializes in-process writes and ensures
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` during erasure never contends with
+    /// another pooled reader or a `BEGIN DEFERRED` write-upgrade deadlock.
     pub async fn open(state_dir: &Path) -> Result<Self> {
         let options = base_options(
             SqliteConnectOptions::new()
                 .filename(state_dir.join(DATABASE_FILE))
                 .create_if_missing(true),
         );
-        let pool = SqlitePoolOptions::new().connect_with(options).await?;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
         let store = Self {
             pool,
             state_dir: Some(state_dir.to_owned()),

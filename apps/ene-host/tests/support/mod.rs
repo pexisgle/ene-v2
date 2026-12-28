@@ -386,13 +386,17 @@ impl RawWs {
         frame.push(0x80 | opcode);
         if payload.len() < 126 {
             frame.push(0x80 | u8::try_from(payload.len()).unwrap_or(125));
-        } else {
+        } else if payload.len() <= usize::from(u16::MAX) {
             frame.push(0x80 | 126);
             frame.extend_from_slice(
                 &u16::try_from(payload.len())
                     .unwrap_or(u16::MAX)
                     .to_be_bytes(),
             );
+        } else {
+            // The 64-bit length, which is how a frame over 1 MiB is sent.
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&u64::try_from(payload.len())?.to_be_bytes());
         }
         frame.extend_from_slice(&mask);
         frame.extend(
