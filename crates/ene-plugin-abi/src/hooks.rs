@@ -116,20 +116,13 @@ pub struct CompactMessage {
     pub text: String,
     /// An ISO 8601 timestamp.
     pub created_at: String,
-    /// Set when another companion already forgot this message; no new shared
-    /// memory may be built from it.
-    #[serde(default)]
-    pub forgotten_by_other: bool,
 }
 
 /// The input of an `on_compact` hook, fired in parallel with the core
-/// summary over the same message range and timeline generation.
+/// summary over the same message range.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct OnCompactInput {
     pub companion_id: CompanionId,
-    /// The `timeline_epoch` when the range was fixed. If it has advanced by
-    /// commit time, the extraction must be discarded and retried.
-    pub timeline_epoch: u64,
     pub start_message_id: MessageId,
     pub end_message_id: MessageId,
     pub messages: Vec<CompactMessage>,
@@ -368,7 +361,6 @@ mod tests {
     fn compact_and_erase_inputs_roundtrip() -> anyhow::Result<()> {
         let compact = HookInput::OnCompact(OnCompactInput {
             companion_id: CompanionId::from("ene"),
-            timeline_epoch: 3,
             start_message_id: MessageId::new_uuid(),
             end_message_id: MessageId::new_uuid(),
             messages: vec![CompactMessage {
@@ -377,15 +369,10 @@ mod tests {
                 speaker_name: "user".to_owned(),
                 text: "hi".to_owned(),
                 created_at: "2026-01-01T00:00:00Z".to_owned(),
-                forgotten_by_other: false,
             }],
         });
         let value = serde_json::to_value(&compact)?;
         assert_eq!(value["event"], json!("on_compact"));
-        assert_eq!(
-            value["input"]["messages"][0]["forgotten_by_other"],
-            json!(false)
-        );
         assert_eq!(serde_json::from_value::<HookInput>(value)?, compact);
 
         let erased = HookInput::OnHistoryErased(OnHistoryErasedInput {

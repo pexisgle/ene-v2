@@ -26,28 +26,139 @@ pub enum ChatRole {
     Tool,
 }
 
+/// One part of a chat message or a language answer. Every part may carry
+/// `provider_data`: the provider's own data, which the host stores verbatim
+/// next to the connection and model that produced it. Only the provider
+/// reads it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessagePart {
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_data: Option<Value>,
+    },
+    Image {
+        blob_id: BlobId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_data: Option<Value>,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_data: Option<Value>,
+    },
+    ToolResult {
+        tool_call_id: String,
+        text: String,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default)]
+        blob_ids: Vec<BlobId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_data: Option<Value>,
+    },
+    Reasoning {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_data: Option<Value>,
+    },
+}
+
+impl MessagePart {
+    /// Clears `provider_data`, e.g. when switching connection or model.
+    fn strip_provider_data(&mut self) {
+        match self {
+            Self::Text { provider_data, .. }
+            | Self::Image { provider_data, .. }
+            | Self::ToolCall { provider_data, .. }
+            | Self::ToolResult { provider_data, .. }
+            | Self::Reasoning { provider_data, .. } => *provider_data = None,
+        }
+    }
+}
+
 /// One tool call a model asked for.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ModelToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_data: Option<Value>,
 }
 
-/// One message of a language request.
+/// One message of a language request: a role and the parts it is made of.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ChatMessage {
     pub role: ChatRole,
-    pub text: String,
-    /// Image / audio attachments of this message.
-    #[serde(default)]
-    pub blob_ids: Vec<BlobId>,
-    /// Tool calls an assistant message made.
-    #[serde(default)]
-    pub tool_calls: Vec<ModelToolCall>,
-    /// The tool call a `tool` message answers.
-    #[serde(default)]
-    pub tool_call_id: Option<String>,
+    pub parts: Vec<MessagePart>,
+}
+
+impl ChatMessage {
+    /// A system message of one text part.
+    pub fn system(text: impl Into<String>) -> Self {
+        Self::text(ChatRole::System, text)
+    }
+
+    /// A user message of one text part.
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::text(ChatRole::User, text)
+    }
+
+    /// An assistant message of one text part.
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self::text(ChatRole::Assistant, text)
+    }
+
+    /// A tool message answering the tool call `tool_call_id`.
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        text: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
+        Self {
+            role: ChatRole::Tool,
+            parts: vec![MessagePart::ToolResult {
+                tool_call_id: tool_call_id.into(),
+                text: text.into(),
+                is_error,
+                blob_ids: Vec::new(),
+                provider_data: None,
+            }],
+        }
+    }
+
+    fn text(role: ChatRole, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            parts: vec![MessagePart::Text {
+                text: text.into(),
+                provider_data: None,
+            }],
+        }
+    }
+
+    /// Concatenates the text of every [`MessagePart::Text`] part.
+    pub fn text_content(&self) -> String {
+        let mut content = String::new();
+        for part in &self.parts {
+            if let MessagePart::Text { text, .. } = part {
+                content.push_str(text);
+            }
+        }
+        content
+    }
+
+    /// Clears `provider_data` on every part: one connection's or model's
+    /// provider data must not be sent to a different one.
+    pub fn strip_provider_data(&mut self) {
+        for part in &mut self.parts {
+            part.strip_provider_data();
+        }
+    }
 }
 
 /// What one model call consumed. Absent numbers stay absent: the host
@@ -71,10 +182,44 @@ pub struct TokenUsage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
-    EndTurn,
-    ToolUse,
-    MaxTokens,
+    /// The model finished its answer.
+    Stop,
+    /// The output limit was reached.
+    Length,
+    /// The model asked for tool calls.
+    ToolCalls,
+    /// The model refused the request.
+    Refused,
+    /// The call failed.
+    Error,
+    /// The call was cancelled.
     Cancelled,
+}
+
+/// How the model may use the tools a language request offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    /// The model decides whether to call a tool.
+    #[default]
+    Auto,
+    /// Never call a tool; the tool list stays in place.
+    None,
+    /// The model must call at least one tool.
+    Required,
+}
+
+/// How deep the model should reason.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningDepth {
+    /// The provider's own default depth.
+    #[default]
+    Default,
+    /// Minimal reasoning.
+    Minimal,
+    /// A named reasoning level of the provider.
+    Level(String),
 }
 
 /// One language model call. `model` names the model or, on
@@ -86,9 +231,14 @@ pub struct LanguageRequest {
     #[serde(default)]
     pub tools: Vec<ToolDef>,
     #[serde(default)]
-    pub max_tokens: Option<u32>,
+    pub tool_choice: ToolChoice,
+    /// The JSON Schema the answer must match, when one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
     #[serde(default)]
-    pub reasoning_effort: Option<String>,
+    pub reasoning: ReasoningDepth,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default = "default_model_priority")]
@@ -102,21 +252,77 @@ pub struct LanguageRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LanguageDelta {
-    Text { text: String },
-    ToolCall { call: ModelToolCall },
-    Usage { usage: TokenUsage },
-    Done { stop_reason: StopReason },
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_data: Option<Value>,
+    },
+    Reasoning {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_data: Option<Value>,
+    },
+    ToolCall {
+        call: ModelToolCall,
+    },
+    Usage {
+        usage: TokenUsage,
+    },
+    Done {
+        stop_reason: StopReason,
+        /// The provider's own stop reason, when it gave one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_stop_reason: Option<String>,
+    },
 }
 
 /// The collected answer of a language call.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LanguageResponse {
-    pub text: String,
-    #[serde(default)]
-    pub tool_calls: Vec<ModelToolCall>,
+    pub parts: Vec<MessagePart>,
     #[serde(default)]
     pub usage: Option<TokenUsage>,
     pub stop_reason: StopReason,
+    /// The provider's own stop reason, when it gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_stop_reason: Option<String>,
+}
+
+impl LanguageResponse {
+    /// Concatenates the text of every [`MessagePart::Text`] part.
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        for part in &self.parts {
+            if let MessagePart::Text {
+                text: part_text, ..
+            } = part
+            {
+                text.push_str(part_text);
+            }
+        }
+        text
+    }
+
+    /// The tool calls of every [`MessagePart::ToolCall`] part.
+    pub fn tool_calls(&self) -> Vec<ModelToolCall> {
+        self.parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    provider_data,
+                } => Some(ModelToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments: arguments.clone(),
+                    provider_data: provider_data.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 /// One embedding call. `purpose` selects which side of the vector space the
@@ -231,15 +437,146 @@ mod tests {
     fn language_request_defaults() -> anyhow::Result<()> {
         let request: LanguageRequest = serde_json::from_value(json!({
             "model": "decision",
-            "messages": [{ "role": "user", "text": "hi" }]
+            "messages": [{ "role": "user", "parts": [{ "type": "text", "text": "hi" }] }]
         }))?;
         assert_eq!(request.priority, ModelPriority::Work);
         assert!(!request.local_only);
         assert_eq!(request.tools, Vec::new());
+        assert_eq!(request.tool_choice, ToolChoice::Auto);
+        assert_eq!(request.output_schema, None);
+        assert_eq!(request.reasoning, ReasoningDepth::Default);
         assert_eq!(request.max_tokens, None);
         assert_eq!(request.messages[0].role, ChatRole::User);
-        assert_eq!(request.messages[0].blob_ids, Vec::new());
-        assert_eq!(request.messages[0].tool_call_id, None);
+        assert_eq!(request.messages[0].text_content(), "hi");
+        Ok(())
+    }
+
+    #[test]
+    fn chat_message_helpers_build_and_strip_parts() -> anyhow::Result<()> {
+        let system = ChatMessage::system("be brief");
+        assert_eq!(system.role, ChatRole::System);
+        assert_eq!(system.text_content(), "be brief");
+
+        let user = ChatMessage::user("hi");
+        assert_eq!(user.role, ChatRole::User);
+
+        let assistant = ChatMessage::assistant("hello");
+        assert_eq!(assistant.role, ChatRole::Assistant);
+
+        let tool = ChatMessage::tool_result("c1", "sunny", false);
+        assert_eq!(tool.role, ChatRole::Tool);
+        let value = serde_json::to_value(&tool)?;
+        assert_eq!(value["parts"][0]["type"], json!("tool_result"));
+        assert_eq!(value["parts"][0]["tool_call_id"], json!("c1"));
+        assert_eq!(value["parts"][0]["is_error"], json!(false));
+        assert_eq!(serde_json::from_value::<ChatMessage>(value)?, tool);
+
+        let mut message = ChatMessage {
+            role: ChatRole::Assistant,
+            parts: vec![
+                MessagePart::Text {
+                    text: "a".to_owned(),
+                    provider_data: Some(json!({"p": 1})),
+                },
+                MessagePart::Reasoning {
+                    text: "thinking".to_owned(),
+                    provider_data: Some(json!({"sig": "x"})),
+                },
+                MessagePart::Text {
+                    text: "b".to_owned(),
+                    provider_data: None,
+                },
+            ],
+        };
+        assert_eq!(message.text_content(), "ab");
+        message.strip_provider_data();
+        assert_eq!(
+            message.parts,
+            vec![
+                MessagePart::Text {
+                    text: "a".to_owned(),
+                    provider_data: None,
+                },
+                MessagePart::Reasoning {
+                    text: "thinking".to_owned(),
+                    provider_data: None,
+                },
+                MessagePart::Text {
+                    text: "b".to_owned(),
+                    provider_data: None,
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn message_part_variants_roundtrip() -> anyhow::Result<()> {
+        let parts = vec![
+            MessagePart::Text {
+                text: "hi".to_owned(),
+                provider_data: None,
+            },
+            MessagePart::Image {
+                blob_id: BlobId::new_uuid(),
+                provider_data: Some(json!({"mime": "image/png"})),
+            },
+            MessagePart::ToolCall {
+                id: "c1".to_owned(),
+                name: "search".to_owned(),
+                arguments: json!({"q": "rust"}),
+                provider_data: None,
+            },
+            MessagePart::ToolResult {
+                tool_call_id: "c1".to_owned(),
+                text: "done".to_owned(),
+                is_error: true,
+                blob_ids: vec![BlobId::new_uuid()],
+                provider_data: None,
+            },
+            MessagePart::Reasoning {
+                text: "hmm".to_owned(),
+                provider_data: None,
+            },
+        ];
+        for part in &parts {
+            let value = serde_json::to_value(part)?;
+            assert_eq!(&serde_json::from_value::<MessagePart>(value)?, part);
+        }
+        let text = serde_json::to_value(&parts[0])?;
+        assert_eq!(text["type"], json!("text"));
+        assert!(text.get("provider_data").is_none());
+        let image = serde_json::to_value(&parts[1])?;
+        assert_eq!(image["type"], json!("image"));
+        assert_eq!(image["provider_data"]["mime"], json!("image/png"));
+        Ok(())
+    }
+
+    #[test]
+    fn tool_choice_and_reasoning_depth_use_snake_case() -> anyhow::Result<()> {
+        assert_eq!(serde_json::to_value(ToolChoice::Auto)?, json!("auto"));
+        assert_eq!(serde_json::to_value(ToolChoice::None)?, json!("none"));
+        assert_eq!(
+            serde_json::from_value::<ToolChoice>(json!("required"))?,
+            ToolChoice::Required
+        );
+        assert_eq!(ToolChoice::default(), ToolChoice::Auto);
+
+        assert_eq!(
+            serde_json::to_value(ReasoningDepth::Default)?,
+            json!("default")
+        );
+        assert_eq!(
+            serde_json::to_value(ReasoningDepth::Minimal)?,
+            json!("minimal")
+        );
+        let level = serde_json::to_value(ReasoningDepth::Level("high".to_owned()))?;
+        assert_eq!(level, json!({"level": "high"}));
+        assert_eq!(
+            serde_json::from_value::<ReasoningDepth>(level)?,
+            ReasoningDepth::Level("high".to_owned())
+        );
+        assert_eq!(ReasoningDepth::default(), ReasoningDepth::Default);
         Ok(())
     }
 
@@ -247,13 +584,18 @@ mod tests {
     fn chat_role_and_stop_reason_use_snake_case() -> anyhow::Result<()> {
         assert_eq!(serde_json::to_value(ChatRole::System)?, json!("system"));
         assert_eq!(serde_json::to_value(ChatRole::Tool)?, json!("tool"));
+        assert_eq!(serde_json::to_value(StopReason::Stop)?, json!("stop"));
         assert_eq!(
-            serde_json::to_value(StopReason::EndTurn)?,
-            json!("end_turn")
+            serde_json::to_value(StopReason::ToolCalls)?,
+            json!("tool_calls")
         );
         assert_eq!(
-            serde_json::from_value::<StopReason>(json!("tool_use"))?,
-            StopReason::ToolUse
+            serde_json::from_value::<StopReason>(json!("length"))?,
+            StopReason::Length
+        );
+        assert_eq!(
+            serde_json::from_value::<StopReason>(json!("refused"))?,
+            StopReason::Refused
         );
         Ok(())
     }
@@ -263,12 +605,18 @@ mod tests {
         let deltas = vec![
             LanguageDelta::Text {
                 text: "hello".to_owned(),
+                provider_data: None,
+            },
+            LanguageDelta::Reasoning {
+                text: "hmm".to_owned(),
+                provider_data: Some(json!({"sig": "x"})),
             },
             LanguageDelta::ToolCall {
                 call: ModelToolCall {
                     id: "c1".to_owned(),
                     name: "search".to_owned(),
                     arguments: json!({"q": "rust"}),
+                    provider_data: None,
                 },
             },
             LanguageDelta::Usage {
@@ -281,7 +629,8 @@ mod tests {
                 },
             },
             LanguageDelta::Done {
-                stop_reason: StopReason::EndTurn,
+                stop_reason: StopReason::Stop,
+                raw_stop_reason: Some("end_turn".to_owned()),
             },
         ];
         for delta in &deltas {
@@ -290,8 +639,9 @@ mod tests {
         }
         let text = serde_json::to_value(&deltas[0])?;
         assert_eq!(text["text"]["text"], json!("hello"));
-        let done = serde_json::to_value(&deltas[3])?;
-        assert_eq!(done["done"]["stop_reason"], json!("end_turn"));
+        let done = serde_json::to_value(&deltas[4])?;
+        assert_eq!(done["done"]["stop_reason"], json!("stop"));
+        assert_eq!(done["done"]["raw_stop_reason"], json!("end_turn"));
         Ok(())
     }
 
@@ -310,12 +660,18 @@ mod tests {
     #[test]
     fn language_response_roundtrips() -> anyhow::Result<()> {
         let response = LanguageResponse {
-            text: "done".to_owned(),
-            tool_calls: vec![ModelToolCall {
-                id: "c1".to_owned(),
-                name: "search".to_owned(),
-                arguments: json!({}),
-            }],
+            parts: vec![
+                MessagePart::Text {
+                    text: "done".to_owned(),
+                    provider_data: None,
+                },
+                MessagePart::ToolCall {
+                    id: "c1".to_owned(),
+                    name: "search".to_owned(),
+                    arguments: json!({}),
+                    provider_data: None,
+                },
+            ],
             usage: Some(TokenUsage {
                 input_tokens: 3,
                 cached_input_tokens: 0,
@@ -323,10 +679,22 @@ mod tests {
                 cost_usd: Some(0.01),
                 cost_is_estimate: true,
             }),
-            stop_reason: StopReason::ToolUse,
+            stop_reason: StopReason::ToolCalls,
+            raw_stop_reason: None,
         };
+        assert_eq!(response.text(), "done");
+        assert_eq!(
+            response.tool_calls(),
+            vec![ModelToolCall {
+                id: "c1".to_owned(),
+                name: "search".to_owned(),
+                arguments: json!({}),
+                provider_data: None,
+            }]
+        );
         let value = serde_json::to_value(&response)?;
-        assert_eq!(value["stop_reason"], json!("tool_use"));
+        assert_eq!(value["stop_reason"], json!("tool_calls"));
+        assert!(value.get("raw_stop_reason").is_none());
         assert_eq!(serde_json::from_value::<LanguageResponse>(value)?, response);
         Ok(())
     }

@@ -21,6 +21,37 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Every protocol version this crate can decode.
 pub const SUPPORTED_VERSIONS: &[u32] = &[1];
 
+/// The largest one Control WS text frame, in bytes (1 MiB). A larger frame
+/// is a protocol violation the host answers by closing with
+/// [`CLOSE_MESSAGE_TOO_BIG`] (`docs/api.md` section 3-1, 上限と切断).
+pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Close code: the frame was binary or otherwise unsupported data. Do not
+/// reconnect automatically.
+pub const CLOSE_UNSUPPORTED_DATA: u16 = 1003;
+/// Close code: the frame exceeded [`MAX_CONTROL_FRAME_BYTES`]. Reconnect,
+/// but do not resend the same frame.
+pub const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
+/// Close code: the host is restarting. Reconnect automatically.
+pub const CLOSE_SERVICE_RESTART: u16 = 1012;
+/// Close code: authentication failed. Do not reconnect; guide the person
+/// through pairing.
+pub const CLOSE_UNAUTHORIZED: u16 = 4001;
+/// Close code: the token grants no permission for this. Do not reconnect;
+/// guide the person through pairing.
+pub const CLOSE_FORBIDDEN: u16 = 4003;
+/// Close code: a newer connection of the same device replaced this one. Do
+/// not reconnect.
+pub const CLOSE_REPLACED: u16 = 4004;
+/// Close code: the protocol version does not match. Do not reconnect; guide
+/// the person to update.
+pub const CLOSE_UNSUPPORTED_VERSION: u16 = 4006;
+/// Close code: the first `hello` never arrived. Reconnect automatically.
+pub const CLOSE_TIMEOUT: u16 = 4008;
+/// Close code: the receiver fell behind and the resend buffer overflowed.
+/// Reconnect and take the current state again.
+pub const CLOSE_LAGGED: u16 = 4009;
+
 /// One wire frame as it travels: the version, the dot-separated message type,
 /// an optional correlation id, an optional host-assigned sequence number and
 /// the type-specific payload.
@@ -212,6 +243,21 @@ mod tests {
                 supported: &[1],
             })
         );
+    }
+
+    #[test]
+    fn close_codes_and_frame_limit_match_the_doc_table() {
+        // docs/api.md section 3-1 (上限と切断).
+        assert_eq!(CLOSE_UNSUPPORTED_DATA, 1003);
+        assert_eq!(CLOSE_MESSAGE_TOO_BIG, 1009);
+        assert_eq!(CLOSE_SERVICE_RESTART, 1012);
+        assert_eq!(CLOSE_UNAUTHORIZED, 4001);
+        assert_eq!(CLOSE_FORBIDDEN, 4003);
+        assert_eq!(CLOSE_REPLACED, 4004);
+        assert_eq!(CLOSE_UNSUPPORTED_VERSION, 4006);
+        assert_eq!(CLOSE_TIMEOUT, 4008);
+        assert_eq!(CLOSE_LAGGED, 4009);
+        assert_eq!(MAX_CONTROL_FRAME_BYTES, 1024 * 1024);
     }
 
     #[test]

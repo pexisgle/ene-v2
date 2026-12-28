@@ -4,6 +4,7 @@
 //! hand it over `plugin/initialize`.
 
 use ene_domain::id::{PluginId, validate_plugin_id};
+use ene_domain::safety::StimulusKind;
 use ene_domain::settings::SettingField;
 use ene_domain::types::{LocalizedText, Modality, ToolDef};
 use schemars::JsonSchema;
@@ -58,9 +59,13 @@ pub enum HookEvent {
 }
 
 /// One hook subscription inside a [`PluginDescriptor`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HookSubscription {
     pub event: HookEvent,
+    /// For `on_stimulus`: only the stimulus kinds to invoke the hook for.
+    /// Empty subscribes to every kind.
+    #[serde(default)]
+    pub kinds: Vec<StimulusKind>,
     /// A `critical` hook of an enabled plugin blocks the call while the
     /// plugin is down (fail-closed); an advisory one only logs a warning.
     #[serde(default)]
@@ -451,16 +456,22 @@ mod tests {
         let subscription: HookSubscription =
             serde_json::from_value(json!({ "event": "before_tool" }))?;
         assert_eq!(subscription.event, HookEvent::BeforeTool);
+        assert_eq!(subscription.kinds, Vec::new());
         assert!(!subscription.critical);
         assert_eq!(subscription.priority, 0);
         assert_eq!(subscription.timeout_ms, default_hook_timeout_ms());
 
         let critical: HookSubscription = serde_json::from_value(json!({
-            "event": "before_tool",
+            "event": "on_stimulus",
+            "kinds": ["presence.observation", "node.event"],
             "critical": true,
             "priority": 100,
             "timeout_ms": 15000
         }))?;
+        assert_eq!(
+            critical.kinds,
+            vec![StimulusKind::PresenceObservation, StimulusKind::NodeEvent]
+        );
         assert!(critical.critical);
         assert_eq!(critical.priority, 100);
         assert_eq!(critical.timeout_ms, 15_000);
@@ -490,6 +501,7 @@ mod tests {
         );
         descriptor.hooks.push(HookSubscription {
             event: HookEvent::BeforeTool,
+            kinds: Vec::new(),
             critical: true,
             priority: 100,
             timeout_ms: 15_000,

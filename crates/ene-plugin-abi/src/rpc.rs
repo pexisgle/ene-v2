@@ -53,10 +53,6 @@ pub mod method {
     pub const HOST_MODEL_CALL: &str = "host/model.call";
     /// Read-only search over a companion's own timeline.
     pub const HOST_HISTORY_SEARCH: &str = "host/history.search";
-    /// Forget a message range of a companion's timeline.
-    pub const HOST_TIMELINE_FORGET: &str = "host/timeline.forget";
-    /// Restore a forgotten message range.
-    pub const HOST_TIMELINE_RESTORE: &str = "host/timeline.restore";
     /// Emit a stimulus (`stimulus_sources: true` only).
     pub const HOST_STIMULUS_EMIT: &str = "host/stimulus.emit";
     /// Ask the core to update `model_assignments` (`model_lifecycle` only).
@@ -437,8 +433,6 @@ mod tests {
         assert_eq!(method::HOST_STORAGE_LIST, "host/storage.list");
         assert_eq!(method::HOST_MODEL_CALL, "host/model.call");
         assert_eq!(method::HOST_HISTORY_SEARCH, "host/history.search");
-        assert_eq!(method::HOST_TIMELINE_FORGET, "host/timeline.forget");
-        assert_eq!(method::HOST_TIMELINE_RESTORE, "host/timeline.restore");
         assert_eq!(method::HOST_STIMULUS_EMIT, "host/stimulus.emit");
         assert_eq!(
             method::HOST_MODEL_ASSIGNMENTS_APPLY,

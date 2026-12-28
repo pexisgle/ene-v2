@@ -144,6 +144,19 @@ mod tests {
     }
 
     #[test]
+    fn the_server_schema_names_the_new_shapes() {
+        let schemas = protocol_schemas();
+        let server = schemas["control.server"].to_string();
+        // TurnPhase::Yielded, InteractionDisplay::Badge, MessageInput::Typed.
+        for value in ["yielded", "badge", "typed"] {
+            assert!(server.contains(value), "control.server misses {value}");
+        }
+        // The uniform reply replaced the old stimulus.accepted frame.
+        assert!(!server.contains("stimulus.accepted"));
+        assert!(server.contains("\"reply\""));
+    }
+
+    #[test]
     fn the_control_schemas_name_the_doc_kinds() {
         let schemas = protocol_schemas();
         let client = schemas["control.client"].to_string();
@@ -165,6 +178,7 @@ mod tests {
         for kind in [
             "welcome",
             "error",
+            "reply",
             "state.snapshot",
             "state.settings",
             "state.companions",
@@ -172,7 +186,6 @@ mod tests {
             "state.nodes",
             "state.work_sessions",
             "state.guard",
-            "stimulus.accepted",
             "turn.state",
             "turn.delta",
             "turn.expression",

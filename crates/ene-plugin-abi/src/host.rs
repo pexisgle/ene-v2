@@ -35,14 +35,6 @@ pub struct HistorySearchHit {
     pub created_at: String,
 }
 
-/// What a timeline forget / restore changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct TimelineEditOutcome {
-    /// The timeline generation after the edit.
-    pub timeline_epoch: u64,
-    pub affected_messages: u64,
-}
-
 /// One tool call a plugin asks the host to run (`host/tool.call`). The call
 /// goes through the same hook and approval pipeline as any other tool.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -217,24 +209,6 @@ pub trait HostContext: Send + Sync {
         query: &str,
         limit: Option<u32>,
     ) -> BoxFuture<'_, anyhow::Result<Vec<HistorySearchHit>>>;
-
-    /// Deletes a message range from a companion's timeline, stashing the
-    /// pair for restore and advancing `timeline_epoch`.
-    fn timeline_forget(
-        &self,
-        companion_id: &CompanionId,
-        start_message_id: &MessageId,
-        end_message_id: &MessageId,
-    ) -> BoxFuture<'_, anyhow::Result<TimelineEditOutcome>>;
-
-    /// Restores a previously forgotten message range and advances
-    /// `timeline_epoch`.
-    fn timeline_restore(
-        &self,
-        companion_id: &CompanionId,
-        start_message_id: &MessageId,
-        end_message_id: &MessageId,
-    ) -> BoxFuture<'_, anyhow::Result<TimelineEditOutcome>>;
 
     /// Emits a stimulus into the attention layer. Only for plugins that
     /// declared `stimulus_sources: true`.
@@ -486,24 +460,6 @@ mod tests {
             Box::pin(async { Err(anyhow::anyhow!("stub")) })
         }
 
-        fn timeline_forget(
-            &self,
-            _companion_id: &CompanionId,
-            _start_message_id: &MessageId,
-            _end_message_id: &MessageId,
-        ) -> BoxFuture<'_, anyhow::Result<TimelineEditOutcome>> {
-            Box::pin(async { Err(anyhow::anyhow!("stub")) })
-        }
-
-        fn timeline_restore(
-            &self,
-            _companion_id: &CompanionId,
-            _start_message_id: &MessageId,
-            _end_message_id: &MessageId,
-        ) -> BoxFuture<'_, anyhow::Result<TimelineEditOutcome>> {
-            Box::pin(async { Err(anyhow::anyhow!("stub")) })
-        }
-
         fn emit_stimulus(&self, _stimulus: Stimulus) -> BoxFuture<'_, anyhow::Result<()>> {
             Box::pin(async { Err(anyhow::anyhow!("stub")) })
         }
@@ -670,6 +626,7 @@ mod tests {
         let collector = Collector(std::sync::Mutex::new(Vec::new()));
         collector.on_delta(LanguageDelta::Text {
             text: "hi".to_owned(),
+            provider_data: None,
         });
         let deltas = collector.0.lock().expect("lock holds");
         assert_eq!(deltas.len(), 1);

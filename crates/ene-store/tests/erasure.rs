@@ -2,12 +2,13 @@
 //! `erase_conversation_history`, the erased text must be gone from the bytes
 //! on disk, not only from the queries.
 
-use ene_domain::id::{CompanionId, ConnectionId, MessageId, PluginId};
+use ene_domain::id::{CompanionId, ConnectionId, MessageId, PluginId, TurnId};
 use ene_domain::types::{Modality, Profile, SpeakerKind};
 use ene_store::CoreStore;
 use ene_store::companions::NewCompanion;
 use ene_store::plugin_kv::{DATA_CLASS_CONVERSATION, DATA_CLASS_SETTINGS};
 use ene_store::timeline::NewMessage;
+use ene_store::turns::{NewTurn, NewTurnStep, TurnStepKind};
 use ene_store::usage::UsageIncrement;
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -15,6 +16,8 @@ type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 const NOW: &str = "2026-01-01T00:00:00Z";
 /// A string that must never survive an erasure on disk.
 const SECRET: &str = "the launch code is swordfish-7391";
+/// Reasoning text of a turn step, which must never survive an erasure either.
+const REASONING_SECRET: &str = "chain-of-thought: the vault combination is 12-88-41";
 
 fn profile(name: &str) -> Profile {
     Profile {
@@ -56,12 +59,54 @@ async fn say(store: &CoreStore, text: &str, witnesses: &[&str]) -> TestResult {
                 turn_id: None,
                 origin_utterance_id: None,
                 origin_client_id: None,
+                input: None,
                 text: text.to_owned(),
+                attachments_json: "[]".to_owned(),
+                interrupted: false,
+                client_message_id: None,
                 internal_tool_json: None,
                 created_at: NOW.to_owned(),
             },
             &witnesses,
         )
+        .await?;
+    Ok(())
+}
+
+/// A turn of `companion` whose response step holds reasoning text.
+async fn make_turn(store: &CoreStore, id: &str, companion: &str, reasoning: &str) -> TestResult {
+    store
+        .create_turn(&NewTurn {
+            id: TurnId::from(id),
+            companion_id: CompanionId::from(companion),
+            cause_kind: "user_message".to_owned(),
+            cause_label: None,
+            cause_text: None,
+            utterance_id: None,
+            client_id: None,
+            state: "thinking".to_owned(),
+            started_at: NOW.to_owned(),
+        })
+        .await?;
+    store
+        .append_turn_step(&NewTurnStep {
+            turn_id: TurnId::from(id),
+            position: 0,
+            kind: TurnStepKind::Input,
+            parts_json: "[]".to_owned(),
+            connection_id: None,
+            model: None,
+        })
+        .await?;
+    store
+        .append_turn_step(&NewTurnStep {
+            turn_id: TurnId::from(id),
+            position: 1,
+            kind: TurnStepKind::Response,
+            parts_json: format!("[{{\"type\":\"reasoning\",\"text\":\"{reasoning}\"}}]"),
+            connection_id: Some(ConnectionId::from("conn")),
+            model: Some("model".to_owned()),
+        })
         .await?;
     Ok(())
 }
@@ -78,10 +123,10 @@ fn database_bytes(state_dir: &std::path::Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn contains_secret(bytes: &[u8]) -> bool {
+fn contains_text(bytes: &[u8], text: &str) -> bool {
     bytes
-        .windows(SECRET.len())
-        .any(|window| window == SECRET.as_bytes())
+        .windows(text.len())
+        .any(|window| window == text.as_bytes())
 }
 
 #[tokio::test]
@@ -91,6 +136,7 @@ async fn erasure_removes_the_text_from_the_disk() -> TestResult {
     make_companion(&store, "ene").await?;
     say(&store, SECRET, &["ene"]).await?;
     say(&store, "an ordinary message", &["ene"]).await?;
+    make_turn(&store, "t1", "ene", REASONING_SECRET).await?;
     let plugin = PluginId::from("ene.memory");
     store
         .kv_set(&plugin, "mind", DATA_CLASS_CONVERSATION, "{}", NOW)
@@ -121,17 +167,29 @@ async fn erasure_removes_the_text_from_the_disk() -> TestResult {
         })
         .await?;
 
-    // Before the erasure the secret is on disk, so the test can fail.
+    // Before the erasure the secrets are on disk, so the test can fail.
     let before = database_bytes(state.path())?;
-    assert!(contains_secret(&before), "secret must be on disk first");
+    assert!(
+        contains_text(&before, SECRET),
+        "secret must be on disk first"
+    );
+    assert!(
+        contains_text(&before, REASONING_SECRET),
+        "reasoning text must be on disk first"
+    );
 
     store.erase_conversation_history(None).await?;
 
-    // After it, neither the database file nor the WAL holds the text.
+    // After it, neither the database file nor the WAL holds the text,
+    // including the turn steps' reasoning.
     let after = database_bytes(state.path())?;
     assert!(
-        !contains_secret(&after),
+        !contains_text(&after, SECRET),
         "erased text is still on disk after the checkpoint"
+    );
+    assert!(
+        !contains_text(&after, REASONING_SECRET),
+        "erased reasoning text is still on disk after the checkpoint"
     );
 
     // What an erasure keeps is still there and readable.
@@ -160,6 +218,14 @@ async fn erasure_removes_the_text_from_the_disk() -> TestResult {
     );
     assert_eq!(store.list_companions().await?.len(), 1);
     assert_eq!(store.query_usage(None, None).await?.len(), 1);
+    // The turn and its steps went with the conversation data.
+    assert_eq!(
+        store
+            .list_turns_with_steps(&CompanionId::from("ene"), None)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
@@ -171,6 +237,8 @@ async fn erasing_one_companion_removes_its_text_from_the_disk() -> TestResult {
     make_companion(&store, "mio").await?;
     say(&store, SECRET, &["ene"]).await?;
     say(&store, "mio keeps this", &["mio"]).await?;
+    make_turn(&store, "t1", "ene", REASONING_SECRET).await?;
+    make_turn(&store, "t2", "mio", "mio reasoning that survives").await?;
 
     store
         .erase_conversation_history(Some(&CompanionId::from("ene")))
@@ -178,14 +246,30 @@ async fn erasing_one_companion_removes_its_text_from_the_disk() -> TestResult {
 
     let after = database_bytes(state.path())?;
     assert!(
-        !contains_secret(&after),
+        !contains_text(&after, SECRET),
         "erased text is still on disk after the checkpoint"
     );
-    // The other companion's history survives.
+    assert!(
+        !contains_text(&after, REASONING_SECRET),
+        "erased reasoning text is still on disk after the checkpoint"
+    );
+    // The other companion's history and turns survive.
     let mio = store
         .list_history(Some(&CompanionId::from("mio")), None, None, 10)
         .await?;
     assert_eq!(mio.messages.len(), 1);
     assert_eq!(mio.messages[0].text, "mio keeps this");
+    let mio_turns = store
+        .list_turns_with_steps(&CompanionId::from("mio"), None)
+        .await?;
+    assert_eq!(mio_turns.len(), 1);
+    assert_eq!(mio_turns[0].1.len(), 2);
+    assert_eq!(
+        store
+            .list_turns_with_steps(&CompanionId::from("ene"), None)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }

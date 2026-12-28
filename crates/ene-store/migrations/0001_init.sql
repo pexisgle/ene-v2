@@ -1,8 +1,7 @@
 -- The normalized core database. Pure storage: every rule about what a row
 -- means lives in the kernel, not here.
 --
--- Companions: who a companion is (immutable profile), where it is present,
--- and the generation of its timeline.
+-- Companions: who a companion is (immutable profile) and where it is present.
 CREATE TABLE companions (
     id TEXT PRIMARY KEY,
     revision INTEGER NOT NULL CHECK (revision > 0),
@@ -13,7 +12,6 @@ CREATE TABLE companions (
     presence_epoch INTEGER NOT NULL DEFAULT 0 CHECK (presence_epoch >= 0),
     dismissed INTEGER NOT NULL DEFAULT 0 CHECK (dismissed IN (0, 1)),
     quiet_until TEXT,
-    timeline_epoch INTEGER NOT NULL DEFAULT 0 CHECK (timeline_epoch >= 0),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 ) STRICT;
@@ -29,7 +27,11 @@ CREATE TABLE messages (
     turn_id TEXT,
     origin_utterance_id TEXT,
     origin_client_id TEXT,
+    input TEXT,
     text TEXT NOT NULL,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    interrupted INTEGER NOT NULL DEFAULT 0 CHECK (interrupted IN (0, 1)),
+    client_message_id TEXT,
     internal_tool_json TEXT,
     created_at TEXT NOT NULL
 ) STRICT;
@@ -42,8 +44,8 @@ CREATE VIRTUAL TABLE messages_fts USING fts5(
     tokenize = 'trigram'
 );
 
--- One continuous timeline per companion over the master log. Forgetting is a
--- DELETE here, with no flag on the message itself.
+-- One continuous timeline per companion over the master log: which companion
+-- has witnessed which message.
 CREATE TABLE companion_timeline (
     companion_id TEXT NOT NULL,
     message_id TEXT NOT NULL,
@@ -55,28 +57,48 @@ CREATE TABLE companion_timeline (
 ) STRICT;
 CREATE INDEX companion_timeline_seq ON companion_timeline (companion_id, message_seq);
 
--- The pairs forgetting moved out of a timeline, kept so they can be restored.
--- Deliberately no foreign keys: a forgotten pair must survive its message
--- leaving the master log.
-CREATE TABLE companion_forgotten_timeline (
-    companion_id TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    message_seq INTEGER NOT NULL,
-    created_at TEXT NOT NULL,
-    forgotten_at TEXT NOT NULL,
-    PRIMARY KEY (companion_id, message_id)
-) STRICT;
-
--- The one sliding summary each companion's history is folded into, stamped
--- with the timeline generation it was computed from.
+-- The one sliding summary each companion's history is folded into, and the
+-- message it covers up to.
 CREATE TABLE companion_summaries (
     companion_id TEXT PRIMARY KEY,
     up_to_message_id TEXT NOT NULL,
     up_to_message_seq INTEGER NOT NULL,
-    timeline_epoch INTEGER NOT NULL CHECK (timeline_epoch >= 0),
     summary_text TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (companion_id) REFERENCES companions (id) ON DELETE CASCADE
+) STRICT;
+
+-- One dialogue turn of one companion: what caused it, its state, and how it
+-- ended. A turn is that companion's own record; it never enters the history
+-- API, the search index, or another companion's timeline.
+CREATE TABLE turns (
+    id TEXT PRIMARY KEY,
+    companion_id TEXT NOT NULL,
+    cause_kind TEXT NOT NULL,
+    cause_label TEXT,
+    cause_text TEXT,
+    utterance_id TEXT,
+    client_id TEXT,
+    state TEXT NOT NULL,
+    failure_reason TEXT,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    FOREIGN KEY (companion_id) REFERENCES companions (id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX turns_companion_started ON turns (companion_id, started_at);
+
+-- The parts a turn sent to the model and got back, in position order, kept
+-- for reasoning replay. Like the turn itself, a step is one companion's own
+-- record.
+CREATE TABLE turn_steps (
+    turn_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('input', 'response', 'tool_result')),
+    parts_json TEXT NOT NULL,
+    connection_id TEXT,
+    model TEXT,
+    PRIMARY KEY (turn_id, position),
+    FOREIGN KEY (turn_id) REFERENCES turns (id) ON DELETE CASCADE
 ) STRICT;
 
 -- Parallel work: a session is one goal, a run is one instruction inside it.

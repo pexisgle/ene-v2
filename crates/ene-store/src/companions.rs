@@ -6,8 +6,7 @@ use ene_domain::id::{ClientId, CompanionId};
 use ene_domain::types::Profile;
 use sqlx::SqlitePool;
 
-/// One companion as stored: its profile, its presence, and the generation of
-/// its timeline.
+/// One companion as stored: its profile and its presence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredCompanion {
     /// Which companion this is.
@@ -28,16 +27,14 @@ pub struct StoredCompanion {
     pub dismissed: bool,
     /// When the companion stops being proactive, when set.
     pub quiet_until: Option<String>,
-    /// Counts timeline changes, so a stale summary can be refused.
-    pub timeline_epoch: u64,
     /// When the companion was created.
     pub created_at: String,
     /// When the row was last written.
     pub updated_at: String,
 }
 
-/// What creating or re-profiling a companion writes. Presence and the
-/// timeline generation are not part of it; they have their own setters.
+/// What creating or re-profiling a companion writes. Presence is not part of
+/// it; it has its own setter.
 #[derive(Clone, Debug)]
 pub struct NewCompanion {
     /// Which companion this is.
@@ -61,7 +58,6 @@ struct CompanionRow {
     presence_epoch: u64,
     dismissed: bool,
     quiet_until: Option<String>,
-    timeline_epoch: u64,
     created_at: String,
     updated_at: String,
 }
@@ -78,7 +74,6 @@ impl CompanionRow {
             presence_epoch: self.presence_epoch,
             dismissed: self.dismissed,
             quiet_until: self.quiet_until,
-            timeline_epoch: self.timeline_epoch,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -210,15 +205,13 @@ impl CoreStore {
 
     /// Deletes a companion and the messages only it witnessed.
     ///
-    /// The companion's timeline rows and summary go with the row through the
-    /// foreign key cascade, and its forgotten-timeline rows go explicitly.
-    /// A message no other companion's timeline or forgotten timeline
-    /// references any more leaves the master log and the search index with
-    /// it. When `delete_shared_messages` is set, the messages this companion
-    /// authored additionally leave every other timeline and the master log;
-    /// the companions whose timelines lose them get a new `timeline_epoch`
-    /// and lose their stale summaries, exactly as if they had forgotten the
-    /// messages themselves.
+    /// The companion's timeline rows, summary and turns go with the row
+    /// through the foreign key cascades. A message no other companion's
+    /// timeline references any more leaves the master log and the search
+    /// index with it. When `delete_shared_messages` is set, the messages this
+    /// companion authored additionally leave every other timeline and the
+    /// master log; the companions whose timelines lose them have their stale
+    /// summaries deleted, exactly as if their history had been erased.
     pub async fn delete_companion(
         &self,
         companion_id: &CompanionId,
@@ -232,10 +225,6 @@ impl CoreStore {
         }
         remove_exclusive_messages(&mut tx, id).await?;
         sqlx::query("DELETE FROM companions WHERE id = ?1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM companion_forgotten_timeline WHERE companion_id = ?1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -255,7 +244,7 @@ async fn stored_revision(pool: &SqlitePool, id: &str) -> Result<Option<u64>> {
 }
 
 /// Removes the messages `author_id` authored from every timeline and the
-/// master log, and moves the generation of every other companion whose
+/// master log, and deletes the stale summary of every other companion whose
 /// timeline loses one.
 async fn remove_authored_messages(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -271,23 +260,22 @@ async fn remove_authored_messages(
     .fetch_all(&mut **tx)
     .await?;
     if !affected.is_empty() {
-        // The bump statement already uses ?1 (updated_at), so its `IN` list
+        // The touch statement already uses ?1 (updated_at), so its `IN` list
         // starts at ?2; the summaries statement numbers from ?1.
-        let bump_list = crate::db::placeholders_from(2, affected.len());
+        let touch_list = crate::db::placeholders_from(2, affected.len());
         let summaries_list = crate::db::placeholders_from(1, affected.len());
-        let mut bump = sqlx::query(safe_sql(&format!(
-            "UPDATE companions SET timeline_epoch = timeline_epoch + 1, updated_at = ?1
-             WHERE id IN ({bump_list})"
+        let mut touch = sqlx::query(safe_sql(&format!(
+            "UPDATE companions SET updated_at = ?1 WHERE id IN ({touch_list})"
         )))
         .bind(now);
         let mut summaries = sqlx::query(safe_sql(&format!(
             "DELETE FROM companion_summaries WHERE companion_id IN ({summaries_list})"
         )));
         for companion in &affected {
-            bump = bump.bind(companion);
+            touch = touch.bind(companion);
             summaries = summaries.bind(companion);
         }
-        bump.execute(&mut **tx).await?;
+        touch.execute(&mut **tx).await?;
         summaries.execute(&mut **tx).await?;
     }
     sqlx::query("DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE companion_id = ?1)")
@@ -302,20 +290,15 @@ async fn remove_authored_messages(
     Ok(())
 }
 
-/// A message is exclusive to `?1` when that companion references it and no
-/// other companion references it in either timeline.
-const EXCLUSIVE_MESSAGES: &str = "SELECT message_id FROM (
-        SELECT message_id FROM companion_timeline WHERE companion_id = ?1
-        UNION
-        SELECT message_id FROM companion_forgotten_timeline WHERE companion_id = ?1
-    ) WHERE message_id NOT IN (
+/// A message is exclusive to `?1` when that companion references it in its
+/// timeline and no other companion does.
+const EXCLUSIVE_MESSAGES: &str = "SELECT message_id FROM companion_timeline
+    WHERE companion_id = ?1 AND message_id NOT IN (
         SELECT message_id FROM companion_timeline WHERE companion_id <> ?1
-        UNION
-        SELECT message_id FROM companion_forgotten_timeline WHERE companion_id <> ?1
     )";
 
-/// Removes the messages only `companion_id` witnessed (in its timeline or
-/// forgotten timeline) from the master log and the search index.
+/// Removes the messages only `companion_id` witnessed from the master log
+/// and the search index.
 async fn remove_exclusive_messages(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     companion_id: &str,
@@ -338,7 +321,7 @@ async fn remove_exclusive_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::timeline::NewMessage;
+    use crate::timeline::{NewMessage, SummaryUpdate};
     use ene_domain::id::MessageId;
     use ene_domain::types::SpeakerKind;
 
@@ -473,7 +456,11 @@ mod tests {
                     turn_id: None,
                     origin_utterance_id: None,
                     origin_client_id: None,
+                    input: None,
                     text: text.to_owned(),
+                    attachments_json: "[]".to_owned(),
+                    interrupted: false,
+                    client_message_id: None,
                     internal_tool_json: None,
                     created_at: "2026-01-01T00:00:00Z".to_owned(),
                 },
@@ -535,12 +522,27 @@ mod tests {
                     turn_id: None,
                     origin_utterance_id: None,
                     origin_client_id: None,
+                    input: None,
                     text: "ene said this".to_owned(),
+                    attachments_json: "[]".to_owned(),
+                    interrupted: false,
+                    client_message_id: None,
                     internal_tool_json: None,
                     created_at: "2026-01-01T00:00:00Z".to_owned(),
                 },
                 &[CompanionId::from("ene"), CompanionId::from("mio")],
             )
+            .await?;
+        // Mio holds a summary computed over a timeline that still contains
+        // the authored message.
+        store
+            .save_summary(&SummaryUpdate {
+                companion_id: CompanionId::from("mio"),
+                up_to_message_id: authored.id.clone(),
+                up_to_message_seq: authored.seq,
+                summary_text: "mio summary".to_owned(),
+                updated_at: "2026-01-01T00:00:04Z".to_owned(),
+            })
             .await?;
         store
             .delete_companion(&CompanionId::from("ene"), true, "2026-01-01T00:00:05Z")
@@ -562,12 +564,13 @@ mod tests {
                 .len(),
             0
         );
-        // Mio's timeline moved, so its generation advanced.
-        let mio = store
-            .get_companion(&CompanionId::from("mio"))
-            .await?
-            .ok_or_else(|| other(anyhow::anyhow!("companion missing")))?;
-        assert_eq!(mio.timeline_epoch, 1);
+        // Mio's timeline moved, so its stale summary was deleted.
+        assert!(
+            store
+                .get_summary(&CompanionId::from("mio"))
+                .await?
+                .is_none()
+        );
         Ok(())
     }
 }

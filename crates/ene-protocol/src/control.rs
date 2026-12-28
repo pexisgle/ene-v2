@@ -101,7 +101,10 @@ pub struct HelloPayload {
 }
 
 /// A re-declaration of what a connected client is, on the same connection.
-/// An absent or `null` field leaves the current declaration unchanged.
+/// `presence`, `node` and `watch_kinds` are full replacements, not partial
+/// patches: the client sends each whole value, not just the changed parts,
+/// and the host replaces the stored declaration wholesale. An absent or
+/// `null` field leaves the current declaration unchanged.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ClientUpdatePayload {
@@ -241,6 +244,51 @@ pub struct ErrorPayload {
     pub supported_versions: Option<Vec<u32>>,
 }
 
+/// The one reply the host returns for every client frame that carries an
+/// `id` (`docs/api.md` section 3-1, 返事（`reply`）). `ok` says whether the
+/// host accepted the frame; `result` carries the answer whose shape depends
+/// on the kind sent, and `error` uses the same shape as the HTTP error
+/// format. The outcome of the turn or work itself arrives as its own
+/// events, never here. A frame sent without an `id` gets no reply, and
+/// `hello` is answered with `welcome` instead.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReplyPayload {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorPayload>,
+}
+
+impl ReplyPayload {
+    /// The accepted reply, with `result` serialized from a typed payload
+    /// such as [`StimulusAcceptedResult`].
+    pub fn ok(result: impl Serialize) -> anyhow::Result<Self> {
+        Ok(Self {
+            ok: true,
+            result: Some(serde_json::to_value(result)?),
+            error: None,
+        })
+    }
+
+    /// The refused reply, carrying the typed [`ErrorPayload`].
+    pub fn err(error: ErrorPayload) -> Self {
+        Self {
+            ok: false,
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// The typed `result` a `stimulus.emit` reply carries: the utterance the
+/// host stored for the stimulus (`docs/api.md` section 3-4). Resending the
+/// same frame `id` returns the same value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StimulusAcceptedResult {
+    pub utterance_id: UtteranceId,
+}
+
 /// One companion as the host knows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CompanionState {
@@ -310,6 +358,8 @@ pub enum TurnPhase {
     Completed,
     Stopped,
     Failed,
+    /// Another companion took the floor; nothing is kept in history.
+    Yielded,
 }
 
 /// Why a turn failed, and the text that was retracted with it.
@@ -332,12 +382,26 @@ pub struct ActiveTurnState {
     pub buffered_text: String,
 }
 
+/// How a presence shows a confirmation card (`docs/api.md` section 3-6):
+/// opened in full, or as a badge marking the pending confirmation only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionDisplay {
+    /// Open the card.
+    #[default]
+    Open,
+    /// Show only a badge.
+    Badge,
+}
+
 /// A confirmation card as a presence shows it. The request itself is the
 /// domain [`InteractionRequest`], flattened so the card's fields sit at the
 /// top level of the payload; `scope` is the domain [`CallScope`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InteractionOpenPayload {
     pub interaction_id: InteractionId,
+    #[serde(default)]
+    pub display: InteractionDisplay,
     pub companion_id: CompanionId,
     pub scope: CallScope,
     #[serde(flatten)]
@@ -492,6 +556,25 @@ pub struct TurnExpressionPayload {
     pub expressions: Vec<Expression>,
 }
 
+/// The heading of what started a turn that did not begin with the person's
+/// own words — a schedule, a work report — shown above the companion's
+/// message (`docs/api.md` section 3-5). The full cause stays in the turn
+/// record; this normalized label serves both the per-character continuous
+/// view and the parallel cross-device UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MessageCause {
+    pub kind: StimulusKind,
+    pub label: String,
+}
+
+/// How the person's message reached the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageInput {
+    Typed,
+    Voice,
+}
+
 /// One confirmed message, the normalized payload both the live stream and
 /// `GET /v1/history` use.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -505,13 +588,27 @@ pub struct ChatMessagePayload {
     pub speaker_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<TurnId>,
+    /// The heading when something other than the person's own words caused
+    /// the turn that produced this message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<MessageCause>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_utterance_id: Option<UtteranceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_client_id: Option<ClientId>,
     #[serde(default)]
     pub witness_companion_ids: Vec<CompanionId>,
+    /// How the person's message reached the host, when the speaker is the
+    /// person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<MessageInput>,
     pub text: String,
+    /// The UTF-8 text attachments the message carries.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    /// Whether the person interrupted the turn that produced this message.
+    #[serde(default)]
+    pub interrupted: bool,
     /// RFC 3339 timestamp.
     pub created_at: String,
 }
@@ -555,6 +652,9 @@ pub enum ServerControlMessage {
     Welcome(WelcomePayload),
     #[serde(rename = "error")]
     Error(ErrorPayload),
+    /// The one answer to a client frame that carried an `id`.
+    #[serde(rename = "reply")]
+    Reply(ReplyPayload),
     #[serde(rename = "state.snapshot")]
     StateSnapshot(Box<StateSnapshotPayload>),
     #[serde(rename = "state.settings")]
@@ -575,8 +675,6 @@ pub enum ServerControlMessage {
     },
     #[serde(rename = "state.guard")]
     StateGuard { interaction_pending: bool },
-    #[serde(rename = "stimulus.accepted")]
-    StimulusAccepted { utterance_id: UtteranceId },
     #[serde(rename = "turn.state")]
     TurnState(TurnStatePayload),
     #[serde(rename = "turn.delta")]
@@ -917,6 +1015,7 @@ mod tests {
     fn interaction_open_payload() -> InteractionOpenPayload {
         InteractionOpenPayload {
             interaction_id: InteractionId::from("int_01J"),
+            display: InteractionDisplay::Open,
             companion_id: CompanionId::from("ene"),
             scope: CallScope::WorkRun {
                 session_id: WorkSessionId::from("ws_01J"),
@@ -949,6 +1048,7 @@ mod tests {
             value,
             json!({
                 "interaction_id": "int_01J",
+                "display": "open",
                 "companion_id": "ene",
                 "scope": {
                     "type": "work_run",
@@ -972,6 +1072,28 @@ mod tests {
                 "ttl_seconds": null
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn interaction_display_defaults_to_open_and_names_the_doc_kinds() -> anyhow::Result<()> {
+        assert_eq!(InteractionDisplay::default(), InteractionDisplay::Open);
+        assert_eq!(
+            serde_json::to_value(InteractionDisplay::Open)?,
+            json!("open")
+        );
+        assert_eq!(
+            serde_json::to_value(InteractionDisplay::Badge)?,
+            json!("badge")
+        );
+        // A payload without `display` still decodes, defaulting to `open`.
+        let mut value = serde_json::to_value(interaction_open_payload())?;
+        value
+            .as_object_mut()
+            .expect("payload is an object")
+            .remove("display");
+        let parsed: InteractionOpenPayload = serde_json::from_value(value)?;
+        assert_eq!(parsed.display, InteractionDisplay::Open);
         Ok(())
     }
 
@@ -1067,10 +1189,19 @@ mod tests {
             "state.guard",
         )?;
         round_trip_server(
-            &ServerControlMessage::StimulusAccepted {
+            &ServerControlMessage::Reply(ReplyPayload::ok(StimulusAcceptedResult {
                 utterance_id: UtteranceId::from("utt_01J"),
-            },
-            "stimulus.accepted",
+            })?),
+            "reply",
+        )?;
+        round_trip_server(
+            &ServerControlMessage::Reply(ReplyPayload::err(ErrorPayload {
+                reason: ErrorReason::ChangedElsewhere,
+                message: "changed elsewhere".to_owned(),
+                field: None,
+                supported_versions: None,
+            })),
+            "reply",
         )?;
         Ok(())
     }
@@ -1121,10 +1252,20 @@ mod tests {
                 companion_id: Some(CompanionId::from("ene")),
                 speaker_name: Some("エネ".to_owned()),
                 turn_id: Some(TurnId::from("turn_01J")),
+                cause: Some(MessageCause {
+                    kind: StimulusKind::ScheduleDue,
+                    label: "予定：水やり".to_owned(),
+                }),
                 origin_utterance_id: Some(UtteranceId::from("utt_01J")),
                 origin_client_id: Some(ClientId::from("desk-main-01")),
                 witness_companion_ids: vec![CompanionId::from("ene")],
+                input: None,
                 text: "hello".to_owned(),
+                attachments: vec![Attachment {
+                    name: "note.txt".to_owned(),
+                    content: "body".to_owned(),
+                }],
+                interrupted: false,
                 created_at: "2026-01-01T00:00:00Z".to_owned(),
             }),
             "chat.message",
@@ -1176,6 +1317,138 @@ mod tests {
         )?;
         round_trip_server(&ServerControlMessage::Ping, "ping")?;
         round_trip_server(&ServerControlMessage::Pong, "pong")?;
+        Ok(())
+    }
+
+    #[test]
+    fn reply_matches_the_doc_shape() -> anyhow::Result<()> {
+        let accepted = ServerControlMessage::Reply(ReplyPayload::ok(StimulusAcceptedResult {
+            utterance_id: UtteranceId::from("utt_01J"),
+        })?);
+        let envelope = accepted.to_envelope(Some("client_msg_01J".to_owned()), None)?;
+        assert_eq!(
+            serde_json::to_value(&envelope)?,
+            json!({
+                "v": 1,
+                "type": "reply",
+                "id": "client_msg_01J",
+                "payload": { "ok": true, "result": { "utterance_id": "utt_01J" } }
+            })
+        );
+
+        let refused = ServerControlMessage::Reply(ReplyPayload::err(ErrorPayload {
+            reason: ErrorReason::ChangedElsewhere,
+            message: "...".to_owned(),
+            field: None,
+            supported_versions: None,
+        }));
+        let envelope = refused.to_envelope(Some("client_msg_01J".to_owned()), None)?;
+        assert_eq!(
+            serde_json::to_value(&envelope)?,
+            json!({
+                "v": 1,
+                "type": "reply",
+                "id": "client_msg_01J",
+                "payload": {
+                    "ok": false,
+                    "error": { "reason": "changed_elsewhere", "message": "..." }
+                }
+            })
+        );
+
+        // Both shapes decode back through the envelope helper.
+        let decoded = ServerControlMessage::from_envelope(envelope)?;
+        assert_eq!(decoded, refused);
+        Ok(())
+    }
+
+    #[test]
+    fn turn_phase_names_the_doc_kinds_including_yielded() -> anyhow::Result<()> {
+        for (phase, name) in [
+            (TurnPhase::QuickReply, "quick_reply"),
+            (TurnPhase::Thinking, "thinking"),
+            (TurnPhase::Speaking, "speaking"),
+            (TurnPhase::Completed, "completed"),
+            (TurnPhase::Stopped, "stopped"),
+            (TurnPhase::Failed, "failed"),
+            (TurnPhase::Yielded, "yielded"),
+        ] {
+            assert_eq!(serde_json::to_value(phase)?, json!(name));
+            let parsed: TurnPhase = serde_json::from_value(json!(name))?;
+            assert_eq!(parsed, phase);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chat_message_matches_the_doc_shape() -> anyhow::Result<()> {
+        // A user message: `input` is set, `cause` is absent and skipped.
+        let user_message = ChatMessagePayload {
+            id: MessageId::from("msg_01J"),
+            seq: 42,
+            speaker_kind: SpeakerKind::User,
+            companion_id: None,
+            speaker_name: None,
+            turn_id: Some(TurnId::from("turn_01J")),
+            cause: None,
+            origin_utterance_id: Some(UtteranceId::from("utt_01J")),
+            origin_client_id: Some(ClientId::from("desk-main-01")),
+            witness_companion_ids: vec![CompanionId::from("ene")],
+            input: Some(MessageInput::Voice),
+            text: "hello".to_owned(),
+            attachments: Vec::new(),
+            interrupted: false,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        let envelope =
+            ServerControlMessage::ChatMessage(user_message.clone()).to_envelope(None, Some(42))?;
+        assert_eq!(
+            serde_json::to_value(&envelope)?,
+            json!({
+                "v": 1,
+                "type": "chat.message",
+                "seq": 42,
+                "payload": {
+                    "id": "msg_01J",
+                    "seq": 42,
+                    "speaker_kind": "user",
+                    "turn_id": "turn_01J",
+                    "origin_utterance_id": "utt_01J",
+                    "origin_client_id": "desk-main-01",
+                    "witness_companion_ids": ["ene"],
+                    "input": "voice",
+                    "text": "hello",
+                    "attachments": [],
+                    "interrupted": false,
+                    "created_at": "2026-01-01T00:00:00Z"
+                }
+            })
+        );
+
+        // A companion message with a non-user cause and an interruption.
+        let companion_message = ChatMessagePayload {
+            speaker_kind: SpeakerKind::Companion,
+            companion_id: Some(CompanionId::from("ene")),
+            speaker_name: Some("エネ".to_owned()),
+            cause: Some(MessageCause {
+                kind: StimulusKind::ScheduleDue,
+                label: "予定：水やり".to_owned(),
+            }),
+            input: None,
+            interrupted: true,
+            ..user_message
+        };
+        let value = serde_json::to_value(companion_message)?;
+        assert_eq!(
+            value["cause"],
+            json!({ "kind": "schedule.due", "label": "予定：水やり" })
+        );
+        assert_eq!(value["interrupted"], json!(true));
+        assert!(value.get("input").is_none());
+        // The extended shape still decodes, defaults included.
+        let parsed: ChatMessagePayload = serde_json::from_value(value)?;
+        assert_eq!(parsed.cause.expect("cause").kind, StimulusKind::ScheduleDue);
+        assert!(parsed.interrupted);
         Ok(())
     }
 

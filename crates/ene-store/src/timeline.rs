@@ -1,15 +1,12 @@
-//! The master message log, each companion's continuous timeline over it,
-//! forgetting and restoring, the sliding summaries, full-text search, and
+//! The master message log, each companion's continuous timeline over it, the
+//! sliding summaries, full-text search, trailing-message retraction, and
 //! conversation erasure.
 //!
-//! Forgetting is a DELETE from `companion_timeline` with no flag on the
-//! message itself: the message stays in the master log and in every other
-//! witness's timeline, and the pair is parked in `companion_forgotten_timeline`
-//! so it can be restored.
+//! A message leaves a companion's timeline only by retraction (a failed
+//! turn's trailing message) or by erasure; there is no forgetting flag on
+//! the message itself.
 
-use crate::db::{
-    CoreStore, Result, StoreError, db_int, escape_like, other, placeholders_from, safe_sql,
-};
+use crate::db::{CoreStore, Result, StoreError, escape_like, other, placeholders_from, safe_sql};
 use crate::plugin_kv::DATA_CLASS_CONVERSATION;
 use ene_domain::id::{ClientId, CompanionId, MessageId, TurnId, UtteranceId};
 use ene_domain::types::SpeakerKind;
@@ -33,9 +30,19 @@ pub struct NewMessage {
     pub origin_utterance_id: Option<UtteranceId>,
     /// The client the utterance came from, when any.
     pub origin_client_id: Option<ClientId>,
+    /// How the user's utterance arrived (`typed` or `voice`), when the
+    /// speaker is the user.
+    pub input: Option<String>,
     /// The visible text. Internal tool payloads stay in `internal_tool_json`,
     /// separate from the text a person reads.
     pub text: String,
+    /// The message's attachments, as stored JSON.
+    pub attachments_json: String,
+    /// Whether the message was cut off mid-stream.
+    pub interrupted: bool,
+    /// The client's own id for the message, so a resend is accepted only
+    /// once.
+    pub client_message_id: Option<String>,
     /// The internal tool call behind the message, when it is one.
     pub internal_tool_json: Option<String>,
     /// When the message was said.
@@ -61,8 +68,17 @@ pub struct StoredMessage {
     pub origin_utterance_id: Option<UtteranceId>,
     /// The client the utterance came from, when any.
     pub origin_client_id: Option<ClientId>,
+    /// How the user's utterance arrived (`typed` or `voice`), when the
+    /// speaker is the user.
+    pub input: Option<String>,
     /// The visible text.
     pub text: String,
+    /// The message's attachments, as stored JSON.
+    pub attachments_json: String,
+    /// Whether the message was cut off mid-stream.
+    pub interrupted: bool,
+    /// The client's own id for the message, when it has one.
+    pub client_message_id: Option<String>,
     /// The internal tool call behind the message, when it is one.
     pub internal_tool_json: Option<String>,
     /// When the message was said.
@@ -93,23 +109,25 @@ pub struct SummaryRecord {
     pub up_to_message_id: MessageId,
     /// The position of that message.
     pub up_to_message_seq: i64,
-    /// The timeline generation the summary was computed from.
-    pub timeline_epoch: u64,
     /// The summary text.
     pub summary_text: String,
     /// When the summary was saved.
     pub updated_at: String,
 }
 
-/// The part of a summary a caller computes before saving it.
+/// A summary to save, computed by the caller over the companion's history.
 #[derive(Clone, Debug)]
 pub struct SummaryUpdate {
+    /// Which companion the summary belongs to.
+    pub companion_id: CompanionId,
     /// The newest message the summary covers.
     pub up_to_message_id: MessageId,
     /// The position of that message.
     pub up_to_message_seq: i64,
     /// The summary text.
     pub summary_text: String,
+    /// When the summary is saved.
+    pub updated_at: String,
 }
 
 /// One hit of a history search.
@@ -137,7 +155,11 @@ struct MessageRow {
     turn_id: Option<String>,
     origin_utterance_id: Option<String>,
     origin_client_id: Option<String>,
+    input: Option<String>,
     text: String,
+    attachments_json: String,
+    interrupted: bool,
+    client_message_id: Option<String>,
     internal_tool_json: Option<String>,
     created_at: String,
 }
@@ -153,7 +175,11 @@ impl MessageRow {
             turn_id: self.turn_id.map(TurnId::from),
             origin_utterance_id: self.origin_utterance_id.map(UtteranceId::from),
             origin_client_id: self.origin_client_id.map(ClientId::from),
+            input: self.input,
             text: self.text,
+            attachments_json: self.attachments_json,
+            interrupted: self.interrupted,
+            client_message_id: self.client_message_id,
             internal_tool_json: self.internal_tool_json,
             created_at: self.created_at,
             witness_companion_ids: witnesses,
@@ -187,7 +213,6 @@ struct SummaryRow {
     companion_id: String,
     up_to_message_id: String,
     up_to_message_seq: i64,
-    timeline_epoch: u64,
     summary_text: String,
     updated_at: String,
 }
@@ -198,7 +223,6 @@ impl SummaryRow {
             companion_id: CompanionId::from(self.companion_id),
             up_to_message_id: MessageId::from(self.up_to_message_id),
             up_to_message_seq: self.up_to_message_seq,
-            timeline_epoch: self.timeline_epoch,
             summary_text: self.summary_text,
             updated_at: self.updated_at,
         }
@@ -234,8 +258,9 @@ impl CoreStore {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query_as::<_, MessageRow>(
             "INSERT INTO messages (id, speaker_kind, companion_id, speaker_name, turn_id,
-                 origin_utterance_id, origin_client_id, text, internal_tool_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 origin_utterance_id, origin_client_id, input, text, attachments_json,
+                 interrupted, client_message_id, internal_tool_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              RETURNING *",
         )
         .bind(msg.id.as_str())
@@ -245,7 +270,11 @@ impl CoreStore {
         .bind(msg.turn_id.as_ref().map(TurnId::as_str))
         .bind(msg.origin_utterance_id.as_ref().map(UtteranceId::as_str))
         .bind(msg.origin_client_id.as_ref().map(ClientId::as_str))
+        .bind(&msg.input)
         .bind(&msg.text)
+        .bind(&msg.attachments_json)
+        .bind(msg.interrupted)
+        .bind(&msg.client_message_id)
         .bind(&msg.internal_tool_json)
         .bind(&msg.created_at)
         .fetch_one(&mut *tx)
@@ -315,21 +344,25 @@ impl CoreStore {
         limit: i64,
     ) -> Result<Vec<MessageRow>> {
         const TIMELINE_FORWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id, \
-             m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.text, \
+             m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, \
+             m.text, m.attachments_json, m.interrupted, m.client_message_id, \
              m.internal_tool_json, m.created_at
              FROM companion_timeline ct JOIN messages m ON m.id = ct.message_id
              WHERE ct.companion_id = ?1 AND m.seq > ?2 ORDER BY m.seq ASC LIMIT ?3";
         const TIMELINE_BACKWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id, \
-             m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.text, \
+             m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, \
+             m.text, m.attachments_json, m.interrupted, m.client_message_id, \
              m.internal_tool_json, m.created_at
              FROM companion_timeline ct JOIN messages m ON m.id = ct.message_id
              WHERE ct.companion_id = ?1 AND m.seq < ?2 ORDER BY m.seq DESC LIMIT ?3";
         const MASTER_FORWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id, \
-             m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.text, \
+             m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, \
+             m.text, m.attachments_json, m.interrupted, m.client_message_id, \
              m.internal_tool_json, m.created_at
              FROM messages m WHERE m.seq > ?1 ORDER BY m.seq ASC LIMIT ?2";
         const MASTER_BACKWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id, \
-             m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.text, \
+             m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, \
+             m.text, m.attachments_json, m.interrupted, m.client_message_id, \
              m.internal_tool_json, m.created_at
              FROM messages m WHERE m.seq < ?1 ORDER BY m.seq DESC LIMIT ?2";
         let rows = match (companion_id, forward) {
@@ -391,9 +424,9 @@ impl CoreStore {
 
     /// Full-text search over one companion's timeline, newest first.
     ///
-    /// Forgotten messages are never returned: only rows still present in
-    /// `companion_timeline` join. The trigram index needs at least three
-    /// characters, so shorter queries fall back to a `LIKE` substring match.
+    /// Only rows still present in `companion_timeline` join. The trigram
+    /// index needs at least three characters, so shorter queries fall back
+    /// to a `LIKE` substring match.
     pub async fn search_companion_history(
         &self,
         companion_id: &CompanionId,
@@ -455,94 +488,10 @@ impl CoreStore {
         Ok(rows.into_iter().map(SearchRow::into_hit).collect())
     }
 
-    /// Moves messages out of one companion's timeline into its forgotten
-    /// timeline, increments the companion's `timeline_epoch`, deletes its
-    /// stale summary, and returns the new epoch. The messages stay in the
-    /// master log and in every other witness's timeline.
-    pub async fn forget_messages(
-        &self,
-        companion_id: &CompanionId,
-        message_ids: &[MessageId],
-        now: &str,
-    ) -> Result<u64> {
-        let mut tx = self.pool.begin().await?;
-        let id = companion_id.as_str();
-        if message_ids.is_empty() {
-            let epoch = current_timeline_epoch(&mut tx, id).await?;
-            tx.commit().await?;
-            return Ok(epoch);
-        }
-        // The park statement already uses ?1 (companion) and ?2 (forgotten_at),
-        // so its `IN` list starts at ?3; the drop statement starts at ?2.
-        let park_list = placeholders_from(3, message_ids.len());
-        let drop_list = placeholders_from(2, message_ids.len());
-        let mut park = sqlx::query(safe_sql(&format!(
-            "INSERT INTO companion_forgotten_timeline
-                 (companion_id, message_id, message_seq, created_at, forgotten_at)
-             SELECT companion_id, message_id, message_seq, created_at, ?2 FROM companion_timeline
-             WHERE companion_id = ?1 AND message_id IN ({park_list})
-             ON CONFLICT (companion_id, message_id) DO NOTHING"
-        )))
-        .bind(id)
-        .bind(now);
-        let mut drop = sqlx::query(safe_sql(&format!(
-            "DELETE FROM companion_timeline WHERE companion_id = ?1 AND message_id IN ({drop_list})"
-        )))
-        .bind(id);
-        for message_id in message_ids {
-            park = park.bind(message_id.as_str());
-            drop = drop.bind(message_id.as_str());
-        }
-        park.execute(&mut *tx).await?;
-        drop.execute(&mut *tx).await?;
-        let epoch = bump_timeline_epoch(&mut tx, id, now).await?;
-        sqlx::query("DELETE FROM companion_summaries WHERE companion_id = ?1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(epoch)
-    }
-
-    /// Moves messages back from the forgotten timeline into the companion's
-    /// timeline. Returns how many messages were restored.
-    pub async fn restore_messages(
-        &self,
-        companion_id: &CompanionId,
-        message_ids: &[MessageId],
-    ) -> Result<usize> {
-        if message_ids.is_empty() {
-            return Ok(0);
-        }
-        let mut tx = self.pool.begin().await?;
-        let id = companion_id.as_str();
-        // Both statements use ?1 (companion), so their `IN` lists start at ?2.
-        let list = placeholders_from(2, message_ids.len());
-        let mut restore = sqlx::query(safe_sql(&format!(
-            "INSERT INTO companion_timeline (companion_id, message_id, message_seq, created_at)
-             SELECT companion_id, message_id, message_seq, created_at FROM companion_forgotten_timeline
-             WHERE companion_id = ?1 AND message_id IN ({list})
-             ON CONFLICT (companion_id, message_id) DO NOTHING"
-        )))
-        .bind(id);
-        let mut drop = sqlx::query(safe_sql(&format!(
-            "DELETE FROM companion_forgotten_timeline WHERE companion_id = ?1 AND message_id IN ({list})"
-        )))
-        .bind(id);
-        for message_id in message_ids {
-            restore = restore.bind(message_id.as_str());
-            drop = drop.bind(message_id.as_str());
-        }
-        let restored = restore.execute(&mut *tx).await?.rows_affected();
-        drop.execute(&mut *tx).await?;
-        tx.commit().await?;
-        usize::try_from(restored).map_err(|_| other(anyhow::anyhow!("restored count overflow")))
-    }
-
     /// The summary one companion's history is currently folded into.
     pub async fn get_summary(&self, companion_id: &CompanionId) -> Result<Option<SummaryRecord>> {
         let row = sqlx::query_as::<_, SummaryRow>(
-            "SELECT companion_id, up_to_message_id, up_to_message_seq, timeline_epoch,
+            "SELECT companion_id, up_to_message_id, up_to_message_seq,
                  summary_text, updated_at FROM companion_summaries WHERE companion_id = ?1",
         )
         .bind(companion_id.as_str())
@@ -551,45 +500,92 @@ impl CoreStore {
         Ok(row.map(SummaryRow::into_record))
     }
 
-    /// Saves a summary only while the companion's `timeline_epoch` still
-    /// equals `expected_epoch`, so a summary computed over since-forgotten
-    /// messages never lands. Returns `false` when the epoch moved.
-    pub async fn save_summary_if_epoch_matches(
-        &self,
-        companion_id: &CompanionId,
-        expected_epoch: u64,
-        update: &SummaryUpdate,
-        now: &str,
-    ) -> Result<bool> {
-        // The write lock is taken before the epoch is read: in WAL mode a
-        // deferred transaction would let a concurrent forget commit between
-        // the read and the write.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let id = companion_id.as_str();
-        let stored = current_timeline_epoch(&mut tx, id).await?;
-        if stored != expected_epoch {
-            tx.rollback().await?;
-            return Ok(false);
-        }
-        sqlx::query(
+    /// Saves the summary one companion's history is folded into, replacing
+    /// any earlier one. Fails with [`StoreError::NotFound`] when the
+    /// companion no longer exists: `erase_conversation_history` and
+    /// `delete_companion` cancel a computed summary by removing the
+    /// companion's data, so no generation check is needed here.
+    pub async fn save_summary(&self, update: &SummaryUpdate) -> Result<()> {
+        let saved = sqlx::query(
             "INSERT INTO companion_summaries
-                 (companion_id, up_to_message_id, up_to_message_seq, timeline_epoch, summary_text, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 (companion_id, up_to_message_id, up_to_message_seq, summary_text, updated_at)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE EXISTS (SELECT 1 FROM companions WHERE id = ?1)
              ON CONFLICT (companion_id) DO UPDATE SET
                up_to_message_id = excluded.up_to_message_id,
                up_to_message_seq = excluded.up_to_message_seq,
-               timeline_epoch = excluded.timeline_epoch,
                summary_text = excluded.summary_text,
                updated_at = excluded.updated_at",
         )
-        .bind(id)
+        .bind(update.companion_id.as_str())
         .bind(update.up_to_message_id.as_str())
         .bind(update.up_to_message_seq)
-        .bind(db_int(expected_epoch, "timeline_epoch")?)
         .bind(&update.summary_text)
-        .bind(now)
-        .execute(&mut *tx)
+        .bind(&update.updated_at)
+        .execute(&self.pool)
         .await?;
+        if saved.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!(
+                "companion {}",
+                update.companion_id.as_str()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Retracts a failed turn's trailing message: deletes `message_id` from
+    /// `companion_id`'s timeline and, when no other companion's timeline
+    /// references it any more, from the master log and the search index too.
+    ///
+    /// Only the companion's trailing (newest) message can be retracted, so a
+    /// failed turn never rewrites history behind later messages. Returns
+    /// `Ok(false)` when the message is not the companion's newest timeline
+    /// message (or not in its timeline at all), and `Ok(true)` when it was
+    /// retracted.
+    pub async fn delete_message_if_trailing(
+        &self,
+        companion_id: &CompanionId,
+        message_id: &MessageId,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let id = companion_id.as_str();
+        let mid = message_id.as_str();
+        let trailing = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS (
+                 SELECT 1 FROM companion_timeline ct
+                 WHERE ct.companion_id = ?1 AND ct.message_id = ?2
+                   AND NOT EXISTS (SELECT 1 FROM companion_timeline newer
+                       WHERE newer.companion_id = ?1 AND newer.message_seq > ct.message_seq))",
+        )
+        .bind(id)
+        .bind(mid)
+        .fetch_one(&mut *tx)
+        .await?;
+        if trailing == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM companion_timeline WHERE companion_id = ?1 AND message_id = ?2")
+            .bind(id)
+            .bind(mid)
+            .execute(&mut *tx)
+            .await?;
+        let shared = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS (SELECT 1 FROM companion_timeline WHERE message_id = ?1)",
+        )
+        .bind(mid)
+        .fetch_one(&mut *tx)
+        .await?;
+        if shared == 0 {
+            sqlx::query("DELETE FROM messages_fts WHERE message_id = ?1")
+                .bind(mid)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM messages WHERE id = ?1")
+                .bind(mid)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -597,14 +593,14 @@ impl CoreStore {
     /// Erases conversation data and flushes the WAL, so the erased text
     /// leaves the filesystem too.
     ///
-    /// With `companion_id` set, only that companion's timelines, forgotten
-    /// rows, summary, work sessions, interactions and inbox go, plus the
-    /// messages no other companion references any more. With `None`, all
-    /// conversation data goes, including every plugin's `conversation`-class
-    /// KV rows. `settings`-class KV rows, `records`, `companions` and
-    /// `model_usage` are kept either way. Plugin KV has no companion column,
-    /// so a single-companion erasure leaves plugin KV to the plugins' own
-    /// erasure hooks.
+    /// With `companion_id` set, only that companion's timelines, summary,
+    /// turns (with their steps), work sessions, interactions and inbox go,
+    /// plus the messages no other companion references any more. With `None`,
+    /// all conversation data goes, including every plugin's
+    /// `conversation`-class KV rows. `settings`-class KV rows, `records`,
+    /// `companions` and `model_usage` are kept either way. Plugin KV has no
+    /// companion column, so a single-companion erasure leaves plugin KV to
+    /// the plugins' own erasure hooks.
     pub async fn erase_conversation_history(
         &self,
         companion_id: Option<&CompanionId>,
@@ -675,47 +671,16 @@ async fn load_witnesses(
     Ok(witnesses)
 }
 
-/// The timeline generation a companion is stored at.
-async fn current_timeline_epoch(
-    tx: &mut Transaction<'_, Sqlite>,
-    companion_id: &str,
-) -> Result<u64> {
-    let epoch = sqlx::query_scalar::<_, u64>("SELECT timeline_epoch FROM companions WHERE id = ?1")
-        .bind(companion_id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or_else(|| StoreError::NotFound(format!("companion {companion_id}")))?;
-    Ok(epoch)
-}
-
-/// Increments a companion's timeline generation and returns the new one.
-async fn bump_timeline_epoch(
-    tx: &mut Transaction<'_, Sqlite>,
-    companion_id: &str,
-    now: &str,
-) -> Result<u64> {
-    let epoch = sqlx::query_scalar::<_, u64>(
-        "UPDATE companions SET timeline_epoch = timeline_epoch + 1, updated_at = ?2
-         WHERE id = ?1 RETURNING timeline_epoch",
-    )
-    .bind(companion_id)
-    .bind(now)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(|| StoreError::NotFound(format!("companion {companion_id}")))?;
-    Ok(epoch)
-}
-
 /// Erases every companion's conversation data, keeping settings, records,
 /// companions and usage.
 async fn erase_all_conversations(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
     // `messages` takes every timeline row through the foreign key cascade;
-    // `work_sessions` takes its runs.
+    // `turns` takes its steps; `work_sessions` takes its runs.
     for table in [
         "messages_fts",
         "messages",
-        "companion_forgotten_timeline",
         "companion_summaries",
+        "turns",
         "work_sessions",
         "interactions",
         "inbox",
@@ -729,26 +694,17 @@ async fn erase_all_conversations(tx: &mut Transaction<'_, Sqlite>) -> Result<()>
         .bind(DATA_CLASS_CONVERSATION)
         .execute(&mut **tx)
         .await?;
-    // Summary saves based on the old generation must fail from now on.
-    sqlx::query("UPDATE companions SET timeline_epoch = timeline_epoch + 1")
-        .execute(&mut **tx)
-        .await?;
     Ok(())
 }
 
 /// A message belongs to `?1` when that companion authored or witnessed it,
-/// and to no one else when no other companion references it in either
-/// timeline.
+/// and to no one else when no other companion's timeline references it.
 const MINES_MESSAGES: &str = "SELECT m.id FROM messages m WHERE (
         m.companion_id = ?1
         OR EXISTS (SELECT 1 FROM companion_timeline ct
             WHERE ct.message_id = m.id AND ct.companion_id = ?1)
-        OR EXISTS (SELECT 1 FROM companion_forgotten_timeline f
-            WHERE f.message_id = m.id AND f.companion_id = ?1)
     ) AND NOT EXISTS (SELECT 1 FROM companion_timeline ct
-        WHERE ct.message_id = m.id AND ct.companion_id <> ?1)
-    AND NOT EXISTS (SELECT 1 FROM companion_forgotten_timeline f
-        WHERE f.message_id = m.id AND f.companion_id <> ?1)";
+        WHERE ct.message_id = m.id AND ct.companion_id <> ?1)";
 
 /// Erases one companion's conversation data, keeping everything other
 /// companions still reference.
@@ -771,8 +727,8 @@ async fn erase_one_companion(
     .await?;
     for table in [
         "companion_timeline",
-        "companion_forgotten_timeline",
         "companion_summaries",
+        "turns",
         "work_sessions",
         "interactions",
         "inbox",
@@ -785,13 +741,6 @@ async fn erase_one_companion(
         .execute(&mut **tx)
         .await?;
     }
-    // Summary saves based on the old generation must fail from now on. The
-    // erasure stamps no time of its own; the caller's clock is not part of
-    // this signature.
-    sqlx::query("UPDATE companions SET timeline_epoch = timeline_epoch + 1 WHERE id = ?1")
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
     Ok(())
 }
 
@@ -800,12 +749,13 @@ mod tests {
     use super::*;
     use crate::companions::NewCompanion;
     use crate::plugin_kv::{DATA_CLASS_CONVERSATION, DATA_CLASS_SETTINGS};
+    use crate::turns::{NewTurn, NewTurnStep, TurnStepKind};
     use crate::usage::UsageIncrement;
     use crate::work::{
         INTERACTION_STATUS_PENDING, InteractionRecord, NewInboxItem, RUN_STATUS_RUNNING,
         RunOutcome, WorkRunRecord, WorkSessionRecord,
     };
-    use ene_domain::id::{ConnectionId, InteractionId, PluginId, WorkRunId, WorkSessionId};
+    use ene_domain::id::{ConnectionId, InteractionId, PluginId, TurnId, WorkRunId, WorkSessionId};
     use ene_domain::types::{Modality, Profile, WorkOrigin};
 
     const NOW: &str = "2026-01-01T00:00:00Z";
@@ -851,7 +801,11 @@ mod tests {
             turn_id: None,
             origin_utterance_id: None,
             origin_client_id: None,
+            input: None,
             text: text.to_owned(),
+            attachments_json: "[]".to_owned(),
+            interrupted: false,
+            client_message_id: None,
             internal_tool_json: None,
             created_at: NOW.to_owned(),
         }
@@ -889,6 +843,44 @@ mod tests {
                 checkpoint_json: None,
                 started_at: NOW.to_owned(),
                 finished_at: None,
+            })
+            .await
+    }
+
+    /// A turn of `companion` with one input step and one response step whose
+    /// parts hold reasoning text.
+    async fn make_turn(store: &CoreStore, id: &str, companion: &str) -> Result<()> {
+        store
+            .create_turn(&NewTurn {
+                id: TurnId::from(id),
+                companion_id: CompanionId::from(companion),
+                cause_kind: "user_message".to_owned(),
+                cause_label: None,
+                cause_text: None,
+                utterance_id: None,
+                client_id: None,
+                state: "thinking".to_owned(),
+                started_at: NOW.to_owned(),
+            })
+            .await?;
+        store
+            .append_turn_step(&NewTurnStep {
+                turn_id: TurnId::from(id),
+                position: 0,
+                kind: TurnStepKind::Input,
+                parts_json: "[]".to_owned(),
+                connection_id: None,
+                model: None,
+            })
+            .await?;
+        store
+            .append_turn_step(&NewTurnStep {
+                turn_id: TurnId::from(id),
+                position: 1,
+                kind: TurnStepKind::Response,
+                parts_json: "[{\"type\":\"reasoning\",\"text\":\"secret reasoning\"}]".to_owned(),
+                connection_id: Some(ConnectionId::from("conn")),
+                model: Some("model".to_owned()),
             })
             .await
     }
@@ -961,7 +953,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_finds_text_and_forgetting_hides_it() -> Result<()> {
+    async fn search_finds_text_only_within_a_companions_timeline() -> Result<()> {
         let store = CoreStore::open_in_memory().await?;
         make_companion(&store, "ene").await?;
         make_companion(&store, "mio").await?;
@@ -993,22 +985,30 @@ mod tests {
                 .len(),
             0
         );
+        Ok(())
+    }
 
-        // Forgetting hides the message from search and history, not the log.
-        let epoch = store
-            .forget_messages(
-                &CompanionId::from("ene"),
-                std::slice::from_ref(&hidden.id),
-                NOW,
-            )
-            .await?;
-        assert_eq!(epoch, 1);
-        assert_eq!(
-            store
-                .search_companion_history(&CompanionId::from("ene"), "secret", 10)
+    #[tokio::test]
+    async fn only_the_trailing_message_can_be_retracted() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        make_companion(&store, "ene").await?;
+        make_companion(&store, "mio").await?;
+        let first = say(&store, "first message", &["ene"]).await?;
+        let second = say(&store, "second message", &["ene"]).await?;
+        let shared = say(&store, "shared message", &["ene", "mio"]).await?;
+
+        // A message behind the trailing one stays.
+        assert!(
+            !store
+                .delete_message_if_trailing(&CompanionId::from("ene"), &first.id)
                 .await?
-                .len(),
-            0
+        );
+        // The trailing message shared with another companion leaves only
+        // this companion's timeline.
+        assert!(
+            store
+                .delete_message_if_trailing(&CompanionId::from("ene"), &shared.id)
+                .await?
         );
         assert_eq!(
             store
@@ -1020,95 +1020,101 @@ mod tests {
         );
         assert_eq!(
             store
+                .list_history(Some(&CompanionId::from("mio")), None, None, 10)
+                .await?
+                .messages
+                .len(),
+            1
+        );
+        // It stays in the master log while mio still witnesses it.
+        assert_eq!(
+            store
                 .list_history(None, None, None, 10)
                 .await?
                 .messages
                 .len(),
             3
         );
-
-        // Restoring brings it back.
-        let restored = store
-            .restore_messages(&CompanionId::from("ene"), std::slice::from_ref(&hidden.id))
-            .await?;
-        assert_eq!(restored, 1);
-        let hits = store
-            .search_companion_history(&CompanionId::from("ene"), "secret", 10)
-            .await?;
-        assert_eq!(hits.len(), 1);
+        // The now-trailing message no other companion witnesses leaves the
+        // master log and the search index too.
+        assert!(
+            store
+                .delete_message_if_trailing(&CompanionId::from("ene"), &second.id)
+                .await?
+        );
         assert_eq!(
             store
-                .list_history(Some(&CompanionId::from("ene")), None, None, 10)
+                .list_history(None, None, None, 10)
                 .await?
                 .messages
                 .len(),
-            3
+            2
+        );
+        assert_eq!(
+            store
+                .search_companion_history(&CompanionId::from("ene"), "second", 10)
+                .await?
+                .len(),
+            0
+        );
+        // Retracting twice, or a message outside the timeline, does nothing.
+        assert!(
+            !store
+                .delete_message_if_trailing(&CompanionId::from("ene"), &second.id)
+                .await?
+        );
+        assert!(
+            !store
+                .delete_message_if_trailing(&CompanionId::from("mio"), &first.id)
+                .await?
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_summary_based_on_a_forgotten_epoch_is_refused() -> Result<()> {
+    async fn a_summary_saves_only_for_an_existing_companion() -> Result<()> {
         let store = CoreStore::open_in_memory().await?;
         make_companion(&store, "ene").await?;
         let first = say(&store, "first message", &["ene"]).await?;
         let second = say(&store, "second message", &["ene"]).await?;
         let update = SummaryUpdate {
+            companion_id: CompanionId::from("ene"),
             up_to_message_id: second.id.clone(),
             up_to_message_seq: second.seq,
             summary_text: "two messages".to_owned(),
+            updated_at: NOW.to_owned(),
         };
-        assert!(
-            store
-                .save_summary_if_epoch_matches(&CompanionId::from("ene"), 0, &update, NOW)
-                .await?
-        );
+        store.save_summary(&update).await?;
         let summary = store
             .get_summary(&CompanionId::from("ene"))
             .await?
             .ok_or_else(|| other(anyhow::anyhow!("summary missing")))?;
         assert_eq!(summary.up_to_message_id, second.id);
-        assert_eq!(summary.timeline_epoch, 0);
+        assert_eq!(summary.summary_text, "two messages");
 
-        // Forgetting moves the epoch and drops the stale summary.
-        let epoch = store
-            .forget_messages(
-                &CompanionId::from("ene"),
-                std::slice::from_ref(&first.id),
-                NOW,
-            )
-            .await?;
-        assert_eq!(epoch, 1);
-        assert!(
-            store
-                .get_summary(&CompanionId::from("ene"))
-                .await?
-                .is_none()
-        );
-        // A save based on the old epoch is refused and stores nothing.
-        assert!(
-            !store
-                .save_summary_if_epoch_matches(&CompanionId::from("ene"), 0, &update, NOW)
-                .await?
-        );
-        assert!(
-            store
-                .get_summary(&CompanionId::from("ene"))
-                .await?
-                .is_none()
-        );
-        // The new epoch accepts a fresh summary.
-        assert!(
-            store
-                .save_summary_if_epoch_matches(&CompanionId::from("ene"), 1, &update, NOW)
-                .await?
-        );
-        assert!(
-            store
-                .get_summary(&CompanionId::from("ene"))
-                .await?
-                .is_some()
-        );
+        // Saving again replaces the earlier summary.
+        let newer = SummaryUpdate {
+            up_to_message_id: first.id.clone(),
+            up_to_message_seq: first.seq,
+            summary_text: "one message".to_owned(),
+            ..update.clone()
+        };
+        store.save_summary(&newer).await?;
+        let summary = store
+            .get_summary(&CompanionId::from("ene"))
+            .await?
+            .ok_or_else(|| other(anyhow::anyhow!("summary missing")))?;
+        assert_eq!(summary.up_to_message_id, first.id);
+
+        // A summary for a companion that no longer exists is refused.
+        let gone = SummaryUpdate {
+            companion_id: CompanionId::from("ghost"),
+            ..update.clone()
+        };
+        assert!(matches!(
+            store.save_summary(&gone).await,
+            Err(StoreError::NotFound(_))
+        ));
         Ok(())
     }
 
@@ -1140,13 +1146,15 @@ mod tests {
     }
 
     /// The fixture both erasure tests share: two companions, a shared and an
-    /// exclusive message, plugin KV of both classes, a record, usage, and one
-    /// of every work row.
+    /// exclusive message, a turn with reasoning steps each, plugin KV of both
+    /// classes, a record, usage, and one of every work row.
     async fn erasure_fixture(store: &CoreStore) -> Result<PluginId> {
         make_companion(store, "ene").await?;
         make_companion(store, "mio").await?;
         say(store, "shared secret text", &["ene", "mio"]).await?;
         say(store, "ene secret text", &["ene"]).await?;
+        make_turn(store, "t1", "ene").await?;
+        make_turn(store, "t2", "mio").await?;
         let plugin = PluginId::from("ene.memory");
         store
             .kv_set(&plugin, "mind", DATA_CLASS_CONVERSATION, "{}", NOW)
@@ -1234,10 +1242,23 @@ mod tests {
                 .len(),
             1
         );
-        // The companion's own work rows go with its history.
+        // The companion's own work rows and turns go with its history.
         assert_eq!(store.list_work_sessions(None).await?.len(), 0);
         assert_eq!(store.list_pending_interactions().await?.len(), 0);
         assert_eq!(store.list_inbox(&CompanionId::from("ene")).await?.len(), 0);
+        assert_eq!(
+            store
+                .list_turns_with_steps(&CompanionId::from("ene"), None)
+                .await?
+                .len(),
+            0
+        );
+        // The other companion's turn survives with its steps.
+        let mio_turns = store
+            .list_turns_with_steps(&CompanionId::from("mio"), None)
+            .await?;
+        assert_eq!(mio_turns.len(), 1);
+        assert_eq!(mio_turns[0].1.len(), 2);
         // The companion itself stays, and the erased text is gone even from
         // another companion's search.
         assert!(
@@ -1270,6 +1291,21 @@ mod tests {
             0
         );
         assert_eq!(store.list_work_sessions(None).await?.len(), 0);
+        // Every turn and its steps go with the conversation data.
+        assert_eq!(
+            store
+                .list_turns_with_steps(&CompanionId::from("ene"), None)
+                .await?
+                .len(),
+            0
+        );
+        assert_eq!(
+            store
+                .list_turns_with_steps(&CompanionId::from("mio"), None)
+                .await?
+                .len(),
+            0
+        );
         // Conversation-class KV goes; settings, records, companions and
         // usage are kept.
         assert!(store.kv_get(&plugin, "mind").await?.is_none());
