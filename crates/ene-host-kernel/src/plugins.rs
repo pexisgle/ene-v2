@@ -1,0 +1,1149 @@
+//! The plugin registry and the safety invariants the kernel enforces over the
+//! hook chain.
+//!
+//! Enabled-ness and the declared `critical` hooks live in the `records` table,
+//! so a plugin that fails to load still blocks the tool calls it protects. The
+//! invariants are:
+//!
+//! 1. Veto: the first `Deny` of a `before_tool` hook is final.
+//! 2. Fail-closed: an enabled `critical` hook that is missing, tripped, failing
+//!    or slow refuses the call; an advisory one only logs.
+//! 3. `FrozenCall`: hooks see the call the kernel will run, never a copy they
+//!    could rewrite.
+//! 4. `on_stimulus`: only a `StimulusPatch` is applied, so `kind`, `source` and
+//!    `local_only` cannot be forged and `urgency` can never be raised.
+//! 5. `head_pinned` tools are external-free and approved by the person.
+
+use crate::{
+    clock::now_iso8601,
+    error::{KernelError, KernelResult},
+    models::{LanguageCall, ModelRouter, SLOT_DECISION},
+};
+use ene_domain::{
+    id::{CompanionId, MessageId, PluginId},
+    safety::{CallScope, FrozenCall, Stimulus, ToolApprovalContext},
+    types::{Modality, Risk, ToolDef, ToolExposure},
+};
+use ene_plugin_abi::{
+    descriptor::{DataClass, HookEvent, HookSubscription, ModelSlotDecl, PluginDescriptor},
+    hooks::{
+        AfterToolInput, BeforeToolInput, BeforeToolOutput, BeforeTurnInput, HookInput, HookOutput,
+        OnCompactInput, OnHistoryErasedInput, OnStimulusInput, OnStimulusOutput,
+        PromptContribution, ToolCallOutput,
+    },
+    host::{
+        BoxFuture, HistorySearchHit, HostContext, HostPlugin, HostToolCallRequest,
+        TimelineEditOutcome, ToolSearchHit, WorkAskInput, WorkAskOutput, WorkFinishInput,
+        WorkReportInput, WorkSaveStateInput,
+    },
+    model::{EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse},
+};
+use ene_store::{
+    CoreStore,
+    plugin_kv::{DATA_CLASS_CONVERSATION, DATA_CLASS_SETTINGS},
+};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+/// The `records` kind of one plugin's saved state.
+pub const KIND_PLUGIN_STATE: &str = "plugin_state";
+
+/// Whether a plugin is answering.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginHealth {
+    Healthy,
+    /// The circuit breaker stopped restarting it.
+    Tripped {
+        reason: String,
+    },
+}
+
+/// What one plugin's saved state says, whether or not it loaded this run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredPluginState {
+    /// Whether the person has it on. The kernel never turns this off itself.
+    pub enabled: bool,
+    #[serde(default)]
+    pub settings: Map<String, Value>,
+    /// The `head_pinned` tools the person approved by name.
+    #[serde(default)]
+    pub approved_tools: Vec<String>,
+    /// The `critical` hooks the plugin declared the last time it loaded.
+    #[serde(default)]
+    pub critical_hooks: Vec<HookEvent>,
+}
+
+impl StoredPluginState {
+    /// The state of a plugin the person has never configured: on, with nothing
+    /// approved by hand.
+    fn first_install() -> Self {
+        Self {
+            enabled: true,
+            settings: Map::new(),
+            approved_tools: Vec::new(),
+            critical_hooks: Vec::new(),
+        }
+    }
+}
+
+/// One plugin as the settings screen sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginView {
+    pub descriptor: PluginDescriptor,
+    pub enabled: bool,
+    pub settings: Map<String, Value>,
+    pub health: PluginHealth,
+    /// Whether this run actually loaded the plugin.
+    pub loaded: bool,
+    pub approved_tools: Vec<String>,
+    pub critical_hooks: Vec<HookEvent>,
+}
+
+/// What the kernel decides about one tool call once the hooks have spoken.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BeforeToolDecision {
+    Allow,
+    /// Final: no later hook may turn it back into `Allow`.
+    Deny(String),
+    /// Park the call and ask the person.
+    Suspend {
+        plugin_id: PluginId,
+        request: ene_domain::safety::InteractionRequest,
+    },
+}
+
+/// What an `on_stimulus` chain decides about one stimulus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnStimulusOutcome {
+    Continue,
+    Drop,
+}
+
+/// Builds the callback surface one plugin is handed.
+pub trait HostContextFactory: Send + Sync {
+    fn context_for(&self, plugin_id: &PluginId) -> Arc<dyn HostContext>;
+}
+
+/// The plugins this host knows, and the state the person gave them.
+pub struct PluginRegistry {
+    store: CoreStore,
+    loaded: RwLock<BTreeMap<PluginId, LoadedPlugin>>,
+    persisted: RwLock<BTreeMap<PluginId, StoredPluginState>>,
+    host: RwLock<Option<Arc<dyn HostContextFactory>>>,
+}
+
+impl std::fmt::Debug for PluginRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginRegistry")
+            .field("loaded", &self.loaded.read().len())
+            .field("persisted", &self.persisted.read().len())
+            .finish()
+    }
+}
+
+/// One plugin this run holds, with its declaration and health.
+#[derive(Clone)]
+struct LoadedPlugin {
+    plugin: Arc<dyn HostPlugin>,
+    descriptor: PluginDescriptor,
+    health: PluginHealth,
+}
+
+/// One hook the registry will run.
+#[derive(Clone)]
+struct HookRun {
+    plugin_id: PluginId,
+    subscription: HookSubscription,
+    plugin: Arc<dyn HostPlugin>,
+}
+
+impl PluginRegistry {
+    /// Loads the saved plugin state, before any plugin is registered.
+    pub async fn load(store: CoreStore) -> KernelResult<Self> {
+        let persisted = store
+            .list_records::<StoredPluginState>(KIND_PLUGIN_STATE)
+            .await?
+            .into_iter()
+            .map(|record| (PluginId::from(record.id), record.value))
+            .collect();
+        Ok(Self {
+            store,
+            loaded: RwLock::new(BTreeMap::new()),
+            persisted: RwLock::new(persisted),
+            host: RwLock::new(None),
+        })
+    }
+
+    /// Gives the registry the way to build a plugin's callback surface.
+    pub fn attach_host(&self, host: Arc<dyn HostContextFactory>) {
+        *self.host.write() = Some(host);
+    }
+
+    /// Registers one plugin, recording the hooks it declares as critical and
+    /// the `head_pinned` tools a bundled plugin may show without asking.
+    pub async fn register(
+        &self,
+        plugin: Arc<dyn HostPlugin>,
+        bundled: bool,
+    ) -> KernelResult<PluginId> {
+        let descriptor = plugin.descriptor();
+        let plugin_id = descriptor.id.clone();
+        let mut state = self
+            .persisted
+            .read()
+            .get(&plugin_id)
+            .cloned()
+            .unwrap_or_else(StoredPluginState::first_install);
+        state.critical_hooks = descriptor
+            .hooks
+            .iter()
+            .filter(|hook| hook.critical)
+            .map(|hook| hook.event)
+            .collect();
+        if bundled {
+            for tool in descriptor
+                .tools
+                .iter()
+                .filter(|tool| tool.exposure == ToolExposure::HeadPinned)
+            {
+                if !state.approved_tools.iter().any(|name| name == &tool.name) {
+                    state.approved_tools.push(tool.name.clone());
+                }
+            }
+        }
+        let enabled = state.enabled;
+        let settings = state.settings.clone();
+        self.persisted
+            .write()
+            .insert(plugin_id.clone(), state.clone());
+        self.save(&plugin_id, &state).await?;
+        self.loaded.write().insert(
+            plugin_id.clone(),
+            LoadedPlugin {
+                plugin: plugin.clone(),
+                descriptor,
+                health: PluginHealth::Healthy,
+            },
+        );
+        if enabled {
+            self.initialize(&plugin_id, plugin, settings).await;
+        }
+        Ok(plugin_id)
+    }
+
+    /// Applies new settings and the on/off switch, starting or stopping the
+    /// plugin to match.
+    pub async fn configure(
+        &self,
+        plugin_id: &PluginId,
+        settings: Map<String, Value>,
+        enabled: bool,
+        approved_tools: Vec<String>,
+    ) -> KernelResult<()> {
+        let state = self
+            .save_config(plugin_id, settings, enabled, approved_tools)
+            .await?;
+        let Some(loaded) = self.loaded.read().get(plugin_id).cloned() else {
+            // The plugin is not loaded this run; its saved state still rules.
+            return Ok(());
+        };
+        self.restart(plugin_id, &loaded, state.settings).await;
+        Ok(())
+    }
+
+    /// Validates and stores new plugin settings, answering what was saved.
+    async fn save_config(
+        &self,
+        plugin_id: &PluginId,
+        settings: Map<String, Value>,
+        enabled: bool,
+        approved_tools: Vec<String>,
+    ) -> KernelResult<StoredPluginState> {
+        let descriptor = self
+            .loaded
+            .read()
+            .get(plugin_id)
+            .map(|loaded| loaded.descriptor.clone());
+        if let Some(descriptor) = &descriptor
+            && !settings.is_empty()
+        {
+            ene_domain::settings::validate_settings(&descriptor.settings, &settings, false)
+                .map_err(|error| KernelError::invalid(error.path.clone(), error.message.clone()))?;
+        }
+        let mut state = self
+            .persisted
+            .read()
+            .get(plugin_id)
+            .cloned()
+            .ok_or_else(|| KernelError::not_found(format!("plugin {plugin_id}")))?;
+        state.enabled = enabled;
+        state.settings = settings;
+        state.approved_tools = approved_tools;
+        self.persisted
+            .write()
+            .insert(plugin_id.clone(), state.clone());
+        self.save(plugin_id, &state).await?;
+        Ok(state)
+    }
+
+    /// Stops the old instance and starts the new settings, when it was running.
+    async fn restart(
+        &self,
+        plugin_id: &PluginId,
+        loaded: &LoadedPlugin,
+        settings: Map<String, Value>,
+    ) {
+        let was_enabled = self
+            .persisted
+            .read()
+            .get(plugin_id)
+            .is_some_and(|state| state.enabled);
+        if let Err(error) = loaded.plugin.shutdown().await {
+            tracing::warn!(%error, plugin = %plugin_id, "the plugin did not stop cleanly");
+        }
+        if was_enabled {
+            self.initialize(plugin_id, loaded.plugin.clone(), settings)
+                .await;
+        }
+    }
+
+    /// Records that a plugin is down, so its critical hooks fail closed.
+    pub fn mark_tripped(&self, plugin_id: &PluginId, reason: impl Into<String>) {
+        if let Some(loaded) = self.loaded.write().get_mut(plugin_id) {
+            loaded.health = PluginHealth::Tripped {
+                reason: reason.into(),
+            };
+        }
+    }
+
+    /// Every plugin the settings screen shows, in id order.
+    pub fn views(&self) -> Vec<PluginView> {
+        let persisted = self.persisted.read();
+        let loaded = self.loaded.read();
+        persisted
+            .iter()
+            .map(|(plugin_id, state)| {
+                let plugin = loaded.get(plugin_id);
+                PluginView {
+                    descriptor: plugin.map_or_else(
+                        || {
+                            PluginDescriptor::new(
+                                plugin_id.clone(),
+                                ene_domain::types::LocalizedText::Plain(String::new()),
+                                "",
+                                ene_domain::types::LocalizedText::Plain(String::new()),
+                            )
+                        },
+                        |loaded| loaded.descriptor.clone(),
+                    ),
+                    enabled: state.enabled,
+                    settings: state.settings.clone(),
+                    health: plugin.map_or_else(
+                        || PluginHealth::Tripped {
+                            reason: "not loaded this run".to_owned(),
+                        },
+                        |loaded| loaded.health.clone(),
+                    ),
+                    loaded: plugin.is_some(),
+                    approved_tools: state.approved_tools.clone(),
+                    critical_hooks: state.critical_hooks.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Every slot the enabled plugins declare.
+    pub fn model_slot_declarations(&self) -> Vec<ModelSlotDecl> {
+        let mut slots = Vec::new();
+        for plugin in self.running() {
+            slots.extend(plugin.descriptor.model_slots.clone());
+        }
+        slots
+    }
+
+    /// The first enabled plugin (by id) offering `adapter` for `modality`.
+    pub fn provider(&self, adapter: &str, modality: Modality) -> Option<Arc<dyn HostPlugin>> {
+        self.running()
+            .into_iter()
+            .find(|plugin| {
+                plugin.descriptor.providers.iter().any(|provider| {
+                    provider.id == adapter && provider.modalities.contains(&modality)
+                })
+            })
+            .map(|plugin| plugin.plugin.clone())
+    }
+
+    /// The first enabled plugin (by id) offering `adapter` for any modality.
+    pub fn provider_for(&self, adapter: &str) -> Option<Arc<dyn HostPlugin>> {
+        self.running()
+            .into_iter()
+            .find(|plugin| {
+                plugin
+                    .descriptor
+                    .providers
+                    .iter()
+                    .any(|provider| provider.id == adapter)
+            })
+            .map(|plugin| plugin.plugin.clone())
+    }
+
+    /// The tools the head keeps pinned: internal, quick, and approved.
+    pub fn head_pinned_tools(&self) -> Vec<(PluginId, ToolDef)> {
+        let persisted = self.persisted.read();
+        let mut tools = Vec::new();
+        for (plugin_id, plugin) in self.loaded.read().iter() {
+            let Some(state) = persisted.get(plugin_id) else {
+                continue;
+            };
+            if !state.enabled || plugin.health != PluginHealth::Healthy {
+                continue;
+            }
+            for tool in &plugin.descriptor.tools {
+                let internal = tool.exposure == ToolExposure::HeadPinned
+                    && !tool.external_io
+                    && tool.risk != Risk::External
+                    && !tool.command;
+                let approved = state.approved_tools.iter().any(|name| name == &tool.name);
+                if internal && approved {
+                    tools.push((plugin_id.clone(), tool.clone()));
+                }
+            }
+        }
+        tools
+    }
+
+    /// Runs the `on_stimulus` chain and applies only what a patch may change.
+    pub async fn run_on_stimulus(
+        &self,
+        stimulus: &mut Stimulus,
+        cancel: &CancellationToken,
+    ) -> OnStimulusOutcome {
+        for run in self.subscribers(HookEvent::OnStimulus) {
+            let input = HookInput::OnStimulus(OnStimulusInput {
+                stimulus: stimulus.clone(),
+            });
+            match self.run_hook(&run, input, cancel).await {
+                Ok(HookOutput::OnStimulus(OnStimulusOutput::Continue)) => {}
+                Ok(HookOutput::OnStimulus(OnStimulusOutput::Mutate { patch })) => {
+                    stimulus.apply_patch(patch);
+                }
+                Ok(HookOutput::OnStimulus(OnStimulusOutput::Drop)) => {
+                    return OnStimulusOutcome::Drop;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if run.subscription.critical {
+                        tracing::warn!(%error, plugin = %run.plugin_id, "a critical stimulus hook failed");
+                        return OnStimulusOutcome::Drop;
+                    }
+                    tracing::warn!(%error, plugin = %run.plugin_id, "an advisory stimulus hook failed");
+                }
+            }
+        }
+        OnStimulusOutcome::Continue
+    }
+
+    /// Runs the `before_turn` chain and answers its two slots, sorted by id.
+    pub async fn run_before_turn(
+        &self,
+        input: &BeforeTurnInput,
+        cancel: &CancellationToken,
+    ) -> (Vec<(PluginId, String)>, Vec<(PluginId, String)>) {
+        let mut prefixes = Vec::new();
+        let mut tails = Vec::new();
+        for run in self.subscribers(HookEvent::BeforeTurn) {
+            let contribution = self
+                .run_hook(&run, HookInput::BeforeTurn(input.clone()), cancel)
+                .await;
+            match contribution {
+                Ok(HookOutput::BeforeTurn(PromptContribution {
+                    static_prefix,
+                    dynamic_tail,
+                })) => {
+                    push_text(&mut prefixes, &run.plugin_id, static_prefix);
+                    push_text(&mut tails, &run.plugin_id, dynamic_tail);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, plugin = %run.plugin_id, "a before_turn hook failed");
+                }
+            }
+        }
+        prefixes.sort_by(|left, right| left.0.cmp(&right.0));
+        tails.sort_by(|left, right| left.0.cmp(&right.0));
+        (prefixes, tails)
+    }
+
+    /// Runs the `before_tool` pipeline: fail-closed first, then the veto chain.
+    pub async fn run_before_tool(
+        &self,
+        call: &FrozenCall,
+        approval: &ToolApprovalContext,
+        cancel: &CancellationToken,
+    ) -> BeforeToolDecision {
+        if let Some(gap) = self.fail_closed(HookEvent::BeforeTool) {
+            return BeforeToolDecision::Deny(format!("refused while {gap}"));
+        }
+        for run in self.subscribers(HookEvent::BeforeTool) {
+            let input = HookInput::BeforeTool(BeforeToolInput {
+                call: call.clone(),
+                context: approval.clone(),
+            });
+            let decision = self.run_hook(&run, input, cancel).await;
+            match decision {
+                Ok(HookOutput::BeforeTool(BeforeToolOutput::Continue)) => {}
+                Ok(HookOutput::BeforeTool(BeforeToolOutput::Deny { reason })) => {
+                    return BeforeToolDecision::Deny(reason);
+                }
+                Ok(HookOutput::BeforeTool(BeforeToolOutput::Suspend { request })) => {
+                    return BeforeToolDecision::Suspend {
+                        plugin_id: run.plugin_id,
+                        request,
+                    };
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if run.subscription.critical {
+                        return BeforeToolDecision::Deny(format!(
+                            "refused because {} is down: {error}",
+                            run.plugin_id
+                        ));
+                    }
+                    tracing::warn!(%error, plugin = %run.plugin_id, "an advisory tool hook failed");
+                }
+            }
+        }
+        BeforeToolDecision::Allow
+    }
+
+    /// Runs the `after_tool` audit hooks, best effort.
+    pub async fn run_after_tool(&self, input: &AfterToolInput, cancel: &CancellationToken) {
+        for run in self.subscribers(HookEvent::AfterTool) {
+            if let Err(error) = self
+                .run_hook(&run, HookInput::AfterTool(input.clone()), cancel)
+                .await
+            {
+                tracing::warn!(%error, plugin = %run.plugin_id, "an after_tool hook failed");
+            }
+        }
+    }
+
+    /// Runs the `on_compact` hooks and answers the plugins that failed.
+    pub async fn run_on_compact(
+        &self,
+        input: &OnCompactInput,
+        cancel: &CancellationToken,
+    ) -> Vec<PluginId> {
+        let mut failed = Vec::new();
+        for run in self.subscribers(HookEvent::OnCompact) {
+            if let Err(error) = self
+                .run_hook(&run, HookInput::OnCompact(input.clone()), cancel)
+                .await
+            {
+                tracing::warn!(%error, plugin = %run.plugin_id, "an on_compact hook failed");
+                failed.push(run.plugin_id);
+            }
+        }
+        failed
+    }
+
+    /// Tells every plugin that conversation data was erased and answers the
+    /// plugins that did not confirm, so the erasure is not reported as complete.
+    pub async fn run_on_history_erased(
+        &self,
+        input: &OnHistoryErasedInput,
+        cancel: &CancellationToken,
+    ) -> Vec<PluginId> {
+        let mut failed = Vec::new();
+        for run in self.subscribers(HookEvent::OnHistoryErased) {
+            if let Err(error) = self
+                .run_hook(&run, HookInput::OnHistoryErased(input.clone()), cancel)
+                .await
+            {
+                tracing::warn!(%error, plugin = %run.plugin_id, "an on_history_erased hook failed");
+                failed.push(run.plugin_id);
+            }
+        }
+        failed
+    }
+
+    /// Tells every plugin one companion was deleted, and answers the failures.
+    pub async fn run_on_companion_deleted(
+        &self,
+        companion_id: &CompanionId,
+        cancel: &CancellationToken,
+    ) -> Vec<PluginId> {
+        let input = HookInput::OnCompanionDeleted(ene_plugin_abi::hooks::OnCompanionDeletedInput {
+            companion_id: companion_id.clone(),
+        });
+        let mut failed = Vec::new();
+        for run in self.subscribers(HookEvent::OnCompanionDeleted) {
+            if let Err(error) = self.run_hook(&run, input.clone(), cancel).await {
+                tracing::warn!(%error, plugin = %run.plugin_id, "an on_companion_deleted hook failed");
+                failed.push(run.plugin_id);
+            }
+        }
+        failed
+    }
+
+    /// Runs one of a plugin's own tools and answers which plugin ran it.
+    pub async fn call_tool(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        scope: Option<CallScope>,
+        cancel: &CancellationToken,
+    ) -> KernelResult<(PluginId, ToolCallOutput)> {
+        let owner = self.owner_of(tool_name).ok_or_else(|| {
+            KernelError::not_found(format!("no enabled plugin offers the tool `{tool_name}`"))
+        })?;
+        let call = ene_plugin_abi::host::PluginToolCall {
+            name: tool_name.to_owned(),
+            arguments,
+            scope,
+        };
+        let timeout = Duration::from_millis(u64::from(owner.timeout_ms.unwrap_or(120_000).max(1)));
+        let execution = tokio::select! {
+            result = tokio::time::timeout(timeout, owner.plugin.call_tool(call)) => result,
+            () = cancel.cancelled() => {
+                return Err(KernelError::timeout(format!("the `{tool_name}` call was stopped")));
+            }
+        };
+        match execution {
+            Ok(Ok(output)) => Ok((owner.plugin_id, output)),
+            Ok(Err(error)) => Err(KernelError::unavailable(format!(
+                "the `{tool_name}` tool failed: {error}"
+            ))),
+            Err(_) => Err(KernelError::timeout(format!(
+                "the `{tool_name}` tool ran too long"
+            ))),
+        }
+    }
+
+    /// Runs one `POST /v1/plugins/{id}/action` action.
+    pub async fn invoke_action(
+        &self,
+        plugin_id: &PluginId,
+        action: &str,
+        params: Value,
+    ) -> KernelResult<Value> {
+        let plugin = self
+            .loaded
+            .read()
+            .get(plugin_id)
+            .map(|loaded| loaded.plugin.clone())
+            .ok_or_else(|| KernelError::not_found(format!("plugin {plugin_id}")))?;
+        plugin.invoke_action(action, params).await.map_err(|error| {
+            KernelError::unavailable(format!("{plugin_id} refused `{action}`: {error}"))
+        })
+    }
+
+    /// Erases one plugin's data and tells the plugin about it.
+    pub async fn erase_data(&self, plugin_id: &PluginId) -> KernelResult<()> {
+        self.store.erase_plugin_kv(plugin_id, false).await?;
+        if let Some(directory) = self.store.plugin_data_dir(plugin_id) {
+            match std::fs::remove_dir_all(&directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(KernelError::partial_erase(format!(
+                        "{plugin_id} data directory: {error}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn initialize(
+        &self,
+        plugin_id: &PluginId,
+        plugin: Arc<dyn HostPlugin>,
+        settings: Map<String, Value>,
+    ) {
+        let host = self.host.read().clone();
+        let Some(host) = host else {
+            return;
+        };
+        if let Err(error) = plugin
+            .initialize(host.context_for(plugin_id), settings)
+            .await
+        {
+            tracing::warn!(%error, plugin = %plugin_id, "the plugin did not start");
+            self.mark_tripped(plugin_id, error.to_string());
+        }
+    }
+
+    async fn save(&self, plugin_id: &PluginId, state: &StoredPluginState) -> KernelResult<()> {
+        let revision = self
+            .store
+            .get_record::<StoredPluginState>(KIND_PLUGIN_STATE, plugin_id.as_str())
+            .await?
+            .map_or(0, |record| record.revision);
+        self.store
+            .put_record(
+                KIND_PLUGIN_STATE,
+                plugin_id.as_str(),
+                revision,
+                state,
+                &now_iso8601(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Every enabled, healthy plugin, in id order.
+    fn running(&self) -> Vec<LoadedPlugin> {
+        let persisted = self.persisted.read();
+        self.loaded
+            .read()
+            .iter()
+            .filter(|(plugin_id, plugin)| {
+                plugin.health == PluginHealth::Healthy
+                    && persisted.get(*plugin_id).is_some_and(|state| state.enabled)
+            })
+            .map(|(_, plugin)| plugin.clone())
+            .collect()
+    }
+
+    fn owner_of(&self, tool_name: &str) -> Option<OwnedTool> {
+        let persisted = self.persisted.read();
+        for (plugin_id, plugin) in self.loaded.read().iter() {
+            if !persisted.get(plugin_id).is_some_and(|state| state.enabled) {
+                continue;
+            }
+            if plugin.health != PluginHealth::Healthy {
+                continue;
+            }
+            if let Some(tool) = plugin
+                .descriptor
+                .tools
+                .iter()
+                .find(|tool| tool.name == tool_name)
+            {
+                return Some(OwnedTool {
+                    plugin_id: plugin_id.clone(),
+                    plugin: plugin.plugin.clone(),
+                    timeout_ms: tool.timeout_ms,
+                });
+            }
+        }
+        None
+    }
+
+    fn subscribers(&self, event: HookEvent) -> Vec<HookRun> {
+        let persisted = self.persisted.read();
+        let mut runs: Vec<HookRun> = self
+            .loaded
+            .read()
+            .iter()
+            .filter(|(plugin_id, plugin)| {
+                plugin.health == PluginHealth::Healthy
+                    && persisted.get(*plugin_id).is_some_and(|state| state.enabled)
+            })
+            .filter_map(|(plugin_id, plugin)| {
+                let subscription = *plugin
+                    .descriptor
+                    .hooks
+                    .iter()
+                    .find(|hook| hook.event == event)?;
+                Some(HookRun {
+                    plugin_id: plugin_id.clone(),
+                    subscription,
+                    plugin: plugin.plugin.clone(),
+                })
+            })
+            .collect();
+        runs.sort_by(|left, right| {
+            left.subscription
+                .priority
+                .cmp(&right.subscription.priority)
+                .then_with(|| left.plugin_id.cmp(&right.plugin_id))
+        });
+        runs
+    }
+
+    /// Why an enabled critical hook of `event` cannot run, if it cannot.
+    fn fail_closed(&self, event: HookEvent) -> Option<String> {
+        let persisted = self.persisted.read();
+        let loaded = self.loaded.read();
+        for (plugin_id, state) in persisted.iter() {
+            if !state.enabled || !state.critical_hooks.contains(&event) {
+                continue;
+            }
+            let Some(plugin) = loaded.get(plugin_id) else {
+                return Some(format!("{plugin_id} is not loaded this run"));
+            };
+            if let PluginHealth::Tripped { reason } = &plugin.health {
+                return Some(format!("{plugin_id} is down: {reason}"));
+            }
+            let offered = plugin
+                .descriptor
+                .hooks
+                .iter()
+                .any(|hook| hook.event == event && hook.critical);
+            if !offered {
+                return Some(format!("{plugin_id} no longer offers that critical hook"));
+            }
+        }
+        None
+    }
+
+    async fn run_hook(
+        &self,
+        run: &HookRun,
+        input: HookInput,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<HookOutput> {
+        let timeout = Duration::from_millis(u64::from(run.subscription.timeout_ms.max(1)));
+        let outcome = tokio::select! {
+            result = tokio::time::timeout(timeout, run.plugin.invoke_hook(input)) => result,
+            () = cancel.cancelled() => {
+                return Err(anyhow::anyhow!("the turn was stopped before the hook answered"));
+            }
+        };
+        outcome.unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "the `{}` hook did not answer in {} ms",
+                run.plugin_id,
+                run.subscription.timeout_ms
+            ))
+        })
+    }
+}
+
+/// One tool with the plugin that owns it.
+struct OwnedTool {
+    plugin_id: PluginId,
+    plugin: Arc<dyn HostPlugin>,
+    timeout_ms: Option<u32>,
+}
+
+fn push_text(slot: &mut Vec<(PluginId, String)>, plugin_id: &PluginId, text: Option<String>) {
+    if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+        slot.push((plugin_id.clone(), text));
+    }
+}
+
+/// A companion's messages between two ids, as the timeline edits need them.
+struct MessageRange {
+    messages: Vec<MessageId>,
+    timeline_epoch: u64,
+}
+
+/// The callback surface one plugin gets: its own KV area, its companion's
+/// history, and the model router.
+pub struct KernelHostContext {
+    store: CoreStore,
+    router: Arc<ModelRouter>,
+    plugin_id: PluginId,
+    data_dir: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for KernelHostContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KernelHostContext")
+            .field("plugin_id", &self.plugin_id)
+            .field("data_dir", &self.data_dir)
+            .finish()
+    }
+}
+
+impl KernelHostContext {
+    /// The context of one plugin.
+    pub fn new(store: CoreStore, router: Arc<ModelRouter>, plugin_id: PluginId) -> Self {
+        let data_dir = store.plugin_data_dir(&plugin_id);
+        Self {
+            store,
+            router,
+            plugin_id,
+            data_dir,
+        }
+    }
+}
+
+/// What a plugin may not do through this kernel yet.
+fn unsupported(method: &str) -> anyhow::Error {
+    anyhow::anyhow!("the kernel does not offer `{method}` to plugins yet")
+}
+
+fn data_class_name(data_class: DataClass) -> &'static str {
+    match data_class {
+        DataClass::Conversation => DATA_CLASS_CONVERSATION,
+        DataClass::Settings => DATA_CLASS_SETTINGS,
+    }
+}
+
+impl HostContext for KernelHostContext {
+    fn storage_get(&self, key: &str) -> BoxFuture<'_, anyhow::Result<Option<Value>>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            let entry = self.store.kv_get(&self.plugin_id, &key).await?;
+            match entry {
+                Some(entry) => Ok(Some(serde_json::from_str(&entry.value_json)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn storage_set(
+        &self,
+        key: &str,
+        value: Value,
+        data_class: DataClass,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            let json = serde_json::to_string(&value)?;
+            self.store
+                .kv_set(
+                    &self.plugin_id,
+                    &key,
+                    data_class_name(data_class),
+                    &json,
+                    &now_iso8601(),
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn storage_delete(&self, key: &str) -> BoxFuture<'_, anyhow::Result<()>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            self.store.kv_delete(&self.plugin_id, &key).await?;
+            Ok(())
+        })
+    }
+
+    fn storage_list(&self, prefix: Option<&str>) -> BoxFuture<'_, anyhow::Result<Vec<String>>> {
+        let prefix = prefix.map(str::to_owned);
+        Box::pin(async move {
+            let entries = self
+                .store
+                .kv_list(&self.plugin_id, prefix.as_deref())
+                .await?;
+            Ok(entries.into_iter().map(|entry| entry.key).collect())
+        })
+    }
+
+    fn model_language(
+        &self,
+        request: LanguageRequest,
+        sink: Option<Arc<dyn ene_plugin_abi::host::LanguageDeltaSink>>,
+    ) -> BoxFuture<'_, anyhow::Result<LanguageResponse>> {
+        Box::pin(async move {
+            let slot = if request.model.trim().is_empty() {
+                SLOT_DECISION.to_owned()
+            } else {
+                request.model.clone()
+            };
+            let call = LanguageCall {
+                slot: &slot,
+                companion_id: None,
+                messages: request.messages,
+                tools: request.tools,
+                max_tokens: request.max_tokens,
+                priority: request.priority,
+                local_only: request.local_only,
+                sink,
+            };
+            let cancel = CancellationToken::new();
+            self.router
+                .language(call, &cancel)
+                .await
+                .map_err(anyhow::Error::new)
+        })
+    }
+
+    fn model_embedding(
+        &self,
+        request: EmbeddingRequest,
+    ) -> BoxFuture<'_, anyhow::Result<EmbeddingResponse>> {
+        Box::pin(async move {
+            let slot = if request.model.trim().is_empty() {
+                "embedding".to_owned()
+            } else {
+                request.model.clone()
+            };
+            let cancel = CancellationToken::new();
+            self.router
+                .embedding(
+                    crate::models::EmbeddingCall {
+                        slot: &slot,
+                        companion_id: None,
+                        model: &request.model,
+                        input: request.input,
+                        purpose: request.purpose,
+                        priority: request.priority,
+                        local_only: false,
+                    },
+                    &cancel,
+                )
+                .await
+                .map_err(anyhow::Error::new)
+        })
+    }
+
+    fn history_search(
+        &self,
+        companion_id: &CompanionId,
+        query: &str,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, anyhow::Result<Vec<HistorySearchHit>>> {
+        let companion_id = companion_id.clone();
+        let query = query.to_owned();
+        Box::pin(async move {
+            let hits = self
+                .store
+                .search_companion_history(&companion_id, &query, limit.unwrap_or(20))
+                .await?;
+            Ok(hits
+                .into_iter()
+                .map(|hit| HistorySearchHit {
+                    message_id: hit.id,
+                    speaker_name: hit.speaker_name,
+                    text: hit.text,
+                    created_at: hit.created_at,
+                })
+                .collect())
+        })
+    }
+
+    fn timeline_forget(
+        &self,
+        companion_id: &CompanionId,
+        start_message_id: &MessageId,
+        end_message_id: &MessageId,
+    ) -> BoxFuture<'_, anyhow::Result<TimelineEditOutcome>> {
+        let companion_id = companion_id.clone();
+        let start = start_message_id.clone();
+        let end = end_message_id.clone();
+        Box::pin(async move {
+            let range = self.message_range(&companion_id, &start, &end).await?;
+            let epoch = self
+                .store
+                .forget_messages(&companion_id, &range.messages, &now_iso8601())
+                .await?;
+            Ok(TimelineEditOutcome {
+                timeline_epoch: epoch,
+                affected_messages: range.messages.len() as u64,
+            })
+        })
+    }
+
+    fn timeline_restore(
+        &self,
+        companion_id: &CompanionId,
+        start_message_id: &MessageId,
+        end_message_id: &MessageId,
+    ) -> BoxFuture<'_, anyhow::Result<TimelineEditOutcome>> {
+        let companion_id = companion_id.clone();
+        let start = start_message_id.clone();
+        let end = end_message_id.clone();
+        Box::pin(async move {
+            let range = self.message_range(&companion_id, &start, &end).await?;
+            let restored = self
+                .store
+                .restore_messages(&companion_id, &range.messages)
+                .await?;
+            Ok(TimelineEditOutcome {
+                timeline_epoch: range.timeline_epoch,
+                affected_messages: restored as u64,
+            })
+        })
+    }
+
+    fn emit_stimulus(&self, _stimulus: Stimulus) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async { Err(unsupported("host/stimulus.emit")) })
+    }
+
+    fn tool_call(
+        &self,
+        _request: HostToolCallRequest,
+    ) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
+        Box::pin(async { Err(unsupported("host/tool.call")) })
+    }
+
+    fn tool_search(
+        &self,
+        _query: &str,
+        _limit: Option<u32>,
+    ) -> BoxFuture<'_, anyhow::Result<Vec<ToolSearchHit>>> {
+        Box::pin(async { Err(unsupported("host/tool.search")) })
+    }
+
+    fn tool_load(&self, _names: &[String]) -> BoxFuture<'_, anyhow::Result<Vec<ToolDef>>> {
+        Box::pin(async { Err(unsupported("host/tool.load")) })
+    }
+
+    fn work_report(&self, _report: WorkReportInput) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async { Err(unsupported("host/work.report")) })
+    }
+
+    fn work_ask(&self, _ask: WorkAskInput) -> BoxFuture<'_, anyhow::Result<WorkAskOutput>> {
+        Box::pin(async { Err(unsupported("host/work.ask")) })
+    }
+
+    fn work_save_state(&self, _save: WorkSaveStateInput) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async { Err(unsupported("host/work.save_state")) })
+    }
+
+    fn work_finish(&self, _finish: WorkFinishInput) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async { Err(unsupported("host/work.finish")) })
+    }
+
+    fn data_dir(&self) -> Option<&std::path::Path> {
+        self.data_dir.as_deref()
+    }
+}
+
+impl KernelHostContext {
+    async fn message_range(
+        &self,
+        companion_id: &CompanionId,
+        start_message_id: &MessageId,
+        end_message_id: &MessageId,
+    ) -> anyhow::Result<MessageRange> {
+        let page = self
+            .store
+            .list_history(Some(companion_id), None, None, 500)
+            .await?;
+        let start = page
+            .messages
+            .iter()
+            .position(|message| &message.id == start_message_id)
+            .ok_or_else(|| anyhow::anyhow!("{start_message_id} is not in the timeline"))?;
+        let end = page
+            .messages
+            .iter()
+            .position(|message| &message.id == end_message_id)
+            .ok_or_else(|| anyhow::anyhow!("{end_message_id} is not in the timeline"))?;
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let timeline_epoch = self.timeline_epoch(companion_id).await?;
+        Ok(MessageRange {
+            messages: page.messages[start..=end]
+                .iter()
+                .map(|message| message.id.clone())
+                .collect(),
+            timeline_epoch,
+        })
+    }
+
+    async fn timeline_epoch(&self, companion_id: &CompanionId) -> anyhow::Result<u64> {
+        let companion = self
+            .store
+            .get_companion(companion_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("companion {companion_id} is gone"))?;
+        Ok(companion.timeline_epoch)
+    }
+}

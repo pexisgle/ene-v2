@@ -1,0 +1,792 @@
+//! A tiny in-memory `HostPlugin` and one harness over the real kernel.
+//!
+//! Nothing internal is mocked: the fake sits exactly where a provider plugin or
+//! an external plugin sits, behind `ene-plugin-abi`, and every assertion reads
+//! what the kernel broadcasts or what the store keeps.
+
+#![allow(dead_code, unreachable_pub)]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use ene_domain::{
+    expression::Expression,
+    id::{ClientId, CompanionId, ConnectionId, MessageId, PluginId, TurnId, WorkSessionId},
+    safety::{
+        Answerer, CallScope, CallTarget, FrozenCall, InteractionChoice, InteractionRequest,
+        Stimulus, StimulusKind, ToolApprovalContext,
+    },
+    types::{BodyCatalog, ClientRole, LocalizedText, Modality, Profile, Risk, Urgency, WorkOrigin},
+};
+use ene_host_kernel::models::{StoredConnection, StoredModelAssignment};
+use ene_host_kernel::plugins::PluginRegistry;
+use ene_host_kernel::{
+    ClientHello, DeltaPhase, Kernel, KernelEvent, NodeDeclaration, PresenceDeclaration,
+    SequencedEvent, TurnFailure, TurnPhase,
+};
+use ene_plugin_abi::{
+    descriptor::{HookEvent, HookSubscription, ModelSlotDecl, PluginDescriptor, ProviderDecl},
+    hooks::{
+        BeforeToolOutput, HookInput, HookOutput, OnStimulusOutput, PromptContribution,
+        ToolCallOutput,
+    },
+    host::{BoxFuture, HostPlugin, LanguageDeltaSink, ProviderProbeResult},
+    model::{
+        LanguageDelta, LanguageRequest, LanguageResponse, ModelToolCall, ProviderConnectionConfig,
+        ProviderModelInfo, StopReason, TokenUsage,
+    },
+};
+use ene_store::{
+    CoreStore, companions::NewCompanion, credentials::SecretStore, timeline::StoredMessage,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{Barrier, broadcast};
+
+/// The companion every test talks to.
+pub const COMPANION: &str = "ene";
+/// The connection every test points at.
+pub const CONNECTION: &str = "test";
+/// The client every test connects as.
+pub const CLIENT: &str = "desk";
+
+/// One scripted model answer.
+#[derive(Clone, Debug)]
+pub enum Step {
+    /// Stream these pieces, as the model wrote them.
+    Text(Vec<&'static str>),
+    /// Ask for one tool call.
+    Tool {
+        name: &'static str,
+        arguments: Value,
+    },
+    /// Fail the call.
+    Fail(&'static str),
+}
+
+/// Two barriers that hold a model call until the test lets it go, so a race can
+/// be staged deterministically.
+#[derive(Clone, Debug)]
+pub struct Gates {
+    started: Arc<Barrier>,
+    proceed: Arc<Barrier>,
+}
+
+impl Default for Gates {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Gates {
+    pub fn new() -> Self {
+        Self {
+            started: Arc::new(Barrier::new(2)),
+            proceed: Arc::new(Barrier::new(2)),
+        }
+    }
+
+    /// Waits until one scripted call has started.
+    pub async fn wait_started(&self) {
+        self.started.wait().await;
+    }
+
+    /// Releases the held call.
+    pub async fn proceed(&self) {
+        self.proceed.wait().await;
+    }
+}
+
+/// One configurable plugin: a provider, a hook subscriber, or both.
+pub struct FakePlugin {
+    id: PluginId,
+    hooks: Vec<HookSubscription>,
+    tools: Vec<ene_domain::types::ToolDef>,
+    slots: Vec<ModelSlotDecl>,
+    adapter: Option<String>,
+    script: Mutex<VecDeque<Step>>,
+    /// The language requests the model actually received.
+    pub requests: Mutex<Vec<LanguageRequest>>,
+    /// The frozen calls the `before_tool` hooks were shown.
+    pub seen_calls: Mutex<Vec<FrozenCall>>,
+    /// The stimuli an `on_stimulus` hook was shown.
+    pub seen_stimuli: Mutex<Vec<Stimulus>>,
+    stimulus_replies: Mutex<VecDeque<OnStimulusOutput>>,
+    before_tool_replies: Mutex<VecDeque<BeforeToolOutput>>,
+    contributions: Mutex<VecDeque<PromptContribution>>,
+    fail_hooks: bool,
+    gates: Mutex<Option<Gates>>,
+    dialogue_gates: Mutex<Option<Gates>>,
+}
+
+impl FakePlugin {
+    /// A plugin offering one provider adapter for every modality.
+    pub fn provider(id: &str, adapter: &str) -> Self {
+        Self {
+            id: PluginId::from(id),
+            hooks: Vec::new(),
+            tools: Vec::new(),
+            slots: Vec::new(),
+            adapter: Some(adapter.to_owned()),
+            script: Mutex::new(VecDeque::new()),
+            requests: Mutex::new(Vec::new()),
+            seen_calls: Mutex::new(Vec::new()),
+            seen_stimuli: Mutex::new(Vec::new()),
+            stimulus_replies: Mutex::new(VecDeque::new()),
+            before_tool_replies: Mutex::new(VecDeque::new()),
+            contributions: Mutex::new(VecDeque::new()),
+            fail_hooks: false,
+            gates: Mutex::new(None),
+            dialogue_gates: Mutex::new(None),
+        }
+    }
+
+    /// A plugin that only subscribes to hooks.
+    pub fn hook(id: &str) -> Self {
+        Self {
+            id: PluginId::from(id),
+            adapter: None,
+            ..Self::provider(id, "")
+        }
+    }
+
+    pub fn registering_on(mut self, events: &[HookEvent], critical: bool, priority: i32) -> Self {
+        self.hooks = events
+            .iter()
+            .map(|event| HookSubscription {
+                event: *event,
+                critical,
+                priority,
+                timeout_ms: 1_000,
+            })
+            .collect();
+        self
+    }
+
+    pub fn with_tools(mut self, tools: Vec<ene_domain::types::ToolDef>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    pub fn with_slots(mut self, slots: Vec<ModelSlotDecl>) -> Self {
+        self.slots = slots;
+        self
+    }
+
+    pub fn with_script(mut self, steps: Vec<Step>) -> Self {
+        self.script = Mutex::new(steps.into());
+        self
+    }
+
+    pub fn answering_stimuli(mut self, replies: Vec<OnStimulusOutput>) -> Self {
+        self.stimulus_replies = Mutex::new(replies.into());
+        self
+    }
+
+    pub fn answering_before_tool(mut self, replies: Vec<BeforeToolOutput>) -> Self {
+        self.before_tool_replies = Mutex::new(replies.into());
+        self
+    }
+
+    pub fn contributing(mut self, contributions: Vec<PromptContribution>) -> Self {
+        self.contributions = Mutex::new(contributions.into());
+        self
+    }
+
+    pub fn failing_hooks(mut self) -> Self {
+        self.fail_hooks = true;
+        self
+    }
+
+    pub fn with_gates(self, gates: Gates) -> Self {
+        self.set_gates(gates);
+        self
+    }
+
+    /// Holds the next summary call until the test releases it.
+    pub fn set_gates(&self, gates: Gates) {
+        *self.gates.lock().expect("gates") = Some(gates);
+    }
+
+    /// Holds the next dialogue answer until the test releases it.
+    pub fn hold_dialogue(&self, gates: Gates) {
+        *self.dialogue_gates.lock().expect("gates") = Some(gates);
+    }
+
+    pub fn id(&self) -> PluginId {
+        self.id.clone()
+    }
+
+    /// Queues more scripted answers behind the ones already waiting.
+    pub fn push_script(&self, steps: Vec<Step>) {
+        self.script.lock().expect("script").extend(steps);
+    }
+
+    /// The language requests the model received, in order.
+    pub fn requests(&self) -> Vec<LanguageRequest> {
+        self.requests.lock().expect("requests").clone()
+    }
+
+    fn next_step(&self) -> Step {
+        self.script
+            .lock()
+            .expect("script")
+            .pop_front()
+            .unwrap_or_else(|| Step::Text(vec!["うん。"]))
+    }
+
+    /// Holds a model call, so a race can be staged inside it.
+    async fn gate(&self, summarising: bool) {
+        let gates = if summarising {
+            self.gates.lock().expect("gates").clone()
+        } else {
+            self.dialogue_gates.lock().expect("gates").clone()
+        };
+        if let Some(gates) = gates {
+            gates.started.wait().await;
+            gates.proceed.wait().await;
+        }
+    }
+}
+
+impl HostPlugin for FakePlugin {
+    fn descriptor(&self) -> PluginDescriptor {
+        let mut descriptor = PluginDescriptor::new(
+            self.id.clone(),
+            LocalizedText::Plain(self.id.to_string()),
+            "1.0.0",
+            LocalizedText::Plain("an in-memory test plugin".to_owned()),
+        );
+        descriptor.hooks = self.hooks.clone();
+        descriptor.tools = self.tools.clone();
+        descriptor.model_slots = self.slots.clone();
+        if let Some(adapter) = &self.adapter {
+            descriptor.providers = vec![ProviderDecl {
+                id: adapter.clone(),
+                label: LocalizedText::Plain(adapter.clone()),
+                modalities: vec![
+                    Modality::Language,
+                    Modality::Embedding,
+                    Modality::Stt,
+                    Modality::Tts,
+                ],
+                settings: Vec::new(),
+            }];
+        }
+        descriptor
+    }
+
+    fn invoke_hook(&self, input: HookInput) -> BoxFuture<'_, anyhow::Result<HookOutput>> {
+        Box::pin(async move {
+            if self.fail_hooks {
+                return Err(anyhow::anyhow!("the plugin is down"));
+            }
+            match input {
+                HookInput::OnStimulus(input) => {
+                    self.seen_stimuli
+                        .lock()
+                        .expect("stimuli")
+                        .push(input.stimulus);
+                    let reply = self
+                        .stimulus_replies
+                        .lock()
+                        .expect("replies")
+                        .pop_front()
+                        .unwrap_or(OnStimulusOutput::Continue);
+                    Ok(HookOutput::OnStimulus(reply))
+                }
+                HookInput::BeforeTurn(_) => {
+                    let contribution = self
+                        .contributions
+                        .lock()
+                        .expect("contributions")
+                        .pop_front()
+                        .unwrap_or_default();
+                    Ok(HookOutput::BeforeTurn(contribution))
+                }
+                HookInput::BeforeTool(input) => {
+                    self.seen_calls.lock().expect("calls").push(input.call);
+                    let reply = self
+                        .before_tool_replies
+                        .lock()
+                        .expect("replies")
+                        .pop_front()
+                        .unwrap_or(BeforeToolOutput::Continue);
+                    Ok(HookOutput::BeforeTool(reply))
+                }
+                HookInput::AfterTool(_) => Ok(HookOutput::AfterTool),
+                HookInput::OnCompact(_) => Ok(HookOutput::OnCompact),
+                HookInput::OnAction(_) => Ok(HookOutput::OnAction(json!({ "ok": true }))),
+                HookInput::OnHistoryErased(_) => Ok(HookOutput::OnHistoryErased),
+                HookInput::OnCompanionDeleted(_) => Ok(HookOutput::OnCompanionDeleted),
+            }
+        })
+    }
+
+    fn call_tool(
+        &self,
+        call: ene_plugin_abi::host::PluginToolCall,
+    ) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
+        Box::pin(async move {
+            Ok(ToolCallOutput {
+                text: format!("{} の結果", call.name),
+                is_error: false,
+                blob_ids: Vec::new(),
+            })
+        })
+    }
+
+    fn invoke_action(&self, _action: &str, _params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
+        Box::pin(async { Ok(json!({ "ok": true })) })
+    }
+
+    fn provider_list_models(
+        &self,
+        _connection: &ProviderConnectionConfig,
+    ) -> BoxFuture<'_, anyhow::Result<Vec<ProviderModelInfo>>> {
+        Box::pin(async {
+            Ok(vec![ProviderModelInfo {
+                id: "test-model".to_owned(),
+                label: "test model".to_owned(),
+                modalities: vec![Modality::Language],
+                context_length: Some(8_192),
+                max_output_tokens: Some(1_024),
+                supports_images: false,
+                supports_tools: true,
+            }])
+        })
+    }
+
+    fn provider_probe(
+        &self,
+        _connection: &ProviderConnectionConfig,
+    ) -> BoxFuture<'_, anyhow::Result<ProviderProbeResult>> {
+        Box::pin(async {
+            Ok(ProviderProbeResult {
+                reachable: true,
+                detail: Some("in memory".to_owned()),
+                models: Vec::new(),
+            })
+        })
+    }
+
+    fn provider_language(
+        &self,
+        _connection: &ProviderConnectionConfig,
+        request: LanguageRequest,
+        sink: Option<Arc<dyn LanguageDeltaSink>>,
+    ) -> BoxFuture<'_, anyhow::Result<LanguageResponse>> {
+        Box::pin(async move {
+            self.requests
+                .lock()
+                .expect("requests")
+                .push(request.clone());
+            // A background summary is held at the gate; a dialogue answer never is.
+            let summarising = request
+                .messages
+                .first()
+                .is_some_and(|message| message.text.contains("要約にしてください"));
+            self.gate(summarising).await;
+            let usage = Some(TokenUsage {
+                input_tokens: 21,
+                cached_input_tokens: 5,
+                output_tokens: 8,
+                cost_usd: None,
+                cost_is_estimate: false,
+            });
+            match self.next_step() {
+                Step::Text(pieces) => {
+                    for piece in &pieces {
+                        if let Some(sink) = &sink {
+                            sink.on_delta(LanguageDelta::Text {
+                                text: (*piece).to_owned(),
+                            });
+                        }
+                    }
+                    Ok(LanguageResponse {
+                        text: pieces.concat(),
+                        tool_calls: Vec::new(),
+                        usage,
+                        stop_reason: StopReason::EndTurn,
+                    })
+                }
+                Step::Tool { name, arguments } => Ok(LanguageResponse {
+                    text: String::new(),
+                    tool_calls: vec![ModelToolCall {
+                        id: format!("call-{name}"),
+                        name: name.to_owned(),
+                        arguments,
+                    }],
+                    usage,
+                    stop_reason: StopReason::ToolUse,
+                }),
+                Step::Fail(reason) => Err(anyhow::anyhow!(reason)),
+            }
+        })
+    }
+}
+
+/// The whole kernel over an in-memory database, with one companion present.
+pub struct Harness {
+    pub store: CoreStore,
+    pub kernel: Kernel,
+    pub plugins: Arc<PluginRegistry>,
+    events: broadcast::Receiver<SequencedEvent>,
+    sent: usize,
+}
+
+impl Harness {
+    /// Starts the kernel with one provider plugin and one presence.
+    pub async fn start(provider: Arc<FakePlugin>) -> Self {
+        Self::start_with(vec![provider]).await
+    }
+
+    /// Starts the kernel with the given plugins already registered.
+    pub async fn start_with(plugins: Vec<Arc<FakePlugin>>) -> Self {
+        let store = CoreStore::open_in_memory().await.expect("memory store");
+        let secrets = SecretStore::memory();
+        let registry = Arc::new(
+            PluginRegistry::load(store.clone())
+                .await
+                .expect("plugin registry"),
+        );
+        let kernel = Kernel::new(store.clone(), secrets, registry.clone())
+            .await
+            .expect("kernel");
+        for plugin in plugins {
+            kernel
+                .register_plugin(plugin, true)
+                .await
+                .expect("registers the plugin");
+        }
+        kernel
+            .put_companion(companion(), 0)
+            .await
+            .expect("creates the companion");
+        kernel
+            .put_connection(connection(), None, 0)
+            .await
+            .expect("stores the connection");
+        kernel
+            .put_model_assignments(vec![assignment("language", "test-model")])
+            .await
+            .expect("assigns the model");
+        kernel.connect_client(hello()).await.expect("connects");
+        let events = kernel.subscribe_events();
+        Self {
+            store,
+            kernel,
+            plugins: registry,
+            events,
+            sent: 0,
+        }
+    }
+
+    /// Sends one typed message as the person and answers its utterance id.
+    pub async fn send(&mut self, text: &str) -> String {
+        self.sent += 1;
+        let stimulus = Stimulus {
+            id: format!("client-{}", self.sent),
+            kind: StimulusKind::UserText,
+            urgency: Urgency::Interrupt,
+            source_client_id: Some(ClientId::from(CLIENT)),
+            target_companion_id: None,
+            text: Some(text.to_owned()),
+            attachments: Vec::new(),
+            watch_ids: Vec::new(),
+            blob_ids: Vec::new(),
+            local_only: false,
+            metadata: BTreeMap::new(),
+        };
+        let accepted = self
+            .kernel
+            .submit_stimulus(&ClientId::from(CLIENT), stimulus)
+            .await
+            .expect("the stimulus is accepted");
+        accepted.utterance_id.to_string()
+    }
+
+    /// Every event of one turn, up to its end.
+    pub async fn turn_events(&mut self) -> Vec<KernelEvent> {
+        let mut events = Vec::new();
+        loop {
+            let received = tokio::time::timeout(Duration::from_secs(10), self.events.recv()).await;
+            match received {
+                Ok(Ok(sequenced)) => {
+                    let finished = matches!(
+                        &sequenced.event,
+                        KernelEvent::TurnState {
+                            phase: TurnPhase::Completed | TurnPhase::Failed | TurnPhase::Stopped,
+                            ..
+                        }
+                    );
+                    events.push(sequenced.event);
+                    if finished {
+                        return events;
+                    }
+                }
+                Ok(Err(error)) => panic!("the event channel closed: {error}"),
+                Err(_) => panic!("the turn did not finish: {events:#?}"),
+            }
+        }
+    }
+
+    /// One message exchange, answering its events.
+    pub async fn exchange(&mut self, text: &str) -> Vec<KernelEvent> {
+        self.send(text).await;
+        self.turn_events().await
+    }
+}
+
+/// The profile every test companion is born with.
+pub fn profile() -> Profile {
+    Profile {
+        name: "エネ".to_owned(),
+        persona: "好奇心旺盛で、少しせっかち".to_owned(),
+        speech: "やわらかく、短く話す".to_owned(),
+        facets: vec!["まっすぐ".to_owned()],
+        examples: vec!["ユーザー：やあ / エネ：やあ！".to_owned()],
+        background: vec!["ネットの海で生まれた".to_owned()],
+        expressions: vec!["わくわく".to_owned()],
+    }
+}
+
+/// The companion one test needs.
+pub fn companion() -> NewCompanion {
+    NewCompanion {
+        id: CompanionId::from(COMPANION),
+        avatar_sha256: None,
+        profile: profile(),
+        voices_json: "[]".to_owned(),
+    }
+}
+
+/// The provider connection one test points at.
+pub fn connection() -> StoredConnection {
+    StoredConnection {
+        id: ConnectionId::from(CONNECTION),
+        adapter: "fake".to_owned(),
+        label: "test provider".to_owned(),
+        endpoint: None,
+        secret_slot: None,
+        settings: serde_json::Map::new(),
+        is_local: false,
+    }
+}
+
+/// One model assignment for a slot.
+pub fn assignment(slot: &str, model: &str) -> StoredModelAssignment {
+    StoredModelAssignment {
+        slot: slot.to_owned(),
+        companion_id: None,
+        connection_id: ConnectionId::from(CONNECTION),
+        model_id: model.to_owned(),
+        settings: serde_json::Map::new(),
+    }
+}
+
+/// The body one test presence can show.
+pub fn body_catalog() -> BodyCatalog {
+    BodyCatalog {
+        expressions: vec!["happy".to_owned(), "sad".to_owned()],
+        motions: vec![ene_domain::types::MotionInfo {
+            name: "wave".to_owned(),
+            loop_motion: false,
+            resting: false,
+        }],
+        looks: vec!["user".to_owned()],
+        effects: Vec::new(),
+    }
+}
+
+/// One presence declaration: text only, with a body to draw on.
+pub fn presence() -> PresenceDeclaration {
+    PresenceDeclaration {
+        audio_input: false,
+        audio_output: false,
+        interruptible: true,
+        approval_ui: true,
+        body: body_catalog(),
+        watch_kinds: Vec::new(),
+    }
+}
+
+/// The client declaration every test connects with.
+pub fn hello() -> ClientHello {
+    ClientHello {
+        client_id: ClientId::from(CLIENT),
+        session_id: "test-session".to_owned(),
+        label: "ユーザー".to_owned(),
+        roles: vec![ClientRole::Presence],
+        presence: Some(presence()),
+        node: None,
+    }
+}
+
+/// A node-only client declaration.
+pub fn node_hello(client_id: &str) -> ClientHello {
+    ClientHello {
+        client_id: ClientId::from(client_id),
+        session_id: "test-session".to_owned(),
+        label: client_id.to_owned(),
+        roles: vec![ClientRole::Node],
+        presence: None,
+        node: Some(NodeDeclaration {
+            label: client_id.to_owned(),
+            enabled: true,
+            summary: "a sensor".to_owned(),
+            tools: Vec::new(),
+            watch_kinds: Vec::new(),
+        }),
+    }
+}
+
+/// One frozen call the hooks are shown.
+pub fn frozen_call() -> FrozenCall {
+    FrozenCall::new(
+        CallTarget::Plugin {
+            plugin_id: PluginId::from("ene.web-search"),
+        },
+        "web_search__search".to_owned(),
+        json!({ "query": "ene", "limit": 3 }),
+        CallScope::DialogueTurn {
+            turn_id: TurnId::new_uuid(),
+        },
+    )
+}
+
+/// The read-only context a `before_tool` hook gets.
+pub fn approval_context() -> ToolApprovalContext {
+    ToolApprovalContext {
+        work_session_id: WorkSessionId::new_uuid(),
+        goal: "調べものを済ませる".to_owned(),
+        origin: WorkOrigin::User,
+        recent_observation_text: Some("検索結果の一覧".to_owned()),
+        recent_blob_ids: Vec::new(),
+    }
+}
+
+/// A confirmation that only the person may answer.
+pub fn user_interaction() -> InteractionRequest {
+    InteractionRequest {
+        answerer: Answerer::User,
+        title: LocalizedText::Plain("メールを送信".to_owned()),
+        source_label: "Mail MCP".to_owned(),
+        operation: "mail.send".to_owned(),
+        subjects: vec!["client@example.com".to_owned()],
+        arguments_json: "{}".to_owned(),
+        risk: Risk::External,
+        command: false,
+        choices: vec![
+            InteractionChoice {
+                id: "allow_once".to_owned(),
+                label: LocalizedText::Plain("今回だけ承認".to_owned()),
+                style: ene_domain::safety::InteractionChoiceStyle::Primary,
+                detail: None,
+            },
+            InteractionChoice {
+                id: "deny".to_owned(),
+                label: LocalizedText::Plain("やめる".to_owned()),
+                style: ene_domain::safety::InteractionChoiceStyle::Danger,
+                detail: None,
+            },
+        ],
+        ttl_seconds: None,
+    }
+}
+
+/// One tool a plugin may pin to the head.
+pub fn head_tool(
+    name: &str,
+    external_io: bool,
+    risk: Risk,
+    command: bool,
+) -> ene_domain::types::ToolDef {
+    ene_domain::types::ToolDef {
+        name: name.to_owned(),
+        title: LocalizedText::Plain(name.to_owned()),
+        description: "a test tool".to_owned(),
+        input_schema: json!({ "type": "object" }),
+        exposure: ene_domain::types::ToolExposure::HeadPinned,
+        risk,
+        command,
+        external_io,
+        timeout_ms: Some(2_000),
+        subjects: Vec::new(),
+        immediate: true,
+    }
+}
+
+/// The text of every streamed delta of one phase.
+pub fn delta_text(events: &[KernelEvent], phase: DeltaPhase) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            KernelEvent::TurnDelta {
+                phase: seen, text, ..
+            } if *seen == phase => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every expression broadcast in one turn.
+pub fn expressions(events: &[KernelEvent]) -> Vec<Expression> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            KernelEvent::TurnExpression { expressions, .. } => Some(expressions.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// Every confirmed message of one turn.
+pub fn messages(events: &[KernelEvent]) -> Vec<StoredMessage> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            KernelEvent::ChatMessage { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where one turn ended, and why.
+pub fn ending(events: &[KernelEvent]) -> (TurnPhase, Option<TurnFailure>) {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            KernelEvent::TurnState {
+                phase: phase @ (TurnPhase::Completed | TurnPhase::Failed | TurnPhase::Stopped),
+                failure,
+                ..
+            } => Some((*phase, failure.clone())),
+            _ => None,
+        })
+        .expect("the turn ended")
+}
+
+/// The phases one turn went through, in order.
+pub fn phases(events: &[KernelEvent]) -> Vec<TurnPhase> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            KernelEvent::TurnState { phase, .. } => Some(*phase),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The message id one event names, for an evidence check.
+pub fn message_id(events: &[KernelEvent], text: &str) -> MessageId {
+    messages(events)
+        .into_iter()
+        .find(|message| message.text == text)
+        .map(|message| message.id)
+        .expect("the message was broadcast")
+}

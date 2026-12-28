@@ -1,0 +1,1150 @@
+//! Provider connections, model assignments, the pure slot resolver, and the
+//! four-modality router that calls the provider plugin a connection names.
+//!
+//! Assignments and connections are stored as `records` rows, so the store
+//! stays a pure database and every rule about a slot lives here.
+
+use crate::{
+    clock::{now_iso8601, today},
+    error::{KernelError, KernelResult},
+    plugins::PluginRegistry,
+};
+use ene_domain::{
+    id::{CompanionId, ConnectionId, validate_slug},
+    types::{EmbeddingPurpose, Modality, ModelPriority},
+};
+use ene_plugin_abi::{
+    descriptor::ModelSlotDecl,
+    host::{HostPlugin, LanguageDeltaSink, ProviderProbeResult},
+    model::{
+        ChatMessage, EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse,
+        ProviderConnectionConfig, ProviderModelInfo, SttRequest, SttResponse, TokenUsage,
+        TtsRequest, TtsResponse,
+    },
+};
+use ene_store::{
+    CoreStore,
+    credentials::SecretStore,
+    usage::{UsageIncrement, UsageRow},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+/// The `records` kind of one provider connection.
+pub const KIND_CONNECTION: &str = "connection";
+/// The `records` kind of one model assignment.
+pub const KIND_MODEL_ASSIGNMENT: &str = "model_assignment";
+
+/// The adapter id a local runtime declares.
+pub const LOCAL_ADAPTER: &str = "local";
+/// The host-wide Decision Model slot.
+pub const SLOT_DECISION: &str = "decision";
+/// The default slot of the language modality.
+pub const SLOT_LANGUAGE: &str = "language";
+/// The slot the optional QuickReply uses.
+pub const SLOT_QUICK_REPLY: &str = "dialogue.quick_reply";
+/// The slot the core sliding summary uses.
+pub const SLOT_SUMMARY: &str = "summary";
+
+/// The companion a host-wide call is counted under when no companion asked.
+pub fn host_companion() -> CompanionId {
+    CompanionId::from("host")
+}
+
+/// One provider connection as stored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredConnection {
+    pub id: ConnectionId,
+    /// The provider type the owning plugin declares.
+    pub adapter: String,
+    pub label: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// The secret-store account the API key lives under, never the key.
+    #[serde(default)]
+    pub secret_slot: Option<String>,
+    #[serde(default)]
+    pub settings: Map<String, Value>,
+    /// A display hint; routing recomputes locality from the adapter and the
+    /// endpoint so a stored flag can never send a `local_only` call to a cloud.
+    #[serde(default)]
+    pub is_local: bool,
+}
+
+/// One model assignment as stored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredModelAssignment {
+    /// The slot this assignment fills, e.g. `language` or `approval.decision`.
+    pub slot: String,
+    /// The companion the assignment overrides for, when it is an override.
+    #[serde(default)]
+    pub companion_id: Option<CompanionId>,
+    pub connection_id: ConnectionId,
+    pub model_id: String,
+    #[serde(default)]
+    pub settings: Map<String, Value>,
+}
+
+impl StoredModelAssignment {
+    /// The `records` id of this assignment.
+    pub fn key(&self) -> String {
+        match &self.companion_id {
+            Some(companion) => format!("{companion}:{}", self.slot),
+            None => self.slot.clone(),
+        }
+    }
+}
+
+/// Whether a connection stays on this machine: only the `local` adapter or a
+/// loopback endpoint counts, so a cloud connection can never be mistaken for one.
+pub fn is_local_connection(connection: &StoredConnection) -> bool {
+    connection.adapter == LOCAL_ADAPTER
+        || connection
+            .endpoint
+            .as_deref()
+            .is_some_and(|endpoint| endpoint_host(endpoint).is_some_and(is_loopback_host))
+}
+
+/// The host of one endpoint or base URL.
+fn endpoint_host(endpoint: &str) -> Option<&str> {
+    let rest = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, after_scheme)| after_scheme);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        return Some(bracketed.split(']').next().unwrap_or(bracketed));
+    }
+    Some(match authority.matches(':').count() {
+        0 => authority,
+        1 => authority.split(':').next().unwrap_or(authority),
+        // A bare IPv6 address keeps its colons.
+        _ => authority,
+    })
+}
+
+/// Whether a host name is this machine.
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// The slot a modality falls back to when nothing else is assigned.
+pub fn modality_default_slot(modality: Modality) -> &'static str {
+    match modality {
+        Modality::Language => SLOT_LANGUAGE,
+        Modality::Embedding => "embedding",
+        Modality::Stt => "stt",
+        Modality::Tts => "tts",
+    }
+}
+
+/// What one model call asks for.
+#[derive(Clone, Debug)]
+pub struct SlotRequest<'a> {
+    pub slot: &'a str,
+    pub companion_id: Option<&'a CompanionId>,
+    pub modality: Modality,
+    pub local_only: bool,
+}
+
+/// What the resolver may choose from.
+#[derive(Clone, Debug)]
+pub struct ModelCatalog<'a> {
+    pub connections: &'a [StoredConnection],
+    pub assignments: &'a [StoredModelAssignment],
+    /// The slots plugins declare, with their fallback chains.
+    pub slots: &'a [ModelSlotDecl],
+}
+
+/// The model one slot resolved to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedModel {
+    /// The slot that actually answered, after following the chain.
+    pub slot: String,
+    pub connection: StoredConnection,
+    pub model_id: String,
+    /// The assignment's own settings.
+    pub settings: Map<String, Value>,
+    pub modality: Modality,
+}
+
+/// Resolves one slot: companion override, then host slot, down the declared
+/// fallback chain, ending at the modality's default. A `local_only` request
+/// skips every non-local connection and never falls back to a cloud model.
+pub fn resolve_model_slot(
+    catalog: &ModelCatalog<'_>,
+    request: &SlotRequest<'_>,
+) -> KernelResult<ResolvedModel> {
+    if request.slot.trim().is_empty() {
+        return Err(KernelError::invalid("slot", "a slot name is required"));
+    }
+    for slot in slot_chain(catalog.slots, request.slot, request.modality) {
+        let candidates = candidates(catalog, &slot, request.companion_id);
+        for candidate in candidates {
+            let Some(connection) = catalog
+                .connections
+                .iter()
+                .find(|connection| connection.id == candidate.connection_id)
+            else {
+                continue;
+            };
+            if request.local_only && !is_local_connection(connection) {
+                continue;
+            }
+            return Ok(ResolvedModel {
+                slot: slot.clone(),
+                connection: connection.clone(),
+                model_id: candidate.model_id.clone(),
+                settings: candidate.settings.clone(),
+                modality: request.modality,
+            });
+        }
+    }
+    if request.local_only {
+        return Err(KernelError::unavailable("no local model available"));
+    }
+    Err(KernelError::unavailable(format!(
+        "no model is assigned to the `{}` slot",
+        request.slot
+    )))
+}
+
+/// Whether one slot is assigned outright, without following its fallbacks.
+pub fn is_slot_configured(
+    catalog: &ModelCatalog<'_>,
+    slot: &str,
+    companion_id: Option<&CompanionId>,
+) -> bool {
+    candidates(catalog, slot, companion_id)
+        .iter()
+        .any(|candidate| {
+            catalog
+                .connections
+                .iter()
+                .any(|connection| connection.id == candidate.connection_id)
+        })
+}
+
+/// The assignments a slot may use: the companion's override first, then the
+/// host's own.
+fn candidates<'a>(
+    catalog: &'a ModelCatalog<'_>,
+    slot: &str,
+    companion_id: Option<&CompanionId>,
+) -> Vec<&'a StoredModelAssignment> {
+    let mut found = Vec::new();
+    if let Some(companion) = companion_id {
+        found.extend(
+            catalog
+                .assignments
+                .iter()
+                .filter(|assignment| assignment.slot == slot)
+                .filter(|assignment| assignment.companion_id.as_ref() == Some(companion)),
+        );
+    }
+    found.extend(
+        catalog
+            .assignments
+            .iter()
+            .filter(|assignment| assignment.slot == slot)
+            .filter(|assignment| assignment.companion_id.is_none()),
+    );
+    found
+}
+
+/// The slots to try, in order, ending at the modality's default. A cycle in
+/// the declared fallbacks stops the walk instead of hanging.
+fn slot_chain(slots: &[ModelSlotDecl], slot: &str, modality: Modality) -> Vec<String> {
+    let default = modality_default_slot(modality);
+    let mut chain: Vec<String> = Vec::new();
+    let mut current = Some(slot.to_owned());
+    while let Some(id) = current {
+        if chain.iter().any(|seen| seen == &id) {
+            break;
+        }
+        let declared = slots
+            .iter()
+            .find(|declaration| declaration.id == id)
+            .and_then(|declaration| declaration.fallback.clone());
+        let built_in = (modality == Modality::Language)
+            .then(|| built_in_fallback(&id))
+            .flatten()
+            .map(str::to_owned);
+        let next = declared
+            .or(built_in)
+            .or_else(|| (id != default).then(|| default.to_owned()));
+        chain.push(id);
+        current = next;
+    }
+    chain
+}
+
+/// The fallback each core and plugin slot is documented to follow.
+fn built_in_fallback(slot: &str) -> Option<&'static str> {
+    match slot {
+        SLOT_DECISION => Some(SLOT_LANGUAGE),
+        SLOT_QUICK_REPLY | SLOT_SUMMARY | "memory.reflection" => Some(SLOT_LANGUAGE),
+        "approval.decision" | "attention.triage" => Some(SLOT_DECISION),
+        "work.light" | "work.deep" => Some("work.standard"),
+        "work.standard" => Some(SLOT_LANGUAGE),
+        _ => None,
+    }
+}
+
+/// What one call consumed, for the daily usage counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Counts {
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    output_tokens: u64,
+    audio_seconds: f64,
+    tts_characters: u64,
+    /// The provider returned no usage, so the call is counted as unknown
+    /// rather than guessed.
+    unknown: bool,
+}
+
+impl Counts {
+    fn from_tokens(usage: Option<&TokenUsage>) -> Self {
+        match usage {
+            Some(usage) => Self {
+                input_tokens: usage.input_tokens,
+                cached_input_tokens: usage.cached_input_tokens,
+                output_tokens: usage.output_tokens,
+                unknown: false,
+                ..Self::default()
+            },
+            None => Self {
+                unknown: true,
+                ..Self::default()
+            },
+        }
+    }
+}
+
+/// One language call.
+pub struct LanguageCall<'a> {
+    pub slot: &'a str,
+    pub companion_id: Option<&'a CompanionId>,
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ene_domain::types::ToolDef>,
+    pub max_tokens: Option<u32>,
+    pub priority: ModelPriority,
+    pub local_only: bool,
+    pub sink: Option<Arc<dyn LanguageDeltaSink>>,
+}
+
+impl std::fmt::Debug for LanguageCall<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanguageCall")
+            .field("slot", &self.slot)
+            .field("companion_id", &self.companion_id)
+            .field("messages", &self.messages.len())
+            .field("tools", &self.tools.len())
+            .field("priority", &self.priority)
+            .field("local_only", &self.local_only)
+            .finish()
+    }
+}
+
+/// One embedding call.
+#[derive(Debug)]
+pub struct EmbeddingCall<'a> {
+    pub slot: &'a str,
+    pub companion_id: Option<&'a CompanionId>,
+    /// The model the caller named, or empty to use the assignment's own.
+    pub model: &'a str,
+    pub input: Vec<String>,
+    pub purpose: EmbeddingPurpose,
+    pub priority: ModelPriority,
+    pub local_only: bool,
+}
+
+/// The four-modality model router.
+#[derive(Debug)]
+pub struct ModelRouter {
+    store: CoreStore,
+    secrets: SecretStore,
+    plugins: Arc<PluginRegistry>,
+    gate: PriorityGate,
+}
+
+impl ModelRouter {
+    /// A router over one store, one secret store and the plugin registry that
+    /// provides the connections' adapters.
+    pub fn new(store: CoreStore, secrets: SecretStore, plugins: Arc<PluginRegistry>) -> Self {
+        Self {
+            store,
+            secrets,
+            plugins,
+            gate: PriorityGate::default(),
+        }
+    }
+
+    /// Every connection and assignment the resolver reads.
+    pub async fn catalog(
+        &self,
+    ) -> KernelResult<(Vec<StoredConnection>, Vec<StoredModelAssignment>)> {
+        let connections = self
+            .store
+            .list_records::<StoredConnection>(KIND_CONNECTION)
+            .await?
+            .into_iter()
+            .map(|record| record.value)
+            .collect();
+        let assignments = self
+            .store
+            .list_records::<StoredModelAssignment>(KIND_MODEL_ASSIGNMENT)
+            .await?
+            .into_iter()
+            .map(|record| record.value)
+            .collect();
+        Ok((connections, assignments))
+    }
+
+    /// Resolves one slot against what is stored now.
+    pub async fn resolve(&self, request: &SlotRequest<'_>) -> KernelResult<ResolvedModel> {
+        let (connections, assignments) = self.catalog().await?;
+        let slots = self.plugins.model_slot_declarations();
+        resolve_model_slot(
+            &ModelCatalog {
+                connections: &connections,
+                assignments: &assignments,
+                slots: &slots,
+            },
+            request,
+        )
+    }
+
+    /// Whether one slot is assigned outright, used to decide whether the
+    /// optional QuickReply runs at all.
+    pub async fn is_slot_configured(
+        &self,
+        slot: &str,
+        companion_id: Option<&CompanionId>,
+    ) -> KernelResult<bool> {
+        let (connections, assignments) = self.catalog().await?;
+        Ok(is_slot_configured(
+            &ModelCatalog {
+                connections: &connections,
+                assignments: &assignments,
+                slots: &[],
+            },
+            slot,
+            companion_id,
+        ))
+    }
+
+    /// One language call on the slot's connection, streamed to `sink`.
+    pub async fn language(
+        &self,
+        call: LanguageCall<'_>,
+        cancel: &CancellationToken,
+    ) -> KernelResult<LanguageResponse> {
+        let resolved = self
+            .resolve(&SlotRequest {
+                slot: call.slot,
+                companion_id: call.companion_id,
+                modality: Modality::Language,
+                local_only: call.local_only,
+            })
+            .await?;
+        let plugin = self.provider(&resolved.connection.adapter, Modality::Language)?;
+        let connection = self.connection_config(&resolved.connection).await;
+        let request = LanguageRequest {
+            model: resolved.model_id.clone(),
+            messages: call.messages,
+            tools: call.tools,
+            max_tokens: call.max_tokens,
+            reasoning_effort: None,
+            temperature: None,
+            priority: call.priority,
+            local_only: call.local_only,
+        };
+        let _yielding = self.gate.enter(call.priority).await;
+        let response = tokio::select! {
+            result = plugin.provider_language(&connection, request, call.sink) => {
+                result.map_err(|error| refused(&resolved.connection.adapter, &error))?
+            }
+            () = cancel.cancelled() => {
+                return Err(KernelError::timeout("the language call was cancelled"));
+            }
+        };
+        self.record(
+            &resolved,
+            call.companion_id,
+            Counts::from_tokens(response.usage.as_ref()),
+        )
+        .await;
+        Ok(response)
+    }
+
+    /// One embedding call.
+    pub async fn embedding(
+        &self,
+        call: EmbeddingCall<'_>,
+        cancel: &CancellationToken,
+    ) -> KernelResult<EmbeddingResponse> {
+        let resolved = self
+            .resolve(&SlotRequest {
+                slot: call.slot,
+                companion_id: call.companion_id,
+                modality: Modality::Embedding,
+                local_only: call.local_only,
+            })
+            .await?;
+        let plugin = self.provider(&resolved.connection.adapter, Modality::Embedding)?;
+        let connection = self.connection_config(&resolved.connection).await;
+        let request = EmbeddingRequest {
+            model: if call.model.is_empty() {
+                resolved.model_id.clone()
+            } else {
+                call.model.to_owned()
+            },
+            input: call.input,
+            purpose: call.purpose,
+            priority: call.priority,
+            local_only: call.local_only,
+        };
+        let response = tokio::select! {
+            result = plugin.provider_embedding(&connection, request) => {
+                result.map_err(|error| refused(&resolved.connection.adapter, &error))?
+            }
+            () = cancel.cancelled() => {
+                return Err(KernelError::timeout("the embedding call was cancelled"));
+            }
+        };
+        self.record(
+            &resolved,
+            call.companion_id,
+            Counts::from_tokens(response.usage.as_ref()),
+        )
+        .await;
+        Ok(response)
+    }
+
+    /// One speech-to-text call.
+    pub async fn stt(
+        &self,
+        slot: &str,
+        companion_id: Option<&CompanionId>,
+        request: SttRequest,
+        cancel: &CancellationToken,
+    ) -> KernelResult<SttResponse> {
+        let resolved = self
+            .resolve(&SlotRequest {
+                slot,
+                companion_id,
+                modality: Modality::Stt,
+                local_only: false,
+            })
+            .await?;
+        let plugin = self.provider(&resolved.connection.adapter, Modality::Stt)?;
+        let connection = self.connection_config(&resolved.connection).await;
+        let response = tokio::select! {
+            result = plugin.provider_stt(&connection, request) => {
+                result.map_err(|error| refused(&resolved.connection.adapter, &error))?
+            }
+            () = cancel.cancelled() => {
+                return Err(KernelError::timeout("the speech-to-text call was cancelled"));
+            }
+        };
+        let counts = Counts {
+            audio_seconds: response.duration_seconds,
+            ..Counts::default()
+        };
+        self.record(&resolved, companion_id, counts).await;
+        Ok(response)
+    }
+
+    /// One text-to-speech call.
+    pub async fn tts(
+        &self,
+        slot: &str,
+        companion_id: Option<&CompanionId>,
+        request: TtsRequest,
+        cancel: &CancellationToken,
+    ) -> KernelResult<TtsResponse> {
+        let resolved = self
+            .resolve(&SlotRequest {
+                slot,
+                companion_id,
+                modality: Modality::Tts,
+                local_only: false,
+            })
+            .await?;
+        let plugin = self.provider(&resolved.connection.adapter, Modality::Tts)?;
+        let connection = self.connection_config(&resolved.connection).await;
+        let response = tokio::select! {
+            result = plugin.provider_tts(&connection, request) => {
+                result.map_err(|error| refused(&resolved.connection.adapter, &error))?
+            }
+            () = cancel.cancelled() => {
+                return Err(KernelError::timeout("the text-to-speech call was cancelled"));
+            }
+        };
+        let counts = Counts {
+            tts_characters: response.characters,
+            ..Counts::default()
+        };
+        self.record(&resolved, companion_id, counts).await;
+        Ok(response)
+    }
+
+    /// The models one connection offers.
+    pub async fn list_models(
+        &self,
+        connection_id: &ConnectionId,
+    ) -> KernelResult<Vec<ProviderModelInfo>> {
+        let connection = self.connection(connection_id).await?;
+        let plugin = self
+            .plugins
+            .provider_for(&connection.adapter)
+            .ok_or_else(|| missing_provider(&connection.adapter))?;
+        let config = self.connection_config(&connection).await;
+        plugin
+            .provider_list_models(&config)
+            .await
+            .map_err(|error| refused(&connection.adapter, &error))
+    }
+
+    /// Whether one connection answers, and what it offers.
+    pub async fn probe(&self, connection_id: &ConnectionId) -> KernelResult<ProviderProbeResult> {
+        let connection = self.connection(connection_id).await?;
+        let plugin = self
+            .plugins
+            .provider_for(&connection.adapter)
+            .ok_or_else(|| missing_provider(&connection.adapter))?;
+        let config = self.connection_config(&connection).await;
+        plugin
+            .provider_probe(&config)
+            .await
+            .map_err(|error| refused(&connection.adapter, &error))
+    }
+
+    /// One stored connection.
+    pub async fn connection(&self, connection_id: &ConnectionId) -> KernelResult<StoredConnection> {
+        self.store
+            .get_record::<StoredConnection>(KIND_CONNECTION, connection_id.as_str())
+            .await?
+            .map(|record| record.value)
+            .ok_or_else(|| KernelError::not_found(format!("connection {connection_id}")))
+    }
+
+    /// The provider configuration a plugin is handed, with the secret filled in
+    /// at call time. The secret never travels in a record or a log line.
+    async fn connection_config(&self, connection: &StoredConnection) -> ProviderConnectionConfig {
+        ProviderConnectionConfig {
+            connection_id: connection.id.clone(),
+            adapter: connection.adapter.clone(),
+            endpoint: connection.endpoint.clone(),
+            api_key: self.secret(connection).await,
+            settings: connection.settings.clone(),
+        }
+    }
+
+    async fn secret(&self, connection: &StoredConnection) -> Option<String> {
+        let slot = connection.secret_slot.as_deref()?;
+        match self.secrets.get(slot).await {
+            Ok(secret) => Some(secret),
+            Err(error) => {
+                tracing::debug!(%error, connection = %connection.id, "the connection secret is not readable");
+                None
+            }
+        }
+    }
+
+    fn provider(&self, adapter: &str, modality: Modality) -> KernelResult<Arc<dyn HostPlugin>> {
+        self.plugins
+            .provider(adapter, modality)
+            .ok_or_else(|| missing_provider(adapter))
+    }
+
+    async fn record(
+        &self,
+        resolved: &ResolvedModel,
+        companion_id: Option<&CompanionId>,
+        counts: Counts,
+    ) {
+        let increment = UsageIncrement {
+            day: today(),
+            slot: resolved.slot.clone(),
+            companion_id: companion_id.cloned().unwrap_or_else(host_companion),
+            connection_id: resolved.connection.id.clone(),
+            model_id: resolved.model_id.clone(),
+            modality: resolved.modality,
+            calls: 1,
+            unknown_calls: u64::from(counts.unknown),
+            input_tokens: counts.input_tokens,
+            cached_input_tokens: counts.cached_input_tokens,
+            output_tokens: counts.output_tokens,
+            audio_seconds: counts.audio_seconds,
+            tts_characters: counts.tts_characters,
+            cost_usd: None,
+            cost_is_estimate: false,
+        };
+        if let Err(error) = self.store.record_usage(&increment).await {
+            // A lost counter must never cost the person their reply.
+            tracing::warn!(%error, slot = %resolved.slot, "the usage counter was not written");
+        }
+    }
+}
+
+/// The refusal of a provider.
+fn refused(adapter: &str, error: &anyhow::Error) -> KernelError {
+    KernelError::unavailable(format!("the `{adapter}` provider failed: {error}"))
+}
+
+/// The refusal of a missing provider plugin.
+fn missing_provider(adapter: &str) -> KernelError {
+    KernelError::unavailable(format!("no enabled plugin offers the provider `{adapter}`"))
+}
+
+/// One provider call waits while the person is talking, so the single local
+/// model serves the conversation first.
+#[derive(Debug, Default)]
+struct PriorityGate {
+    interactive: AtomicUsize,
+    released: Notify,
+}
+
+impl PriorityGate {
+    async fn enter(&self, priority: ModelPriority) -> Option<InteractiveGuard<'_>> {
+        if priority == ModelPriority::Interactive {
+            self.interactive.fetch_add(1, Ordering::SeqCst);
+            return Some(InteractiveGuard { gate: self });
+        }
+        while self.interactive.load(Ordering::SeqCst) > 0 {
+            self.released.notified().await;
+        }
+        None
+    }
+}
+
+/// Keeps one interactive call counted while it runs.
+#[derive(Debug)]
+struct InteractiveGuard<'a> {
+    gate: &'a PriorityGate,
+}
+
+impl Drop for InteractiveGuard<'_> {
+    fn drop(&mut self) {
+        if self.gate.interactive.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.gate.released.notify_waiters();
+        }
+    }
+}
+
+/// Every stored connection, in id order.
+pub async fn list_connections(store: &CoreStore) -> KernelResult<Vec<StoredConnection>> {
+    Ok(store
+        .list_records::<StoredConnection>(KIND_CONNECTION)
+        .await?
+        .into_iter()
+        .map(|record| record.value)
+        .collect())
+}
+
+/// Writes one connection, keeping its secret in the secret store.
+pub async fn put_connection(
+    store: &CoreStore,
+    secrets: &SecretStore,
+    connection: &StoredConnection,
+    secret: Option<&str>,
+    expected_revision: u64,
+) -> KernelResult<u64> {
+    validate_slug(connection.id.as_str())
+        .map_err(|error| KernelError::invalid("id", error.to_string()))?;
+    if connection.adapter.trim().is_empty() {
+        return Err(KernelError::invalid(
+            "adapter",
+            "a connection needs the provider adapter it speaks",
+        ));
+    }
+    let revision = store
+        .put_record(
+            KIND_CONNECTION,
+            connection.id.as_str(),
+            expected_revision,
+            connection,
+            &now_iso8601(),
+        )
+        .await?;
+    if let (Some(slot), Some(secret)) = (connection.secret_slot.as_deref(), secret) {
+        secrets.set(slot, Some(secret)).await?;
+    }
+    Ok(revision)
+}
+
+/// Removes one connection and its secret.
+pub async fn delete_connection(
+    store: &CoreStore,
+    secrets: &SecretStore,
+    connection_id: &ConnectionId,
+) -> KernelResult<()> {
+    let stored = store
+        .get_record::<StoredConnection>(KIND_CONNECTION, connection_id.as_str())
+        .await?;
+    if let Some(slot) = stored
+        .as_ref()
+        .and_then(|record| record.value.secret_slot.as_deref())
+    {
+        secrets.delete(slot).await?;
+    }
+    store
+        .delete_record(KIND_CONNECTION, connection_id.as_str())
+        .await?;
+    Ok(())
+}
+
+/// Every stored model assignment, in record id order.
+pub async fn list_model_assignments(store: &CoreStore) -> KernelResult<Vec<StoredModelAssignment>> {
+    Ok(store
+        .list_records::<StoredModelAssignment>(KIND_MODEL_ASSIGNMENT)
+        .await?
+        .into_iter()
+        .map(|record| record.value)
+        .collect())
+}
+
+/// Replaces the assignments with exactly `assignments`.
+pub async fn put_model_assignments(
+    store: &CoreStore,
+    assignments: &[StoredModelAssignment],
+) -> KernelResult<()> {
+    let connections = list_connections(store).await?;
+    for assignment in assignments {
+        if assignment.slot.trim().is_empty() {
+            return Err(KernelError::invalid("slot", "an assignment needs a slot"));
+        }
+        if assignment.model_id.trim().is_empty() {
+            return Err(KernelError::invalid(
+                "model_id",
+                format!("the `{}` slot needs a model", assignment.slot),
+            ));
+        }
+        if !connections
+            .iter()
+            .any(|connection| connection.id == assignment.connection_id)
+        {
+            return Err(KernelError::not_found(format!(
+                "connection {}",
+                assignment.connection_id
+            )));
+        }
+    }
+    let existing = store
+        .list_records::<StoredModelAssignment>(KIND_MODEL_ASSIGNMENT)
+        .await?;
+    for record in &existing {
+        if !assignments
+            .iter()
+            .any(|assignment| assignment.key() == record.id)
+        {
+            store
+                .delete_record(KIND_MODEL_ASSIGNMENT, &record.id)
+                .await?;
+        }
+    }
+    let now = now_iso8601();
+    for assignment in assignments {
+        let revision = existing
+            .iter()
+            .find(|record| record.id == assignment.key())
+            .map_or(0, |record| record.revision);
+        store
+            .put_record(
+                KIND_MODEL_ASSIGNMENT,
+                &assignment.key(),
+                revision,
+                assignment,
+                &now,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// The daily usage rows in one day range.
+pub async fn query_usage(
+    store: &CoreStore,
+    from_day: Option<&str>,
+    to_day: Option<&str>,
+) -> KernelResult<Vec<UsageRow>> {
+    Ok(store.query_usage(from_day, to_day).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connection(id: &str, adapter: &str, endpoint: Option<&str>) -> StoredConnection {
+        StoredConnection {
+            id: ConnectionId::from(id),
+            adapter: adapter.to_owned(),
+            label: id.to_owned(),
+            endpoint: endpoint.map(str::to_owned),
+            secret_slot: None,
+            settings: Map::new(),
+            is_local: false,
+        }
+    }
+
+    fn assignment(slot: &str, connection_id: &str, model: &str) -> StoredModelAssignment {
+        StoredModelAssignment {
+            slot: slot.to_owned(),
+            companion_id: None,
+            connection_id: ConnectionId::from(connection_id),
+            model_id: model.to_owned(),
+            settings: Map::new(),
+        }
+    }
+
+    fn resolve(
+        connections: &[StoredConnection],
+        assignments: &[StoredModelAssignment],
+        slots: &[ModelSlotDecl],
+        slot: &str,
+        local_only: bool,
+    ) -> KernelResult<ResolvedModel> {
+        resolve_model_slot(
+            &ModelCatalog {
+                connections,
+                assignments,
+                slots,
+            },
+            &SlotRequest {
+                slot,
+                companion_id: None,
+                modality: Modality::Language,
+                local_only,
+            },
+        )
+    }
+
+    #[test]
+    fn a_declared_fallback_chain_is_followed_in_order() {
+        let connections = vec![
+            connection("cloud", "openai", Some("https://api.example.com")),
+            connection("decision", "openai", Some("https://api.example.com")),
+            connection("local", "local", Some("http://127.0.0.1:8080")),
+        ];
+        let assignments = vec![
+            assignment("language", "local", "small"),
+            assignment("decision", "decision", "fast"),
+        ];
+        let slots = vec![ModelSlotDecl {
+            id: "approval.decision".to_owned(),
+            modality: Modality::Language,
+            fallback: Some(SLOT_DECISION.to_owned()),
+            companion_overridable: false,
+        }];
+        let resolved = resolve(
+            &connections,
+            &assignments,
+            &slots,
+            "approval.decision",
+            false,
+        )
+        .expect("the chain reaches decision");
+        assert_eq!(resolved.slot, SLOT_DECISION);
+        assert_eq!(resolved.model_id, "fast");
+
+        let resolved = resolve(&connections, &assignments, &slots, "language", false)
+            .expect("language is assigned");
+        assert_eq!(resolved.slot, SLOT_LANGUAGE);
+        assert_eq!(resolved.model_id, "small");
+    }
+
+    #[test]
+    fn a_built_in_chain_is_followed_without_a_declaration() {
+        let connections = vec![connection("local", "local", None)];
+        let assignments = vec![assignment("language", "local", "small")];
+        for slot in [
+            "approval.decision",
+            "attention.triage",
+            SLOT_DECISION,
+            SLOT_QUICK_REPLY,
+            SLOT_SUMMARY,
+            "work.deep",
+        ] {
+            let resolved = resolve(&connections, &assignments, &[], slot, false)
+                .expect("every documented chain ends at language");
+            assert_eq!(resolved.slot, SLOT_LANGUAGE, "{slot}");
+        }
+    }
+
+    #[test]
+    fn a_companion_override_wins_over_the_host_slot() {
+        let connections = vec![
+            connection("host", "openai", Some("https://api.example.com")),
+            connection("special", "local", None),
+        ];
+        let mut overridden = assignment("language", "special", "companion-model");
+        overridden.companion_id = Some(CompanionId::from("ene"));
+        let assignments = vec![assignment("language", "host", "host-model"), overridden];
+        let resolved = resolve_model_slot(
+            &ModelCatalog {
+                connections: &connections,
+                assignments: &assignments,
+                slots: &[],
+            },
+            &SlotRequest {
+                slot: "language",
+                companion_id: Some(&CompanionId::from("ene")),
+                modality: Modality::Language,
+                local_only: false,
+            },
+        )
+        .expect("the override answers first");
+        assert_eq!(resolved.model_id, "companion-model");
+
+        let unresolved = resolve_model_slot(
+            &ModelCatalog {
+                connections: &connections,
+                assignments: &assignments,
+                slots: &[],
+            },
+            &SlotRequest {
+                slot: "language",
+                companion_id: Some(&CompanionId::from("other")),
+                modality: Modality::Language,
+                local_only: false,
+            },
+        )
+        .expect("another companion takes the host slot");
+        assert_eq!(unresolved.model_id, "host-model");
+    }
+
+    #[test]
+    fn local_only_never_reaches_a_cloud_connection() {
+        let connections = vec![
+            connection("cloud", "openai", Some("https://api.example.com")),
+            connection("lan", "openai-compatible", Some("http://192.168.1.9:8080")),
+            connection(
+                "loopback",
+                "openai-compatible",
+                Some("http://127.0.0.1:11434"),
+            ),
+        ];
+        let assignments = vec![
+            assignment("language", "cloud", "gpt"),
+            assignment(SLOT_DECISION, "lan", "self-hosted"),
+        ];
+        let error = resolve(&connections, &assignments, &[], SLOT_DECISION, true)
+            .expect_err("a LAN host is not this machine");
+        assert_eq!(error.reason, ene_domain::types::ErrorReason::Unavailable);
+        assert!(error.message.contains("no local model available"));
+
+        let assignments = vec![
+            assignment("language", "cloud", "gpt"),
+            assignment(SLOT_DECISION, "loopback", "self-hosted"),
+        ];
+        let resolved = resolve(&connections, &assignments, &[], SLOT_DECISION, true)
+            .expect("loopback is local");
+        assert_eq!(resolved.connection.id, ConnectionId::from("loopback"));
+    }
+
+    #[test]
+    fn a_cycle_in_the_declared_fallbacks_stops_the_walk() {
+        let slots = vec![
+            ModelSlotDecl {
+                id: "a".to_owned(),
+                modality: Modality::Language,
+                fallback: Some("b".to_owned()),
+                companion_overridable: false,
+            },
+            ModelSlotDecl {
+                id: "b".to_owned(),
+                modality: Modality::Language,
+                fallback: Some("a".to_owned()),
+                companion_overridable: false,
+            },
+        ];
+        let error = resolve(&[], &[], &slots, "a", false).expect_err("nothing is assigned");
+        assert_eq!(error.reason, ene_domain::types::ErrorReason::Unavailable);
+        assert_eq!(slot_chain(&slots, "a", Modality::Language), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn locality_is_read_from_the_adapter_and_the_endpoint() {
+        assert!(is_local_connection(&connection("a", "local", None)));
+        assert!(is_local_connection(&connection(
+            "b",
+            "openai-compatible",
+            Some("http://localhost:8080/v1")
+        )));
+        assert!(is_local_connection(&connection(
+            "c",
+            "openai-compatible",
+            Some("127.0.0.1:11434")
+        )));
+        assert!(is_local_connection(&connection(
+            "d",
+            "openai-compatible",
+            Some("http://[::1]:9000")
+        )));
+        assert!(!is_local_connection(&connection(
+            "e",
+            "openai",
+            Some("https://api.example.com")
+        )));
+        assert!(!is_local_connection(&connection("f", "openai", None)));
+        assert!(!is_local_connection(&connection(
+            "g",
+            "openai-compatible",
+            Some("http://localhost.evil.example")
+        )));
+        assert!(!is_local_connection(&connection(
+            "h",
+            "openai-compatible",
+            Some("http://127.0.0.1.evil.example")
+        )));
+    }
+
+    #[test]
+    fn an_assignment_key_scopes_a_companion_override() {
+        let mut overridden = assignment("language", "c", "m");
+        assert_eq!(overridden.key(), "language");
+        overridden.companion_id = Some(CompanionId::from("ene"));
+        assert_eq!(overridden.key(), "ene:language");
+    }
+
+    #[test]
+    fn an_empty_slot_name_is_refused() {
+        let error = resolve(&[], &[], &[], " ", false).expect_err("no slot");
+        assert_eq!(error.field.as_deref(), Some("slot"));
+    }
+
+    #[test]
+    fn a_configured_slot_is_told_apart_from_a_fallback() {
+        let connections = vec![connection("local", "local", None)];
+        let assignments = vec![assignment("language", "local", "small")];
+        let catalog = ModelCatalog {
+            connections: &connections,
+            assignments: &assignments,
+            slots: &[],
+        };
+        assert!(!is_slot_configured(&catalog, SLOT_QUICK_REPLY, None));
+        assert!(is_slot_configured(&catalog, "language", None));
+
+        let orphan = vec![assignment(SLOT_QUICK_REPLY, "gone", "small")];
+        let catalog = ModelCatalog {
+            connections: &connections,
+            assignments: &orphan,
+            slots: &[],
+        };
+        assert!(
+            !is_slot_configured(&catalog, SLOT_QUICK_REPLY, None),
+            "an assignment to a deleted connection is not configured"
+        );
+    }
+}
