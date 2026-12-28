@@ -13,7 +13,7 @@ parking_lot.workspace = true
 private-fs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { workspace = true, features = ["sqlite", "runtime-tokio", "migrate", "json"] }
+sqlx = { workspace = true, features = ["sqlite", "runtime-tokio", "migrate", "macros", "json"] }
 tokio = { workspace = true, features = ["rt", "sync", "time", "fs"] }
 tracing.workspace = true
 

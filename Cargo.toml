@@ -2,6 +2,7 @@
 members = [
     "crates/ene-client-sdk",
     "crates/ene-domain",
+    "crates/ene-host-kernel",
     "crates/ene-platform-os",
     "crates/ene-plugin-abi",
     "crates/ene-plugin-providers",
@@ -84,6 +85,7 @@ embed-resource = "3"
 ene-client-sdk = { path = "crates/ene-client-sdk" }
 ene-core = { path = "legacy/ene-core" }
 ene-domain = { path = "crates/ene-domain" }
+ene-host-kernel = { path = "crates/ene-host-kernel" }
 ene-platform-os = { path = "crates/ene-platform-os" }
 ene-plugin-abi = { path = "crates/ene-plugin-abi" }
 ene-plugin-providers = { path = "crates/ene-plugin-providers" }
