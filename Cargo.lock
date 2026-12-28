@@ -2686,10 +2686,8 @@ dependencies = [
  "reqwest 0.13.5",
  "rig-core",
  "rig-reqwest",
- "serde",
  "serde_json",
  "tokio",
- "tracing",
  "url",
 ]
 

@@ -1,0 +1,537 @@
+#![forbid(unsafe_code)]
+
+//! Behavior tests for the provider plugin, driven through the `HostPlugin`
+//! contract against a local mock HTTP server.
+
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use ene_domain::id::ConnectionId;
+use ene_domain::types::{EmbeddingPurpose, Modality};
+use ene_plugin_abi::host::{HostPlugin, LanguageDeltaSink};
+use ene_plugin_abi::model::{
+    ChatMessage, ChatRole, EmbeddingRequest, LanguageDelta, LanguageRequest, ModelToolCall,
+    ProviderConnectionConfig, StopReason, SttRequest, TokenUsage, TtsRequest,
+    default_model_priority,
+};
+use ene_plugin_providers::CloudProvidersPlugin;
+use serde_json::{Map, Value, json};
+
+/// A chat-completions stream: two text deltas, one tool call, a finish
+/// reason and a usage chunk.
+const STREAM: &str = concat!(
+    "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"fixture\",",
+    "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello\"},",
+    "\"finish_reason\":null}]}\n\n",
+    "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"fixture\",",
+    "\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"},\"finish_reason\":null}]}\n\n",
+    "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"fixture\",",
+    "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
+    "\"type\":\"function\",\"function\":{\"name\":\"search\",",
+    "\"arguments\":\"{\\\"q\\\":\\\"rust\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+    "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"fixture\",",
+    "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+    "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"fixture\",",
+    "\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,",
+    "\"total_tokens\":18}}\n\n",
+    "data: [DONE]\n\n",
+);
+
+/// A mock server on a random local port, with its base URL.
+async fn serve(router: Router) -> anyhow::Result<(tokio::task::JoinHandle<()>, String)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let handle = tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, router).await {
+            eprintln!("the mock server stopped: {error}");
+        }
+    });
+    Ok((handle, base))
+}
+
+/// A connection of `adapter` reaching the mock at `base`.
+fn connection(adapter: &str, base: &str, key: Option<&str>) -> ProviderConnectionConfig {
+    ProviderConnectionConfig {
+        connection_id: ConnectionId::from("test"),
+        adapter: adapter.to_owned(),
+        endpoint: Some(base.to_owned()),
+        api_key: key.map(str::to_owned),
+        settings: Map::new(),
+    }
+}
+
+/// One user message asking `text` of the fixture model.
+fn language_request(text: &str) -> LanguageRequest {
+    LanguageRequest {
+        model: "fixture".to_owned(),
+        messages: vec![ChatMessage {
+            role: ChatRole::User,
+            text: text.to_owned(),
+            blob_ids: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }],
+        tools: Vec::new(),
+        max_tokens: None,
+        reasoning_effort: None,
+        temperature: None,
+        priority: default_model_priority(),
+        local_only: false,
+    }
+}
+
+/// An SSE answer.
+fn sse(body: &'static str) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        body,
+    )
+}
+
+/// The authorization header of a request, as text.
+fn authorized(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// Collects the deltas a streaming call pushes.
+#[derive(Default)]
+struct Collector(Mutex<Vec<LanguageDelta>>);
+
+impl LanguageDeltaSink for Collector {
+    fn on_delta(&self, delta: LanguageDelta) {
+        if let Ok(mut deltas) = self.0.lock() {
+            deltas.push(delta);
+        }
+    }
+}
+
+/// A canonical 44-byte-header WAV of 16-bit mono PCM.
+fn wav_bytes(rate: u32, pcm: &[u8]) -> Vec<u8> {
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&((pcm.len() + 36) as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    wav.extend_from_slice(pcm);
+    wav
+}
+
+/// A compatible server streams text, a tool call and usage through the sink.
+#[tokio::test]
+async fn openai_compatible_streams_text_tool_calls_and_usage() -> anyhow::Result<()> {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&asked);
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let record = Arc::clone(&record);
+            async move {
+                record
+                    .lock()
+                    .unwrap()
+                    .push((authorized(&headers), body.to_vec()));
+                sse(STREAM)
+            }
+        }),
+    );
+    let (_server, base) = serve(router).await?;
+    let plugin = CloudProvidersPlugin;
+    let conn = connection("openai_compatible", &format!("{base}/v1"), Some("sk-test"));
+    let sink = Arc::new(Collector::default());
+
+    let response = plugin
+        .provider_language(&conn, language_request("hi"), Some(sink.clone()))
+        .await?;
+
+    assert_eq!(response.text, "Hello world");
+    assert_eq!(
+        response.tool_calls,
+        vec![ModelToolCall {
+            id: "call_1".to_owned(),
+            name: "search".to_owned(),
+            arguments: json!({"q": "rust"}),
+        }]
+    );
+    assert_eq!(
+        response.usage,
+        Some(TokenUsage {
+            input_tokens: 11,
+            cached_input_tokens: 0,
+            output_tokens: 7,
+            cost_usd: None,
+            cost_is_estimate: false,
+        })
+    );
+    assert_eq!(response.stop_reason, StopReason::ToolUse);
+    assert_eq!(
+        *sink.0.lock().unwrap(),
+        vec![
+            LanguageDelta::Text {
+                text: "Hello".to_owned(),
+            },
+            LanguageDelta::Text {
+                text: " world".to_owned(),
+            },
+            LanguageDelta::ToolCall {
+                call: ModelToolCall {
+                    id: "call_1".to_owned(),
+                    name: "search".to_owned(),
+                    arguments: json!({"q": "rust"}),
+                },
+            },
+            LanguageDelta::Usage {
+                usage: TokenUsage {
+                    input_tokens: 11,
+                    cached_input_tokens: 0,
+                    output_tokens: 7,
+                    cost_usd: None,
+                    cost_is_estimate: false,
+                },
+            },
+            LanguageDelta::Done {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    );
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked[0].0.as_deref(), Some("Bearer sk-test"));
+    let sent = String::from_utf8_lossy(&asked[0].1);
+    assert!(sent.contains("\"model\":\"fixture\""), "{sent}");
+    assert!(sent.contains("\"stream\":true"), "{sent}");
+    Ok(())
+}
+
+/// The `api_mode` choice selects the completion route, keyless included.
+#[tokio::test]
+async fn the_api_mode_choice_selects_the_completion_route() -> anyhow::Result<()> {
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&paths);
+    let router = Router::new().fallback(move |uri: Uri| {
+        let record = Arc::clone(&record);
+        async move {
+            record.lock().unwrap().push(uri.path().to_owned());
+            StatusCode::BAD_REQUEST
+        }
+    });
+    let (_server, base) = serve(router).await?;
+    let plugin = CloudProvidersPlugin;
+    for (mode, path) in [
+        ("chat_completions", "/v1/chat/completions"),
+        ("responses", "/v1/responses"),
+    ] {
+        let mut conn = connection("openai_compatible", &format!("{base}/v1"), None);
+        conn.settings.insert("api_mode".to_owned(), json!(mode));
+        assert!(
+            plugin
+                .provider_language(&conn, language_request("hi"), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            paths.lock().unwrap().last().map(String::as_str),
+            Some(path),
+            "{mode}"
+        );
+    }
+    Ok(())
+}
+
+/// Embedding vectors land in a space named by adapter, endpoint and model:
+/// a different key changes nothing, a different model does.
+#[tokio::test]
+async fn embedding_space_id_ignores_the_api_key() -> anyhow::Result<()> {
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&keys);
+    let router = Router::new().route(
+        "/v1/embeddings",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let record = Arc::clone(&record);
+            async move {
+                record.lock().unwrap().push(authorized(&headers));
+                let requested: Value = serde_json::from_slice(&body).unwrap();
+                let count = requested["input"].as_array().map_or(0, Vec::len);
+                let data: Vec<Value> = (0..count)
+                    .map(|index| {
+                        json!({"object": "embedding", "index": index, "embedding": [0.1, 0.2, 0.3]})
+                    })
+                    .collect();
+                axum::Json(json!({
+                    "object": "list",
+                    "model": "emb",
+                    "data": data,
+                    "usage": {"prompt_tokens": 5, "total_tokens": 5}
+                }))
+            }
+        }),
+    );
+    let (_server, base) = serve(router).await?;
+    let plugin = CloudProvidersPlugin;
+    let request = |model: &str| EmbeddingRequest {
+        model: model.to_owned(),
+        input: vec!["a".to_owned(), "b".to_owned()],
+        purpose: EmbeddingPurpose::Document,
+        priority: default_model_priority(),
+        local_only: false,
+    };
+    let embed = |key: Option<&str>, model: &str| {
+        let conn = connection("openai_compatible", &format!("{base}/v1"), key);
+        plugin.provider_embedding(&conn, request(model))
+    };
+
+    let first = embed(Some("sk-a"), "emb").await?;
+    let second = embed(Some("sk-b"), "emb").await?;
+    let other = embed(Some("sk-a"), "other").await?;
+
+    assert_eq!(first.space_id, second.space_id);
+    assert_ne!(first.space_id, other.space_id);
+    assert_eq!(first.vectors.len(), 2);
+    assert!((first.vectors[0][0] - 0.1).abs() < 1e-6);
+    assert!((first.vectors[1][2] - 0.3).abs() < 1e-6);
+    assert_eq!(
+        *keys.lock().unwrap(),
+        vec![
+            Some("Bearer sk-a".to_owned()),
+            Some("Bearer sk-b".to_owned()),
+            Some("Bearer sk-a".to_owned()),
+        ]
+    );
+    Ok(())
+}
+
+/// Listing and probing report the status alone: a 401 body that echoes the
+/// key never reaches an error or a probe detail.
+#[tokio::test]
+async fn list_models_and_probe_never_leak_the_key() -> anyhow::Result<()> {
+    let router = Router::new().route(
+        "/v1/models",
+        get(|headers: HeaderMap| async move {
+            if authorized(&headers).as_deref() == Some("Bearer sk-good") {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({"data": [{"id": "m1"}, {"id": "m2"}]})),
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({"error": {"message": "bad key sk-bad"}})),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let (_server, base) = serve(router).await?;
+    let plugin = CloudProvidersPlugin;
+    let good = connection("openai_compatible", &format!("{base}/v1"), Some("sk-good"));
+    let bad = connection("openai_compatible", &format!("{base}/v1"), Some("sk-bad"));
+
+    let models = plugin.provider_list_models(&good).await?;
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "m1");
+    assert!(models[0].modalities.contains(&Modality::Language));
+
+    let probe = plugin.provider_probe(&good).await?;
+    assert!(probe.reachable);
+    assert_eq!(probe.models.len(), 2);
+
+    let error = plugin
+        .provider_list_models(&bad)
+        .await
+        .expect_err("a bad key is refused");
+    let message = error.to_string();
+    assert!(message.contains("401"), "{message}");
+    assert!(!message.contains("sk-bad"), "{message}");
+
+    let probe = plugin.provider_probe(&bad).await?;
+    assert!(!probe.reachable);
+    let detail = probe.detail.unwrap_or_default();
+    assert!(detail.contains("401"), "{detail}");
+    assert!(!detail.contains("sk-bad"), "{detail}");
+    Ok(())
+}
+
+/// A VOICEVOX engine speaks through the two-step query and synthesis, and
+/// the WAV answer reaches the caller as raw 24 kHz PCM.
+#[tokio::test]
+async fn voicevox_tts_runs_query_then_synthesis() -> anyhow::Result<()> {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let record_query = Arc::clone(&asked);
+    let record_synthesis = Arc::clone(&asked);
+    let wav = Arc::new(wav_bytes(24_000, &[1, 0, 2, 0, 3, 0]));
+    let router = Router::new()
+        .route(
+            "/audio_query",
+            post(move |uri: Uri| {
+                let record = Arc::clone(&record_query);
+                async move {
+                    record
+                        .lock()
+                        .unwrap()
+                        .push(("query".to_owned(), uri.query().unwrap_or("").to_owned()));
+                    axum::Json(json!({"speedScale": 1.0, "text": "hello"}))
+                }
+            }),
+        )
+        .route(
+            "/synthesis",
+            post(move |uri: Uri, body: Bytes| {
+                let record = Arc::clone(&record_synthesis);
+                let wav = Arc::clone(&wav);
+                async move {
+                    record.lock().unwrap().push((
+                        "synthesis".to_owned(),
+                        format!(
+                            "{} {}",
+                            uri.query().unwrap_or(""),
+                            String::from_utf8_lossy(&body)
+                        ),
+                    ));
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "audio/wav")],
+                        wav.as_ref().clone(),
+                    )
+                }
+            }),
+        );
+    let (_server, base) = serve(router).await?;
+    let plugin = CloudProvidersPlugin;
+    let conn = connection("voicevox", &base, None);
+    let mut voice_settings = Map::new();
+    voice_settings.insert("speaker".to_owned(), json!("3"));
+    let request = TtsRequest {
+        model: "voicevox".to_owned(),
+        text: "hello".to_owned(),
+        voice_settings,
+        priority: default_model_priority(),
+    };
+
+    let response = plugin.provider_tts(&conn, request).await?;
+
+    assert_eq!(response.pcm_s16le, vec![1, 0, 2, 0, 3, 0]);
+    assert_eq!(response.sample_rate, 24_000);
+    assert_eq!(response.characters, 5);
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[0].1.contains("speaker=3"), "{:?}", asked[0]);
+    assert!(asked[0].1.contains("text=hello"), "{:?}", asked[0]);
+    assert!(asked[1].1.contains("speaker=3"), "{:?}", asked[1]);
+    assert!(asked[1].1.contains("\"speedScale\":1.0"), "{:?}", asked[1]);
+    Ok(())
+}
+
+/// An OpenAI transcription call uploads the recording as a WAV multipart
+/// form and reads the transcript.
+#[tokio::test]
+async fn openai_stt_uploads_a_wav_and_reads_the_transcript() -> anyhow::Result<()> {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&asked);
+    let router = Router::new().route(
+        "/v1/audio/transcriptions",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let record = Arc::clone(&record);
+            async move {
+                let content_type = headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                record.lock().unwrap().push((content_type, body.to_vec()));
+                axum::Json(json!({"text": "こんにちは"}))
+            }
+        }),
+    );
+    let (_server, base) = serve(router).await?;
+    let plugin = CloudProvidersPlugin;
+    let conn = connection("openai", &format!("{base}/v1"), Some("sk-test"));
+    let request = SttRequest {
+        model: "whisper-1".to_owned(),
+        pcm_s16le: vec![1, 0, 2, 0],
+        sample_rate: 16_000,
+        language: Some("ja".to_owned()),
+        priority: default_model_priority(),
+    };
+
+    let response = plugin.provider_stt(&conn, request).await?;
+
+    assert_eq!(response.text, "こんにちは");
+    assert!((response.duration_seconds - 0.000_125).abs() < 1e-9);
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert!(
+        asked[0].0.starts_with("multipart/form-data"),
+        "{:?}",
+        asked[0].0
+    );
+    let body = &asked[0].1;
+    assert!(body.windows(4).any(|window| window == b"RIFF"));
+    assert!(body.windows(4).any(|window| window == [1, 0, 2, 0]));
+    let text = String::from_utf8_lossy(body);
+    assert!(text.contains("name=\"model\""), "{text}");
+    assert!(text.contains("whisper-1"), "{text}");
+    Ok(())
+}
+
+/// The descriptor declares every standard adapter and stores no
+/// conversation data.
+#[test]
+fn the_descriptor_declares_the_standard_adapters() {
+    let plugin = CloudProvidersPlugin;
+    let descriptor = plugin.descriptor();
+    assert_eq!(descriptor.id.as_str(), "ene.providers");
+    assert!(!descriptor.stores_conversation_data);
+    let ids: Vec<&str> = descriptor
+        .providers
+        .iter()
+        .map(|provider| provider.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "openai",
+            "openai_compatible",
+            "openrouter",
+            "anthropic",
+            "gemini",
+            "sakura",
+            "voicevox",
+            "raw_stt",
+        ]
+    );
+    let openai = &descriptor.providers[0];
+    assert_eq!(
+        openai.modalities,
+        [
+            Modality::Language,
+            Modality::Embedding,
+            Modality::Stt,
+            Modality::Tts,
+        ]
+    );
+    assert!(
+        openai.settings.iter().any(|field| field.key == "api_key"
+            && field.kind == ene_domain::settings::SettingType::Secret)
+    );
+    assert!(
+        openai
+            .settings
+            .iter()
+            .any(|field| field.key == "api_mode" && !field.choices.is_empty())
+    );
+}
