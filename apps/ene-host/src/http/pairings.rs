@@ -1,0 +1,109 @@
+#![forbid(unsafe_code)]
+
+//! Pairing, device and node routes: `docs/api.md` sections 2-1 and 5.
+//!
+//! Applying and polling are deliberately unauthenticated — the polling device
+//! has no token yet and proves itself with the claim secret — while approving
+//! and cancelling sit behind the `presence` role, as does revoking a device or
+//! pausing a node.
+
+use super::{ClientListResponse, NodeListResponse, pairing_secret};
+use crate::error::ApiResult;
+use crate::state::HostState;
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+};
+use ene_domain::id::ClientId;
+use ene_protocol::http::{
+    CreatePairingRequest, CreatePairingResponse, PairingPollResponse, SetNodeEnabledRequest,
+};
+use std::sync::Arc;
+
+/// `POST /v1/pairings`: a device asks for a token bound to its `client_id`.
+pub async fn create_pairing(
+    State(state): State<Arc<HostState>>,
+    Json(request): Json<CreatePairingRequest>,
+) -> ApiResult<Json<CreatePairingResponse>> {
+    Ok(Json(state.auth.create_pairing(&request).await?))
+}
+
+/// `GET /v1/pairings/{id}`: poll an application with its claim secret. The
+/// token comes back exactly once.
+pub async fn poll_pairing(
+    State(state): State<Arc<HostState>>,
+    Path(pairing_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<PairingPollResponse>> {
+    let secret = pairing_secret(&headers)?;
+    Ok(Json(state.auth.poll_pairing(&pairing_id, &secret).await?))
+}
+
+/// `POST /v1/pairings/{id}/approve`: the person approves on a paired presence.
+///
+/// The code the person compared is logged, so a headless host's operator can
+/// confirm which application was approved.
+pub async fn approve_pairing(
+    State(state): State<Arc<HostState>>,
+    Path(pairing_id): Path<String>,
+) -> ApiResult<StatusCode> {
+    match state.auth.pairing_code(&pairing_id).await {
+        Ok(code) => tracing::info!(pairing = %pairing_id, code = %code, "approving a pairing"),
+        Err(error) => return Err(error),
+    }
+    state.auth.approve_pairing(&pairing_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /v1/pairings/{id}`: cancel a waiting application. Cancelling one
+/// that is already gone is not an error.
+pub async fn cancel_pairing(
+    State(state): State<Arc<HostState>>,
+    Path(pairing_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<StatusCode> {
+    super::presence_of(&state, &headers).await?;
+    state.auth.cancel_pairing(&pairing_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /v1/clients`: every paired device.
+pub async fn list_clients(
+    State(state): State<Arc<HostState>>,
+) -> ApiResult<Json<ClientListResponse>> {
+    Ok(Json(ClientListResponse {
+        clients: state.auth.list_clients().await?,
+    }))
+}
+
+/// `DELETE /v1/clients/{client_id}`: revoke a device's token. Revoking an
+/// unknown device is not an error.
+pub async fn revoke_client(
+    State(state): State<Arc<HostState>>,
+    Path(client_id): Path<ClientId>,
+) -> ApiResult<StatusCode> {
+    state.auth.revoke_client(&client_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /v1/nodes`: every paired node and whether it may take calls.
+pub async fn list_nodes(State(state): State<Arc<HostState>>) -> ApiResult<Json<NodeListResponse>> {
+    Ok(Json(NodeListResponse {
+        nodes: state.nodes().await,
+    }))
+}
+
+/// `PUT /v1/nodes/{client_id}`: pause or resume a node's tool publication.
+pub async fn set_node_enabled(
+    State(state): State<Arc<HostState>>,
+    Path(client_id): Path<ClientId>,
+    Json(request): Json<SetNodeEnabledRequest>,
+) -> ApiResult<StatusCode> {
+    state
+        .auth
+        .set_node_enabled(&client_id, request.enabled, request.revision)
+        .await?;
+    state.bump_host_version();
+    Ok(StatusCode::NO_CONTENT)
+}

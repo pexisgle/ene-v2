@@ -1,0 +1,604 @@
+#![forbid(unsafe_code)]
+#![allow(dead_code, unreachable_pub)]
+
+//! The harness the end-to-end tests share: a real bound `ene-host`, a real
+//! OpenAI-compatible mock server for the provider plugin to call, and a raw
+//! WebSocket client for the frames the SDK deliberately never sends.
+//!
+//! Nothing here is mocked on the host side: the tests talk to a listening
+//! socket through `ene-client-sdk` and read what the real store, kernel and
+//! provider plugin did.
+
+use anyhow::{Context as _, bail, ensure};
+use axum::Router;
+use axum::body::Bytes;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::post;
+use ene_client_sdk::HostHttpClient;
+use ene_client_sdk::control::ControlConfig;
+use ene_domain::id::ClientId;
+use ene_host::{HostConfig, HostServer, RunningHost};
+use ene_protocol::control::{NodeCaps, PresenceAudioCaps, PresenceCaps};
+use ene_store::credentials::SecretStore;
+use serde_json::Value;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+
+/// How long one test waits for a frame that should already be on its way.
+pub const FRAME_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The companion the bundled character declares.
+pub const COMPANION: &str = "ene";
+/// The local presence this device is issued at boot.
+pub const LOCAL_CLIENT: &str = "local-desktop";
+
+/// A running host with the handles a test needs.
+pub struct TestHost {
+    /// The listening host itself.
+    pub host: RunningHost,
+    /// A client authenticated as this device's owner.
+    pub http: HostHttpClient,
+    /// The state folder, kept alive for the test's lifetime.
+    pub temp: TempDir,
+}
+
+impl TestHost {
+    /// A host on a fresh state folder, with the repository's characters.
+    pub async fn start() -> anyhow::Result<Self> {
+        init_logging();
+        let temp = tempfile::tempdir().context("a temporary state folder")?;
+        let assets = assets_dir();
+        let config = HostConfig::new(temp.path())
+            .with_secrets(SecretStore::memory())
+            .with_assets(assets);
+        let host = HostServer::start(config).await?;
+        let http = HostHttpClient::new(host.base_url.clone(), Some(host.local_token.clone()));
+        Ok(Self { host, http, temp })
+    }
+
+    /// The same host with the mock model saved as the language slot.
+    pub async fn with_language_model(self, model: &MockModel) -> anyhow::Result<Self> {
+        assign_language_model(&self.http, &model.base_url).await?;
+        Ok(self)
+    }
+
+    /// A client without a token, for the routes that must refuse one.
+    pub fn anonymous(&self) -> HostHttpClient {
+        HostHttpClient::new(self.host.base_url.clone(), None)
+    }
+
+    /// A client holding `token`.
+    pub fn with_token(&self, token: &str) -> HostHttpClient {
+        HostHttpClient::new(self.host.base_url.clone(), Some(token.to_owned()))
+    }
+
+    /// The Control WS configuration of one device.
+    pub fn control_config(&self, client_id: &str, token: &str) -> ControlConfig {
+        ControlConfig {
+            base_url: self.host.base_url.clone(),
+            token: token.to_owned(),
+            client_id: ClientId::from(client_id),
+            label: format!("{client_id} device"),
+            watch_kinds: Vec::new(),
+            presence: Some(presence_with(Some(&["happy", "sad"]), false)),
+            node: None,
+        }
+    }
+
+    /// The state folder the store keeps `ene.sqlite` in.
+    pub fn state_dir(&self) -> PathBuf {
+        self.temp.path().to_path_buf()
+    }
+
+    /// The address the host answers on.
+    pub fn addr(&self) -> SocketAddr {
+        self.host.addr
+    }
+}
+
+/// A presence declaration that can draw `expressions` and may speak aloud.
+pub fn presence_with(expressions: Option<&[&str]>, audio_output: bool) -> PresenceCaps {
+    PresenceCaps {
+        audio: PresenceAudioCaps {
+            input: audio_output,
+            output: audio_output,
+            interruptible: true,
+        },
+        approval_ui: true,
+        body: expressions.map(|names| ene_domain::types::BodyCatalog {
+            expressions: names.iter().map(|name| (*name).to_owned()).collect(),
+            motions: Vec::new(),
+            looks: Vec::new(),
+            effects: Vec::new(),
+        }),
+    }
+}
+
+/// A node declaration with no tools of its own.
+pub fn node_caps() -> NodeCaps {
+    NodeCaps {
+        summary: "a test node".to_owned(),
+        tools: Vec::new(),
+        unfinished: Vec::new(),
+    }
+}
+
+/// The repository's `assets/` folder.
+pub fn assets_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets")
+}
+
+/// Saves an OpenAI-compatible connection and assigns it to the `language` slot.
+pub async fn assign_language_model(http: &HostHttpClient, endpoint: &str) -> anyhow::Result<()> {
+    use ene_domain::id::{ConnectionId, PluginId};
+    use ene_protocol::control::ModelAssignmentEntry;
+    use ene_protocol::http::{PutConnectionRequest, PutModelAssignmentsRequest};
+    use std::collections::BTreeMap;
+
+    let mut settings = BTreeMap::new();
+    settings.insert("adapter".to_owned(), serde_json::json!("openai_compatible"));
+    // An OpenAI-compatible server takes its calls under `/v1`, as the
+    // adapter table documents for the real cloud endpoints.
+    settings.insert(
+        "endpoint".to_owned(),
+        serde_json::json!(format!("{endpoint}/v1")),
+    );
+    http.put_connection(
+        &ConnectionId::from("mock"),
+        &PutConnectionRequest {
+            display_name: "Mock provider".to_owned(),
+            provider: PluginId::from("ene.providers"),
+            settings,
+            revision: 0,
+        },
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("the connection was refused: {error}"))?;
+    http.put_model_assignments(&PutModelAssignmentsRequest {
+        assignments: vec![ModelAssignmentEntry {
+            slot: "language".to_owned(),
+            connection_id: ConnectionId::from("mock"),
+            model: "mock-model".to_owned(),
+            settings: BTreeMap::new(),
+            revision: 0,
+        }],
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("the assignment was refused: {error}"))?;
+    Ok(())
+}
+
+/// A local OpenAI-compatible server that streams one Japanese answer.
+pub struct MockModel {
+    /// The base URL a connection points at.
+    pub base_url: String,
+    /// Every request body the model received, in order.
+    pub requests: Arc<Mutex<Vec<Value>>>,
+}
+
+/// The answer the mock model streams: one body expression tag, then the words.
+const STREAM: &str = concat!(
+    "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"mock-model\",",
+    "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"[[expr:happy]]\"},",
+    "\"finish_reason\":null}]}\n\n",
+    "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"mock-model\",",
+    "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"こんにちは！\"},\"finish_reason\":null}]}\n\n",
+    "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"mock-model\",",
+    "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"今日は何をしましょうか？\"},",
+    "\"finish_reason\":null}]}\n\n",
+    "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"mock-model\",",
+    "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"mock-model\",",
+    "\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":7,\"total_tokens\":19}}\n\n",
+    "data: [DONE]\n\n",
+);
+
+/// The text the mock model's answer carries once its tags are stripped.
+pub const ANSWER: &str = "こんにちは！今日は何をしましょうか？";
+
+/// The catalogue the mock model offers, as an OpenAI-compatible server lists it.
+const MODELS: &str = concat!(
+    "{\"object\":\"list\",\"data\":[{\"id\":\"mock-model\",\"object\":\"model\",",
+    "\"owned_by\":\"mock\"}]}"
+);
+
+impl MockModel {
+    /// Starts the mock on a free loopback port.
+    pub async fn start() -> anyhow::Result<Self> {
+        let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let router = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |_headers: HeaderMap, body: Bytes| {
+                    let recorded = recorded.clone();
+                    async move {
+                        if let Ok(value) = serde_json::from_slice::<Value>(&body)
+                            && let Ok(mut held) = recorded.lock()
+                        {
+                            held.push(value);
+                        }
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            STREAM,
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .fallback(|uri: axum::http::Uri| async move {
+                if uri.path() == "/v1/models" {
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        MODELS,
+                    )
+                        .into_response();
+                }
+                eprintln!("the mock model was asked for {}", uri.path());
+                StatusCode::NOT_FOUND.into_response()
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, router).await {
+                eprintln!("the mock model stopped: {error}");
+            }
+        });
+        Ok(Self {
+            base_url: format!("http://{addr}"),
+            requests,
+        })
+    }
+
+    /// How many language calls the plugin actually made.
+    pub fn calls(&self) -> usize {
+        self.requests.lock().map_or(0, |held| held.len())
+    }
+}
+
+/// One frame a raw WebSocket client read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RawFrame {
+    /// A UTF-8 JSON text frame.
+    Text(String),
+    /// A binary frame.
+    Binary(Vec<u8>),
+    /// A close frame with its code.
+    Close(u16),
+}
+
+/// A minimal WebSocket client, for the frames the SDK never sends: a binary
+/// frame on the Control WS, or a handshake at an unsupported protocol version.
+pub struct RawWs {
+    stream: TcpStream,
+}
+
+impl RawWs {
+    /// Upgrades `path` on `addr`, sending the Bearer token on the upgrade.
+    pub async fn connect(
+        addr: SocketAddr,
+        path: &str,
+        token: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let mut stream = TcpStream::connect(addr).await?;
+        let authorization = token.map_or_else(String::new, |token| {
+            format!("Authorization: Bearer {token}\r\n")
+        });
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+             {authorization}\r\n"
+        );
+        stream.write_all(request.as_bytes()).await?;
+        let mut head = Vec::new();
+        loop {
+            let mut byte = [0_u8; 1];
+            stream.read_exact(&mut byte).await?;
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8(head)?;
+        ensure!(head.starts_with("HTTP/1.1 101"), "no upgrade: {head}");
+        Ok(Self { stream })
+    }
+
+    /// Sends one JSON text frame.
+    pub async fn send_text(&mut self, text: &str) -> anyhow::Result<()> {
+        self.write_frame(0x1, text.as_bytes()).await
+    }
+
+    /// Sends one binary frame.
+    pub async fn send_binary(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.write_frame(0x2, bytes).await
+    }
+
+    /// Reads frames until one satisfies `wanted`, or nothing arrives in time.
+    pub async fn wait_for(
+        &mut self,
+        wanted: impl Fn(&RawFrame) -> bool,
+    ) -> anyhow::Result<RawFrame> {
+        let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
+        loop {
+            let frame = tokio::time::timeout_at(deadline, self.next_frame()).await;
+            match frame {
+                Ok(Ok(frame)) if wanted(&frame) => return Ok(frame),
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_) => bail!("no matching frame arrived in {FRAME_TIMEOUT:?}"),
+            }
+        }
+    }
+
+    /// The next frame, or an error when the socket ended.
+    async fn next_frame(&mut self) -> anyhow::Result<RawFrame> {
+        let mut header = [0_u8; 2];
+        self.stream.read_exact(&mut header).await?;
+        let opcode = header[0] & 0x0f;
+        let masked = header[1] & 0x80 != 0;
+        let mut length = usize::from(header[1] & 0x7f);
+        if length == 126 {
+            let mut extended = [0_u8; 2];
+            self.stream.read_exact(&mut extended).await?;
+            length = usize::from(u16::from_be_bytes(extended));
+        } else if length == 127 {
+            let mut extended = [0_u8; 8];
+            self.stream.read_exact(&mut extended).await?;
+            length = usize::try_from(u64::from_be_bytes(extended)).unwrap_or(usize::MAX);
+        }
+        let mut mask = [0_u8; 4];
+        if masked {
+            self.stream.read_exact(&mut mask).await?;
+        }
+        let mut payload = vec![0_u8; length];
+        self.stream.read_exact(&mut payload).await?;
+        if masked {
+            for (index, byte) in payload.iter_mut().enumerate() {
+                *byte ^= mask[index % 4];
+            }
+        }
+        match opcode {
+            0x1 => Ok(RawFrame::Text(String::from_utf8(payload)?)),
+            0x2 => Ok(RawFrame::Binary(payload)),
+            0x8 => {
+                let code = payload
+                    .get(..2)
+                    .map_or(1005, |bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
+                Ok(RawFrame::Close(code))
+            }
+            other => bail!("an unexpected WebSocket opcode {other}"),
+        }
+    }
+
+    /// Writes one masked client frame.
+    async fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> anyhow::Result<()> {
+        let mask = [7_u8, 11, 13, 17];
+        let mut frame = Vec::with_capacity(payload.len() + 8);
+        frame.push(0x80 | opcode);
+        if payload.len() < 126 {
+            frame.push(0x80 | u8::try_from(payload.len()).unwrap_or(125));
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(
+                &u16::try_from(payload.len())
+                    .unwrap_or(u16::MAX)
+                    .to_be_bytes(),
+            );
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| byte ^ mask[index % 4]),
+        );
+        self.stream.write_all(&frame).await?;
+        Ok(())
+    }
+}
+
+/// Turns on `RUST_LOG` logging once per test process, so a failure explains
+/// itself when a test is run with a filter.
+pub fn init_logging() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    if tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .try_init()
+        .is_err()
+    {
+        // Another test in this process already installed the subscriber.
+    }
+}
+
+/// Pairs one device as this host's owner and answers its token.
+pub async fn pair_device(
+    host: &TestHost,
+    client_id: &str,
+    roles: Vec<ene_domain::types::ClientRole>,
+) -> anyhow::Result<String> {
+    use ene_protocol::http::CreatePairingRequest;
+
+    let created = host
+        .http
+        .create_pairing(&CreatePairingRequest {
+            client_id: ClientId::from(client_id),
+            label: format!("{client_id} device"),
+            roles,
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("the pairing was refused: {error}"))?;
+    host.http.approve_pairing(&created.pairing_id).await?;
+    let polled = host
+        .anonymous()
+        .poll_pairing(&created.pairing_id, &created.secret)
+        .await?;
+    polled
+        .token
+        .context("the approved token was collected by the device")
+}
+
+/// A raw authenticated HTTP client, for the `/v1/*` routes `ene-client-sdk`
+/// deliberately leaves to the client author (avatars, plugin lists, cancels).
+pub struct RawHttp {
+    client: reqwest::Client,
+    base: String,
+    token: String,
+}
+
+impl RawHttp {
+    /// A client for `host`.
+    pub fn new(host: &TestHost) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base: host.host.base_url.as_str().trim_end_matches('/').to_owned(),
+            token: host.host.local_token.clone(),
+        }
+    }
+
+    /// A `GET`, with the device token.
+    pub async fn get(&self, path: &str) -> anyhow::Result<reqwest::Response> {
+        Ok(self
+            .client
+            .get(format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await?)
+    }
+
+    /// A `GET` answered as JSON.
+    pub async fn get_json(&self, path: &str) -> anyhow::Result<Value> {
+        let response = self.get(path).await?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "GET {path} answered {}",
+            response.status()
+        );
+        Ok(response.json::<Value>().await?)
+    }
+
+    /// A `GET` answered as bytes.
+    pub async fn get_bytes(&self, path: &str) -> anyhow::Result<Vec<u8>> {
+        let response = self.get(path).await?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "GET {path} answered {}",
+            response.status()
+        );
+        Ok(response.bytes().await?.to_vec())
+    }
+
+    /// A `DELETE`.
+    pub async fn delete(&self, path: &str) -> anyhow::Result<reqwest::Response> {
+        Ok(self
+            .client
+            .delete(format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await?)
+    }
+
+    /// A `PUT` of raw bytes under `content_type`, answered as JSON.
+    pub async fn put_bytes(
+        &self,
+        path: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> anyhow::Result<Value> {
+        let response = self
+            .client
+            .put(format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(bytes)
+            .send()
+            .await?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "PUT {path} answered {}",
+            response.status()
+        );
+        Ok(response.json::<Value>().await?)
+    }
+}
+
+/// A `settings` frame as the Control WS sent it, for the tests that read the
+/// saved settings.
+pub struct SettingsFrame(pub Value);
+
+impl SettingsFrame {
+    /// Every connection the frame names.
+    pub fn connections(&self) -> Vec<Value> {
+        self.0["connections"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Every model assignment the frame names.
+    pub fn assignments(&self) -> Vec<Value> {
+        self.0["model_assignments"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Every plugin the frame names.
+    pub fn plugins(&self) -> Vec<Value> {
+        self.0["plugins"].as_array().cloned().unwrap_or_default()
+    }
+
+    /// Every kept connection check.
+    pub fn last_checks(&self) -> Vec<Value> {
+        self.0["last_checks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// Reads `state.settings` off a fresh Control WS connection.
+pub async fn read_settings_frame(
+    session: &mut ene_client_sdk::control::ControlSession,
+) -> anyhow::Result<SettingsFrame> {
+    use ene_protocol::control::ServerControlMessage;
+
+    let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
+    loop {
+        let Some((envelope, message)) = next_envelope(session, deadline).await? else {
+            anyhow::bail!("the socket closed before `state.settings`");
+        };
+        if let ServerControlMessage::StateSettings(_) = message {
+            return Ok(SettingsFrame(envelope.payload));
+        }
+    }
+}
+
+/// One frame with its whole envelope, or `None` when the socket closed.
+async fn next_envelope(
+    session: &mut ene_client_sdk::control::ControlSession,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<
+    Option<(
+        ene_protocol::envelope::RawEnvelope,
+        ene_protocol::control::ServerControlMessage,
+    )>,
+> {
+    match tokio::time::timeout_at(deadline, session.recv()).await {
+        Ok(result) => Ok(result?),
+        Err(_) => anyhow::bail!("no frame arrived in {FRAME_TIMEOUT:?}"),
+    }
+}

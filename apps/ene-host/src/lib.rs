@@ -1,4 +1,32 @@
 #![forbid(unsafe_code)]
 
 //! Official `ene-host` binary: thin HTTP + WebSocket transport wiring around
-//! `ene-host-kernel` and built-in Host plugins.
+//! `ene-host-kernel` and the built-in Host plugins.
+//!
+//! - [`auth`]: device tokens, pairing applications and the `Host` / `Origin` /
+//!   CORS guard of `docs/api.md` 2.
+//! - [`blobs`]: the short-lived blob store and the content-addressed avatars.
+//! - [`cli`]: the command line a person starts the host with.
+//! - [`http`]: every `/v1/*` route of `docs/api.md` 5.
+//! - [`server`]: [`HostServer::start`](server::HostServer::start), the one call
+//!   that opens the store, wires the kernel and starts listening.
+//! - [`state`]: what the transport remembers besides the kernel.
+//! - [`ws`]: Control WS and Voice WS (`docs/api.md` 3 and 4).
+//!
+//! The crate holds no dialogue logic of its own: it translates between the
+//! wire types of `ene-protocol` and the typed kernel commands, and keeps the
+//! role table of `docs/api.md` 2-1 in exactly one place.
+
+pub mod auth;
+pub mod blobs;
+pub mod cli;
+pub mod error;
+pub mod http;
+pub mod server;
+pub mod state;
+pub mod ws;
+
+pub use auth::{AuthPrincipal, AuthStore, HostGuard, IssuedToken};
+pub use error::{ApiError, ApiResult};
+pub use server::{HostConfig, HostServer, RunningHost};
+pub use state::HostState;

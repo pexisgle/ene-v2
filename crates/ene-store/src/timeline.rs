@@ -271,6 +271,15 @@ impl CoreStore {
         row.into_stored(witnesses.to_vec())
     }
 
+    /// The stored sequence position of one message id, when it exists.
+    pub async fn message_seq(&self, message_id: &MessageId) -> Result<Option<i64>> {
+        let seq = sqlx::query_scalar::<_, i64>("SELECT seq FROM messages WHERE id = ?1")
+            .bind(message_id.as_str())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(seq)
+    }
+
     /// One page of a companion's timeline, or of the user-view master log
     /// when `companion_id` is `None`.
     ///

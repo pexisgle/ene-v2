@@ -1,0 +1,496 @@
+//! The rest of the `/v1/*` surface and the transport guard: blobs, avatars,
+//! companions, nodes, plugins, provider catalogues, work, the `state.settings`
+//! frame, and the refusal of a browser origin nobody allowed.
+//!
+//! Every call goes to the same bound host through `ene-client-sdk`; the few
+//! routes the SDK leaves to client authors are driven with a raw authenticated
+//! request, so a route that exists but answers the wrong shape fails here too.
+
+mod support;
+
+use anyhow::{bail, ensure};
+use ene_client_sdk::control::ControlSession;
+use ene_client_sdk::http::SdkError;
+use ene_domain::id::{
+    BlobId, ClientId, CompanionId, ConnectionId, InteractionId, PluginId, TurnId, UtteranceId,
+    WorkSessionId,
+};
+use ene_domain::types::{ClientRole, ErrorReason, Profile};
+use ene_host::{HostConfig, HostServer};
+use ene_protocol::control::ModelAssignmentEntry;
+use ene_protocol::http::{
+    CreatePairingRequest, PairingStatus, PluginActionRequest, PutCompanionRequest,
+    PutModelAssignmentsRequest, PutPluginRequest,
+};
+use ene_store::credentials::SecretStore;
+use support::{COMPANION, LOCAL_CLIENT, MockModel, RawHttp, TestHost};
+
+#[tokio::test]
+async fn blobs_avatars_and_companions_round_trip() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let raw = RawHttp::new(&host);
+
+    let uploaded = host
+        .http
+        .upload_blob(b"draw me".to_vec(), "image/png")
+        .await?;
+    ensure!(
+        host.http.download_blob(&uploaded.blob_id).await? == b"draw me",
+        "a blob comes back as it went in"
+    );
+
+    let avatar = raw
+        .put_bytes("/v1/avatars", "model/gltf-binary", b"vrm bytes".to_vec())
+        .await?;
+    let sha256 = avatar["sha256"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("the avatar answer names its digest: {avatar}"))?
+        .to_owned();
+    ensure!(sha256.len() == 64, "an avatar is named by its SHA-256");
+    ensure!(
+        raw.get_bytes(&format!("/v1/avatars/{sha256}")).await? == b"vrm bytes",
+        "the avatar comes back"
+    );
+    let missing = raw.get(&format!("/v1/avatars/{}", "0".repeat(64))).await?;
+    ensure!(
+        missing.status() == reqwest::StatusCode::NOT_FOUND,
+        "an unknown avatar is a 404"
+    );
+
+    host.http
+        .put_companion(
+            &CompanionId::from("shizuku"),
+            &PutCompanionRequest {
+                profile: profile("しずく"),
+                avatar_sha256: Some(sha256),
+                revision: 0,
+            },
+        )
+        .await?;
+    ensure!(
+        companion_ids(&host).await.contains(&"shizuku".to_owned()),
+        "the new companion exists"
+    );
+
+    host.http
+        .delete_companion(&CompanionId::from("shizuku"), true)
+        .await?;
+    host.http
+        .delete_companion(&CompanionId::from("shizuku"), false)
+        .await?;
+    let left = companion_ids(&host).await;
+    ensure!(
+        !left.contains(&"shizuku".to_owned()),
+        "deleting a companion is idempotent and final: {left:?}"
+    );
+    ensure!(
+        left.contains(&COMPANION.to_owned()),
+        "the bundled companion is untouched"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nodes_plugins_and_work_are_listed_and_switched() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+
+    let nodes = host.http.list_nodes().await?;
+    let local = nodes
+        .iter()
+        .find(|node| node.client_id.as_str() == LOCAL_CLIENT)
+        .ok_or_else(|| anyhow::anyhow!("this device is a node: {nodes:?}"))?;
+    ensure!(local.enabled, "a freshly paired node takes calls");
+
+    host.http
+        .set_node_enabled(&local.client_id, false, local.revision)
+        .await?;
+    let paused = host.http.list_nodes().await?;
+    ensure!(
+        paused
+            .iter()
+            .any(|node| node.client_id.as_str() == LOCAL_CLIENT && !node.enabled),
+        "the node is paused"
+    );
+    let caught = host
+        .http
+        .set_node_enabled(&local.client_id, true, local.revision)
+        .await;
+    expect_refusal(
+        caught,
+        409,
+        ErrorReason::ChangedElsewhere,
+        "a stale revision",
+    )?;
+
+    let plugins = RawHttp::new(&host).get_json("/v1/plugins").await?;
+    let providers = plugins["plugins"]
+        .as_array()
+        .and_then(|plugins| {
+            plugins
+                .iter()
+                .find(|plugin| plugin["plugin_id"] == "ene.providers")
+        })
+        .ok_or_else(|| anyhow::anyhow!("the provider plugin is listed: {plugins}"))?;
+    ensure!(
+        providers["enabled"] == true,
+        "a bundled plugin starts on: {providers}"
+    );
+    let revision = providers["revision"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("the plugin carries a revision"))?;
+    host.http
+        .put_plugin(
+            &PluginId::from("ene.providers"),
+            &PutPluginRequest {
+                enabled: true,
+                settings: Default::default(),
+                revision,
+            },
+        )
+        .await?;
+    let stale = host
+        .http
+        .put_plugin(
+            &PluginId::from("ene.providers"),
+            &PutPluginRequest {
+                enabled: false,
+                settings: Default::default(),
+                revision,
+            },
+        )
+        .await;
+    expect_refusal(
+        stale,
+        409,
+        ErrorReason::ChangedElsewhere,
+        "a stale plugin revision",
+    )?;
+    ensure!(
+        RawHttp::new(&host).get_json("/v1/plugins").await?["plugins"]
+            .as_array()
+            .is_some_and(|plugins| plugins.iter().any(|plugin| {
+                plugin["plugin_id"] == "ene.providers" && plugin["enabled"] == true
+            })),
+        "the plugin the person left on stays on"
+    );
+
+    let action = host
+        .http
+        .plugin_action(
+            &PluginId::from("ene.providers"),
+            &PluginActionRequest {
+                action: "nothing".to_owned(),
+                params: serde_json::json!({}),
+            },
+        )
+        .await;
+    ensure!(
+        action.is_err(),
+        "a plugin that publishes no such action refuses it"
+    );
+
+    ensure!(
+        host.http.list_work_sessions().await?.is_empty(),
+        "no work session runs in this wiring"
+    );
+    host.http
+        .erase_plugin_data(&PluginId::from("ene.providers"), None)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_connection_is_probed_and_its_settings_frame_marks_no_secret() -> anyhow::Result<()> {
+    let model = MockModel::start().await?;
+    let host = TestHost::start().await?;
+    support::assign_language_model(&host.http, &model.base_url).await?;
+
+    let models = RawHttp::new(&host)
+        .get_json("/v1/providers/mock/models")
+        .await?;
+    ensure!(
+        models["models"]
+            .as_array()
+            .is_some_and(|models| models.iter().any(|model| model["id"] == "mock-model")),
+        "the provider catalogue is read over HTTP: {models}"
+    );
+    let check = host
+        .http
+        .probe_connection(&ConnectionId::from("mock"))
+        .await?;
+    ensure!(check.ok, "the connection answers: {check:?}");
+    ensure!(!check.checked_at.is_empty(), "the probe is stamped");
+
+    let config = host.control_config(LOCAL_CLIENT, &host.host.local_token);
+    let mut session = ControlSession::connect(&config).await?;
+    let settings = support::read_settings_frame(&mut session).await?;
+    ensure!(
+        settings
+            .connections()
+            .iter()
+            .any(|connection| connection["connection_id"] == "mock"),
+        "the connection is in the settings frame"
+    );
+    ensure!(
+        settings.connections().iter().all(|connection| {
+            connection["settings"]
+                .get("api_key")
+                .is_none_or(serde_json::Value::is_null)
+        }),
+        "no secret is ever handed back"
+    );
+    ensure!(
+        settings
+            .assignments()
+            .iter()
+            .any(|entry| entry["slot"] == "language" && entry["model"] == "mock-model"),
+        "the assignment is in the settings frame"
+    );
+    ensure!(
+        settings
+            .last_checks()
+            .iter()
+            .any(|check| check["connection_id"] == "mock"),
+        "the probe result is kept as the connection's last check"
+    );
+    ensure!(
+        settings
+            .plugins()
+            .iter()
+            .any(|plugin| plugin["plugin_id"] == "ene.providers"),
+        "the plugin list is in the settings frame"
+    );
+    session.close().await?;
+
+    host.http
+        .delete_connection(&ConnectionId::from("mock"))
+        .await?;
+    host.http
+        .delete_connection(&ConnectionId::from("mock"))
+        .await?;
+    ensure!(
+        RawHttp::new(&host)
+            .get_json("/v1/providers/mock/models")
+            .await
+            .is_err(),
+        "a deleted connection is gone"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_targets_and_impossible_assignments_answer_typed_refusals() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+
+    expect_refusal(
+        host.http.stop_utterance(&UtteranceId::new_uuid()).await,
+        404,
+        ErrorReason::NotFound,
+        "an unknown utterance",
+    )?;
+    expect_refusal(
+        host.http.stop_turn(&TurnId::new_uuid()).await,
+        404,
+        ErrorReason::NotFound,
+        "an unknown turn",
+    )?;
+    expect_refusal(
+        host.http
+            .answer_interaction(&InteractionId::new_uuid(), "allow_once")
+            .await,
+        404,
+        ErrorReason::NotFound,
+        "an unknown confirmation",
+    )?;
+    expect_refusal(
+        host.http
+            .stop_work_session(&WorkSessionId::new_uuid())
+            .await,
+        404,
+        ErrorReason::NotFound,
+        "an unknown work session",
+    )?;
+    expect_refusal(
+        host.http
+            .put_model_assignments(&PutModelAssignmentsRequest {
+                assignments: vec![ModelAssignmentEntry {
+                    slot: "language".to_owned(),
+                    connection_id: ConnectionId::from("missing"),
+                    model: "ghost".to_owned(),
+                    settings: Default::default(),
+                    revision: 0,
+                }],
+            })
+            .await,
+        404,
+        ErrorReason::NotFound,
+        "an assignment on a connection that does not exist",
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pairing_application_can_be_cancelled() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let created = host
+        .http
+        .create_pairing(&CreatePairingRequest {
+            client_id: ClientId::from("tablet"),
+            label: "Tablet".to_owned(),
+            roles: vec![ClientRole::Presence, ClientRole::Node],
+        })
+        .await?;
+    let cancelled = RawHttp::new(&host)
+        .delete(&format!("/v1/pairings/{}", created.pairing_id))
+        .await?;
+    ensure!(
+        cancelled.status().is_success(),
+        "cancelling a pairing succeeds: {}",
+        cancelled.status()
+    );
+
+    let polled = host
+        .anonymous()
+        .poll_pairing(&created.pairing_id, &created.secret)
+        .await?;
+    ensure!(
+        polled.status == PairingStatus::Cancelled,
+        "a cancelled application never hands out a token: {polled:?}"
+    );
+    ensure!(polled.token.is_none(), "no token after a cancellation");
+    ensure!(
+        polled.roles.contains(&ClientRole::Node),
+        "the roles the device asked for are echoed back"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_blob_of_another_node_is_not_readable() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let token = support::pair_device(&host, "raspi", vec![ClientRole::Node]).await?;
+    let node = host.with_token(&token);
+    let uploaded = node.upload_blob(b"private".to_vec(), "image/png").await?;
+    ensure!(
+        node.download_blob(&uploaded.blob_id).await.is_ok(),
+        "a node reads the blob it uploaded"
+    );
+
+    let other = support::pair_device(&host, "beagle", vec![ClientRole::Node]).await?;
+    let stranger = host.with_token(&other);
+    expect_refusal(
+        stranger
+            .download_blob(&BlobId::from(uploaded.blob_id.as_str()))
+            .await,
+        403,
+        ErrorReason::Forbidden,
+        "another node reading the blob",
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_an_allowed_browser_origin_gets_cors_headers() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let config = HostConfig::new(temp.path())
+        .with_secrets(SecretStore::memory())
+        .with_guard(Vec::new(), vec!["https://app.example.com".to_owned()]);
+    let host = HostServer::start(config).await?;
+    let base = host.base_url.as_str().to_owned();
+    let client = reqwest::Client::new();
+
+    let allowed = client
+        .request(reqwest::Method::OPTIONS, format!("{base}v1/clients"))
+        .header("origin", "https://app.example.com")
+        .header("access-control-request-method", "GET")
+        .send()
+        .await?;
+    ensure!(
+        allowed.status().is_success(),
+        "an allowed preflight succeeds: {}",
+        allowed.status()
+    );
+    let echoed = allowed
+        .headers()
+        .get("access-control-allow-origin")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    ensure!(
+        echoed.as_deref() == Some("https://app.example.com"),
+        "the allowed origin is echoed exactly: {echoed:?}"
+    );
+    ensure!(
+        !echoed.is_some_and(|value| value.contains('*')),
+        "a wildcard is never sent"
+    );
+
+    let refused = client
+        .request(reqwest::Method::OPTIONS, format!("{base}v1/clients"))
+        .header("origin", "https://evil.example.com")
+        .send()
+        .await?;
+    ensure!(
+        refused.status() == reqwest::StatusCode::FORBIDDEN,
+        "an unlisted origin is refused: {}",
+        refused.status()
+    );
+
+    let foreign_host = client
+        .get(format!("{base}v1/health"))
+        .header("host", "evil.example.com")
+        .send()
+        .await?;
+    ensure!(
+        foreign_host.status() == reqwest::StatusCode::FORBIDDEN,
+        "a request naming another host is refused: {}",
+        foreign_host.status()
+    );
+    host.stop().await;
+    Ok(())
+}
+
+/// Asserts one call was refused with a typed reason and status.
+fn expect_refusal<T>(
+    outcome: Result<T, SdkError>,
+    status: u16,
+    reason: ErrorReason,
+    what: &str,
+) -> anyhow::Result<()> {
+    match outcome {
+        Err(SdkError::Http {
+            status: seen,
+            error,
+        }) => {
+            ensure!(seen == status, "{what} answers {status}: {seen}");
+            ensure!(error.reason == reason, "{what} says {:?}", error.reason);
+            Ok(())
+        }
+        Ok(_) => bail!("{what} must be refused"),
+        Err(other) => bail!("{what} must be refused with a typed answer: {other}"),
+    }
+}
+
+/// Every companion id the kernel holds.
+async fn companion_ids(host: &TestHost) -> Vec<String> {
+    host.host
+        .kernel
+        .list_companions()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|companion| companion.id.as_str().to_owned())
+        .collect()
+}
+
+/// The profile a test companion is born with.
+fn profile(name: &str) -> Profile {
+    Profile {
+        name: name.to_owned(),
+        persona: "a test companion".to_owned(),
+        speech: "briefly".to_owned(),
+        facets: Vec::new(),
+        examples: Vec::new(),
+        background: Vec::new(),
+        expressions: Vec::new(),
+    }
+}
