@@ -210,11 +210,14 @@ impl ExpressionParser {
             }
             return;
         }
-        // Not the prefix after all: the held text is ordinary text.
+        // Not the prefix after all: replay every held char through the normal state machine
+        // so an opening `[[expr:...]]` or `<silent/>` is parsed instead of emitted literally.
         self.state = State::Text;
         let held = std::mem::take(&mut self.buf);
-        self.emit(&held, chunk);
-        self.step_text(ch, chunk);
+        for c in held.chars() {
+            self.step(c, chunk);
+        }
+        self.step(ch, chunk);
     }
 
     fn step_prefix_space(&mut self, ch: char, chunk: &mut ParsedChunk) {
@@ -699,6 +702,21 @@ mod tests {
         );
         // Without a self name nothing is stripped.
         assert_eq!(parse("[えね]: こんにちは").display, "[えね]: こんにちは");
+    }
+
+    #[test]
+    fn a_leading_body_tag_still_parses_when_self_name_is_set() {
+        let out = parse_with("[[expr:happy]]こんにちは！", None, None, Some("えね"));
+        assert_eq!(out.display, "こんにちは！");
+        assert_eq!(out.tts, "こんにちは！");
+        assert_eq!(
+            out.expressions,
+            vec![Expression {
+                kind: ExpressionKind::Expr,
+                name: "happy".to_owned(),
+                params: BTreeMap::new(),
+            }]
+        );
     }
 
     #[test]
