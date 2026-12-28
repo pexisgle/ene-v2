@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -20,14 +20,18 @@ use axum::{Json, Router};
 use ene_client_sdk::control::{ControlConfig, ControlSession};
 use ene_client_sdk::http::{HostHttpClient, SdkError};
 use ene_client_sdk::voice::{VoiceFrame, VoiceSession};
-use ene_domain::id::{BlobId, ClientId, UtteranceId};
-use ene_domain::types::ErrorReason;
+use ene_domain::id::{BlobId, ClientId, CompanionId, MessageId, UtteranceId};
+use ene_domain::safety::{Attachment, StimulusKind};
+use ene_domain::types::{ErrorReason, SpeakerKind, Urgency};
 use ene_protocol::control::{
-    ClientControlMessage, ErrorPayload, HelloPayload, ServerControlMessage, WelcomeMode,
-    WelcomePayload,
+    ChatMessagePayload, ClientControlMessage, CompanionTarget, ErrorPayload, HelloPayload,
+    MessageCause, ReplyPayload, ServerControlMessage, StimulusAcceptedResult, StimulusContent,
+    StimulusEmitPayload, WelcomeMode, WelcomePayload,
 };
 use ene_protocol::envelope::RawEnvelope;
-use ene_protocol::http::{ChatSendRequest, ChatSendResponse, ErrorResponse, HealthResponse};
+use ene_protocol::http::{
+    ChatSendRequest, ChatSendResponse, ErrorResponse, HealthResponse, HistoryQuery, HistoryResponse,
+};
 use ene_protocol::voice::{
     ClientVoiceMessage, ServerVoiceMessage, VoiceBinaryHeader, VoiceEndPayload, VoiceFormat,
     VoiceHelloPayload, VoiceTranscriptPayload, VoiceWelcomePayload,
@@ -247,6 +251,104 @@ async fn http_json_and_blob_bodies_round_trip() {
         .await
         .expect_err("a missing blob is a typed 404");
     assert!(matches!(missing, SdkError::Http { status: 404, .. }));
+}
+
+/// `GET /v1/history`: one page in the current `chat.message` shape, or
+/// `410 Gone` when the `after` cursor is one the host no longer holds.
+async fn history_handler(headers: HeaderMap, Query(query): Query<HistoryQuery>) -> Response {
+    if !authorized(&headers) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            ErrorReason::Unauthorized,
+            "bad token",
+        );
+    }
+    if query.after.is_some() {
+        return error_response(
+            StatusCode::GONE,
+            ErrorReason::CursorGone,
+            "cursor no longer held; retake the snapshot",
+        );
+    }
+    Json(HistoryResponse {
+        messages: vec![ChatMessagePayload {
+            id: MessageId::from("msg_1"),
+            seq: 42,
+            speaker_kind: SpeakerKind::Companion,
+            companion_id: Some(CompanionId::from("ene")),
+            speaker_name: Some("エネ".to_owned()),
+            turn_id: None,
+            cause: Some(MessageCause {
+                kind: StimulusKind::ScheduleDue,
+                label: "予定：水やり".to_owned(),
+            }),
+            origin_utterance_id: None,
+            origin_client_id: None,
+            witness_companion_ids: vec![CompanionId::from("ene")],
+            input: None,
+            text: "hello".to_owned(),
+            attachments: vec![Attachment {
+                name: "note.txt".to_owned(),
+                content: "body".to_owned(),
+            }],
+            interrupted: true,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+        }],
+        next_before: None,
+    })
+    .into_response()
+}
+
+#[tokio::test]
+async fn http_history_decodes_the_current_message_shape_and_410_cursor_gone() {
+    let router = Router::new().route("/v1/history", get(history_handler));
+    let host = TestHost::spawn(router).await;
+    let client = HostHttpClient::new(host.base_url.clone(), Some(TOKEN.to_owned()));
+
+    // A page decodes the extended `chat.message` shape (cause, witnesses,
+    // attachments, interrupted).
+    let page = client
+        .history(&HistoryQuery {
+            companion_id: None,
+            before: None,
+            after: None,
+            limit: 50,
+        })
+        .await
+        .expect("history");
+    assert_eq!(page.messages.len(), 1);
+    let message = &page.messages[0];
+    assert_eq!(message.id, MessageId::from("msg_1"));
+    assert_eq!(message.speaker_kind, SpeakerKind::Companion);
+    let cause = message.cause.as_ref().expect("cause");
+    assert_eq!(cause.kind, StimulusKind::ScheduleDue);
+    assert_eq!(cause.label, "予定：水やり");
+    assert_eq!(
+        message.witness_companion_ids,
+        vec![CompanionId::from("ene")]
+    );
+    assert_eq!(message.input, None);
+    assert_eq!(message.attachments.len(), 1);
+    assert!(message.interrupted);
+
+    // An unknown `after` cursor answers 410 with `reason: "cursor_gone"`.
+    let error = client
+        .history(&HistoryQuery {
+            companion_id: None,
+            before: None,
+            after: Some(MessageId::from("msg_gone")),
+            limit: 50,
+        })
+        .await
+        .expect_err("an unknown cursor is a typed 410");
+    match error {
+        SdkError::Http { status, error } => {
+            assert_eq!(status, 410);
+            assert_eq!(error.reason, ErrorReason::CursorGone);
+            assert_eq!(error.message, "cursor no longer held; retake the snapshot");
+        }
+        other => panic!("expected SdkError::Http, got {other:?}"),
+    }
 }
 
 // --- Control WS ------------------------------------------------------------
@@ -488,6 +590,117 @@ async fn control_rejects_unexpected_binary_frames() {
         }
         other => panic!("expected SdkError::Protocol, got {other:?}"),
     }
+}
+
+/// A session that answers every frame carrying an `id` with a `reply`
+/// echoing that id: `stimulus.emit` gets an accepted reply, `companion.call`
+/// a refused one.
+async fn control_reply_session(mut socket: WebSocket) {
+    if read_hello(&mut socket).await.is_none() {
+        return;
+    }
+    send_control(
+        &mut socket,
+        &ServerControlMessage::Welcome(WelcomePayload {
+            session_id: "sess_1".to_owned(),
+            mode: WelcomeMode::Snapshot,
+            supported_versions: vec![1],
+        }),
+        None,
+    )
+    .await;
+    while let Some(Ok(Message::Text(text))) = socket.recv().await {
+        let envelope: RawEnvelope = serde_json::from_str(&text).expect("envelope");
+        let Some(id) = envelope.id.clone() else {
+            continue;
+        };
+        let message = ClientControlMessage::from_envelope(envelope).expect("control message");
+        let reply = match message {
+            ClientControlMessage::StimulusEmit(_) => ServerControlMessage::Reply(
+                ReplyPayload::ok(StimulusAcceptedResult {
+                    utterance_id: UtteranceId::from("utt_1"),
+                })
+                .expect("reply"),
+            ),
+            ClientControlMessage::CompanionCall(_) => {
+                ServerControlMessage::Reply(ReplyPayload::err(ErrorPayload {
+                    reason: ErrorReason::NotFound,
+                    message: "no such companion".to_owned(),
+                    field: None,
+                    supported_versions: None,
+                }))
+            }
+            _ => continue,
+        };
+        let envelope = reply.to_envelope(Some(id), None).expect("envelope");
+        let text = serde_json::to_string(&envelope).expect("json");
+        socket.send(Message::Text(text.into())).await.expect("send");
+    }
+}
+
+#[tokio::test]
+async fn control_reply_frames_correlate_by_id_and_carry_ok_and_error() {
+    let router = Router::new().route(
+        "/v1/ws/control",
+        get(|ws: WebSocketUpgrade| async move { ws.on_upgrade(control_reply_session) }),
+    );
+    let host = TestHost::spawn(router).await;
+    let mut session = ControlSession::connect(&control_config(&host.base_url))
+        .await
+        .expect("connect");
+
+    // An accepted reply: `ok` with the typed result, correlated by `id`.
+    session
+        .send(
+            &ClientControlMessage::StimulusEmit(StimulusEmitPayload {
+                kind: StimulusKind::UserText,
+                urgency: Urgency::Interrupt,
+                target_companion_id: None,
+                content: StimulusContent {
+                    text: Some("hello".to_owned()),
+                    attachments: Vec::new(),
+                },
+                watch_ids: Vec::new(),
+                blob_ids: Vec::new(),
+                local_only: false,
+            }),
+            Some("msg_1".to_owned()),
+        )
+        .await
+        .expect("send stimulus.emit");
+    let (envelope, message) = session.recv().await.expect("recv").expect("frame");
+    assert_eq!(envelope.id.as_deref(), Some("msg_1"));
+    let ServerControlMessage::Reply(reply) = message else {
+        panic!("expected a reply, got {message:?}");
+    };
+    assert!(reply.ok);
+    assert!(reply.error.is_none());
+    let result: StimulusAcceptedResult =
+        serde_json::from_value(reply.result.expect("result")).expect("result decodes");
+    assert_eq!(result.utterance_id, UtteranceId::from("utt_1"));
+
+    // A refused reply: `ok: false` with the typed error payload.
+    session
+        .send(
+            &ClientControlMessage::CompanionCall(CompanionTarget {
+                companion_id: CompanionId::from("ene"),
+            }),
+            Some("msg_2".to_owned()),
+        )
+        .await
+        .expect("send companion.call");
+    let (envelope, message) = session.recv().await.expect("recv").expect("frame");
+    assert_eq!(envelope.id.as_deref(), Some("msg_2"));
+    let ServerControlMessage::Reply(reply) = message else {
+        panic!("expected a reply, got {message:?}");
+    };
+    assert!(!reply.ok);
+    assert!(reply.result.is_none());
+    let error = reply.error.expect("error payload");
+    assert_eq!(error.reason, ErrorReason::NotFound);
+    assert_eq!(error.message, "no such companion");
+
+    session.close().await.expect("close");
 }
 
 // --- Voice WS --------------------------------------------------------------

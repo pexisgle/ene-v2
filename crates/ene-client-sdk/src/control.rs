@@ -111,7 +111,11 @@ impl ControlSession {
     }
 
     /// Sends one client frame; `id` is the optional correlation id the host
-    /// echoes back (the idempotency key for `stimulus.emit`).
+    /// echoes back (the idempotency key for `stimulus.emit`). A frame that
+    /// carries an `id` is answered with a `reply` frame
+    /// ([`ServerControlMessage::Reply`]) whose envelope repeats that `id`;
+    /// `hello` is answered with `welcome` instead, and a frame sent without
+    /// an `id` gets no reply.
     pub async fn send(
         &mut self,
         message: &ClientControlMessage,
@@ -125,7 +129,10 @@ impl ControlSession {
     /// Returns `Ok(None)` once the socket closed. Every `seq` on a received
     /// envelope advances [`ControlSession::last_seq`]; a `ping` is answered
     /// with `pong` before it is handed over; a binary frame is a protocol
-    /// violation and comes back as [`SdkError::Protocol`].
+    /// violation and comes back as [`SdkError::Protocol`]. A `reply` frame
+    /// correlates to the sent frame through the envelope's `id`, and its
+    /// [`ReplyPayload`](ene_protocol::control::ReplyPayload) carries `ok`
+    /// plus either the typed `result` or the `error`.
     pub async fn recv(&mut self) -> Result<Option<(RawEnvelope, ServerControlMessage)>, SdkError> {
         match ws::next_frame(&mut self.socket).await? {
             Incoming::Closed => Ok(None),

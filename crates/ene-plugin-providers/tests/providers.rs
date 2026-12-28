@@ -11,12 +11,12 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use ene_domain::id::ConnectionId;
-use ene_domain::types::{EmbeddingPurpose, Modality};
+use ene_domain::types::{EmbeddingPurpose, LocalizedText, Modality, Risk, ToolDef, ToolExposure};
 use ene_plugin_abi::host::{HostPlugin, LanguageDeltaSink};
 use ene_plugin_abi::model::{
-    ChatMessage, ChatRole, EmbeddingRequest, LanguageDelta, LanguageRequest, ModelToolCall,
-    ProviderConnectionConfig, StopReason, SttRequest, TokenUsage, TtsRequest,
-    default_model_priority,
+    ChatMessage, EmbeddingRequest, LanguageDelta, LanguageRequest, ModelToolCall,
+    ProviderConnectionConfig, ReasoningDepth, StopReason, SttRequest, TokenUsage, ToolChoice,
+    TtsRequest, default_model_priority,
 };
 use ene_plugin_providers::CloudProvidersPlugin;
 use serde_json::{Map, Value, json};
@@ -68,19 +68,35 @@ fn connection(adapter: &str, base: &str, key: Option<&str>) -> ProviderConnectio
 fn language_request(text: &str) -> LanguageRequest {
     LanguageRequest {
         model: "fixture".to_owned(),
-        messages: vec![ChatMessage {
-            role: ChatRole::User,
-            text: text.to_owned(),
-            blob_ids: Vec::new(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        }],
+        messages: vec![ChatMessage::user(text)],
         tools: Vec::new(),
+        tool_choice: ToolChoice::Auto,
+        output_schema: None,
+        reasoning: ReasoningDepth::Default,
         max_tokens: None,
-        reasoning_effort: None,
         temperature: None,
         priority: default_model_priority(),
         local_only: false,
+    }
+}
+
+/// One read-only tool the fixture model may be offered.
+fn tool_def(name: &str) -> ToolDef {
+    ToolDef {
+        name: name.to_owned(),
+        title: LocalizedText::Plain(name.to_owned()),
+        description: "searches the fixture index".to_owned(),
+        input_schema: json!({
+            "type": "object",
+            "properties": { "q": { "type": "string" } }
+        }),
+        exposure: ToolExposure::Work,
+        risk: Risk::ReadOnly,
+        command: false,
+        external_io: false,
+        timeout_ms: None,
+        subjects: Vec::new(),
+        immediate: false,
     }
 }
 
@@ -159,13 +175,20 @@ async fn openai_compatible_streams_text_tool_calls_and_usage() -> anyhow::Result
         .provider_language(&conn, language_request("hi"), Some(sink.clone()))
         .await?;
 
-    assert_eq!(response.text, "Hello world");
+    assert_eq!(response.text(), "Hello world");
+    // The call carries the provider item it was decoded from.
+    let call_provider_data = json!({
+        "id": "call_1",
+        "type": "function",
+        "function": { "name": "search", "arguments": "{\"q\":\"rust\"}" }
+    });
     assert_eq!(
-        response.tool_calls,
+        response.tool_calls(),
         vec![ModelToolCall {
             id: "call_1".to_owned(),
             name: "search".to_owned(),
             arguments: json!({"q": "rust"}),
+            provider_data: Some(call_provider_data.clone()),
         }]
     );
     assert_eq!(
@@ -178,21 +201,24 @@ async fn openai_compatible_streams_text_tool_calls_and_usage() -> anyhow::Result
             cost_is_estimate: false,
         })
     );
-    assert_eq!(response.stop_reason, StopReason::ToolUse);
+    assert_eq!(response.stop_reason, StopReason::ToolCalls);
     assert_eq!(
         *sink.0.lock().unwrap(),
         vec![
             LanguageDelta::Text {
                 text: "Hello".to_owned(),
+                provider_data: None,
             },
             LanguageDelta::Text {
                 text: " world".to_owned(),
+                provider_data: None,
             },
             LanguageDelta::ToolCall {
                 call: ModelToolCall {
                     id: "call_1".to_owned(),
                     name: "search".to_owned(),
                     arguments: json!({"q": "rust"}),
+                    provider_data: Some(call_provider_data.clone()),
                 },
             },
             LanguageDelta::Usage {
@@ -205,7 +231,8 @@ async fn openai_compatible_streams_text_tool_calls_and_usage() -> anyhow::Result
                 },
             },
             LanguageDelta::Done {
-                stop_reason: StopReason::ToolUse,
+                stop_reason: StopReason::ToolCalls,
+                raw_stop_reason: None,
             },
         ]
     );
@@ -214,6 +241,39 @@ async fn openai_compatible_streams_text_tool_calls_and_usage() -> anyhow::Result
     let sent = String::from_utf8_lossy(&asked[0].1);
     assert!(sent.contains("\"model\":\"fixture\""), "{sent}");
     assert!(sent.contains("\"stream\":true"), "{sent}");
+    Ok(())
+}
+
+/// `ToolChoice::None` forbids calls but keeps the tool list in the
+/// request payload, beside `tool_choice: "none"`.
+#[tokio::test]
+async fn tool_choice_none_keeps_the_tools_in_the_request() -> anyhow::Result<()> {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&asked);
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: Bytes| {
+            let record = Arc::clone(&record);
+            async move {
+                record.lock().unwrap().push(body.to_vec());
+                sse(STREAM)
+            }
+        }),
+    );
+    let (_server, base) = serve(router).await?;
+    let plugin = CloudProvidersPlugin;
+    let conn = connection("openai_compatible", &format!("{base}/v1"), Some("sk-test"));
+    let mut request = language_request("hi");
+    request.tools = vec![tool_def("search")];
+    request.tool_choice = ToolChoice::None;
+
+    plugin.provider_language(&conn, request, None).await?;
+
+    let asked = asked.lock().unwrap();
+    let sent = String::from_utf8_lossy(&asked[0]);
+    assert!(sent.contains("\"tool_choice\":\"none\""), "{sent}");
+    assert!(sent.contains("\"tools\""), "{sent}");
+    assert!(sent.contains("\"name\":\"search\""), "{sent}");
     Ok(())
 }
 
