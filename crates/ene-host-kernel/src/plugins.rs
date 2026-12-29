@@ -5,7 +5,8 @@
 //! so a plugin that fails to load still blocks the tool calls it protects. The
 //! invariants are:
 //!
-//! 1. Veto: the first `Deny` of a `before_tool` hook is final.
+//! 1. Veto: the strictest `before_tool` verdict of the chain wins, and one
+//!    `Deny` is final.
 //! 2. Fail-closed: an enabled `critical` hook that is missing, tripped, failing
 //!    or slow refuses the call; an advisory one only logs.
 //! 3. `FrozenCall`: hooks see the call the kernel will run, never a copy they
@@ -14,7 +15,9 @@
 //!    `local_only` cannot be forged and `urgency` can never be raised. A kind the
 //!    host alone may raise is never dropped: a `Drop` for it is logged and the
 //!    stimulus continues, so a plugin bug cannot delete what the person said.
-//! 5. `head_pinned` tools are external-free and approved by the person.
+//! 5. `head_pinned` tools are external-free, approved by the person and never
+//!    screened by `before_tool`, so no confirmation can park the head. The
+//!    kernel still refuses any other tool the head asks for.
 
 use crate::{
     clock::now_iso8601,
@@ -23,21 +26,21 @@ use crate::{
 };
 use ene_domain::{
     id::{CompanionId, PluginId},
-    safety::{CallScope, FrozenCall, Stimulus, ToolApprovalContext},
+    safety::{
+        Answerer, ApprovalAnswer, CallScope, FrozenCall, InteractionChoice, Stimulus,
+        ToolApprovalContext,
+    },
     settings::{keep_secrets, validate_settings},
-    types::{Modality, Risk, ToolDef, ToolExposure},
+    types::{LocalizedText, Modality, Risk, ToolDef, ToolExposure},
 };
 use ene_plugin_abi::{
     descriptor::{DataClass, HookEvent, HookSubscription, ModelSlotDecl, PluginDescriptor},
     hooks::{
-        AfterToolInput, BeforeToolInput, BeforeToolOutput, BeforeTurnInput, HookInput, HookOutput,
-        OnCompactInput, OnHistoryErasedInput, OnStimulusInput, OnStimulusOutput,
-        PromptContribution, ToolCallOutput,
+        AfterToolInput, AskRequest, BeforeToolInput, BeforeToolVerdict, BeforeTurnInput,
+        OnCompactInput, OnCompanionDeletedInput, OnHistoryErasedInput, OnStimulusInput,
+        OnStimulusOutput, PromptContribution, ToolCallOutput,
     },
-    host::{
-        BoxFuture, HistorySearchHit, HostContext, HostPlugin, HostToolCallRequest, ToolSearchHit,
-        WorkAskInput, WorkAskOutput, WorkFinishInput, WorkReportInput, WorkSaveStateInput,
-    },
+    host::{BoxFuture, Extension, HistorySearchHit, HostContext, HostPlugin},
     model::{EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse},
 };
 use ene_store::{
@@ -105,16 +108,19 @@ pub struct PluginView {
     pub critical_hooks: Vec<HookEvent>,
 }
 
-/// What the kernel decides about one tool call once the hooks have spoken.
+/// What the kernel decides about one tool call once the hooks have spoken. The
+/// strictest verdict of the chain wins, so no later hook can turn a `Deny` back
+/// into an `Allow`, and the asks of the chain become one confirmation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BeforeToolDecision {
     Allow,
     /// Final: no later hook may turn it back into `Allow`.
     Deny(String),
-    /// Park the call and ask the person.
-    Suspend {
-        plugin_id: PluginId,
-        request: ene_domain::safety::InteractionRequest,
+    /// One card for every hook that still wants an answer.
+    Ask {
+        answerer: Answerer,
+        reasons: Vec<LocalizedText>,
+        choices: Vec<InteractionChoice>,
     },
 }
 
@@ -462,10 +468,12 @@ impl PluginRegistry {
             {
                 continue;
             }
-            let input = HookInput::OnStimulus(OnStimulusInput {
+            let input = OnStimulusInput {
                 stimulus: stimulus.clone(),
-            });
-            let answer = self.run_hook(&run, input, cancel).await;
+            };
+            let answer = self
+                .run_hook(&run, cancel, |extension| extension.on_stimulus(input))
+                .await;
             if apply_stimulus_answer(stimulus, &run, answer) == OnStimulusOutcome::Drop {
                 return OnStimulusOutcome::Drop;
             }
@@ -483,17 +491,18 @@ impl PluginRegistry {
         let mut tails = Vec::new();
         for run in self.subscribers(HookEvent::BeforeTurn) {
             let contribution = self
-                .run_hook(&run, HookInput::BeforeTurn(input.clone()), cancel)
+                .run_hook(&run, cancel, |extension| {
+                    extension.before_turn(input.clone())
+                })
                 .await;
             match contribution {
-                Ok(HookOutput::BeforeTurn(PromptContribution {
+                Ok(PromptContribution {
                     static_prefix,
                     dynamic_tail,
-                })) => {
+                }) => {
                     push_text(&mut prefixes, &run.plugin_id, static_prefix);
                     push_text(&mut tails, &run.plugin_id, dynamic_tail);
                 }
-                Ok(_) => {}
                 Err(error) => {
                     tracing::warn!(%error, plugin = %run.plugin_id, "a before_turn hook failed");
                 }
@@ -505,6 +514,11 @@ impl PluginRegistry {
     }
 
     /// Runs the `before_tool` pipeline: fail-closed first, then the veto chain.
+    ///
+    /// The chain never stops at an `Ask`, because a later `Deny` must still be
+    /// heard; the asks of the whole chain become one confirmation instead. When
+    /// the person has answered, the asks that answer covers are settled, so only
+    /// what is left is asked again.
     pub async fn run_before_tool(
         &self,
         call: &FrozenCall,
@@ -514,24 +528,33 @@ impl PluginRegistry {
         if let Some(gap) = self.fail_closed(HookEvent::BeforeTool) {
             return BeforeToolDecision::Deny(format!("refused while {gap}"));
         }
+        let mut asked: Vec<(PluginId, AskRequest)> = Vec::new();
         for run in self.subscribers(HookEvent::BeforeTool) {
-            let input = HookInput::BeforeTool(BeforeToolInput {
+            let input = BeforeToolInput {
                 call: call.clone(),
-                context: approval.clone(),
-            });
-            let decision = self.run_hook(&run, input, cancel).await;
-            match decision {
-                Ok(HookOutput::BeforeTool(BeforeToolOutput::Continue)) => {}
-                Ok(HookOutput::BeforeTool(BeforeToolOutput::Deny { reason })) => {
+                context: ToolApprovalContext {
+                    answer: approval.answer.as_ref().map(|answer| ApprovalAnswer {
+                        answerer: answer.answerer,
+                        // A choice belongs to the hook that offered it, so no
+                        // hook can read another plugin's permission as its own.
+                        choice_id: own_choice(&run.plugin_id, answer.choice_id.as_deref()),
+                    }),
+                    ..approval.clone()
+                },
+            };
+            match self
+                .run_hook(&run, cancel, |extension| extension.before_tool(input))
+                .await
+            {
+                Ok(BeforeToolVerdict::Allow) => {}
+                Ok(BeforeToolVerdict::Deny { reason }) => {
                     return BeforeToolDecision::Deny(reason);
                 }
-                Ok(HookOutput::BeforeTool(BeforeToolOutput::Suspend { request })) => {
-                    return BeforeToolDecision::Suspend {
-                        plugin_id: run.plugin_id,
-                        request,
-                    };
+                Ok(BeforeToolVerdict::Ask(request)) => {
+                    if !settled(approval.answer.as_ref(), request.answerer) {
+                        asked.push((run.plugin_id.clone(), request));
+                    }
                 }
-                Ok(_) => {}
                 Err(error) => {
                     if run.subscription.critical {
                         return BeforeToolDecision::Deny(format!(
@@ -543,14 +566,49 @@ impl PluginRegistry {
                 }
             }
         }
-        BeforeToolDecision::Allow
+        if asked.is_empty() {
+            return BeforeToolDecision::Allow;
+        }
+        // One ask can only be answered by the person when any hook asked for
+        // the person, and the ids carry the plugin that offered them.
+        let answerer = if asked
+            .iter()
+            .any(|(_, request)| request.answerer == Answerer::User)
+        {
+            Answerer::User
+        } else {
+            Answerer::Companion
+        };
+        let reasons = asked
+            .iter()
+            .map(|(_, request)| request.reason.clone())
+            .collect();
+        let choices = asked
+            .into_iter()
+            .flat_map(|(plugin_id, request)| {
+                request
+                    .choices
+                    .into_iter()
+                    .map(move |choice| InteractionChoice {
+                        id: format!("{plugin_id}/{}", choice.id),
+                        ..choice
+                    })
+            })
+            .collect();
+        BeforeToolDecision::Ask {
+            answerer,
+            reasons,
+            choices,
+        }
     }
 
     /// Runs the `after_tool` audit hooks, best effort.
     pub async fn run_after_tool(&self, input: &AfterToolInput, cancel: &CancellationToken) {
         for run in self.subscribers(HookEvent::AfterTool) {
             if let Err(error) = self
-                .run_hook(&run, HookInput::AfterTool(input.clone()), cancel)
+                .run_hook(&run, cancel, |extension| {
+                    extension.after_tool(input.clone())
+                })
                 .await
             {
                 tracing::warn!(%error, plugin = %run.plugin_id, "an after_tool hook failed");
@@ -567,7 +625,9 @@ impl PluginRegistry {
         let mut failed = Vec::new();
         for run in self.subscribers(HookEvent::OnCompact) {
             if let Err(error) = self
-                .run_hook(&run, HookInput::OnCompact(input.clone()), cancel)
+                .run_hook(&run, cancel, |extension| {
+                    extension.on_compact(input.clone())
+                })
                 .await
             {
                 tracing::warn!(%error, plugin = %run.plugin_id, "an on_compact hook failed");
@@ -587,7 +647,9 @@ impl PluginRegistry {
         let mut failed = Vec::new();
         for run in self.subscribers(HookEvent::OnHistoryErased) {
             if let Err(error) = self
-                .run_hook(&run, HookInput::OnHistoryErased(input.clone()), cancel)
+                .run_hook(&run, cancel, |extension| {
+                    extension.on_history_erased(input.clone())
+                })
                 .await
             {
                 tracing::warn!(%error, plugin = %run.plugin_id, "an on_history_erased hook failed");
@@ -612,7 +674,9 @@ impl PluginRegistry {
             .filter(|run| &run.plugin_id == plugin_id)
         {
             if let Err(error) = self
-                .run_hook(&run, HookInput::OnHistoryErased(input.clone()), cancel)
+                .run_hook(&run, cancel, |extension| {
+                    extension.on_history_erased(input.clone())
+                })
                 .await
             {
                 tracing::warn!(%error, plugin = %run.plugin_id, "an on_history_erased hook failed");
@@ -628,12 +692,17 @@ impl PluginRegistry {
         companion_id: &CompanionId,
         cancel: &CancellationToken,
     ) -> Vec<PluginId> {
-        let input = HookInput::OnCompanionDeleted(ene_plugin_abi::hooks::OnCompanionDeletedInput {
+        let input = OnCompanionDeletedInput {
             companion_id: companion_id.clone(),
-        });
+        };
         let mut failed = Vec::new();
         for run in self.subscribers(HookEvent::OnCompanionDeleted) {
-            if let Err(error) = self.run_hook(&run, input.clone(), cancel).await {
+            if let Err(error) = self
+                .run_hook(&run, cancel, |extension| {
+                    extension.on_companion_deleted(input.clone())
+                })
+                .await
+            {
                 tracing::warn!(%error, plugin = %run.plugin_id, "an on_companion_deleted hook failed");
                 failed.push(run.plugin_id);
             }
@@ -652,6 +721,9 @@ impl PluginRegistry {
         let owner = self.owner_of(tool_name).ok_or_else(|| {
             KernelError::not_found(format!("no enabled plugin offers the tool `{tool_name}`"))
         })?;
+        let extension = owner.plugin.extension().ok_or_else(|| {
+            KernelError::unavailable(format!("`{tool_name}` has no extension to run in"))
+        })?;
         let call = ene_plugin_abi::host::PluginToolCall {
             name: tool_name.to_owned(),
             arguments,
@@ -659,7 +731,7 @@ impl PluginRegistry {
         };
         let timeout = Duration::from_millis(u64::from(owner.timeout_ms.unwrap_or(120_000).max(1)));
         let execution = tokio::select! {
-            result = tokio::time::timeout(timeout, owner.plugin.call_tool(call)) => result,
+            result = tokio::time::timeout(timeout, extension.call_tool(call)) => result,
             () = cancel.cancelled() => {
                 return Err(KernelError::timeout(format!("the `{tool_name}` call was stopped")));
             }
@@ -717,9 +789,15 @@ impl PluginRegistry {
                 "{plugin_id} is down: {reason}"
             )));
         }
-        plugin.invoke_action(action, params).await.map_err(|error| {
-            KernelError::unavailable(format!("{plugin_id} refused `{action}`: {error}"))
-        })
+        let extension = plugin
+            .extension()
+            .ok_or_else(|| KernelError::unavailable(format!("{plugin_id} offers no actions")))?;
+        extension
+            .invoke_action(action, params)
+            .await
+            .map_err(|error| {
+                KernelError::unavailable(format!("{plugin_id} refused `{action}`: {error}"))
+            })
     }
 
     /// Erases one plugin's data and tells the plugin about it.
@@ -871,27 +949,25 @@ impl PluginRegistry {
             if let PluginHealth::Tripped { reason } = &plugin.health {
                 return Some(format!("{plugin_id} is down: {reason}"));
             }
-            let offered = plugin
-                .descriptor
-                .hooks
-                .iter()
-                .any(|hook| hook.event == event && hook.critical);
-            if !offered {
-                return Some(format!("{plugin_id} no longer offers that critical hook"));
-            }
         }
         None
     }
 
-    async fn run_hook(
+    /// Runs one hook of one plugin with its own timeout, and stops it with the
+    /// turn. A plugin with no extension has nothing to answer with, which its
+    /// `critical` subscription turns into a refusal.
+    async fn run_hook<T>(
         &self,
         run: &HookRun,
-        input: HookInput,
         cancel: &CancellationToken,
-    ) -> anyhow::Result<HookOutput> {
+        hook: impl FnOnce(&dyn Extension) -> BoxFuture<'_, anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let Some(extension) = run.plugin.extension() else {
+            return Err(anyhow::anyhow!("{} offers no extension", run.plugin_id));
+        };
         let timeout = Duration::from_millis(u64::from(run.subscription.timeout_ms.max(1)));
         let outcome = tokio::select! {
-            result = tokio::time::timeout(timeout, run.plugin.invoke_hook(input)) => result,
+            result = tokio::time::timeout(timeout, hook(extension)) => result,
             () = cancel.cancelled() => {
                 return Err(anyhow::anyhow!("the turn was stopped before the hook answered"));
             }
@@ -904,6 +980,22 @@ impl PluginRegistry {
             ))
         })
     }
+}
+
+/// Whether the answer settles an ask meant for `answerer`: the person settles
+/// every ask, the companion only its own.
+fn settled(answer: Option<&ApprovalAnswer>, answerer: Answerer) -> bool {
+    answer
+        .is_some_and(|answer| answer.answerer == Answerer::User || answerer == Answerer::Companion)
+}
+
+/// The choice one hook offered, as that hook sees it again: the merged ids carry
+/// the plugin that offered them, and another plugin's choice is not its own.
+fn own_choice(plugin_id: &PluginId, choice_id: Option<&str>) -> Option<String> {
+    choice_id?
+        .strip_prefix(plugin_id.as_str())?
+        .strip_prefix('/')
+        .map(str::to_owned)
 }
 
 /// One tool with the plugin that owns it.
@@ -928,15 +1020,15 @@ fn push_text(slot: &mut Vec<(PluginId, String)>, plugin_id: &PluginId, text: Opt
 fn apply_stimulus_answer(
     stimulus: &mut Stimulus,
     run: &HookRun,
-    answer: anyhow::Result<HookOutput>,
+    answer: anyhow::Result<OnStimulusOutput>,
 ) -> OnStimulusOutcome {
     match answer {
-        Ok(HookOutput::OnStimulus(OnStimulusOutput::Mutate { patch })) => {
+        Ok(OnStimulusOutput::Mutate { patch }) => {
             stimulus.apply_patch(patch);
             OnStimulusOutcome::Continue
         }
-        Ok(HookOutput::OnStimulus(OnStimulusOutput::Drop)) => dropped(stimulus, run),
-        Ok(_) => OnStimulusOutcome::Continue,
+        Ok(OnStimulusOutput::Drop) => dropped(stimulus, run),
+        Ok(OnStimulusOutput::Continue) => OnStimulusOutcome::Continue,
         Err(error) => failed_hook(stimulus, run, &error),
     }
 }
@@ -1165,41 +1257,6 @@ impl HostContext for KernelHostContext {
             }
             Err(unsupported("host/stimulus.emit"))
         })
-    }
-
-    fn tool_call(
-        &self,
-        _request: HostToolCallRequest,
-    ) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
-        Box::pin(async { Err(unsupported("host/tool.call")) })
-    }
-
-    fn tool_search(
-        &self,
-        _query: &str,
-        _limit: Option<u32>,
-    ) -> BoxFuture<'_, anyhow::Result<Vec<ToolSearchHit>>> {
-        Box::pin(async { Err(unsupported("host/tool.search")) })
-    }
-
-    fn tool_load(&self, _names: &[String]) -> BoxFuture<'_, anyhow::Result<Vec<ToolDef>>> {
-        Box::pin(async { Err(unsupported("host/tool.load")) })
-    }
-
-    fn work_report(&self, _report: WorkReportInput) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async { Err(unsupported("host/work.report")) })
-    }
-
-    fn work_ask(&self, _ask: WorkAskInput) -> BoxFuture<'_, anyhow::Result<WorkAskOutput>> {
-        Box::pin(async { Err(unsupported("host/work.ask")) })
-    }
-
-    fn work_save_state(&self, _save: WorkSaveStateInput) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async { Err(unsupported("host/work.save_state")) })
-    }
-
-    fn work_finish(&self, _finish: WorkFinishInput) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async { Err(unsupported("host/work.finish")) })
     }
 
     fn data_dir(&self) -> Option<&std::path::Path> {

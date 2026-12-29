@@ -227,6 +227,18 @@ pub struct ToolApprovalContext {
     pub recent_observation_text: Option<String>,
     #[serde(default)]
     pub recent_blob_ids: Vec<BlobId>,
+    /// Set only when the hooks run again right before a confirmed call runs.
+    #[serde(default)]
+    pub answer: Option<ApprovalAnswer>,
+}
+
+/// Who answered a confirmation, and which offered choice they took. It lets a
+/// hook save the permission the person gave before the call is let through.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalAnswer {
+    pub answerer: Answerer,
+    #[serde(default)]
+    pub choice_id: Option<String>,
 }
 
 /// Who may answer a confirmation request.

@@ -303,6 +303,13 @@ pub enum ErrorReason {
     Timeout,
     PartialEraseFailed,
     Internal,
+    /// The provider refused the key: it is wrong, expired or not allowed.
+    ProviderAuth,
+    /// The request does not fit the model's context window.
+    ContextOverflow,
+    /// The model, adapter or request names something the provider does not
+    /// serve.
+    UnsupportedInput,
 }
 
 #[cfg(test)]

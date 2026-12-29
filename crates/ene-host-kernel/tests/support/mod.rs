@@ -25,13 +25,18 @@ use ene_host_kernel::{ClientHello, Frame, Kernel, NodeDeclaration, PresenceDecla
 use ene_plugin_abi::{
     descriptor::{HookEvent, HookSubscription, ModelSlotDecl, PluginDescriptor, ProviderDecl},
     hooks::{
-        BeforeToolOutput, HookInput, HookOutput, OnStimulusOutput, PromptContribution,
-        ToolCallOutput,
+        AfterToolInput, BeforeToolInput, BeforeToolVerdict, BeforeTurnInput, OnCompactInput,
+        OnCompanionDeletedInput, OnHistoryErasedInput, OnStimulusInput, OnStimulusOutput,
+        PromptContribution, ToolCallOutput,
     },
-    host::{BoxFuture, HostContext, HostPlugin, LanguageDeltaSink, ProviderProbeResult},
+    host::{
+        BoxFuture, Extension, HostContext, HostPlugin, LanguageDeltaSink, ModelProvider,
+        ProviderProbeResult,
+    },
     model::{
         EmbeddingRequest, EmbeddingResponse, LanguageDelta, LanguageRequest, LanguageResponse,
-        MessagePart, ProviderConnectionConfig, ProviderModelInfo, StopReason, TokenUsage,
+        MessagePart, ProviderConnectionConfig, ProviderError, ProviderErrorKind, ProviderModelInfo,
+        StopReason, TokenUsage,
     },
 };
 use ene_protocol::control::{
@@ -83,6 +88,8 @@ pub enum Step {
     BreakOff(&'static str),
     /// Fail the call.
     Fail(&'static str),
+    /// Fail the call with a typed provider failure.
+    FailWith(ProviderErrorKind),
 }
 
 /// Two gates that hold a model call until the test lets it go, so a race can be
@@ -135,18 +142,24 @@ pub struct FakePlugin {
     pub requests: Mutex<Vec<LanguageRequest>>,
     /// The frozen calls the `before_tool` hooks were shown.
     pub seen_calls: Mutex<Vec<FrozenCall>>,
+    /// The contexts, with the answer, the `before_tool` hooks were shown.
+    pub seen_approvals: Mutex<Vec<ToolApprovalContext>>,
     /// The stimuli an `on_stimulus` hook was shown.
     pub seen_stimuli: Mutex<Vec<Stimulus>>,
+    /// The ranges an `on_compact` hook was shown.
+    pub seen_compacts: Mutex<Vec<OnCompactInput>>,
+    /// What the `after_tool` hooks were told.
+    pub seen_after_tool: Mutex<Vec<AfterToolInput>>,
     /// The erase announcements an `on_history_erased` hook was shown.
     pub seen_erasures: Mutex<Vec<ene_plugin_abi::hooks::OnHistoryErasedInput>>,
     /// The cost the provider reports in its `TokenUsage`, when it reports one.
     cost: Option<(f64, bool)>,
     stimulus_replies: Mutex<VecDeque<OnStimulusOutput>>,
-    before_tool_replies: Mutex<VecDeque<BeforeToolOutput>>,
+    before_tool_replies: Mutex<VecDeque<BeforeToolVerdict>>,
     contributions: Mutex<VecDeque<PromptContribution>>,
     fail_hooks: bool,
-    /// Every hook input the plugin was handed, in order.
-    pub seen_hooks: Mutex<Vec<HookInput>>,
+    /// Every hook the host called, in order.
+    pub seen_hooks: Mutex<Vec<HookEvent>>,
     /// Whether the next start is refused.
     pub refuse_start: AtomicBool,
     /// The callback surface of the last start, dropped when the plugin stops.
@@ -175,7 +188,10 @@ impl FakePlugin {
             script: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
             seen_calls: Mutex::new(Vec::new()),
+            seen_approvals: Mutex::new(Vec::new()),
             seen_stimuli: Mutex::new(Vec::new()),
+            seen_compacts: Mutex::new(Vec::new()),
+            seen_after_tool: Mutex::new(Vec::new()),
             seen_erasures: Mutex::new(Vec::new()),
             cost: None,
             stimulus_replies: Mutex::new(VecDeque::new()),
@@ -240,7 +256,7 @@ impl FakePlugin {
         self
     }
 
-    pub fn answering_before_tool(mut self, replies: Vec<BeforeToolOutput>) -> Self {
+    pub fn answering_before_tool(mut self, replies: Vec<BeforeToolVerdict>) -> Self {
         self.before_tool_replies = Mutex::new(replies.into());
         self
     }
@@ -307,21 +323,16 @@ impl FakePlugin {
 
     /// Which hooks the plugin was called for, in order.
     pub fn hook_events(&self) -> Vec<HookEvent> {
-        self.seen_hooks
-            .lock()
-            .expect("hooks")
-            .iter()
-            .map(|input| match input {
-                HookInput::OnStimulus(_) => HookEvent::OnStimulus,
-                HookInput::BeforeTurn(_) => HookEvent::BeforeTurn,
-                HookInput::BeforeTool(_) => HookEvent::BeforeTool,
-                HookInput::AfterTool(_) => HookEvent::AfterTool,
-                HookInput::OnCompact(_) => HookEvent::OnCompact,
-                HookInput::OnAction(_) => HookEvent::OnAction,
-                HookInput::OnHistoryErased(_) => HookEvent::OnHistoryErased,
-                HookInput::OnCompanionDeleted(_) => HookEvent::OnCompanionDeleted,
-            })
-            .collect()
+        self.seen_hooks.lock().expect("hooks").clone()
+    }
+
+    /// Records the hook the host called, or fails the way a down plugin does.
+    fn seen(&self, event: HookEvent) -> anyhow::Result<()> {
+        self.seen_hooks.lock().expect("hooks").push(event);
+        if self.fail_hooks {
+            return Err(anyhow::anyhow!("the plugin is down"));
+        }
+        Ok(())
     }
 
     /// The language requests the model received, in order.
@@ -425,11 +436,21 @@ impl HostPlugin for FakePlugin {
         })
     }
 
-    fn provider_embedding(
+    fn extension(&self) -> Option<&dyn Extension> {
+        Some(self)
+    }
+
+    fn model_provider(&self) -> Option<&dyn ModelProvider> {
+        Some(self)
+    }
+}
+
+impl ModelProvider for FakePlugin {
+    fn embedding(
         &self,
         _connection: &ProviderConnectionConfig,
         request: EmbeddingRequest,
-    ) -> BoxFuture<'_, anyhow::Result<EmbeddingResponse>> {
+    ) -> BoxFuture<'_, Result<EmbeddingResponse, ProviderError>> {
         Box::pin(async move {
             self.embedding_models
                 .lock()
@@ -443,78 +464,10 @@ impl HostPlugin for FakePlugin {
         })
     }
 
-    fn invoke_hook(&self, input: HookInput) -> BoxFuture<'_, anyhow::Result<HookOutput>> {
-        Box::pin(async move {
-            self.seen_hooks.lock().expect("hooks").push(input.clone());
-            if self.fail_hooks {
-                return Err(anyhow::anyhow!("the plugin is down"));
-            }
-            match input {
-                HookInput::OnStimulus(input) => {
-                    self.seen_stimuli
-                        .lock()
-                        .expect("stimuli")
-                        .push(input.stimulus);
-                    let reply = self
-                        .stimulus_replies
-                        .lock()
-                        .expect("replies")
-                        .pop_front()
-                        .unwrap_or(OnStimulusOutput::Continue);
-                    Ok(HookOutput::OnStimulus(reply))
-                }
-                HookInput::BeforeTurn(_) => {
-                    let contribution = self
-                        .contributions
-                        .lock()
-                        .expect("contributions")
-                        .pop_front()
-                        .unwrap_or_default();
-                    Ok(HookOutput::BeforeTurn(contribution))
-                }
-                HookInput::BeforeTool(input) => {
-                    self.seen_calls.lock().expect("calls").push(input.call);
-                    let reply = self
-                        .before_tool_replies
-                        .lock()
-                        .expect("replies")
-                        .pop_front()
-                        .unwrap_or(BeforeToolOutput::Continue);
-                    Ok(HookOutput::BeforeTool(reply))
-                }
-                HookInput::AfterTool(_) => Ok(HookOutput::AfterTool),
-                HookInput::OnCompact(_) => Ok(HookOutput::OnCompact),
-                HookInput::OnAction(_) => Ok(HookOutput::OnAction(json!({ "ok": true }))),
-                HookInput::OnHistoryErased(input) => {
-                    self.seen_erasures.lock().expect("erasures").push(input);
-                    Ok(HookOutput::OnHistoryErased)
-                }
-                HookInput::OnCompanionDeleted(_) => Ok(HookOutput::OnCompanionDeleted),
-            }
-        })
-    }
-
-    fn call_tool(
-        &self,
-        call: ene_plugin_abi::host::PluginToolCall,
-    ) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
-        Box::pin(async move {
-            Ok(ToolCallOutput {
-                text: format!("{} の結果", call.name),
-                is_error: false,
-                blob_ids: Vec::new(),
-            })
-        })
-    }
-
-    fn invoke_action(&self, _action: &str, _params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
-        Box::pin(async { Ok(json!({ "ok": true })) })
-    }
-
-    fn provider_list_models(
+    fn list_models(
         &self,
         _connection: &ProviderConnectionConfig,
-    ) -> BoxFuture<'_, anyhow::Result<Vec<ProviderModelInfo>>> {
+    ) -> BoxFuture<'_, Result<Vec<ProviderModelInfo>, ProviderError>> {
         Box::pin(async {
             Ok(vec![ProviderModelInfo {
                 id: "test-model".to_owned(),
@@ -528,10 +481,10 @@ impl HostPlugin for FakePlugin {
         })
     }
 
-    fn provider_probe(
+    fn probe(
         &self,
         _connection: &ProviderConnectionConfig,
-    ) -> BoxFuture<'_, anyhow::Result<ProviderProbeResult>> {
+    ) -> BoxFuture<'_, Result<ProviderProbeResult, ProviderError>> {
         Box::pin(async {
             Ok(ProviderProbeResult {
                 reachable: true,
@@ -541,12 +494,12 @@ impl HostPlugin for FakePlugin {
         })
     }
 
-    fn provider_language(
+    fn language(
         &self,
         _connection: &ProviderConnectionConfig,
         request: LanguageRequest,
         sink: Option<Arc<dyn LanguageDeltaSink>>,
-    ) -> BoxFuture<'_, anyhow::Result<LanguageResponse>> {
+    ) -> BoxFuture<'_, Result<LanguageResponse, ProviderError>> {
         Box::pin(async move {
             self.requests
                 .lock()
@@ -659,11 +612,122 @@ impl HostPlugin for FakePlugin {
                             provider_data: None,
                         });
                     }
-                    Err(anyhow::anyhow!("the stream broke off"))
+                    Err(ProviderError::new(
+                        ProviderErrorKind::Unreachable,
+                        "the stream broke off",
+                    ))
                 }
-                Step::Fail(reason) => Err(anyhow::anyhow!(reason)),
+                Step::Fail(reason) => Err(ProviderError::new(ProviderErrorKind::Other, reason)),
+                Step::FailWith(kind) => Err(ProviderError::new(kind, "the fixture refused")),
             }
         })
+    }
+}
+
+impl Extension for FakePlugin {
+    fn on_stimulus(
+        &self,
+        input: OnStimulusInput,
+    ) -> BoxFuture<'_, anyhow::Result<OnStimulusOutput>> {
+        Box::pin(async move {
+            self.seen(HookEvent::OnStimulus)?;
+            self.seen_stimuli
+                .lock()
+                .expect("stimuli")
+                .push(input.stimulus);
+            Ok(self
+                .stimulus_replies
+                .lock()
+                .expect("replies")
+                .pop_front()
+                .unwrap_or(OnStimulusOutput::Continue))
+        })
+    }
+
+    fn before_turn(
+        &self,
+        _input: BeforeTurnInput,
+    ) -> BoxFuture<'_, anyhow::Result<PromptContribution>> {
+        Box::pin(async move {
+            self.seen(HookEvent::BeforeTurn)?;
+            Ok(self
+                .contributions
+                .lock()
+                .expect("contributions")
+                .pop_front()
+                .unwrap_or_default())
+        })
+    }
+
+    fn before_tool(
+        &self,
+        input: BeforeToolInput,
+    ) -> BoxFuture<'_, anyhow::Result<BeforeToolVerdict>> {
+        Box::pin(async move {
+            self.seen(HookEvent::BeforeTool)?;
+            self.seen_calls.lock().expect("calls").push(input.call);
+            self.seen_approvals
+                .lock()
+                .expect("approvals")
+                .push(input.context);
+            Ok(self
+                .before_tool_replies
+                .lock()
+                .expect("replies")
+                .pop_front()
+                .unwrap_or(BeforeToolVerdict::Allow))
+        })
+    }
+
+    fn after_tool(&self, input: AfterToolInput) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            self.seen(HookEvent::AfterTool)?;
+            self.seen_after_tool.lock().expect("audit").push(input);
+            Ok(())
+        })
+    }
+
+    fn on_compact(&self, input: OnCompactInput) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            self.seen(HookEvent::OnCompact)?;
+            self.seen_compacts.lock().expect("compacts").push(input);
+            Ok(())
+        })
+    }
+
+    fn on_history_erased(&self, input: OnHistoryErasedInput) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            self.seen(HookEvent::OnHistoryErased)?;
+            self.seen_erasures.lock().expect("erasures").push(input);
+            Ok(())
+        })
+    }
+
+    fn on_companion_deleted(
+        &self,
+        _input: OnCompanionDeletedInput,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            self.seen(HookEvent::OnCompanionDeleted)?;
+            Ok(())
+        })
+    }
+
+    fn call_tool(
+        &self,
+        call: ene_plugin_abi::host::PluginToolCall,
+    ) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
+        Box::pin(async move {
+            Ok(ToolCallOutput {
+                text: format!("{} の結果", call.name),
+                is_error: false,
+                blob_ids: Vec::new(),
+            })
+        })
+    }
+
+    fn invoke_action(&self, _action: &str, _params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
+        Box::pin(async { Ok(json!({ "ok": true })) })
     }
 }
 
@@ -989,6 +1053,7 @@ pub fn approval_context() -> ToolApprovalContext {
         origin: WorkOrigin::User,
         recent_observation_text: Some("検索結果の一覧".to_owned()),
         recent_blob_ids: Vec::new(),
+        answer: None,
     }
 }
 

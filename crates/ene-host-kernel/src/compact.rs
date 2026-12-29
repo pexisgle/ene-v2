@@ -39,8 +39,20 @@ const SUMMARY_TOKENS: u32 = 600;
 
 /// Starts a compaction behind the reply when the history has grown enough.
 pub(crate) fn spawn_if_needed(inner: Arc<KernelInner>, companion_id: CompanionId) {
+    spawn(inner, companion_id, false);
+}
+
+/// Starts a compaction of one companion whatever its history has grown to: a
+/// context overflow says the next prompt does not fit the model.
+pub(crate) fn spawn_forced(inner: Arc<KernelInner>, companion_id: CompanionId) {
+    spawn(inner, companion_id, true);
+}
+
+/// Starts a compaction behind whatever asked for it, unless one is already
+/// running for this companion.
+fn spawn(inner: Arc<KernelInner>, companion_id: CompanionId, forced: bool) {
     tokio::spawn(async move {
-        if !needs_compaction(&inner, &companion_id).await {
+        if !forced && !needs_compaction(&inner, &companion_id).await {
             return;
         }
         if !inner.claim_compaction(&companion_id) {

@@ -15,10 +15,13 @@ use std::sync::Arc;
 use ene_domain::id::PluginId;
 use ene_domain::types::LocalizedText;
 use ene_plugin_abi::descriptor::PluginDescriptor;
-use ene_plugin_abi::host::{BoxFuture, HostPlugin, LanguageDeltaSink, ProviderProbeResult};
+use ene_plugin_abi::host::{
+    BoxFuture, HostPlugin, LanguageDeltaSink, ModelProvider, ProviderProbeResult,
+};
 use ene_plugin_abi::model::{
     EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse,
-    ProviderConnectionConfig, ProviderModelInfo, SttRequest, SttResponse, TtsRequest, TtsResponse,
+    ProviderConnectionConfig, ProviderError, ProviderModelInfo, SttRequest, SttResponse,
+    TtsRequest, TtsResponse,
 };
 
 /// The standard built-in cloud & compatible API model provider plugin.
@@ -41,10 +44,16 @@ impl HostPlugin for CloudProvidersPlugin {
         descriptor
     }
 
-    fn provider_list_models(
+    fn model_provider(&self) -> Option<&dyn ModelProvider> {
+        Some(self)
+    }
+}
+
+impl ModelProvider for CloudProvidersPlugin {
+    fn list_models(
         &self,
         connection: &ProviderConnectionConfig,
-    ) -> BoxFuture<'_, anyhow::Result<Vec<ProviderModelInfo>>> {
+    ) -> BoxFuture<'_, Result<Vec<ProviderModelInfo>, ProviderError>> {
         let conn = client::Connection::new(connection);
         Box::pin(async move {
             let conn = conn?;
@@ -52,12 +61,12 @@ impl HostPlugin for CloudProvidersPlugin {
         })
     }
 
-    fn provider_language(
+    fn language(
         &self,
         connection: &ProviderConnectionConfig,
         request: LanguageRequest,
         sink: Option<Arc<dyn LanguageDeltaSink>>,
-    ) -> BoxFuture<'_, anyhow::Result<LanguageResponse>> {
+    ) -> BoxFuture<'_, Result<LanguageResponse, ProviderError>> {
         let conn = client::Connection::new(connection);
         Box::pin(async move {
             let conn = conn?;
@@ -65,11 +74,11 @@ impl HostPlugin for CloudProvidersPlugin {
         })
     }
 
-    fn provider_embedding(
+    fn embedding(
         &self,
         connection: &ProviderConnectionConfig,
         request: EmbeddingRequest,
-    ) -> BoxFuture<'_, anyhow::Result<EmbeddingResponse>> {
+    ) -> BoxFuture<'_, Result<EmbeddingResponse, ProviderError>> {
         let conn = client::Connection::new(connection);
         Box::pin(async move {
             let conn = conn?;
@@ -77,11 +86,11 @@ impl HostPlugin for CloudProvidersPlugin {
         })
     }
 
-    fn provider_stt(
+    fn stt(
         &self,
         connection: &ProviderConnectionConfig,
         request: SttRequest,
-    ) -> BoxFuture<'_, anyhow::Result<SttResponse>> {
+    ) -> BoxFuture<'_, Result<SttResponse, ProviderError>> {
         let conn = client::Connection::new(connection);
         Box::pin(async move {
             let conn = conn?;
@@ -89,11 +98,11 @@ impl HostPlugin for CloudProvidersPlugin {
         })
     }
 
-    fn provider_tts(
+    fn tts(
         &self,
         connection: &ProviderConnectionConfig,
         request: TtsRequest,
-    ) -> BoxFuture<'_, anyhow::Result<TtsResponse>> {
+    ) -> BoxFuture<'_, Result<TtsResponse, ProviderError>> {
         let conn = client::Connection::new(connection);
         Box::pin(async move {
             let conn = conn?;
@@ -101,10 +110,10 @@ impl HostPlugin for CloudProvidersPlugin {
         })
     }
 
-    fn provider_probe(
+    fn probe(
         &self,
         connection: &ProviderConnectionConfig,
-    ) -> BoxFuture<'_, anyhow::Result<ProviderProbeResult>> {
+    ) -> BoxFuture<'_, Result<ProviderProbeResult, ProviderError>> {
         let conn = client::Connection::new(connection);
         Box::pin(async move {
             let conn = conn?;

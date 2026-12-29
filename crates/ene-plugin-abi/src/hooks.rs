@@ -1,16 +1,15 @@
-//! The input and output types of every standard hook, plus the tagged
-//! [`HookInput`] / [`HookOutput`] envelopes the kernel and the RPC adapter
-//! pass around. The safety invariants (veto, fail-closed, frozen calls) are
-//! enforced by the kernel over these types; see `docs/design/plugins.md` 3.
+//! The input and output types of every standard hook. Each hook is a typed
+//! method of [`crate::host::Extension`], so a hook cannot answer another hook's
+//! output. The safety invariants (veto, fail-closed, frozen calls) are enforced
+//! by the kernel over these types; see `docs/design/plugins.md` 3.
 
-use ene_domain::id::{BlobId, CompanionId, InteractionId, MessageId, WorkSessionId};
+use ene_domain::id::{BlobId, CompanionId, MessageId, WorkSessionId};
 use ene_domain::safety::{
-    FrozenCall, InteractionRequest, Stimulus, StimulusPatch, ToolApprovalContext,
+    Answerer, FrozenCall, InteractionChoice, Stimulus, StimulusPatch, ToolApprovalContext,
 };
-use ene_domain::types::SpeakerKind;
+use ene_domain::types::{LocalizedText, SpeakerKind};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 /// The input of an `on_stimulus` hook.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -63,45 +62,42 @@ pub struct BeforeToolInput {
     pub context: ToolApprovalContext,
 }
 
-/// What a `before_tool` hook may answer. One `Deny` is final (veto).
+/// What a `before_tool` hook may answer. The kernel takes the strictest verdict
+/// of the whole chain (`Allow` < `Ask` < `Deny`), so one `Deny` is final.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum BeforeToolOutput {
-    Continue,
-    Deny {
-        reason: String,
-    },
-    /// Park the call and wait for an answer to this request.
-    Suspend {
-        request: InteractionRequest,
-    },
-}
-
-/// The input of `resume_interaction`, called once an `InteractionRequest`
-/// has been answered. Carries the frozen call and the original request so
-/// the hook can restore its decision after a restart.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ResumeInteractionInput {
-    pub interaction_id: InteractionId,
-    pub call: FrozenCall,
-    pub request: InteractionRequest,
-    /// The id of the chosen [`ene_domain::safety::InteractionChoice`].
-    pub choice_id: String,
-}
-
-/// What `resume_interaction` may answer.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ResumeInteractionOutput {
-    Continue,
+pub enum BeforeToolVerdict {
+    Allow,
+    Ask(AskRequest),
     Deny { reason: String },
+}
+
+/// One confirmation a `before_tool` hook asks for. The kernel builds the card,
+/// saves it and resumes the call; the hook only says what to ask and of whom.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AskRequest {
+    pub reason: LocalizedText,
+    pub answerer: Answerer,
+    /// The wider scopes this hook offers to allow at once, usually empty.
+    #[serde(default)]
+    pub choices: Vec<InteractionChoice>,
+}
+
+/// How a tool call ended. `Denied` and `Cancelled` mean it never ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutcome {
+    Succeeded,
+    Failed,
+    Denied,
+    Cancelled,
 }
 
 /// The input of an `after_tool` hook (notification only, no output).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AfterToolInput {
     pub call: FrozenCall,
-    pub succeeded: bool,
+    pub outcome: ToolOutcome,
     pub duration_ms: u64,
     #[serde(default)]
     pub summary: Option<String>,
@@ -126,15 +122,6 @@ pub struct OnCompactInput {
     pub start_message_id: MessageId,
     pub end_message_id: MessageId,
     pub messages: Vec<CompactMessage>,
-}
-
-/// The input of an `on_action` hook: one `POST /v1/plugins/{id}/action`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct OnActionInput {
-    /// The action name, e.g. `memory.list`.
-    pub action: String,
-    #[serde(default)]
-    pub params: Value,
 }
 
 /// How much history an erase removed.
@@ -162,37 +149,6 @@ pub struct OnCompanionDeletedInput {
     pub companion_id: CompanionId,
 }
 
-/// Every hook input, tagged by the event that carries it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "event", content = "input", rename_all = "snake_case")]
-pub enum HookInput {
-    OnStimulus(OnStimulusInput),
-    BeforeTurn(BeforeTurnInput),
-    BeforeTool(BeforeToolInput),
-    AfterTool(AfterToolInput),
-    OnCompact(OnCompactInput),
-    OnAction(OnActionInput),
-    OnHistoryErased(OnHistoryErasedInput),
-    OnCompanionDeleted(OnCompanionDeletedInput),
-}
-
-/// Every hook output, tagged by the event that carries it. The notification
-/// hooks (`after_tool`, `on_compact`, `on_history_erased`,
-/// `on_companion_deleted`) answer with their tag alone: only `Ok` / `Err`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "event", content = "output", rename_all = "snake_case")]
-pub enum HookOutput {
-    OnStimulus(OnStimulusOutput),
-    BeforeTurn(PromptContribution),
-    BeforeTool(BeforeToolOutput),
-    AfterTool,
-    OnCompact,
-    /// `on_action` answers with any JSON.
-    OnAction(Value),
-    OnHistoryErased,
-    OnCompanionDeleted,
-}
-
 /// The result of one tool run, returned to the model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolCallOutput {
@@ -207,8 +163,7 @@ pub struct ToolCallOutput {
 mod tests {
     use super::*;
     use ene_domain::id::WorkRunId;
-    use ene_domain::safety::{Answerer, CallScope, CallTarget};
-    use ene_domain::types::{Risk, WorkOrigin};
+    use ene_domain::safety::{CallScope, CallTarget};
     use serde_json::json;
 
     fn frozen_call() -> FrozenCall {
@@ -223,44 +178,12 @@ mod tests {
         )
     }
 
-    fn approval_context() -> ToolApprovalContext {
-        ToolApprovalContext {
-            work_session_id: WorkSessionId::new_uuid(),
-            goal: "fix the test".to_owned(),
-            origin: WorkOrigin::User,
-            recent_observation_text: None,
-            recent_blob_ids: Vec::new(),
-        }
-    }
-
-    fn interaction_request() -> InteractionRequest {
-        InteractionRequest {
+    fn ask_request() -> AskRequest {
+        AskRequest {
+            reason: LocalizedText::Plain("Send?".to_owned()),
             answerer: Answerer::User,
-            title: ene_domain::types::LocalizedText::Plain("Send?".to_owned()),
-            source_label: "ene.approval".to_owned(),
-            operation: "mail.send".to_owned(),
-            subjects: Vec::new(),
-            arguments_json: "{}".to_owned(),
-            risk: Risk::External,
-            command: false,
             choices: Vec::new(),
-            ttl_seconds: None,
         }
-    }
-
-    #[test]
-    fn hook_input_is_tagged_by_event() -> anyhow::Result<()> {
-        let input = HookInput::BeforeTool(BeforeToolInput {
-            call: frozen_call(),
-            context: approval_context(),
-        });
-        let value = serde_json::to_value(&input)?;
-        assert_eq!(value["event"], json!("before_tool"));
-        assert!(value["input"]["call"].is_object());
-        assert!(value["input"]["context"].is_object());
-        let decoded: HookInput = serde_json::from_value(value)?;
-        assert_eq!(decoded, input);
-        Ok(())
     }
 
     #[test]
@@ -284,82 +207,42 @@ mod tests {
     }
 
     #[test]
-    fn before_tool_output_deny_and_suspend_roundtrip() -> anyhow::Result<()> {
-        let deny = BeforeToolOutput::Deny {
+    fn before_tool_verdicts_roundtrip() -> anyhow::Result<()> {
+        let deny = BeforeToolVerdict::Deny {
             reason: "external send".to_owned(),
         };
         let value = serde_json::to_value(&deny)?;
         assert_eq!(value["deny"]["reason"], json!("external send"));
-        assert_eq!(serde_json::from_value::<BeforeToolOutput>(value)?, deny);
+        assert_eq!(serde_json::from_value::<BeforeToolVerdict>(value)?, deny);
 
-        let suspend = BeforeToolOutput::Suspend {
-            request: interaction_request(),
-        };
-        let value = serde_json::to_value(&suspend)?;
-        assert_eq!(value["suspend"]["request"]["answerer"], json!("user"));
-        assert_eq!(serde_json::from_value::<BeforeToolOutput>(value)?, suspend);
+        let ask = BeforeToolVerdict::Ask(ask_request());
+        let value = serde_json::to_value(&ask)?;
+        assert_eq!(value["ask"]["answerer"], json!("user"));
+        assert_eq!(serde_json::from_value::<BeforeToolVerdict>(value)?, ask);
         assert_eq!(
-            serde_json::to_value(BeforeToolOutput::Continue)?,
-            json!("continue")
+            serde_json::to_value(BeforeToolVerdict::Allow)?,
+            json!("allow")
         );
         Ok(())
     }
 
     #[test]
-    fn hook_output_covers_every_event() -> anyhow::Result<()> {
-        let cases: Vec<(HookOutput, &str)> = vec![
-            (
-                HookOutput::OnStimulus(OnStimulusOutput::Continue),
-                "on_stimulus",
-            ),
-            (
-                HookOutput::BeforeTurn(PromptContribution::default()),
-                "before_turn",
-            ),
-            (
-                HookOutput::BeforeTool(BeforeToolOutput::Continue),
-                "before_tool",
-            ),
-            (HookOutput::AfterTool, "after_tool"),
-            (HookOutput::OnCompact, "on_compact"),
-            (HookOutput::OnAction(json!({"ok": true})), "on_action"),
-            (HookOutput::OnHistoryErased, "on_history_erased"),
-            (HookOutput::OnCompanionDeleted, "on_companion_deleted"),
-        ];
-        for (output, event) in cases {
-            let value = serde_json::to_value(&output)?;
-            assert_eq!(value["event"], json!(event), "{event}");
-            let decoded: HookOutput = serde_json::from_value(value)?;
-            assert_eq!(decoded, output, "{event}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn resume_interaction_roundtrips() -> anyhow::Result<()> {
-        let input = ResumeInteractionInput {
-            interaction_id: InteractionId::new_uuid(),
+    fn after_tool_says_whether_the_call_ran() -> anyhow::Result<()> {
+        let input = AfterToolInput {
             call: frozen_call(),
-            request: interaction_request(),
-            choice_id: "allow".to_owned(),
+            outcome: ToolOutcome::Denied,
+            duration_ms: 3,
+            summary: None,
         };
         let value = serde_json::to_value(&input)?;
-        let decoded: ResumeInteractionInput = serde_json::from_value(value)?;
-        assert_eq!(decoded, input);
-
-        let deny = ResumeInteractionOutput::Deny {
-            reason: "no".to_owned(),
-        };
-        assert_eq!(
-            serde_json::from_value::<ResumeInteractionOutput>(serde_json::to_value(&deny)?)?,
-            deny
-        );
+        assert_eq!(value["outcome"], json!("denied"));
+        assert_eq!(serde_json::from_value::<AfterToolInput>(value)?, input);
         Ok(())
     }
 
     #[test]
     fn compact_and_erase_inputs_roundtrip() -> anyhow::Result<()> {
-        let compact = HookInput::OnCompact(OnCompactInput {
+        let compact = OnCompactInput {
             companion_id: CompanionId::from("ene"),
             start_message_id: MessageId::new_uuid(),
             end_message_id: MessageId::new_uuid(),
@@ -370,18 +253,21 @@ mod tests {
                 text: "hi".to_owned(),
                 created_at: "2026-01-01T00:00:00Z".to_owned(),
             }],
-        });
+        };
         let value = serde_json::to_value(&compact)?;
-        assert_eq!(value["event"], json!("on_compact"));
-        assert_eq!(serde_json::from_value::<HookInput>(value)?, compact);
+        assert_eq!(value["messages"][0]["text"], json!("hi"));
+        assert_eq!(serde_json::from_value::<OnCompactInput>(value)?, compact);
 
-        let erased = HookInput::OnHistoryErased(OnHistoryErasedInput {
+        let erased = OnHistoryErasedInput {
             scope: EraseScope::All,
             companion_id: None,
-        });
+        };
         let value = serde_json::to_value(&erased)?;
-        assert_eq!(value["input"]["scope"], json!("all"));
-        assert_eq!(serde_json::from_value::<HookInput>(value)?, erased);
+        assert_eq!(value["scope"], json!("all"));
+        assert_eq!(
+            serde_json::from_value::<OnHistoryErasedInput>(value)?,
+            erased
+        );
         Ok(())
     }
 
@@ -403,16 +289,16 @@ mod tests {
 
     #[test]
     fn before_turn_input_and_contribution_roundtrip() -> anyhow::Result<()> {
-        let input = HookInput::BeforeTurn(BeforeTurnInput {
+        let input = BeforeTurnInput {
             companion_id: CompanionId::from("ene"),
             is_work_session: false,
             work_session_id: None,
             user_text: Some("hello".to_owned()),
             recent_summary: None,
-        });
+        };
         let value = serde_json::to_value(&input)?;
-        assert_eq!(value["event"], json!("before_turn"));
-        assert_eq!(serde_json::from_value::<HookInput>(value)?, input);
+        assert_eq!(value["is_work_session"], json!(false));
+        assert_eq!(serde_json::from_value::<BeforeTurnInput>(value)?, input);
 
         let contribution = PromptContribution {
             static_prefix: Some("prefix".to_owned()),

@@ -9,16 +9,20 @@ mod support;
 
 use ene_domain::{
     id::{CompanionId, PluginId},
-    safety::{Stimulus, StimulusKind, StimulusPatch},
-    types::{Risk, SpeakerKind, ToolExposure, Urgency},
+    safety::{
+        Answerer, ApprovalAnswer, InteractionChoice, InteractionChoiceStyle, Stimulus,
+        StimulusKind, StimulusPatch, ToolApprovalContext,
+    },
+    types::{LocalizedText, Risk, SpeakerKind, ToolExposure, Urgency},
 };
 use ene_host_kernel::{
     BeforeToolDecision, InteractionAnswer,
     plugins::{OnStimulusOutcome, PluginRegistry},
 };
 use ene_plugin_abi::{
-    descriptor::HookEvent,
-    hooks::{BeforeToolOutput, EraseScope, OnStimulusOutput},
+    descriptor::{HookEvent, HookSubscription, PluginDescriptor},
+    hooks::{AskRequest, BeforeToolVerdict, EraseScope, OnStimulusOutput, ToolOutcome},
+    host::{Extension, HostPlugin},
     model::MessagePart,
 };
 use ene_protocol::control::{ServerControlMessage, TurnPhase};
@@ -42,6 +46,55 @@ async fn registry_of(plugins: Vec<(Arc<FakePlugin>, bool)>) -> Arc<PluginRegistr
     registry
 }
 
+/// One `Ask` a test hook answers with, and the wider choices it offers.
+fn ask(reason: &str, answerer: Answerer, choices: &[&str]) -> BeforeToolVerdict {
+    BeforeToolVerdict::Ask(AskRequest {
+        reason: LocalizedText::Plain(reason.to_owned()),
+        answerer,
+        choices: choices
+            .iter()
+            .map(|id| InteractionChoice {
+                id: (*id).to_owned(),
+                label: LocalizedText::Plain((*id).to_owned()),
+                style: InteractionChoiceStyle::Primary,
+                detail: None,
+            })
+            .collect(),
+    })
+}
+
+/// The context of a second run, where the hooks are told who answered.
+fn answered(answerer: Answerer, choice_id: Option<&str>) -> ToolApprovalContext {
+    ToolApprovalContext {
+        answer: Some(ApprovalAnswer {
+            answerer,
+            choice_id: choice_id.map(str::to_owned),
+        }),
+        ..approval_context()
+    }
+}
+
+/// What the chain asks before anyone has answered.
+async fn asked(registry: &PluginRegistry) -> BeforeToolDecision {
+    registry
+        .run_before_tool(
+            &frozen_call(),
+            &approval_context(),
+            &CancellationToken::new(),
+        )
+        .await
+}
+
+/// What the chain decides on the second run, once someone answered.
+async fn answered_run(
+    registry: &PluginRegistry,
+    answer: ToolApprovalContext,
+) -> BeforeToolDecision {
+    registry
+        .run_before_tool(&frozen_call(), &answer, &CancellationToken::new())
+        .await
+}
+
 fn observation(urgency: Urgency) -> Stimulus {
     Stimulus {
         id: "obs-1".to_owned(),
@@ -63,12 +116,12 @@ async fn a_later_allow_cannot_overturn_a_deny() {
     let allow = Arc::new(
         FakePlugin::hook("a.allow")
             .registering_on(&[HookEvent::BeforeTool], false, 100)
-            .answering_before_tool(vec![BeforeToolOutput::Continue]),
+            .answering_before_tool(vec![BeforeToolVerdict::Allow]),
     );
     let deny = Arc::new(
         FakePlugin::hook("b.deny")
             .registering_on(&[HookEvent::BeforeTool], false, 200)
-            .answering_before_tool(vec![BeforeToolOutput::Deny {
+            .answering_before_tool(vec![BeforeToolVerdict::Deny {
                 reason: "外部への送信は確認が要ります".to_owned(),
             }]),
     );
@@ -95,7 +148,7 @@ async fn a_deny_stops_the_rest_of_the_chain() {
     let deny = Arc::new(
         FakePlugin::hook("a.deny")
             .registering_on(&[HookEvent::BeforeTool], false, 100)
-            .answering_before_tool(vec![BeforeToolOutput::Deny {
+            .answering_before_tool(vec![BeforeToolVerdict::Deny {
                 reason: "no".to_owned(),
             }]),
     );
@@ -117,12 +170,334 @@ async fn a_deny_stops_the_rest_of_the_chain() {
 }
 
 #[tokio::test]
+async fn an_ask_earlier_in_the_chain_never_hides_a_later_deny() {
+    let earlier = Arc::new(
+        FakePlugin::hook("a.ask")
+            .registering_on(&[HookEvent::BeforeTool], false, 100)
+            .answering_before_tool(vec![ask("メールを送ってよいか", Answerer::Companion, &[])]),
+    );
+    let deny = Arc::new(
+        FakePlugin::hook("b.deny")
+            .registering_on(&[HookEvent::BeforeTool], false, 200)
+            .answering_before_tool(vec![BeforeToolVerdict::Deny {
+                reason: "決済は取り消せません".to_owned(),
+            }]),
+    );
+    let registry = registry_of(vec![(earlier, true), (deny, true)]).await;
+
+    let decision = registry
+        .run_before_tool(
+            &frozen_call(),
+            &approval_context(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(decision, BeforeToolDecision::Deny(_)),
+        "one Deny is final, whatever an earlier hook asked: {decision:?}"
+    );
+}
+
+/// A plugin that declares a critical `before_tool` hook and never implements it.
+struct DeclaresOnly;
+
+impl HostPlugin for DeclaresOnly {
+    fn descriptor(&self) -> PluginDescriptor {
+        let mut descriptor = PluginDescriptor::new(
+            PluginId::from("a.declares"),
+            LocalizedText::Plain("declares".to_owned()),
+            "1.0.0",
+            LocalizedText::Plain("a test plugin".to_owned()),
+        );
+        descriptor.hooks = vec![HookSubscription {
+            event: HookEvent::BeforeTool,
+            kinds: Vec::new(),
+            critical: true,
+            priority: 100,
+            timeout_ms: 1_000,
+        }];
+        descriptor
+    }
+
+    fn extension(&self) -> Option<&dyn Extension> {
+        Some(self)
+    }
+}
+
+impl Extension for DeclaresOnly {}
+
+#[tokio::test]
+async fn a_critical_tool_hook_that_never_answers_refuses_the_call() {
+    let store = CoreStore::open_in_memory().await.expect("memory store");
+    let registry = PluginRegistry::load(store).await.expect("registry");
+    registry
+        .register(Arc::new(DeclaresOnly), true)
+        .await
+        .expect("registered");
+
+    let decision = registry
+        .run_before_tool(
+            &frozen_call(),
+            &approval_context(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(decision, BeforeToolDecision::Deny(_)),
+        "a critical hook that says nothing must fail closed: {decision:?}"
+    );
+}
+
+/// The two hooks tests 3 to 5 use: one the companion may answer, offering a
+/// wider choice, then one only the person may answer.
+fn two_asks(
+    first: Vec<BeforeToolVerdict>,
+    second: Vec<BeforeToolVerdict>,
+) -> Vec<(Arc<FakePlugin>, bool)> {
+    vec![
+        (
+            Arc::new(
+                FakePlugin::hook(APPROVAL)
+                    .registering_on(&[HookEvent::BeforeTool], true, 100)
+                    .answering_before_tool(first),
+            ),
+            true,
+        ),
+        (
+            Arc::new(
+                FakePlugin::hook(PAYMENT)
+                    .registering_on(&[HookEvent::BeforeTool], true, 200)
+                    .answering_before_tool(second),
+            ),
+            true,
+        ),
+    ]
+}
+
+const APPROVAL: &str = "a.approval";
+const PAYMENT: &str = "b.payment";
+
+#[tokio::test]
+async fn two_asks_become_one_confirmation_the_person_must_answer() {
+    let registry = registry_of(two_asks(
+        vec![ask(
+            "作業フォルダーの外に書きます",
+            Answerer::Companion,
+            &["folder"],
+        )],
+        vec![ask("支払います", Answerer::User, &[])],
+    ))
+    .await;
+
+    let decision = registry
+        .run_before_tool(
+            &frozen_call(),
+            &approval_context(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        decision,
+        BeforeToolDecision::Ask {
+            answerer: Answerer::User,
+            reasons: vec![
+                LocalizedText::Plain("作業フォルダーの外に書きます".to_owned()),
+                LocalizedText::Plain("支払います".to_owned()),
+            ],
+            choices: vec![InteractionChoice {
+                id: "a.approval/folder".to_owned(),
+                label: LocalizedText::Plain("folder".to_owned()),
+                style: InteractionChoiceStyle::Primary,
+                detail: None,
+            }],
+        },
+        "one card asks both, in hook order, and only the person can answer it"
+    );
+}
+
+#[tokio::test]
+async fn the_persons_own_answer_settles_every_ask() {
+    let registry = registry_of(two_asks(
+        vec![
+            ask(
+                "作業フォルダーの外に書きます",
+                Answerer::Companion,
+                &["folder"],
+            ),
+            ask(
+                "作業フォルダーの外に書きます",
+                Answerer::Companion,
+                &["folder"],
+            ),
+        ],
+        vec![
+            ask("支払います", Answerer::User, &[]),
+            ask("支払います", Answerer::User, &[]),
+        ],
+    ))
+    .await;
+    assert!(matches!(
+        asked(&registry).await,
+        BeforeToolDecision::Ask { .. }
+    ));
+
+    let decision = answered_run(
+        &registry,
+        answered(Answerer::User, Some("a.approval/folder")),
+    )
+    .await;
+    assert_eq!(
+        decision,
+        BeforeToolDecision::Allow,
+        "the person answered both asks, so nothing is left to ask"
+    );
+}
+
+#[tokio::test]
+async fn a_companion_answer_leaves_the_persons_ask_open() {
+    let registry = registry_of(two_asks(
+        vec![
+            ask(
+                "作業フォルダーの外に書きます",
+                Answerer::Companion,
+                &["folder"],
+            ),
+            ask(
+                "作業フォルダーの外に書きます",
+                Answerer::Companion,
+                &["folder"],
+            ),
+        ],
+        vec![
+            ask("支払います", Answerer::User, &[]),
+            ask("支払います", Answerer::User, &[]),
+        ],
+    ))
+    .await;
+    assert!(matches!(
+        asked(&registry).await,
+        BeforeToolDecision::Ask { .. }
+    ));
+
+    let decision = answered_run(&registry, answered(Answerer::Companion, None)).await;
+    assert_eq!(
+        decision,
+        BeforeToolDecision::Ask {
+            answerer: Answerer::User,
+            reasons: vec![LocalizedText::Plain("支払います".to_owned())],
+            choices: Vec::new(),
+        },
+        "the head may only absorb what it was asked to absorb"
+    );
+}
+
+#[tokio::test]
+async fn a_deny_on_the_second_run_still_refuses_an_answered_call() {
+    let registry = registry_of(two_asks(
+        vec![BeforeToolVerdict::Allow, BeforeToolVerdict::Allow],
+        vec![
+            ask("支払います", Answerer::User, &[]),
+            BeforeToolVerdict::Deny {
+                reason: "残高が足りません".to_owned(),
+            },
+        ],
+    ))
+    .await;
+    assert!(matches!(
+        asked(&registry).await,
+        BeforeToolDecision::Ask { .. }
+    ));
+
+    let decision = answered_run(&registry, answered(Answerer::User, None)).await;
+    assert_eq!(
+        decision,
+        BeforeToolDecision::Deny("残高が足りません".to_owned()),
+        "an answer never overrules a veto that arrives with it"
+    );
+}
+
+#[tokio::test]
+async fn a_critical_plugin_that_went_down_refuses_an_answered_call() {
+    let registry = registry_of(two_asks(
+        vec![BeforeToolVerdict::Allow],
+        vec![BeforeToolVerdict::Allow],
+    ))
+    .await;
+    registry.mark_tripped(&PluginId::from(APPROVAL), "the breaker stopped it");
+
+    let decision = answered_run(&registry, answered(Answerer::User, None)).await;
+    assert!(
+        matches!(decision, BeforeToolDecision::Deny(ref reason) if reason.contains(APPROVAL)),
+        "an answer does not let a critical guard off the hook: {decision:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_hook_sees_only_the_choice_it_offered() {
+    let approval = Arc::new(
+        FakePlugin::hook(APPROVAL)
+            .registering_on(&[HookEvent::BeforeTool], true, 100)
+            .answering_before_tool(vec![
+                ask(
+                    "作業フォルダーの外に書きます",
+                    Answerer::Companion,
+                    &["folder"],
+                ),
+                ask(
+                    "作業フォルダーの外に書きます",
+                    Answerer::Companion,
+                    &["folder"],
+                ),
+            ]),
+    );
+    let payment = Arc::new(
+        FakePlugin::hook(PAYMENT)
+            .registering_on(&[HookEvent::BeforeTool], true, 200)
+            .answering_before_tool(vec![
+                ask("支払います", Answerer::User, &[]),
+                ask("支払います", Answerer::User, &[]),
+            ]),
+    );
+    let registry = registry_of(vec![(approval.clone(), true), (payment.clone(), true)]).await;
+    assert!(matches!(
+        asked(&registry).await,
+        BeforeToolDecision::Ask { .. }
+    ));
+    let decision = answered_run(
+        &registry,
+        answered(Answerer::User, Some("a.approval/folder")),
+    )
+    .await;
+    assert_eq!(decision, BeforeToolDecision::Allow);
+
+    let seen = approval.seen_approvals.lock().expect("approvals");
+    assert_eq!(seen[0].answer, None, "the first run carries no answer");
+    assert_eq!(
+        seen[1]
+            .answer
+            .as_ref()
+            .and_then(|answer| answer.choice_id.as_deref()),
+        Some("folder"),
+        "the hook that offered the choice gets it back under its own name"
+    );
+    let seen = payment.seen_approvals.lock().expect("approvals");
+    assert_eq!(
+        seen[1]
+            .answer
+            .as_ref()
+            .and_then(|answer| answer.choice_id.as_ref()),
+        None,
+        "another plugin's choice is never its own permission"
+    );
+}
+
+#[tokio::test]
 async fn a_critical_hook_that_is_not_loaded_refuses_the_call() {
     let store = CoreStore::open_in_memory().await.expect("memory store");
     let approval = Arc::new(
         FakePlugin::hook("ene.approval")
             .registering_on(&[HookEvent::BeforeTool], true, 100)
-            .answering_before_tool(vec![BeforeToolOutput::Continue]),
+            .answering_before_tool(vec![BeforeToolVerdict::Allow]),
     );
     {
         let registry = Arc::new(PluginRegistry::load(store.clone()).await.expect("registry"));
@@ -151,7 +526,7 @@ async fn a_tripped_critical_plugin_refuses_the_call() {
     let approval = Arc::new(
         FakePlugin::hook("ene.approval")
             .registering_on(&[HookEvent::BeforeTool], true, 100)
-            .answering_before_tool(vec![BeforeToolOutput::Continue]),
+            .answering_before_tool(vec![BeforeToolVerdict::Allow]),
     );
     let registry = registry_of(vec![(approval, true)]).await;
     registry.mark_tripped(&PluginId::from("ene.approval"), "the breaker stopped it");
@@ -213,7 +588,7 @@ async fn a_disabled_critical_plugin_stops_blocking() {
     let approval = Arc::new(
         FakePlugin::hook("ene.approval")
             .registering_on(&[HookEvent::BeforeTool], true, 100)
-            .answering_before_tool(vec![BeforeToolOutput::Continue]),
+            .answering_before_tool(vec![BeforeToolVerdict::Allow]),
     );
     let registry = registry_of(vec![(approval, true)]).await;
     registry
@@ -772,51 +1147,12 @@ fn tool_results(provider: &FakePlugin) -> String {
 }
 
 #[tokio::test]
-async fn a_deny_blocks_a_pinned_tool_before_the_head_runs_it() {
-    let memory = Arc::new(FakePlugin::hook("a.memory").with_tools(vec![head_tool(
-        "memory",
-        false,
-        Risk::ReadOnly,
-        false,
-    )]));
-    let guard = Arc::new(
-        FakePlugin::hook("b.guard")
-            .registering_on(&[HookEvent::BeforeTool], false, 100)
-            .answering_before_tool(vec![BeforeToolOutput::Deny {
-                reason: "記憶の書き換えは確認が要ります".to_owned(),
-            }]),
+async fn a_pinned_tool_runs_and_is_audited_while_a_critical_hook_is_down() {
+    let memory = Arc::new(
+        FakePlugin::hook("a.memory")
+            .registering_on(&[HookEvent::AfterTool], false, 100)
+            .with_tools(vec![head_tool("memory", false, Risk::ReadOnly, false)]),
     );
-    let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
-        Step::Tool {
-            name: "memory",
-            arguments: json!({ "key": "favourite" }),
-        },
-        Step::Text(vec!["覚えておくね"]),
-    ]));
-    let mut harness = Harness::start_with(vec![provider.clone(), memory, guard]).await;
-
-    let events = harness.exchange("これを覚えて").await;
-
-    let results = tool_results(&provider);
-    assert!(
-        results.contains("記憶の書き換えは確認が要ります"),
-        "the head is told why its tool did not run: {results}"
-    );
-    assert!(
-        !results.contains("の結果"),
-        "a vetoed pinned tool never reaches the plugin: {results}"
-    );
-    assert_eq!(ending(&events).0, TurnPhase::Completed);
-}
-
-#[tokio::test]
-async fn a_tripped_critical_guard_blocks_a_pinned_tool() {
-    let memory = Arc::new(FakePlugin::hook("a.memory").with_tools(vec![head_tool(
-        "memory",
-        false,
-        Risk::ReadOnly,
-        false,
-    )]));
     let guard =
         Arc::new(FakePlugin::hook("b.guard").registering_on(&[HookEvent::BeforeTool], true, 100));
     let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
@@ -824,66 +1160,71 @@ async fn a_tripped_critical_guard_blocks_a_pinned_tool() {
             name: "memory",
             arguments: json!({ "key": "favourite" }),
         },
-        Step::Text(vec!["今は覚えられないね"]),
+        Step::Text(vec!["覚えておくね"]),
     ]));
-    let mut harness = Harness::start_with(vec![provider.clone(), memory, guard]).await;
+    let mut harness = Harness::start_with(vec![provider.clone(), memory.clone(), guard]).await;
     harness
         .plugins
         .mark_tripped(&PluginId::from("b.guard"), "the breaker stopped it");
-
-    harness.exchange("これを覚えて").await;
-
-    let results = tool_results(&provider);
-    assert!(
-        results.contains("b.guard"),
-        "a guard that is down still refuses the call the head would make: {results}"
-    );
-    assert!(
-        !results.contains("の結果"),
-        "a pinned tool never runs while its critical guard is down: {results}"
-    );
-}
-
-#[tokio::test]
-async fn a_suspend_never_parks_the_head_on_a_pinned_tool() {
-    let memory = Arc::new(FakePlugin::hook("a.memory").with_tools(vec![head_tool(
-        "memory",
-        false,
-        Risk::Mutating,
-        false,
-    )]));
-    let guard = Arc::new(
-        FakePlugin::hook("b.guard")
-            .registering_on(&[HookEvent::BeforeTool], false, 100)
-            .answering_before_tool(vec![BeforeToolOutput::Suspend {
-                request: user_interaction(),
-            }]),
-    );
-    let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
-        Step::Tool {
-            name: "memory",
-            arguments: json!({ "key": "favourite" }),
-        },
-        Step::Text(vec!["確認が要るみたい"]),
-    ]));
-    let mut harness = Harness::start_with(vec![provider.clone(), memory, guard]).await;
 
     let events = harness.exchange("これを覚えて").await;
 
     let results = tool_results(&provider);
     assert!(
-        results.contains("作業セッション"),
-        "the head is told where the confirmation belongs: {results}"
+        results.contains("の結果"),
+        "an approved pinned tool needs no confirmation, so it runs: {results}"
     );
+    let audit = memory.seen_after_tool.lock().expect("audit").clone();
+    assert_eq!(audit.len(), 1, "the audit still hears of a pinned tool");
+    assert_eq!(audit[0].call.tool_name(), "memory");
+    assert_eq!(audit[0].outcome, ToolOutcome::Succeeded);
+    assert_eq!(ending(&events).0, TurnPhase::Completed);
+}
+
+#[tokio::test]
+async fn the_head_is_refused_a_tool_it_was_not_given() {
+    let unapproved = Arc::new(
+        FakePlugin::hook("a.memory")
+            .registering_on(&[HookEvent::AfterTool], false, 100)
+            .with_tools(vec![head_tool("memory", false, Risk::ReadOnly, false)]),
+    );
+    let mut work = head_tool("publish", false, Risk::Mutating, false);
+    work.exposure = ToolExposure::Work;
+    let hands = Arc::new(FakePlugin::hook("b.hands").with_tools(vec![work]));
+    let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
+        Step::Tool {
+            name: "memory",
+            arguments: json!({ "key": "favourite" }),
+        },
+        Step::Tool {
+            name: "publish",
+            arguments: json!({}),
+        },
+        Step::Text(vec!["できないみたい"]),
+    ]));
+    let mut harness = Harness::start_with(vec![provider.clone(), unapproved.clone(), hands]).await;
+    harness
+        .plugins
+        .configure(&PluginId::from("a.memory"), Map::new(), true, Vec::new())
+        .await
+        .expect("the person approved nothing for the head");
+
+    harness.exchange("これとこれをやって").await;
+
+    let results = tool_results(&provider);
+    for name in ["memory", "publish"] {
+        assert!(
+            results.contains(&format!("`{name}` is not a tool the head may call")),
+            "a tool the person did not approve, and one that is not pinned at all, are both \
+             refused: {results}"
+        );
+    }
     assert!(
         !results.contains("の結果"),
-        "the head never waits on a confirmation inside a turn: {results}"
+        "neither tool ever reached a plugin: {results}"
     );
-    assert_eq!(
-        ending(&events).0,
-        TurnPhase::Completed,
-        "the turn still answers instead of parking"
-    );
+    let audit = unapproved.seen_after_tool.lock().expect("audit");
+    assert!(audit.len() == 2 && audit.iter().all(|call| call.outcome == ToolOutcome::Denied));
 }
 
 #[tokio::test]

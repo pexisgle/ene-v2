@@ -21,8 +21,8 @@ use ene_domain::id::{ClientId, PluginId};
 use ene_domain::types::LocalizedText;
 use ene_host::{HostConfig, HostServer, RunningHost};
 use ene_plugin_abi::descriptor::{HookEvent, HookSubscription, PluginDescriptor};
-use ene_plugin_abi::hooks::{HookInput, HookOutput};
-use ene_plugin_abi::host::{BoxFuture, HostPlugin};
+use ene_plugin_abi::hooks::OnCompanionDeletedInput;
+use ene_plugin_abi::host::{BoxFuture, Extension, HostPlugin};
 use ene_protocol::control::{NodeCaps, PresenceAudioCaps, PresenceCaps};
 use ene_store::credentials::SecretStore;
 use serde_json::Value;
@@ -161,7 +161,16 @@ impl HostPlugin for UnconfirmedDelete {
         descriptor
     }
 
-    fn invoke_hook(&self, _input: HookInput) -> BoxFuture<'_, anyhow::Result<HookOutput>> {
+    fn extension(&self) -> Option<&dyn Extension> {
+        Some(self)
+    }
+}
+
+impl Extension for UnconfirmedDelete {
+    fn on_companion_deleted(
+        &self,
+        _input: OnCompanionDeletedInput,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async { Err(anyhow::anyhow!("this plugin never confirms")) })
     }
 }

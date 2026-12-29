@@ -1,17 +1,20 @@
 //! The host side of the contract: [`HostPlugin`] is what every built-in
-//! Rust plugin and every resident RPC plugin adapter implements, and
-//! [`HostContext`] is the callback surface the host hands a plugin. Both are
-//! object-safe and async through [`BoxFuture`], so one kernel drives built-in
-//! and sidecar plugins identically.
+//! Rust plugin and every resident RPC plugin adapter implements, [`Extension`]
+//! is the hooks, tools and actions it offers, and [`HostContext`] is the
+//! callback surface the host hands a plugin. All are object-safe and async
+//! through [`BoxFuture`], so one kernel drives built-in and sidecar plugins
+//! identically.
 
 use crate::descriptor::{DataClass, PluginDescriptor};
 use crate::hooks::{
-    HookInput, HookOutput, ResumeInteractionInput, ResumeInteractionOutput, ToolCallOutput,
+    AfterToolInput, BeforeToolInput, BeforeToolVerdict, BeforeTurnInput, OnCompactInput,
+    OnCompanionDeletedInput, OnHistoryErasedInput, OnStimulusInput, OnStimulusOutput,
+    PromptContribution, ToolCallOutput,
 };
 use crate::model::{
     EmbeddingRequest, EmbeddingResponse, LanguageDelta, LanguageRequest, LanguageResponse,
-    ProviderConnectionConfig, ProviderEndpoint, ProviderModelInfo, SttRequest, SttResponse,
-    TtsRequest, TtsResponse,
+    ProviderConnectionConfig, ProviderError, ProviderErrorKind, ProviderModelInfo, SttRequest,
+    SttResponse, TtsRequest, TtsResponse,
 };
 use ene_domain::id::{CompanionId, MessageId, WorkRunId, WorkSessionId};
 use ene_domain::safety::{CallScope, Stimulus};
@@ -214,6 +217,17 @@ pub trait HostContext: Send + Sync {
     /// declared `stimulus_sources: true`.
     fn emit_stimulus(&self, stimulus: Stimulus) -> BoxFuture<'_, anyhow::Result<()>>;
 
+    /// The plugin's own data directory (`<state>/plugins-data/<id>/`), when
+    /// the host gave the plugin one.
+    fn data_dir(&self) -> Option<&Path>;
+}
+
+/// The callbacks a work harness reaches while it runs one `WorkRun`: the tool
+/// pipeline, its reports, its questions and its own state.
+///
+/// Only a harness is handed one, and only for the run it is working on, so an
+/// ordinary plugin has no way to reach the tool pipeline.
+pub trait WorkHost: Send + Sync {
     /// Runs one tool through the unified pipeline: hooks and approval
     /// included, whatever provides the tool.
     fn tool_call(
@@ -232,7 +246,7 @@ pub trait HostContext: Send + Sync {
     /// Loads the full definitions of the named tools.
     fn tool_load(&self, names: &[String]) -> BoxFuture<'_, anyhow::Result<Vec<ToolDef>>>;
 
-    /// Reports a work run's progress; the head relay it in the companion's
+    /// Reports a work run's progress; the head relays it in the companion's
     /// words.
     fn work_report(&self, report: WorkReportInput) -> BoxFuture<'_, anyhow::Result<()>>;
 
@@ -246,22 +260,167 @@ pub trait HostContext: Send + Sync {
 
     /// Ends a work run with its result.
     fn work_finish(&self, finish: WorkFinishInput) -> BoxFuture<'_, anyhow::Result<()>>;
+}
 
-    /// The plugin's own data directory (`<state>/plugins-data/<id>/`), when
-    /// the host gave the plugin one.
-    fn data_dir(&self) -> Option<&Path>;
+/// The `Extension` contract: the hooks, tools and actions a plugin offers, one
+/// typed method per hook.
+///
+/// Every method defaults to an `unsupported` error, never to an allowing or
+/// empty success: a plugin that declares a `critical` hook and does not answer
+/// it must fail closed.
+pub trait Extension: Send + Sync {
+    fn on_stimulus(
+        &self,
+        _input: OnStimulusInput,
+    ) -> BoxFuture<'_, anyhow::Result<OnStimulusOutput>> {
+        Box::pin(async { Err(unsupported("hook/on_stimulus")) })
+    }
+
+    fn before_turn(
+        &self,
+        _input: BeforeTurnInput,
+    ) -> BoxFuture<'_, anyhow::Result<PromptContribution>> {
+        Box::pin(async { Err(unsupported("hook/before_turn")) })
+    }
+
+    fn before_tool(
+        &self,
+        _input: BeforeToolInput,
+    ) -> BoxFuture<'_, anyhow::Result<BeforeToolVerdict>> {
+        Box::pin(async { Err(unsupported("hook/before_tool")) })
+    }
+
+    fn after_tool(&self, _input: AfterToolInput) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async { Err(unsupported("hook/after_tool")) })
+    }
+
+    fn on_compact(&self, _input: OnCompactInput) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async { Err(unsupported("hook/on_compact")) })
+    }
+
+    fn on_history_erased(&self, _input: OnHistoryErasedInput) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async { Err(unsupported("hook/on_history_erased")) })
+    }
+
+    fn on_companion_deleted(
+        &self,
+        _input: OnCompanionDeletedInput,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async { Err(unsupported("hook/on_companion_deleted")) })
+    }
+
+    /// Executes one of the plugin's own tools.
+    fn call_tool(&self, _call: PluginToolCall) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
+        Box::pin(async { Err(unsupported("tool/call")) })
+    }
+
+    /// Runs one `POST /v1/plugins/{id}/action` action.
+    fn invoke_action(&self, _action: &str, _params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
+        Box::pin(async { Err(unsupported("action/invoke")) })
+    }
+}
+
+/// The `ModelProvider` contract: the four modalities, the models one
+/// connection offers, and whether it answers at all.
+///
+/// A provider need not serve every modality, so the modality methods default
+/// to `UnsupportedInput` instead of forcing an empty answer.
+pub trait ModelProvider: Send + Sync {
+    /// Lists the models one connection of this provider offers.
+    fn list_models(
+        &self,
+        connection: &ProviderConnectionConfig,
+    ) -> BoxFuture<'_, Result<Vec<ProviderModelInfo>, ProviderError>>;
+
+    /// Runs one language call on one connection, streaming deltas to `sink`.
+    fn language(
+        &self,
+        _connection: &ProviderConnectionConfig,
+        _request: LanguageRequest,
+        _sink: Option<Arc<dyn LanguageDeltaSink>>,
+    ) -> BoxFuture<'_, Result<LanguageResponse, ProviderError>> {
+        Box::pin(async { Err(not_served("language calls")) })
+    }
+
+    /// Runs one embedding call on one connection.
+    fn embedding(
+        &self,
+        _connection: &ProviderConnectionConfig,
+        _request: EmbeddingRequest,
+    ) -> BoxFuture<'_, Result<EmbeddingResponse, ProviderError>> {
+        Box::pin(async { Err(not_served("embeddings")) })
+    }
+
+    /// Runs one speech-to-text call on one connection.
+    fn stt(
+        &self,
+        _connection: &ProviderConnectionConfig,
+        _request: SttRequest,
+    ) -> BoxFuture<'_, Result<SttResponse, ProviderError>> {
+        Box::pin(async { Err(not_served("speech to text")) })
+    }
+
+    /// Runs one text-to-speech call on one connection.
+    fn tts(
+        &self,
+        _connection: &ProviderConnectionConfig,
+        _request: TtsRequest,
+    ) -> BoxFuture<'_, Result<TtsResponse, ProviderError>> {
+        Box::pin(async { Err(not_served("speech synthesis")) })
+    }
+
+    /// Checks that one connection is reachable and what it offers.
+    fn probe(
+        &self,
+        connection: &ProviderConnectionConfig,
+    ) -> BoxFuture<'_, Result<ProviderProbeResult, ProviderError>>;
+}
+
+/// The `WorkHarness` contract: how one run of a `WorkRun` is carried out.
+pub trait WorkHarness: Send + Sync {
+    /// Starts one run of a declared work harness.
+    fn start(
+        &self,
+        input: WorkStartInput,
+        host: Arc<dyn WorkHost>,
+    ) -> BoxFuture<'_, anyhow::Result<()>>;
+
+    /// Feeds an additional instruction into a running work run.
+    fn input(&self, input: WorkInputRequest) -> BoxFuture<'_, anyhow::Result<()>>;
+
+    /// Cancels a running work run.
+    fn cancel(&self, run_id: &WorkRunId) -> BoxFuture<'_, anyhow::Result<()>>;
 }
 
 /// The single Host plugin contract. Built-in Rust plugins implement this
 /// directly; the resident RPC adapter implements it by speaking JSON-RPC
 /// over stdio, so the kernel cannot tell them apart.
 ///
-/// Only [`HostPlugin::descriptor`] is required. Every capability method
-/// defaults to an "unsupported" error, and the host only calls the methods
-/// matching what the descriptor declares.
+/// Only [`HostPlugin::descriptor`] is required. The hooks, tools and actions
+/// come from [`HostPlugin::extension`], a model provider from
+/// [`HostPlugin::model_provider`] and a work harness from
+/// [`HostPlugin::work_harness`], and the host only calls the ones the
+/// descriptor declares.
 pub trait HostPlugin: Send + Sync {
     /// The single declaration the host registers at startup.
     fn descriptor(&self) -> PluginDescriptor;
+
+    /// What this plugin offers beyond starting and its provider or work
+    /// methods, when it offers anything.
+    fn extension(&self) -> Option<&dyn Extension> {
+        None
+    }
+
+    /// The provider this plugin is, when its descriptor declares providers.
+    fn model_provider(&self) -> Option<&dyn ModelProvider> {
+        None
+    }
+
+    /// The work harness this plugin is, when its descriptor declares
+    /// `work_harnesses`.
+    fn work_harness(&self) -> Option<&dyn WorkHarness> {
+        None
+    }
 
     /// Called once when the plugin is enabled, with the host callback
     /// surface and the plugin's settings.
@@ -278,107 +437,6 @@ pub trait HostPlugin: Send + Sync {
     fn shutdown(&self) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async { Ok(()) })
     }
-
-    /// Runs one subscribed hook.
-    fn invoke_hook(&self, _input: HookInput) -> BoxFuture<'_, anyhow::Result<HookOutput>> {
-        Box::pin(async { Err(unsupported("hook/invoke")) })
-    }
-
-    /// Continues a call that a `before_tool` hook suspended, once the
-    /// interaction was answered.
-    fn resume_interaction(
-        &self,
-        _input: ResumeInteractionInput,
-    ) -> BoxFuture<'_, anyhow::Result<ResumeInteractionOutput>> {
-        Box::pin(async { Err(unsupported("hook/resume_interaction")) })
-    }
-
-    /// Executes one of the plugin's own tools.
-    fn call_tool(&self, _call: PluginToolCall) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
-        Box::pin(async { Err(unsupported("tool/call")) })
-    }
-
-    /// Runs one `POST /v1/plugins/{id}/action` action.
-    fn invoke_action(&self, _action: &str, _params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
-        Box::pin(async { Err(unsupported("action/invoke")) })
-    }
-
-    /// Lists the models one connection of this provider offers.
-    fn provider_list_models(
-        &self,
-        _connection: &ProviderConnectionConfig,
-    ) -> BoxFuture<'_, anyhow::Result<Vec<ProviderModelInfo>>> {
-        Box::pin(async { Err(unsupported("provider/list_models")) })
-    }
-
-    /// Runs one language call on one connection, streaming deltas to `sink`.
-    fn provider_language(
-        &self,
-        _connection: &ProviderConnectionConfig,
-        _request: LanguageRequest,
-        _sink: Option<Arc<dyn LanguageDeltaSink>>,
-    ) -> BoxFuture<'_, anyhow::Result<LanguageResponse>> {
-        Box::pin(async { Err(unsupported("provider/language")) })
-    }
-
-    /// Runs one embedding call on one connection.
-    fn provider_embedding(
-        &self,
-        _connection: &ProviderConnectionConfig,
-        _request: EmbeddingRequest,
-    ) -> BoxFuture<'_, anyhow::Result<EmbeddingResponse>> {
-        Box::pin(async { Err(unsupported("provider/embedding")) })
-    }
-
-    /// Runs one speech-to-text call on one connection.
-    fn provider_stt(
-        &self,
-        _connection: &ProviderConnectionConfig,
-        _request: SttRequest,
-    ) -> BoxFuture<'_, anyhow::Result<SttResponse>> {
-        Box::pin(async { Err(unsupported("provider/stt")) })
-    }
-
-    /// Runs one text-to-speech call on one connection.
-    fn provider_tts(
-        &self,
-        _connection: &ProviderConnectionConfig,
-        _request: TtsRequest,
-    ) -> BoxFuture<'_, anyhow::Result<TtsResponse>> {
-        Box::pin(async { Err(unsupported("provider/tts")) })
-    }
-
-    /// Checks that one connection is reachable and what it offers.
-    fn provider_probe(
-        &self,
-        _connection: &ProviderConnectionConfig,
-    ) -> BoxFuture<'_, anyhow::Result<ProviderProbeResult>> {
-        Box::pin(async { Err(unsupported("provider/probe")) })
-    }
-
-    /// Hands the host a local HTTP endpoint for the data plane of one
-    /// connection, so streams bypass the control pipe.
-    fn provider_open(
-        &self,
-        _connection: &ProviderConnectionConfig,
-    ) -> BoxFuture<'_, anyhow::Result<ProviderEndpoint>> {
-        Box::pin(async { Err(unsupported("provider/open")) })
-    }
-
-    /// Starts one run of a declared work harness.
-    fn work_start(&self, _input: WorkStartInput) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async { Err(unsupported("work/start")) })
-    }
-
-    /// Feeds an additional instruction into a running work run.
-    fn work_input(&self, _input: WorkInputRequest) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async { Err(unsupported("work/input")) })
-    }
-
-    /// Cancels a running work run.
-    fn work_cancel(&self, _run_id: &WorkRunId) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async { Err(unsupported("work/cancel")) })
-    }
 }
 
 /// The error every defaulted capability method answers with.
@@ -386,10 +444,20 @@ fn unsupported(method: &str) -> anyhow::Error {
     anyhow::anyhow!("plugin does not support {method}")
 }
 
+/// The failure a provider answers with for a modality it does not serve.
+fn not_served(name: &str) -> ProviderError {
+    ProviderError::new(
+        ProviderErrorKind::UnsupportedInput,
+        format!("this provider does not serve {name}"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::default_model_priority;
     use ene_domain::id::PluginId;
+    use ene_domain::safety::{CallTarget, FrozenCall};
     use ene_domain::types::LocalizedText;
     use std::future::Future;
     use std::sync::Arc;
@@ -400,7 +468,7 @@ mod tests {
     fn block_on<F: Future>(future: F) -> F::Output {
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
-        let mut future = Box::pin(future);
+        let mut future = std::pin::pin!(future);
         loop {
             match future.as_mut().poll(&mut context) {
                 Poll::Ready(output) => return output,
@@ -464,41 +532,6 @@ mod tests {
             Box::pin(async { Err(anyhow::anyhow!("stub")) })
         }
 
-        fn tool_call(
-            &self,
-            _request: HostToolCallRequest,
-        ) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
-            Box::pin(async { Err(anyhow::anyhow!("stub")) })
-        }
-
-        fn tool_search(
-            &self,
-            _query: &str,
-            _limit: Option<u32>,
-        ) -> BoxFuture<'_, anyhow::Result<Vec<ToolSearchHit>>> {
-            Box::pin(async { Err(anyhow::anyhow!("stub")) })
-        }
-
-        fn tool_load(&self, _names: &[String]) -> BoxFuture<'_, anyhow::Result<Vec<ToolDef>>> {
-            Box::pin(async { Err(anyhow::anyhow!("stub")) })
-        }
-
-        fn work_report(&self, _report: WorkReportInput) -> BoxFuture<'_, anyhow::Result<()>> {
-            Box::pin(async { Err(anyhow::anyhow!("stub")) })
-        }
-
-        fn work_ask(&self, _ask: WorkAskInput) -> BoxFuture<'_, anyhow::Result<WorkAskOutput>> {
-            Box::pin(async { Err(anyhow::anyhow!("stub")) })
-        }
-
-        fn work_save_state(&self, _save: WorkSaveStateInput) -> BoxFuture<'_, anyhow::Result<()>> {
-            Box::pin(async { Err(anyhow::anyhow!("stub")) })
-        }
-
-        fn work_finish(&self, _finish: WorkFinishInput) -> BoxFuture<'_, anyhow::Result<()>> {
-            Box::pin(async { Err(anyhow::anyhow!("stub")) })
-        }
-
         fn data_dir(&self) -> Option<&Path> {
             None
         }
@@ -526,31 +559,113 @@ mod tests {
     }
 
     #[test]
-    fn minimal_plugin_defaults_to_unsupported() {
+    fn a_plugin_that_offers_nothing_answers_none_to_every_contract() {
         let plugin: &dyn HostPlugin = &MinimalPlugin;
         assert_eq!(plugin.descriptor().id.as_str(), "ene.minimal");
+        assert!(
+            plugin.extension().is_none(),
+            "a plugin that offers no hooks, tools or actions says so"
+        );
+        assert!(
+            plugin.model_provider().is_none(),
+            "a plugin that serves no models says so"
+        );
+        assert!(
+            plugin.work_harness().is_none(),
+            "a plugin that runs no work says so"
+        );
 
         let context: Arc<dyn HostContext> = Arc::new(StubContext);
         assert!(block_on(plugin.initialize(context, Map::new())).is_ok());
         assert!(block_on(plugin.shutdown()).is_ok());
+    }
+
+    #[test]
+    fn a_modality_a_provider_does_not_serve_is_unsupported_input() {
+        struct LabOnly;
+
+        impl ModelProvider for LabOnly {
+            fn list_models(
+                &self,
+                _connection: &ProviderConnectionConfig,
+            ) -> BoxFuture<'_, Result<Vec<ProviderModelInfo>, ProviderError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+
+            fn probe(
+                &self,
+                _connection: &ProviderConnectionConfig,
+            ) -> BoxFuture<'_, Result<ProviderProbeResult, ProviderError>> {
+                Box::pin(async {
+                    Ok(ProviderProbeResult {
+                        reachable: true,
+                        detail: None,
+                        models: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        let connection = ProviderConnectionConfig {
+            connection_id: ene_domain::id::ConnectionId::from("test"),
+            adapter: "lab".to_owned(),
+            endpoint: None,
+            api_key: None,
+            settings: Map::new(),
+        };
+        let request = TtsRequest {
+            model: "lab".to_owned(),
+            text: "hi".to_owned(),
+            voice_settings: Map::new(),
+            priority: default_model_priority(),
+        };
+        let provider: &dyn ModelProvider = &LabOnly;
+        let error = block_on(provider.tts(&connection, request))
+            .expect_err("a provider without speech synthesis says so");
+        assert_eq!(error.kind, ProviderErrorKind::UnsupportedInput);
+    }
+
+    #[test]
+    fn every_extension_default_is_unsupported() {
+        struct Bare;
+
+        impl Extension for Bare {}
+
+        let extension: &dyn Extension = &Bare;
+        let call = || {
+            FrozenCall::new(
+                CallTarget::Core,
+                "t".to_owned(),
+                Value::Null,
+                CallScope::DialogueTurn {
+                    turn_id: ene_domain::id::TurnId::new_uuid(),
+                },
+            )
+        };
         assert!(
-            block_on(plugin.invoke_hook(HookInput::OnCompanionDeleted(
-                crate::hooks::OnCompanionDeletedInput {
-                    companion_id: CompanionId::from("ene"),
-                }
-            )))
-            .is_err()
+            block_on(extension.before_tool(BeforeToolInput {
+                call: call(),
+                context: ene_domain::safety::ToolApprovalContext {
+                    work_session_id: WorkSessionId::new_uuid(),
+                    goal: String::new(),
+                    origin: WorkOrigin::User,
+                    recent_observation_text: None,
+                    recent_blob_ids: Vec::new(),
+                    answer: None,
+                },
+            }))
+            .is_err(),
+            "a hook that is not implemented must fail closed, never allow"
         );
         assert!(
-            block_on(plugin.call_tool(PluginToolCall {
+            block_on(extension.call_tool(PluginToolCall {
                 name: "t".to_owned(),
                 arguments: Value::Null,
                 scope: None,
             }))
             .is_err()
         );
-        assert!(block_on(plugin.invoke_action("a", Value::Null)).is_err());
-        assert!(block_on(plugin.work_cancel(&WorkRunId::new_uuid())).is_err());
+        assert!(block_on(extension.invoke_action("a", Value::Null)).is_err());
     }
 
     #[test]

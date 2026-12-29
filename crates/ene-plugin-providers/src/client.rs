@@ -13,9 +13,9 @@ use ene_domain::types::{Modality, ToolDef};
 use ene_plugin_abi::host::{LanguageDeltaSink, ProviderProbeResult};
 use ene_plugin_abi::model::{
     ChatMessage, ChatRole, EmbeddingRequest, EmbeddingResponse, LanguageDelta, LanguageRequest,
-    LanguageResponse, MessagePart, ModelToolCall, ProviderConnectionConfig, ProviderModelInfo,
-    ReasoningDepth, StopReason, SttRequest, SttResponse, TokenUsage, ToolChoice, TtsRequest,
-    TtsResponse,
+    LanguageResponse, MessagePart, ModelToolCall, ProviderConnectionConfig, ProviderError,
+    ProviderErrorKind, ProviderModelInfo, ReasoningDepth, StopReason, SttRequest, SttResponse,
+    TokenUsage, ToolChoice, TtsRequest, TtsResponse,
 };
 use futures_util::StreamExt as _;
 use rig_core::audio_generation::AudioGenerationRequestBuilder;
@@ -37,6 +37,7 @@ use rig_core::schemars::Schema;
 use rig_core::streaming::{Item, StreamEvent};
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 /// The key a keyless connection's Rig configuration carries: with
 /// `Auth::OptionalBearer` Rig sends no header at all for it.
@@ -114,13 +115,14 @@ impl Connection {
     }
 
     /// Whether the adapter serves the modality a call asks for.
-    fn require(&self, modality: Modality, name: &str) -> Result<()> {
-        ensure!(
-            adapters::serves(self.spec, modality),
-            "the '{}' adapter does not serve {name}",
-            self.spec.id
-        );
-        Ok(())
+    fn require(&self, modality: Modality, name: &str) -> Result<(), ProviderError> {
+        if adapters::serves(self.spec, modality) {
+            return Ok(());
+        }
+        Err(ProviderError::new(
+            ProviderErrorKind::UnsupportedInput,
+            format!("the '{}' adapter does not serve {name}", self.spec.id),
+        ))
     }
 
     /// The Rig configuration, when the family speaks one.
@@ -129,6 +131,82 @@ impl Connection {
             .as_ref()
             .ok_or_else(|| anyhow!("the '{}' adapter speaks no completion API", self.spec.id))
     }
+
+    /// One Rig failure as a typed refusal.
+    ///
+    /// Rig has already classified the reply: its own overflow verdict wins,
+    /// and the reply carries the status and the wait it asked for. Rig's
+    /// message is never reused, because the provider's body travels in it.
+    fn rig_failure(&self, error: &rig_core::error::ProviderError) -> ProviderError {
+        let report = error.report();
+        let status = report
+            .provider_response_status()
+            .map(|status| status.as_u16());
+        let kind = if report.is_context_overflow() {
+            ProviderErrorKind::ContextOverflow
+        } else {
+            match status {
+                Some(status) => status_kind(status),
+                // No reply arrived: the transport failed, took too long, or
+                // the stream stalled or ended before the provider's own end.
+                None if matches!(
+                    error,
+                    rig_core::error::ProviderError::Http(_)
+                        | rig_core::error::ProviderError::Stalled(_)
+                        | rig_core::error::ProviderError::Truncated
+                ) =>
+                {
+                    ProviderErrorKind::Unreachable
+                }
+                None => ProviderErrorKind::Other,
+            }
+        };
+        let message = match status {
+            Some(status) => format!("the provider answered HTTP {status}"),
+            None => self.sanitize(error).to_string(),
+        };
+        failure(kind, message, report.retry_after(SystemTime::now()))
+    }
+}
+
+/// One typed failure, saying the wait a rate limit asked for and only that.
+fn failure(
+    kind: ProviderErrorKind,
+    message: String,
+    retry_after: Option<Duration>,
+) -> ProviderError {
+    ProviderError {
+        kind,
+        message,
+        retry_after_ms: match kind {
+            ProviderErrorKind::RateLimited => retry_after.map(|wait| wait.as_millis() as u64),
+            _ => None,
+        },
+    }
+}
+
+/// The kind one HTTP status names: an overflow before anything else, then a
+/// rejected key, a busy provider and an unreachable one.
+fn status_kind(status: u16) -> ProviderErrorKind {
+    match status {
+        413 => ProviderErrorKind::ContextOverflow,
+        401 | 403 => ProviderErrorKind::Auth,
+        429 | 503 | 529 => ProviderErrorKind::RateLimited,
+        408 | 504 => ProviderErrorKind::Unreachable,
+        _ => ProviderErrorKind::Other,
+    }
+}
+
+/// The wait an answer asks for, when it names one in seconds.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let seconds = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(seconds))
 }
 
 /// An error whose text never carries `key`.
@@ -213,7 +291,7 @@ pub(crate) async fn language(
     conn: &Connection,
     request: LanguageRequest,
     sink: Option<Arc<dyn LanguageDeltaSink>>,
-) -> Result<LanguageResponse> {
+) -> Result<LanguageResponse, ProviderError> {
     conn.require(Modality::Language, "language calls")?;
     let model = conn.rig_config()?.completion_model(
         &request.model,
@@ -223,9 +301,9 @@ pub(crate) async fn language(
     let completion = completion_request(&request)?;
     let mut stream = model
         .stream(completion)
-        .map_err(|error| conn.sanitize(error))?;
+        .map_err(|error| conn.rig_failure(&error))?;
     while let Some(item) = stream.next().await {
-        let item = item.map_err(|error| conn.sanitize(error))?;
+        let item = item.map_err(|error| conn.rig_failure(&error))?;
         if let Item::Event(event) = item {
             emit_event(&event, &sink);
         }
@@ -233,7 +311,7 @@ pub(crate) async fn language(
     let response = stream
         .finish()
         .await
-        .map_err(|error| conn.sanitize(error))?;
+        .map_err(|error| conn.rig_failure(&error))?;
     Ok(deliver(&response, &sink))
 }
 
@@ -608,7 +686,7 @@ fn tool_definition(tool: &ToolDef) -> Result<ToolDefinition> {
 pub(crate) async fn embedding(
     conn: &Connection,
     request: EmbeddingRequest,
-) -> Result<EmbeddingResponse> {
+) -> Result<EmbeddingResponse, ProviderError> {
     conn.require(Modality::Embedding, "embeddings")?;
     let model = match conn.rig_config()? {
         ProviderConfig::OpenAi(config) => config
@@ -622,13 +700,16 @@ pub(crate) async fn embedding(
             .embedding(&request.model, None)
             .erase(),
         ProviderConfig::Anthropic(_) => {
-            return Err(anyhow!("the 'anthropic' adapter does not serve embeddings"));
+            return Err(ProviderError::new(
+                ProviderErrorKind::UnsupportedInput,
+                "the 'anthropic' adapter does not serve embeddings",
+            ));
         }
     };
     let response = model
         .call(request.input.clone())
         .await
-        .map_err(|error| conn.sanitize(error))?;
+        .map_err(|error| conn.rig_failure(&error))?;
     let vectors = response
         .embeddings
         .iter()
@@ -642,7 +723,9 @@ pub(crate) async fn embedding(
 }
 
 /// The models one connection offers.
-pub(crate) async fn list_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>> {
+pub(crate) async fn list_models(
+    conn: &Connection,
+) -> Result<Vec<ProviderModelInfo>, ProviderError> {
     match conn.spec.family {
         Family::OpenAi | Family::Compatible | Family::OpenRouter | Family::Sakura => {
             openai_models(conn).await
@@ -650,7 +733,10 @@ pub(crate) async fn list_models(conn: &Connection) -> Result<Vec<ProviderModelIn
         Family::Anthropic => anthropic_models(conn).await,
         Family::Gemini => gemini_models(conn).await,
         Family::Voicevox => voicevox_models(conn).await,
-        Family::RawStt => Err(anyhow!("the 'raw_stt' adapter does not list models")),
+        Family::RawStt => Err(ProviderError::new(
+            ProviderErrorKind::UnsupportedInput,
+            "the 'raw_stt' adapter does not list models",
+        )),
     }
 }
 
@@ -687,11 +773,11 @@ async fn probe_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>> {
         );
         return Ok(Vec::new());
     }
-    list_models(conn).await
+    Ok(list_models(conn).await?)
 }
 
 /// The models an OpenAI-shaped server lists at `/models`.
-async fn openai_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>> {
+async fn openai_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>, ProviderError> {
     let json = get_json(conn, format!("{}/models", conn.base)).await?;
     Ok(listed(conn.spec, &json, "data", |entry| {
         entry.get("id").and_then(Value::as_str).map(|id| (id, id))
@@ -699,7 +785,7 @@ async fn openai_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>> {
 }
 
 /// The models Anthropic lists at `/v1/models`.
-async fn anthropic_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>> {
+async fn anthropic_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>, ProviderError> {
     let json = get_json(conn, format!("{}/v1/models", conn.base)).await?;
     Ok(listed(conn.spec, &json, "data", |entry| {
         entry.get("id").and_then(Value::as_str).map(|id| {
@@ -713,7 +799,7 @@ async fn anthropic_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>> {
 }
 
 /// The models Gemini lists at `/v1beta/models`.
-async fn gemini_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>> {
+async fn gemini_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>, ProviderError> {
     let json = get_json(conn, format!("{}/v1beta/models", conn.base)).await?;
     Ok(listed(conn.spec, &json, "models", |entry| {
         entry.get("name").and_then(Value::as_str).map(|name| {
@@ -748,7 +834,7 @@ fn listed<'a>(
 
 /// A VOICEVOX engine offers one speech model, proved reachable by its
 /// speaker list.
-async fn voicevox_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>> {
+async fn voicevox_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>, ProviderError> {
     let _speakers = get_json(conn, format!("{}/speakers", conn.base)).await?;
     Ok(vec![model_info(conn.spec, "voicevox", "VOICEVOX")])
 }
@@ -767,7 +853,10 @@ fn model_info(spec: &AdapterSpec, id: &str, label: &str) -> ProviderModelInfo {
 }
 
 /// One speech-to-text call over 16 kHz mono PCM.
-pub(crate) async fn stt(conn: &Connection, request: SttRequest) -> Result<SttResponse> {
+pub(crate) async fn stt(
+    conn: &Connection,
+    request: SttRequest,
+) -> Result<SttResponse, ProviderError> {
     conn.require(Modality::Stt, "speech to text")?;
     match conn.spec.family {
         Family::OpenAi
@@ -775,15 +864,18 @@ pub(crate) async fn stt(conn: &Connection, request: SttRequest) -> Result<SttRes
         | Family::OpenRouter
         | Family::Sakura
         | Family::RawStt => transcribe(conn, &request).await,
-        _ => Err(anyhow!(
-            "the '{}' adapter does not serve speech to text",
-            conn.spec.id
+        _ => Err(ProviderError::new(
+            ProviderErrorKind::UnsupportedInput,
+            format!(
+                "the '{}' adapter does not serve speech to text",
+                conn.spec.id
+            ),
         )),
     }
 }
 
 /// Posts one recording as a WAV multipart form and reads the transcript.
-async fn transcribe(conn: &Connection, request: &SttRequest) -> Result<SttResponse> {
+async fn transcribe(conn: &Connection, request: &SttRequest) -> Result<SttResponse, ProviderError> {
     let wav = encode_wav(request.sample_rate, &request.pcm_s16le);
     let mut form = reqwest::multipart::Form::new()
         .text("model", request.model.clone())
@@ -822,7 +914,10 @@ fn duration(request: &SttRequest) -> f64 {
 }
 
 /// One text-to-speech call, answering mono PCM.
-pub(crate) async fn tts(conn: &Connection, request: TtsRequest) -> Result<TtsResponse> {
+pub(crate) async fn tts(
+    conn: &Connection,
+    request: TtsRequest,
+) -> Result<TtsResponse, ProviderError> {
     conn.require(Modality::Tts, "speech synthesis")?;
     let (pcm, sample_rate) = match conn.spec.family {
         Family::OpenAi | Family::Compatible | Family::OpenRouter | Family::Sakura => {
@@ -831,9 +926,12 @@ pub(crate) async fn tts(conn: &Connection, request: TtsRequest) -> Result<TtsRes
         Family::Gemini => gemini_speech(conn, &request).await?,
         Family::Voicevox => voicevox_speech(conn, &request).await?,
         _ => {
-            return Err(anyhow!(
-                "the '{}' adapter does not serve speech synthesis",
-                conn.spec.id
+            return Err(ProviderError::new(
+                ProviderErrorKind::UnsupportedInput,
+                format!(
+                    "the '{}' adapter does not serve speech synthesis",
+                    conn.spec.id
+                ),
             ));
         }
     };
@@ -845,7 +943,10 @@ pub(crate) async fn tts(conn: &Connection, request: TtsRequest) -> Result<TtsRes
 }
 
 /// One speech call on an OpenAI-shaped server, answered as raw PCM or WAV.
-async fn openai_speech(conn: &Connection, request: &TtsRequest) -> Result<(Vec<u8>, u32)> {
+async fn openai_speech(
+    conn: &Connection,
+    request: &TtsRequest,
+) -> Result<(Vec<u8>, u32), ProviderError> {
     let body = serde_json::json!({
         "model": request.model,
         "input": request.text,
@@ -862,9 +963,12 @@ async fn openai_speech(conn: &Connection, request: &TtsRequest) -> Result<(Vec<u
 }
 
 /// One speech call on Gemini, which answers a whole clip as a WAV.
-async fn gemini_speech(conn: &Connection, request: &TtsRequest) -> Result<(Vec<u8>, u32)> {
+async fn gemini_speech(
+    conn: &Connection,
+    request: &TtsRequest,
+) -> Result<(Vec<u8>, u32), ProviderError> {
     let ProviderConfig::Gemini(config) = conn.rig_config()? else {
-        return Err(anyhow!("the adapter speaks no Gemini API"));
+        return Err(anyhow!("the adapter speaks no Gemini API").into());
     };
     let voice = voice_setting(request, "voice")
         .as_deref()
@@ -878,13 +982,16 @@ async fn gemini_speech(conn: &Connection, request: &TtsRequest) -> Result<(Vec<u
     let response = speech
         .call(call)
         .await
-        .map_err(|error| conn.sanitize(error))?;
+        .map_err(|error| conn.rig_failure(&error))?;
     Ok(pcm_of(&response.audio))
 }
 
 /// One speech call on a VOICEVOX-compatible engine: an audio query, then
 /// the synthesis that answers it as a WAV.
-async fn voicevox_speech(conn: &Connection, request: &TtsRequest) -> Result<(Vec<u8>, u32)> {
+async fn voicevox_speech(
+    conn: &Connection,
+    request: &TtsRequest,
+) -> Result<(Vec<u8>, u32), ProviderError> {
     let speaker = voice_setting(request, "speaker")
         .as_deref()
         .unwrap_or(DEFAULT_SPEAKER)
@@ -901,7 +1008,12 @@ async fn voicevox_speech(conn: &Connection, request: &TtsRequest) -> Result<(Vec
     let synthesis_url = endpoint_url(&conn.base, "/synthesis", &[("speaker", speaker.as_str())])?;
     let response = send(conn, post_json(conn, synthesis_url, &query)?).await?;
     let bytes = read_bytes(response).await?;
-    strip_wav(&bytes).ok_or_else(|| anyhow!("the speech engine did not answer a WAV"))
+    strip_wav(&bytes).ok_or_else(|| {
+        ProviderError::new(
+            ProviderErrorKind::Other,
+            "the speech engine did not answer a WAV",
+        )
+    })
 }
 
 /// A voice setting of a speech request, as text.
@@ -935,33 +1047,64 @@ fn post_json(conn: &Connection, url: String, body: &Value) -> Result<reqwest::Re
         .body(serde_json::to_vec(body)?))
 }
 
-/// Sends one request, refusing a non-success answer with its status alone:
-/// the body is never read into an error, so nothing it echoes leaks.
-async fn send(conn: &Connection, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-    let response = request.send().await.map_err(|error| conn.sanitize(error))?;
+/// Sends one request, refusing a non-success answer with its status and the
+/// wait it asks for: the body is never read into an error, so nothing it
+/// echoes leaks.
+async fn send(
+    conn: &Connection,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, ProviderError> {
+    let response = request.send().await.map_err(|error| {
+        failure(
+            ProviderErrorKind::Unreachable,
+            conn.sanitize(error).to_string(),
+            None,
+        )
+    })?;
     let status = response.status();
-    ensure!(status.is_success(), "the provider answered HTTP {status}");
-    Ok(response)
+    if status.is_success() {
+        return Ok(response);
+    }
+    Err(failure(
+        status_kind(status.as_u16()),
+        format!("the provider answered HTTP {status}"),
+        retry_after(response.headers()),
+    ))
 }
 
 /// GETs one URL and reads a JSON answer.
-async fn get_json(conn: &Connection, url: String) -> Result<Value> {
+async fn get_json(conn: &Connection, url: String) -> Result<Value, ProviderError> {
     read_json(send(conn, conn.http.get(url)).await?).await
 }
 
 /// Reads one answer's body whole, bounded, as JSON.
-async fn read_json(response: reqwest::Response) -> Result<Value> {
+async fn read_json(response: reqwest::Response) -> Result<Value, ProviderError> {
     let bytes = read_bytes(response).await?;
-    serde_json::from_slice(&bytes).map_err(|_| anyhow!("the provider's answer is not JSON"))
+    serde_json::from_slice(&bytes).map_err(|_| {
+        failure(
+            ProviderErrorKind::Other,
+            "the provider's answer is not JSON".to_owned(),
+            None,
+        )
+    })
 }
 
 /// Reads one answer's body whole, bounded.
-async fn read_bytes(response: reqwest::Response) -> Result<Vec<u8>> {
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| anyhow!("the answer's body could not be read"))?;
-    ensure!(bytes.len() <= MAX_BODY, "the answer's body is too large");
+async fn read_bytes(response: reqwest::Response) -> Result<Vec<u8>, ProviderError> {
+    let bytes = response.bytes().await.map_err(|_| {
+        failure(
+            ProviderErrorKind::Unreachable,
+            "the answer's body could not be read".to_owned(),
+            None,
+        )
+    })?;
+    if bytes.len() > MAX_BODY {
+        return Err(failure(
+            ProviderErrorKind::Other,
+            "the answer's body is too large".to_owned(),
+            None,
+        ));
+    }
     Ok(bytes.to_vec())
 }
 

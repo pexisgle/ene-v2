@@ -15,8 +15,8 @@ use ene_domain::types::{EmbeddingPurpose, LocalizedText, Modality, Risk, ToolDef
 use ene_plugin_abi::host::{HostPlugin, LanguageDeltaSink};
 use ene_plugin_abi::model::{
     ChatMessage, EmbeddingRequest, LanguageDelta, LanguageRequest, ModelToolCall,
-    ProviderConnectionConfig, ReasoningDepth, StopReason, SttRequest, TokenUsage, ToolChoice,
-    TtsRequest, default_model_priority,
+    ProviderConnectionConfig, ProviderError, ProviderErrorKind, ReasoningDepth, StopReason,
+    SttRequest, TokenUsage, ToolChoice, TtsRequest, default_model_priority,
 };
 use ene_plugin_providers::CloudProvidersPlugin;
 use serde_json::{Map, Value, json};
@@ -167,12 +167,14 @@ async fn openai_compatible_streams_text_tool_calls_and_usage() -> anyhow::Result
         }),
     );
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin;
+    let plugin = CloudProvidersPlugin
+        .model_provider()
+        .expect("the plugin is a provider");
     let conn = connection("openai_compatible", &format!("{base}/v1"), Some("sk-test"));
     let sink = Arc::new(Collector::default());
 
     let response = plugin
-        .provider_language(&conn, language_request("hi"), Some(sink.clone()))
+        .language(&conn, language_request("hi"), Some(sink.clone()))
         .await?;
 
     assert_eq!(response.text(), "Hello world");
@@ -261,13 +263,15 @@ async fn tool_choice_none_keeps_the_tools_in_the_request() -> anyhow::Result<()>
         }),
     );
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin;
+    let plugin = CloudProvidersPlugin
+        .model_provider()
+        .expect("the plugin is a provider");
     let conn = connection("openai_compatible", &format!("{base}/v1"), Some("sk-test"));
     let mut request = language_request("hi");
     request.tools = vec![tool_def("search")];
     request.tool_choice = ToolChoice::None;
 
-    plugin.provider_language(&conn, request, None).await?;
+    plugin.language(&conn, request, None).await?;
 
     let asked = asked.lock().unwrap();
     let sent = String::from_utf8_lossy(&asked[0]);
@@ -290,7 +294,9 @@ async fn the_api_mode_choice_selects_the_completion_route() -> anyhow::Result<()
         }
     });
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin;
+    let plugin = CloudProvidersPlugin
+        .model_provider()
+        .expect("the plugin is a provider");
     for (mode, path) in [
         ("chat_completions", "/v1/chat/completions"),
         ("responses", "/v1/responses"),
@@ -299,7 +305,7 @@ async fn the_api_mode_choice_selects_the_completion_route() -> anyhow::Result<()
         conn.settings.insert("api_mode".to_owned(), json!(mode));
         assert!(
             plugin
-                .provider_language(&conn, language_request("hi"), None)
+                .language(&conn, language_request("hi"), None)
                 .await
                 .is_err()
         );
@@ -341,7 +347,9 @@ async fn embedding_space_id_ignores_the_api_key() -> anyhow::Result<()> {
         }),
     );
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin;
+    let plugin = CloudProvidersPlugin
+        .model_provider()
+        .expect("the plugin is a provider");
     let request = |model: &str| EmbeddingRequest {
         model: model.to_owned(),
         input: vec!["a".to_owned(), "b".to_owned()],
@@ -351,7 +359,7 @@ async fn embedding_space_id_ignores_the_api_key() -> anyhow::Result<()> {
     };
     let embed = |key: Option<&str>, model: &str| {
         let conn = connection("openai_compatible", &format!("{base}/v1"), key);
-        plugin.provider_embedding(&conn, request(model))
+        plugin.embedding(&conn, request(model))
     };
 
     let first = embed(Some("sk-a"), "emb").await?;
@@ -397,32 +405,167 @@ async fn list_models_and_probe_never_leak_the_key() -> anyhow::Result<()> {
         }),
     );
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin;
+    let plugin = CloudProvidersPlugin
+        .model_provider()
+        .expect("the plugin is a provider");
     let good = connection("openai_compatible", &format!("{base}/v1"), Some("sk-good"));
     let bad = connection("openai_compatible", &format!("{base}/v1"), Some("sk-bad"));
 
-    let models = plugin.provider_list_models(&good).await?;
+    let models = plugin.list_models(&good).await?;
     assert_eq!(models.len(), 2);
     assert_eq!(models[0].id, "m1");
     assert!(models[0].modalities.contains(&Modality::Language));
 
-    let probe = plugin.provider_probe(&good).await?;
+    let probe = plugin.probe(&good).await?;
     assert!(probe.reachable);
     assert_eq!(probe.models.len(), 2);
 
     let error = plugin
-        .provider_list_models(&bad)
+        .list_models(&bad)
         .await
         .expect_err("a bad key is refused");
     let message = error.to_string();
     assert!(message.contains("401"), "{message}");
     assert!(!message.contains("sk-bad"), "{message}");
 
-    let probe = plugin.provider_probe(&bad).await?;
+    let probe = plugin.probe(&bad).await?;
     assert!(!probe.reachable);
     let detail = probe.detail.unwrap_or_default();
     assert!(detail.contains("401"), "{detail}");
     assert!(!detail.contains("sk-bad"), "{detail}");
+    Ok(())
+}
+
+/// The key and the body every failing mock echoes, so a message can be
+/// searched for both.
+const KEY: &str = "sk-secret-fixture";
+/// What a failing mock says in its body.
+const LEAK: &str = "the provider says: sk-secret-fixture";
+
+/// A mock that answers `status` with `Retry-After: 7` and a body that names
+/// the key, and the connection that reaches it.
+async fn failing(status: StatusCode) -> anyhow::Result<ProviderConnectionConfig> {
+    let router = Router::new().fallback(move || async move {
+        (
+            status,
+            [(header::RETRY_AFTER, "7")],
+            format!("{{\"error\": \"{LEAK}\"}}"),
+        )
+    });
+    let (_server, base) = serve(router).await?;
+    Ok(connection(
+        "openai_compatible",
+        &format!("{base}/v1"),
+        Some(KEY),
+    ))
+}
+
+/// The failure is of `kind`, and its message carries neither the key nor the
+/// body the provider answered with.
+fn assert_failure(error: &ProviderError, kind: ProviderErrorKind) {
+    assert_eq!(error.kind, kind, "{}", error.message);
+    assert!(
+        !error.message.contains(KEY),
+        "the key leaked: {}",
+        error.message
+    );
+    assert!(
+        !error.message.contains(LEAK),
+        "the body leaked: {}",
+        error.message
+    );
+}
+
+/// A language call names the kind of its failure, through Rig's own
+/// classification and status.
+#[tokio::test]
+async fn a_language_call_names_the_kind_of_every_failure() -> anyhow::Result<()> {
+    let plugin = CloudProvidersPlugin
+        .model_provider()
+        .expect("the plugin is a provider");
+    for (status, kind) in [
+        (StatusCode::UNAUTHORIZED, ProviderErrorKind::Auth),
+        (StatusCode::FORBIDDEN, ProviderErrorKind::Auth),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ProviderErrorKind::ContextOverflow,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            ProviderErrorKind::RateLimited,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ProviderErrorKind::RateLimited,
+        ),
+        (StatusCode::INTERNAL_SERVER_ERROR, ProviderErrorKind::Other),
+    ] {
+        let conn = failing(status).await?;
+        let error = plugin
+            .language(&conn, language_request("hi"), None)
+            .await
+            .expect_err("the mock refuses every call");
+        assert_failure(&error, kind);
+        assert_eq!(
+            error.retry_after_ms,
+            (kind == ProviderErrorKind::RateLimited).then_some(7_000),
+            "{status}"
+        );
+    }
+    // A port nothing listens on is the provider being unreachable.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dead = format!("http://{}", listener.local_addr()?);
+    drop(listener);
+    let conn = connection("openai_compatible", &format!("{dead}/v1"), Some(KEY));
+    let error = plugin
+        .language(&conn, language_request("hi"), None)
+        .await
+        .expect_err("nothing listens there");
+    assert_eq!(
+        error.kind,
+        ProviderErrorKind::Unreachable,
+        "{}",
+        error.message
+    );
+    Ok(())
+}
+
+/// A call on our own HTTP client names the kind and the wait the provider
+/// asked for, from the status and the `Retry-After` header alone.
+#[tokio::test]
+async fn a_listing_call_names_the_kind_and_the_wait_of_every_failure() -> anyhow::Result<()> {
+    let plugin = CloudProvidersPlugin
+        .model_provider()
+        .expect("the plugin is a provider");
+    for (status, kind) in [
+        (StatusCode::UNAUTHORIZED, ProviderErrorKind::Auth),
+        (StatusCode::FORBIDDEN, ProviderErrorKind::Auth),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ProviderErrorKind::ContextOverflow,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            ProviderErrorKind::RateLimited,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ProviderErrorKind::RateLimited,
+        ),
+        (StatusCode::INTERNAL_SERVER_ERROR, ProviderErrorKind::Other),
+    ] {
+        let conn = failing(status).await?;
+        let error = plugin
+            .list_models(&conn)
+            .await
+            .expect_err("the mock refuses every call");
+        assert_failure(&error, kind);
+        assert_eq!(
+            error.retry_after_ms,
+            (kind == ProviderErrorKind::RateLimited).then_some(7_000),
+            "{status}"
+        );
+    }
     Ok(())
 }
 
@@ -471,7 +614,9 @@ async fn voicevox_tts_runs_query_then_synthesis() -> anyhow::Result<()> {
             }),
         );
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin;
+    let plugin = CloudProvidersPlugin
+        .model_provider()
+        .expect("the plugin is a provider");
     let conn = connection("voicevox", &base, None);
     let mut voice_settings = Map::new();
     voice_settings.insert("speaker".to_owned(), json!("3"));
@@ -482,7 +627,7 @@ async fn voicevox_tts_runs_query_then_synthesis() -> anyhow::Result<()> {
         priority: default_model_priority(),
     };
 
-    let response = plugin.provider_tts(&conn, request).await?;
+    let response = plugin.tts(&conn, request).await?;
 
     assert_eq!(response.pcm_s16le, vec![1, 0, 2, 0, 3, 0]);
     assert_eq!(response.sample_rate, 24_000);
@@ -518,7 +663,9 @@ async fn openai_stt_uploads_a_wav_and_reads_the_transcript() -> anyhow::Result<(
         }),
     );
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin;
+    let plugin = CloudProvidersPlugin
+        .model_provider()
+        .expect("the plugin is a provider");
     let conn = connection("openai", &format!("{base}/v1"), Some("sk-test"));
     let request = SttRequest {
         model: "whisper-1".to_owned(),
@@ -528,7 +675,7 @@ async fn openai_stt_uploads_a_wav_and_reads_the_transcript() -> anyhow::Result<(
         priority: default_model_priority(),
     };
 
-    let response = plugin.provider_stt(&conn, request).await?;
+    let response = plugin.stt(&conn, request).await?;
 
     assert_eq!(response.text, "こんにちは");
     assert!((response.duration_seconds - 0.000_125).abs() < 1e-9);

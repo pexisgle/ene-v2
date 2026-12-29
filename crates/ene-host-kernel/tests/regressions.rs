@@ -13,8 +13,8 @@ use ene_domain::{
 use ene_host_kernel::{Kernel, PluginConfig, models::StoredConnection, plugins::PluginHealth};
 use ene_plugin_abi::{
     descriptor::{DataClass, HookEvent},
-    hooks::{HookInput, OnStimulusOutput},
-    model::{ChatImage, ChatRole, EmbeddingRequest, MessagePart},
+    hooks::OnStimulusOutput,
+    model::{ChatImage, ChatRole, EmbeddingRequest, MessagePart, ProviderErrorKind},
 };
 use ene_protocol::control::{ServerControlMessage, TurnPhase, TurnStatePayload, TurnStreamPhase};
 use ene_store::{
@@ -485,6 +485,60 @@ async fn a_failed_turn_names_its_reason_and_takes_the_message_back() {
 }
 
 #[tokio::test]
+async fn a_rejected_key_fails_the_turn_as_a_provider_auth_failure() {
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake")
+            .with_script(vec![Step::FailWith(ProviderErrorKind::Auth)]),
+    );
+    let mut harness = Harness::start(provider).await;
+    let (phase, failure) = ending(&harness.exchange("やあ").await);
+    assert_eq!(phase, TurnPhase::Failed);
+    assert_eq!(
+        failure.expect("why it failed").reason,
+        ErrorReason::ProviderAuth,
+        "a rejected key is not an outage the person can retry"
+    );
+}
+
+#[tokio::test]
+async fn a_context_overflow_folds_the_history_even_below_the_soft_thresholds() {
+    let memory =
+        Arc::new(FakePlugin::hook("a.memory").registering_on(&[HookEvent::OnCompact], false, 100));
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake")
+            .with_script(vec![Step::FailWith(ProviderErrorKind::ContextOverflow)]),
+    );
+    let mut harness = Harness::start_with(vec![provider, memory.clone()]).await;
+    // Enough to have something to fold, and far below the 24 messages or
+    // 6 000 characters that start a compaction on their own.
+    for index in 0..10 {
+        said(&harness.store, &format!("古い話 {index}")).await;
+    }
+
+    let (phase, failure) = ending(&harness.exchange("やあ").await);
+    assert_eq!(phase, TurnPhase::Failed);
+    assert_eq!(
+        failure.expect("why it failed").reason,
+        ErrorReason::ContextOverflow
+    );
+
+    // The summary is written behind the failed turn; let it settle.
+    for _ in 0..100 {
+        if !memory.seen_compacts.lock().expect("compacts").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let folded = memory.seen_compacts.lock().expect("compacts");
+    assert_eq!(folded.len(), 1, "one compaction ran");
+    assert!(
+        folded[0].messages.len() >= 2,
+        "the older messages were folded: {:?}",
+        folded[0].messages.len()
+    );
+}
+
+#[tokio::test]
 async fn a_message_reaches_the_model_with_its_files_and_images() {
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start(provider.clone()).await;
@@ -702,15 +756,11 @@ async fn every_message_is_folded_once_or_still_read_raw() {
     }
 
     let folded: Vec<MessageId> = memory
-        .seen_hooks
+        .seen_compacts
         .lock()
-        .expect("hooks")
+        .expect("compacts")
         .iter()
-        .filter_map(|input| match input {
-            HookInput::OnCompact(input) => Some(input.messages.iter().map(|m| m.id.clone())),
-            _ => None,
-        })
-        .flatten()
+        .flat_map(|input| input.messages.iter().map(|message| message.id.clone()))
         .collect();
     let all: Vec<MessageId> = timeline(&harness)
         .await

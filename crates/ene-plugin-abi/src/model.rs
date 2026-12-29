@@ -439,6 +439,62 @@ pub struct ProviderEndpoint {
     pub api_key: Option<String>,
 }
 
+/// What went wrong with one provider call, as the host decides what to do
+/// about it: ask for a new key, start a compaction, move to a fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderErrorKind {
+    /// The key is wrong, expired or lacks the permission.
+    Auth,
+    /// The provider is busy or the plan's limit is reached.
+    RateLimited,
+    /// The request does not fit the model's context window.
+    ContextOverflow,
+    /// The adapter does not serve what was asked of it.
+    UnsupportedInput,
+    /// The provider could not be reached, or took too long to answer.
+    Unreachable,
+    /// Anything else.
+    Other,
+}
+
+/// One failed provider call: its kind, a message that never carries the key
+/// or the provider's own body, and the wait it asked for when it named one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderError {
+    pub kind: ProviderErrorKind,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+}
+
+impl ProviderError {
+    /// A failure of `kind` with `message` and no known wait.
+    pub fn new(kind: ProviderErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            retry_after_ms: None,
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+impl From<anyhow::Error> for ProviderError {
+    /// A failure a provider could not classify is `Other`: its own message,
+    /// which never carries an API key.
+    fn from(error: anyhow::Error) -> Self {
+        Self::new(ProviderErrorKind::Other, error.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

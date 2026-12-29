@@ -15,11 +15,11 @@ use ene_domain::{
 };
 use ene_plugin_abi::{
     descriptor::ModelSlotDecl,
-    host::{HostPlugin, LanguageDeltaSink, ProviderProbeResult},
+    host::{HostPlugin, LanguageDeltaSink, ModelProvider, ProviderProbeResult},
     model::{
         ChatMessage, EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse,
-        ProviderConnectionConfig, ProviderModelInfo, ReasoningDepth, SttRequest, SttResponse,
-        TokenUsage, ToolChoice, TtsRequest, TtsResponse,
+        ProviderConnectionConfig, ProviderError, ProviderErrorKind, ProviderModelInfo,
+        ReasoningDepth, SttRequest, SttResponse, TokenUsage, ToolChoice, TtsRequest, TtsResponse,
     },
 };
 use ene_store::{
@@ -496,6 +496,7 @@ impl ModelRouter {
             })
             .await?;
         let plugin = self.provider(&resolved.connection.adapter, Modality::Language)?;
+        let provider = provider_of(&plugin, &resolved.connection.adapter)?;
         let connection = self.connection_config(&resolved.connection).await;
         let request = LanguageRequest {
             model: resolved.model_id.clone(),
@@ -511,7 +512,7 @@ impl ModelRouter {
         };
         let _yielding = self.gate.enter(call.priority).await;
         let response = tokio::select! {
-            result = plugin.provider_language(&connection, request, call.sink) => {
+            result = provider.language(&connection, request, call.sink) => {
                 result.map_err(|error| refused(&resolved.connection.adapter, &error))?
             }
             () = cancel.cancelled() => {
@@ -542,6 +543,7 @@ impl ModelRouter {
             })
             .await?;
         let plugin = self.provider(&resolved.connection.adapter, Modality::Embedding)?;
+        let provider = provider_of(&plugin, &resolved.connection.adapter)?;
         let connection = self.connection_config(&resolved.connection).await;
         let request = EmbeddingRequest {
             model: if call.model.is_empty() {
@@ -555,7 +557,7 @@ impl ModelRouter {
             local_only: call.local_only,
         };
         let response = tokio::select! {
-            result = plugin.provider_embedding(&connection, request) => {
+            result = provider.embedding(&connection, request) => {
                 result.map_err(|error| refused(&resolved.connection.adapter, &error))?
             }
             () = cancel.cancelled() => {
@@ -588,9 +590,10 @@ impl ModelRouter {
             })
             .await?;
         let plugin = self.provider(&resolved.connection.adapter, Modality::Stt)?;
+        let provider = provider_of(&plugin, &resolved.connection.adapter)?;
         let connection = self.connection_config(&resolved.connection).await;
         let response = tokio::select! {
-            result = plugin.provider_stt(&connection, request) => {
+            result = provider.stt(&connection, request) => {
                 result.map_err(|error| refused(&resolved.connection.adapter, &error))?
             }
             () = cancel.cancelled() => {
@@ -622,9 +625,10 @@ impl ModelRouter {
             })
             .await?;
         let plugin = self.provider(&resolved.connection.adapter, Modality::Tts)?;
+        let provider = provider_of(&plugin, &resolved.connection.adapter)?;
         let connection = self.connection_config(&resolved.connection).await;
         let response = tokio::select! {
-            result = plugin.provider_tts(&connection, request) => {
+            result = provider.tts(&connection, request) => {
                 result.map_err(|error| refused(&resolved.connection.adapter, &error))?
             }
             () = cancel.cancelled() => {
@@ -649,9 +653,10 @@ impl ModelRouter {
             .plugins
             .provider_for(&connection.adapter)
             .ok_or_else(|| missing_provider(&connection.adapter))?;
+        let provider = provider_of(&plugin, &connection.adapter)?;
         let config = self.connection_config(&connection).await;
-        plugin
-            .provider_list_models(&config)
+        provider
+            .list_models(&config)
             .await
             .map_err(|error| refused(&connection.adapter, &error))
     }
@@ -663,9 +668,10 @@ impl ModelRouter {
             .plugins
             .provider_for(&connection.adapter)
             .ok_or_else(|| missing_provider(&connection.adapter))?;
+        let provider = provider_of(&plugin, &connection.adapter)?;
         let config = self.connection_config(&connection).await;
-        plugin
-            .provider_probe(&config)
+        provider
+            .probe(&config)
             .await
             .map_err(|error| refused(&connection.adapter, &error))
     }
@@ -738,9 +744,36 @@ impl ModelRouter {
     }
 }
 
-/// The refusal of a provider.
-fn refused(adapter: &str, error: &anyhow::Error) -> KernelError {
-    KernelError::unavailable(format!("the `{adapter}` provider failed: {error}"))
+/// The provider contract of one plugin, refused as a missing provider when the
+/// plugin declares an adapter but offers no provider.
+fn provider_of<'a>(
+    plugin: &'a Arc<dyn HostPlugin>,
+    adapter: &str,
+) -> KernelResult<&'a dyn ModelProvider> {
+    plugin
+        .model_provider()
+        .ok_or_else(|| missing_provider(adapter))
+}
+
+/// The refusal of a provider, typed by the kind it answered with so a client
+/// tells a rejected key from a full context window.
+fn refused(adapter: &str, error: &ProviderError) -> KernelError {
+    let message = format!("the `{adapter}` provider failed: {}", error.message);
+    match error.kind {
+        ProviderErrorKind::Auth => KernelError::provider_auth(message),
+        ProviderErrorKind::RateLimited => KernelError::rate_limited(match error.retry_after_ms {
+            Some(wait) => format!("{message}, retry after {wait} ms"),
+            None => message,
+        }),
+        ProviderErrorKind::ContextOverflow => KernelError::context_overflow(message),
+        ProviderErrorKind::UnsupportedInput => KernelError::unsupported_input(message),
+        ProviderErrorKind::Unreachable => KernelError::unavailable(message),
+        ProviderErrorKind::Other => {
+            // The message is already scrubbed of the key and the body.
+            tracing::warn!(kind = ?error.kind, %message, "a provider call failed without a known kind");
+            KernelError::unavailable(message)
+        }
+    }
 }
 
 /// The refusal of a missing provider plugin.

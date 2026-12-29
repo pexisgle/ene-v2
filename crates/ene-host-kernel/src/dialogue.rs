@@ -13,21 +13,20 @@ use crate::{
     clock::now_iso8601,
     error::{KernelError, KernelResult},
     models::{LanguageCall, ResolvedModel, SLOT_LANGUAGE, SLOT_QUICK_REPLY},
-    plugins::BeforeToolDecision,
     prompt::{DialoguePrompt, PresenceView, PromptContext, USER_NAME, build_dialogue_messages},
 };
 use ene_domain::{
     expression::{ExpressionParser, ParsedChunk},
-    id::{ClientId, CompanionId, MessageId, PluginId, TurnId, UtteranceId, WorkSessionId},
-    safety::{CallScope, CallTarget, FrozenCall, ToolApprovalContext},
+    id::{ClientId, CompanionId, MessageId, PluginId, TurnId, UtteranceId},
+    safety::{CallScope, CallTarget, FrozenCall},
     speech::SpeechGuide,
     types::{
         BodyCatalog, LocalizedText, Modality, ModelPriority, Risk, SpeakerKind, ToolDef,
-        ToolExposure, WorkOrigin,
+        ToolExposure,
     },
 };
 use ene_plugin_abi::{
-    hooks::{AfterToolInput, ToolCallOutput},
+    hooks::{AfterToolInput, ToolCallOutput, ToolOutcome},
     host::LanguageDeltaSink,
     model::{
         ChatImage, ChatMessage, ChatRole, LanguageDelta, LanguageResponse, MessagePart,
@@ -899,12 +898,12 @@ async fn stream_reply(
     Ok(runs)
 }
 
-/// Runs one internal tool call, screened by the safety pipeline, and audits it.
+/// Runs one internal tool call and audits it.
 ///
-/// The call is frozen before anything runs, so the tool, arguments, scope and
-/// receiver the hooks approve are exactly what executes. A `head_pinned` tool
-/// never runs on its own: a `Deny` is final, and a `Suspend` cannot park the
-/// head, which keeps the dialogue unblocked.
+/// The call is frozen before anything runs, so what the audit records is the
+/// call that ran. A `head_pinned` tool runs straight away: it never leaves the
+/// machine, has no command and the person approved it by name, which is what
+/// keeps the dialogue unblocked. Any other name is refused here.
 async fn run_tool(
     inner: &Arc<KernelInner>,
     context: &TurnContext<'_>,
@@ -923,11 +922,21 @@ async fn run_tool(
         None => CallTarget::Core,
     };
     let frozen = FrozenCall::new(target, call.name.clone(), call.arguments.clone(), scope);
+    let refused = owner.is_none() && call.name != SESSION_SEARCH;
     let outcome = match &owner {
-        Some(_) => {
-            let approval = dialogue_approval(context.plan);
-            pinned_call(inner, call, &frozen, &approval, cancel).await
-        }
+        Some(_) => match inner
+            .plugins
+            .call_tool(
+                &call.name,
+                call.arguments.clone(),
+                Some(frozen.scope().clone()),
+                cancel,
+            )
+            .await
+        {
+            Ok((_, output)) => output,
+            Err(error) => failed(&error),
+        },
         None if call.name == SESSION_SEARCH => core_call(inner, context, call).await,
         None => failed(&KernelError::not_found(format!(
             "`{}` is not a tool the head may call",
@@ -939,7 +948,13 @@ async fn run_tool(
         .run_after_tool(
             &AfterToolInput {
                 call: frozen,
-                succeeded: !outcome.is_error,
+                outcome: if refused {
+                    ToolOutcome::Denied
+                } else if outcome.is_error {
+                    ToolOutcome::Failed
+                } else {
+                    ToolOutcome::Succeeded
+                },
                 duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 summary: Some(outcome.text.chars().take(200).collect()),
             },
@@ -947,63 +962,6 @@ async fn run_tool(
         )
         .await;
     outcome
-}
-
-/// The read-only context a `head_pinned` tool's hooks are shown. The head runs no
-/// work session, so the goal is what the person just asked for.
-fn dialogue_approval(plan: &TurnPlan) -> ToolApprovalContext {
-    ToolApprovalContext {
-        work_session_id: WorkSessionId::new_uuid(),
-        goal: plan.text.clone(),
-        origin: WorkOrigin::User,
-        recent_observation_text: None,
-        recent_blob_ids: Vec::new(),
-    }
-}
-
-/// Runs one `head_pinned` plugin tool only after the `before_tool` chain let it
-/// through, so the veto and fail-closed invariants also hold for the head.
-async fn pinned_call(
-    inner: &Arc<KernelInner>,
-    call: &ModelToolCall,
-    frozen: &FrozenCall,
-    approval: &ToolApprovalContext,
-    cancel: &CancellationToken,
-) -> ToolCallOutput {
-    match inner
-        .plugins
-        .run_before_tool(frozen, approval, cancel)
-        .await
-    {
-        BeforeToolDecision::Allow => {
-            match inner
-                .plugins
-                .call_tool(
-                    &call.name,
-                    call.arguments.clone(),
-                    Some(frozen.scope().clone()),
-                    cancel,
-                )
-                .await
-            {
-                Ok((_, output)) => output,
-                Err(error) => failed(&error),
-            }
-        }
-        BeforeToolDecision::Deny(reason) => ToolCallOutput {
-            text: reason,
-            is_error: true,
-            blob_ids: Vec::new(),
-        },
-        BeforeToolDecision::Suspend { .. } => ToolCallOutput {
-            text: format!(
-                "`{}` は人の確認が要るため、ここでは実行していません。確認は作業セッションで行ってください。",
-                frozen.tool_name()
-            ),
-            is_error: true,
-            blob_ids: Vec::new(),
-        },
-    }
 }
 
 /// Runs one of the kernel's own tools.
@@ -1199,6 +1157,11 @@ async fn fail(
         inner.with_state(super::state::CoreState::message_retracted);
     }
     tracing::warn!(reason = %error, companion = %plan.companion_id, "the turn failed");
+    if error.reason == ene_domain::types::ErrorReason::ContextOverflow {
+        // The answer did not fit the model, so the older history is folded
+        // now rather than waiting for the soft thresholds.
+        crate::compact::spawn_forced(inner.clone(), plan.companion_id.clone());
+    }
     close_record(inner, turn_id, TurnPhase::Failed, Some(&error.message)).await;
     TurnEnd {
         phase: TurnPhase::Failed,

@@ -7,13 +7,13 @@
 //!
 //! - [`descriptor`]: the `PluginDescriptor` every plugin declares and the
 //!   `plugin.json` manifest external plugins install from.
-//! - [`hooks`]: the input / output types of the standard hooks and the
-//!   tagged `HookInput` / `HookOutput` envelopes.
+//! - [`hooks`]: the input and output types of the standard hooks, one typed
+//!   method per hook on the `Extension` contract.
 //! - [`actions`]: the typed DTOs of the standard `action_sets` the settings
 //!   screen renders.
 //! - [`model`]: the model invocation DTOs of the four basic modalities.
-//! - [`host`]: the `HostPlugin` / `HostContext` traits that make built-in
-//!   and sidecar plugins indistinguishable to the kernel.
+//! - [`host`]: the `HostPlugin` / `Extension` / `HostContext` traits that make
+//!   built-in and sidecar plugins indistinguishable to the kernel.
 //! - [`rpc`]: the bidirectional NDJSON JSON-RPC 2.0 codec resident sidecar
 //!   plugins speak over stdio.
 //!

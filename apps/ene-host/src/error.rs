@@ -176,6 +176,10 @@ pub fn status_of(reason: ErrorReason) -> StatusCode {
         ErrorReason::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         ErrorReason::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         ErrorReason::Timeout => StatusCode::GATEWAY_TIMEOUT,
+        ErrorReason::ProviderAuth => StatusCode::BAD_GATEWAY,
+        ErrorReason::ContextOverflow | ErrorReason::UnsupportedInput => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
         ErrorReason::PartialEraseFailed | ErrorReason::Internal => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
@@ -222,6 +226,15 @@ mod tests {
             (ErrorReason::RateLimited, StatusCode::TOO_MANY_REQUESTS),
             (ErrorReason::Unavailable, StatusCode::SERVICE_UNAVAILABLE),
             (ErrorReason::Timeout, StatusCode::GATEWAY_TIMEOUT),
+            (ErrorReason::ProviderAuth, StatusCode::BAD_GATEWAY),
+            (
+                ErrorReason::ContextOverflow,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                ErrorReason::UnsupportedInput,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
             (
                 ErrorReason::PartialEraseFailed,
                 StatusCode::INTERNAL_SERVER_ERROR,

@@ -68,6 +68,26 @@ impl KernelError {
         Self::of(ErrorReason::Unavailable, message)
     }
 
+    /// A provider refused the key: it is wrong, expired or not allowed.
+    pub fn provider_auth(message: impl Into<String>) -> Self {
+        Self::of(ErrorReason::ProviderAuth, message)
+    }
+
+    /// Too many attempts, from this source or from a provider.
+    pub fn rate_limited(message: impl Into<String>) -> Self {
+        Self::of(ErrorReason::RateLimited, message)
+    }
+
+    /// The request does not fit the model's context window.
+    pub fn context_overflow(message: impl Into<String>) -> Self {
+        Self::of(ErrorReason::ContextOverflow, message)
+    }
+
+    /// The provider does not serve what was asked of it.
+    pub fn unsupported_input(message: impl Into<String>) -> Self {
+        Self::of(ErrorReason::UnsupportedInput, message)
+    }
+
     /// A model or hook call was cancelled or ran out of time.
     pub fn timeout(message: impl Into<String>) -> Self {
         Self::of(ErrorReason::Timeout, message)

@@ -20,11 +20,10 @@ pub mod method {
     pub const PLUGIN_INITIALIZE: &str = "plugin/initialize";
     /// Disable, update or remove the plugin.
     pub const PLUGIN_SHUTDOWN: &str = "plugin/shutdown";
-    /// Run one subscribed hook; params are a `HookInput`, the result a
-    /// `HookOutput`.
-    pub const HOOK_INVOKE: &str = "hook/invoke";
-    /// Continue a call suspended by `before_tool`.
-    pub const HOOK_RESUME_INTERACTION: &str = "hook/resume_interaction";
+    /// Prefix of one hook: the rest of the method is the event name, e.g.
+    /// `hook/before_tool`, whose params are that hook's input and whose result
+    /// is its answer.
+    pub const HOOK_PREFIX: &str = "hook/";
     /// Execute one of the plugin's tools.
     pub const TOOL_CALL: &str = "tool/call";
     /// Run one `POST /v1/plugins/{id}/action` action.
@@ -308,8 +307,8 @@ mod tests {
     fn request_roundtrips_through_one_line() -> anyhow::Result<()> {
         let request = RpcRequest::new(
             RpcId::Number(1),
-            method::HOOK_INVOKE,
-            json!({"event": "before_turn", "input": {}}),
+            method::TOOL_CALL,
+            json!({"name": "web", "arguments": {}}),
         );
         let line = request.encode_line()?;
         assert!(!line.contains('\n'));
@@ -414,8 +413,11 @@ mod tests {
     fn host_to_plugin_method_names_match_the_design() {
         assert_eq!(method::PLUGIN_INITIALIZE, "plugin/initialize");
         assert_eq!(method::PLUGIN_SHUTDOWN, "plugin/shutdown");
-        assert_eq!(method::HOOK_INVOKE, "hook/invoke");
-        assert_eq!(method::HOOK_RESUME_INTERACTION, "hook/resume_interaction");
+        assert_eq!(
+            format!("{}before_tool", method::HOOK_PREFIX),
+            "hook/before_tool"
+        );
+        assert_eq!(method::HOOK_PREFIX, "hook/");
         assert_eq!(method::TOOL_CALL, "tool/call");
         assert_eq!(method::ACTION_INVOKE, "action/invoke");
         assert_eq!(method::PROVIDER_OPEN, "provider/open");
