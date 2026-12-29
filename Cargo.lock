@@ -890,6 +890,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "croner"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ce2669da8c43cfc155b0dd009b7e179e9b38ced20406300f5fe109e7f62d0c1"
+dependencies = [
+ "chrono",
+ "jiff",
+ "serde",
+]
+
+[[package]]
 name = "crossbeam-channel"
 version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1245,6 +1256,10 @@ dependencies = [
  "ene-domain",
  "ene-host-kernel",
  "ene-plugin-abi",
+ "ene-plugin-approval",
+ "ene-plugin-host-tools",
+ "ene-plugin-memory",
+ "ene-plugin-perception",
  "ene-plugin-providers",
  "ene-protocol",
  "ene-store",
@@ -1317,6 +1332,73 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ene-plugin-approval"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "ene-domain",
+ "ene-plugin-abi",
+ "jiff",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "ene-plugin-host-tools"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "croner",
+ "ene-domain",
+ "ene-plugin-abi",
+ "jiff",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "ene-plugin-memory"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "ene-domain",
+ "ene-plugin-abi",
+ "jiff",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "ene-plugin-perception"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "ene-domain",
+ "ene-plugin-abi",
+ "jiff",
+ "parking_lot 0.13.0",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

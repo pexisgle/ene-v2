@@ -58,6 +58,10 @@ ene-client-sdk = { path = "crates/ene-client-sdk" }
 ene-domain = { path = "crates/ene-domain" }
 ene-host-kernel = { path = "crates/ene-host-kernel" }
 ene-plugin-abi = { path = "crates/ene-plugin-abi" }
+ene-plugin-approval = { path = "crates/ene-plugin-approval" }
+ene-plugin-host-tools = { path = "crates/ene-plugin-host-tools" }
+ene-plugin-memory = { path = "crates/ene-plugin-memory" }
+ene-plugin-perception = { path = "crates/ene-plugin-perception" }
 ene-plugin-providers = { path = "crates/ene-plugin-providers" }
 ene-protocol = { path = "crates/ene-protocol" }
 ene-sidecar = { path = "crates/ene-sidecar" }
