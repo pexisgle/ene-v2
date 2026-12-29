@@ -125,7 +125,7 @@ struct Session {
     presence: Option<PresenceCaps>,
     node: Option<NodeCaps>,
     /// The frames sent after the snapshot this connection started from.
-    frames: Option<broadcast::Receiver<Frame>>,
+    frames: broadcast::Receiver<Frame>,
     /// The newest message sequence the snapshot already carried, so a
     /// `chat.message` frame it covers is not delivered twice.
     newest_seq: u64,
@@ -174,7 +174,9 @@ async fn serve_control(state: Arc<HostState>, mut socket: WebSocket, bearer: Opt
         }
     };
     let mut session = Session {
-        frames: None,
+        // Replaced with the subscription the snapshot is built from, so nothing
+        // between the two is read or missed.
+        frames: state.kernel.subscribe().frames,
         state: state.clone(),
         socket,
         principal: declaration.principal,
@@ -189,6 +191,9 @@ async fn serve_control(state: Arc<HostState>, mut socket: WebSocket, bearer: Opt
         replies: Replies::default(),
     };
     if let Err(refusal) = session.start().await {
+        // The declaration already reached the kernel, so a connection that
+        // never started leaves the same way a closed one does.
+        session.depart().await;
         refuse_control(session.socket, refusal).await;
         return;
     }
@@ -354,7 +359,7 @@ impl Session {
         // below is complete and the frames after it are exactly the rest.
         let subscription = self.state.kernel.subscribe();
         self.sync(&subscription).await?;
-        self.frames = Some(subscription.frames);
+        self.frames = subscription.frames;
         Ok(())
     }
 
@@ -487,7 +492,7 @@ impl Session {
                 *last_seen = tokio::time::Instant::now();
                 self.client_step(incoming).await
             }
-            frame = next_frame(&mut self.frames) => self.frame_step(frame).await,
+            frame = self.frames.recv() => self.frame_step(frame).await,
             () = self.closed.cancelled() => return Some(self.replaced().await),
             () = self.state.shutdown.cancelled() => return Some(self.restarting().await),
             _ = ticker.tick() => self.keepalive_step(*last_seen).await,
@@ -738,6 +743,7 @@ impl Session {
         }
         self.presence = presence;
         self.node = node;
+        let was_node = self.roles.contains(&ClientRole::Node);
         self.roles = roles;
         self.watch_kinds = watch_kinds.unwrap_or_default();
         if let Some(label) = label {
@@ -755,7 +761,8 @@ impl Session {
             connection.label = label;
             connection.roles = roles;
         });
-        if is_node {
+        // A device that gives the role up is as much news as one that takes it.
+        if is_node || was_node {
             self.state.announce(Area::Nodes).await;
         }
         Ok(serde_json::json!({}))
@@ -839,8 +846,6 @@ impl Session {
             Ok(accepted) => accepted,
             Err(error) => return self.reject(id, error.reason, error.message).await,
         };
-        self.state
-            .remember_utterance(&accepted.utterance_id, &client_message_id);
         match serde_json::to_value(StimulusAcceptedResult {
             utterance_id: accepted.utterance_id,
         }) {
@@ -961,24 +966,13 @@ async fn send_frame(socket: &mut WebSocket, message: Message) {
     }
 }
 
-/// The next kernel frame, waiting while the connection has none to read yet.
-async fn next_frame(
-    frames: &mut Option<broadcast::Receiver<Frame>>,
-) -> Result<Frame, broadcast::error::RecvError> {
-    match frames {
-        Some(frames) => frames.recv().await,
-        // Only before `start` has subscribed, which is before this loop.
-        None => std::future::pending::<Result<Frame, broadcast::error::RecvError>>().await,
-    }
-}
-
 /// Whether a node-only connection may see one message: its own tools and the
-/// minimum safety flag, never dialogue, settings or confirmations.
+/// minimum safety flag, never dialogue, settings, the state lists or
+/// confirmations (`docs/api.md` 3-9).
 fn visible_to_node(message: &ServerControlMessage) -> bool {
     matches!(
         message,
-        ServerControlMessage::StateNodes { .. }
-            | ServerControlMessage::StateGuard { .. }
+        ServerControlMessage::StateGuard { .. }
             | ServerControlMessage::NodeInvoke(_)
             | ServerControlMessage::NodeCancel { .. }
             | ServerControlMessage::WatchSet { .. }
@@ -1308,6 +1302,10 @@ mod tests {
             interaction_pending: true,
         }));
         assert!(visible_to_node(&ServerControlMessage::Ping));
+        assert!(
+            !visible_to_node(&ServerControlMessage::StateNodes { nodes: Vec::new() }),
+            "the state lists are for presences only"
+        );
         assert!(!visible_to_node(&ServerControlMessage::StateSettings(
             Box::new(StateSettingsPayload {
                 connections: Vec::new(),

@@ -893,6 +893,105 @@ async fn a_client_that_subscribes_mid_reply_gets_the_text_so_far_and_the_rest() 
     );
 }
 
+#[tokio::test]
+async fn a_dismissed_companion_draws_nothing_while_its_reply_keeps_being_written() {
+    let gates = Gates::new();
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake")
+            .with_tools(vec![head_tool(
+                "session_search",
+                false,
+                Risk::ReadOnly,
+                false,
+            )])
+            .with_script(vec![
+                Step::SayAndTool {
+                    text: "ここまで",
+                    name: "session_search",
+                    arguments: json!({}),
+                },
+                Step::Text(vec!["のこり"]),
+            ]),
+    );
+    let mut harness = Harness::start(provider.clone()).await;
+    provider.hold_dialogue(gates.clone());
+    harness.send("やあ").await;
+    tokio::time::timeout(Duration::from_secs(10), gates.wait_started())
+        .await
+        .expect("the reply started");
+    gates.proceed().await;
+    tokio::time::timeout(Duration::from_secs(10), gates.wait_started())
+        .await
+        .expect("the model is asked again after the tool");
+
+    // The person puts the companion to rest in the middle of its reply, so no
+    // presence holds it any more.
+    harness
+        .kernel
+        .dismiss_companion(&ClientId::from(CLIENT), &CompanionId::from(COMPANION))
+        .await
+        .expect("the holder may put it to rest");
+    let drawn_before = harness.waiting();
+    let running = harness.kernel.subscribe().active_turns;
+    assert_eq!(
+        running[0].buffered_text, "ここまで",
+        "the first part is still held"
+    );
+
+    gates.proceed().await;
+    let events = harness.turn_events().await;
+    assert!(
+        delta_text(&events, TurnStreamPhase::Main).is_empty(),
+        "a companion nobody holds draws nothing on every device: {:?}",
+        drawn_before.iter().chain(events.iter()).collect::<Vec<_>>()
+    );
+    let reply = messages(&events).pop().expect("the reply was saved");
+    assert_eq!(
+        reply.text, "ここまでのこり",
+        "the text is still buffered while no presence draws it"
+    );
+}
+
+#[tokio::test]
+async fn stopping_the_kernel_closes_a_running_turn_as_stopped() {
+    let gates = Gates::new();
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["途中です"])]),
+    );
+    let mut harness = Harness::start(provider.clone()).await;
+    provider.hold_dialogue(gates.clone());
+    harness.send("やあ").await;
+    tokio::time::timeout(Duration::from_secs(10), gates.wait_started())
+        .await
+        .expect("the reply started");
+
+    // The host stops while the turn is still inside the model call.
+    let stopped = tokio::time::timeout(Duration::from_secs(10), harness.kernel.shutdown()).await;
+    assert!(stopped.is_ok(), "the kernel stops in time");
+
+    let turns = harness
+        .store
+        .list_turns_with_steps(&CompanionId::from(COMPANION), None)
+        .await
+        .expect("the recorded turns");
+    let (record, _steps) = turns.last().expect("the turn was recorded");
+    assert_eq!(
+        record.state, "stopped",
+        "a turn the stop cut short is stopped, not failed"
+    );
+    assert!(
+        record.failure_reason.is_none(),
+        "{:?}",
+        record.failure_reason
+    );
+    assert!(record.ended_at.is_some(), "its record was closed");
+    assert_eq!(
+        provider.shutdown_count.load(Ordering::SeqCst),
+        1,
+        "the plugin was stopped once"
+    );
+}
+
 /// One message of the person, straight in the log.
 async fn said(store: &CoreStore, text: &str) -> MessageId {
     let message = NewMessage {

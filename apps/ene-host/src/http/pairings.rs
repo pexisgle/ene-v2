@@ -88,10 +88,16 @@ pub async fn revoke_client(
     Path(client_id): Path<ClientId>,
 ) -> ApiResult<StatusCode> {
     state.auth.revoke_client(&client_id).await?;
-    state.connections.close(&client_id);
-    if let Err(error) = state.kernel.disconnect_client(&client_id).await {
-        tracing::debug!(%error, client = %client_id, "the revoked device was already gone");
+    // The registry and the kernel move together under one lock, as they do when
+    // a session opens or closes, so the two never disagree about the device.
+    {
+        let _ordered = state.sessions.lock().await;
+        state.connections.close(&client_id);
+        if let Err(error) = state.kernel.disconnect_client(&client_id).await {
+            tracing::debug!(%error, client = %client_id, "the revoked device was already gone");
+        }
     }
+    state.announce(Area::Nodes).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

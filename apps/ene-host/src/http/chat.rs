@@ -61,7 +61,6 @@ pub async fn send_chat(
         .kernel
         .submit_stimulus(&principal.client_id, stimulus, images)
         .await?;
-    state.remember_utterance(&accepted.utterance_id, &request.message_id);
     Ok((
         StatusCode::ACCEPTED,
         Json(ChatSendResponse {
@@ -75,10 +74,7 @@ pub async fn stop_utterance(
     State(state): State<Arc<HostState>>,
     Path(utterance_id): Path<UtteranceId>,
 ) -> ApiResult<StatusCode> {
-    let client_message_id = state
-        .client_message_of(&utterance_id)
-        .unwrap_or_else(|| utterance_id.to_string());
-    state.kernel.stop_utterance(&client_message_id).await?;
+    state.kernel.stop_utterance(&utterance_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

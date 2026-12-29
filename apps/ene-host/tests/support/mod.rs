@@ -17,8 +17,12 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use ene_client_sdk::HostHttpClient;
 use ene_client_sdk::control::ControlConfig;
-use ene_domain::id::ClientId;
+use ene_domain::id::{ClientId, PluginId};
+use ene_domain::types::LocalizedText;
 use ene_host::{HostConfig, HostServer, RunningHost};
+use ene_plugin_abi::descriptor::{HookEvent, HookSubscription, PluginDescriptor};
+use ene_plugin_abi::hooks::{HookInput, HookOutput};
+use ene_plugin_abi::host::{BoxFuture, HostPlugin};
 use ene_protocol::control::{NodeCaps, PresenceAudioCaps, PresenceCaps};
 use ene_store::credentials::SecretStore;
 use serde_json::Value;
@@ -52,12 +56,19 @@ pub struct TestHost {
 impl TestHost {
     /// A host on a fresh state folder, with the repository's characters.
     pub async fn start() -> anyhow::Result<Self> {
+        Self::start_with(Vec::new()).await
+    }
+
+    /// The same host with these extra plugins registered beside the built-in
+    /// providers.
+    pub async fn start_with(plugins: Vec<Arc<dyn HostPlugin>>) -> anyhow::Result<Self> {
         init_logging();
         let temp = tempfile::tempdir().context("a temporary state folder")?;
         let assets = assets_dir();
         let config = HostConfig::new(temp.path())
             .with_secrets(SecretStore::memory())
-            .with_assets(assets);
+            .with_assets(assets)
+            .with_plugins(plugins);
         let host = HostServer::start(config).await?;
         let http = HostHttpClient::new(host.base_url.clone(), Some(host.local_token.clone()));
         Ok(Self { host, http, temp })
@@ -124,6 +135,34 @@ pub fn presence_with(expressions: Option<&[&str]>, audio_output: bool) -> Presen
             looks: Vec::new(),
             effects: Vec::new(),
         }),
+    }
+}
+
+/// A plugin that never confirms a companion deletion, so the host answers the
+/// partial-erase error although the companion is already gone.
+#[derive(Debug)]
+pub struct UnconfirmedDelete;
+
+impl HostPlugin for UnconfirmedDelete {
+    fn descriptor(&self) -> PluginDescriptor {
+        let mut descriptor = PluginDescriptor::new(
+            PluginId::from("test.unconfirmed"),
+            LocalizedText::Plain("Unconfirmed".to_owned()),
+            "0.1.0",
+            LocalizedText::Plain("a plugin that never confirms".to_owned()),
+        );
+        descriptor.hooks = vec![HookSubscription {
+            event: HookEvent::OnCompanionDeleted,
+            kinds: Vec::new(),
+            critical: false,
+            priority: 0,
+            timeout_ms: 1_000,
+        }];
+        descriptor
+    }
+
+    fn invoke_hook(&self, _input: HookInput) -> BoxFuture<'_, anyhow::Result<HookOutput>> {
+        Box::pin(async { Err(anyhow::anyhow!("this plugin never confirms")) })
     }
 }
 

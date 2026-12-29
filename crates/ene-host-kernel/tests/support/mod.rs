@@ -44,7 +44,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -155,6 +155,8 @@ pub struct FakePlugin {
     pub settings: Vec<ene_domain::settings::SettingField>,
     /// The settings of the last start.
     pub started_with: Mutex<serde_json::Map<String, Value>>,
+    /// How many times the host has stopped this plugin.
+    pub shutdown_count: AtomicUsize,
     /// The model every embedding call named.
     pub embedding_models: Mutex<Vec<String>>,
     gates: Mutex<Option<Gates>>,
@@ -185,6 +187,7 @@ impl FakePlugin {
             host: Mutex::new(None),
             settings: Vec::new(),
             started_with: Mutex::new(serde_json::Map::new()),
+            shutdown_count: AtomicUsize::new(0),
             embedding_models: Mutex::new(Vec::new()),
             gates: Mutex::new(None),
             dialogue_gates: Mutex::new(None),
@@ -416,6 +419,7 @@ impl HostPlugin for FakePlugin {
 
     fn shutdown(&self) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
+            self.shutdown_count.fetch_add(1, Ordering::SeqCst);
             *self.host.lock().expect("host") = None;
             Ok(())
         })

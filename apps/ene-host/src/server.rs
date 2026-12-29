@@ -32,6 +32,9 @@ pub const LOCAL_CLIENT_ID: &str = "local-desktop";
 /// The display name that token pairs with.
 pub const LOCAL_CLIENT_LABEL: &str = "This device";
 
+/// How long the kernel may take to stop once the listener has ended.
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Everything one host needs before it is listening.
 #[derive(Clone)]
 pub struct HostConfig {
@@ -198,7 +201,12 @@ impl HostServer {
             roles = ?issued.roles,
             "ene-host is listening"
         );
-        let join_handle = serve_listener(listener, crate::http::router(state), &shutdown);
+        let join_handle = serve_listener(
+            listener,
+            crate::http::router(state),
+            kernel.clone(),
+            &shutdown,
+        );
         Ok(RunningHost {
             addr,
             base_url,
@@ -246,6 +254,7 @@ async fn seed_characters(kernel: &Kernel, assets_dir: Option<&Path>) -> anyhow::
 fn serve_listener(
     listener: tokio::net::TcpListener,
     router: axum::Router,
+    kernel: Kernel,
     shutdown: &CancellationToken,
 ) -> JoinHandle<()> {
     let stop = shutdown.clone();
@@ -255,6 +264,15 @@ fn serve_listener(
             .await;
         if let Err(error) = served {
             tracing::warn!(%error, "the listener stopped");
+        }
+        // One limit covers the whole stop, so a plugin that hangs cannot keep
+        // the process alive.
+        match tokio::time::timeout(SHUTDOWN_TIMEOUT, kernel.shutdown()).await {
+            Ok(()) => {}
+            Err(_) => tracing::warn!(
+                seconds = SHUTDOWN_TIMEOUT.as_secs(),
+                "the kernel did not stop in time"
+            ),
         }
     })
 }

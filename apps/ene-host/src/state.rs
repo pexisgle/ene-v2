@@ -12,7 +12,7 @@
 use crate::auth::{AuthStore, HostGuard};
 use crate::blobs::{AvatarStore, BlobStore};
 use crate::error::ApiResult;
-use ene_domain::id::{ClientId, CompanionId, UtteranceId};
+use ene_domain::id::{ClientId, CompanionId};
 use ene_domain::settings::redact_secrets;
 use ene_domain::types::ClientRole;
 use ene_host_kernel::{
@@ -25,7 +25,7 @@ use ene_protocol::control::{
     UnreadNotice, WorkSessionSummary,
 };
 use parking_lot::RwLock;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio_util::sync::CancellationToken;
@@ -35,10 +35,6 @@ pub const KIND_CONNECTION_CHECK: &str = "connection_check";
 
 /// How many sockets may sit in the `hello` handshake at once.
 pub const MAX_PENDING_HANDSHAKES: usize = 32;
-
-/// How many utterances the host remembers, so `POST /v1/utterances/{id}/stop`
-/// can still find the message that started an old one without growing forever.
-pub const MAX_REMEMBERED_UTTERANCES: usize = 1_024;
 
 /// One open Control WS session.
 #[derive(Clone, Debug)]
@@ -112,23 +108,13 @@ impl Connections {
     }
 
     /// Whether one session still holds the `node` role.
-    pub fn is_node(&self, client_id: &ClientId) -> bool {
+    fn is_node(&self, client_id: &ClientId) -> bool {
         self.get(client_id)
             .is_some_and(|connection| connection.roles.contains(&ClientRole::Node))
     }
 
-    /// Every open session that holds the `node` role, in device order.
-    pub fn nodes(&self) -> Vec<Connection> {
-        self.open
-            .read()
-            .values()
-            .filter(|connection| connection.roles.contains(&ClientRole::Node))
-            .cloned()
-            .collect()
-    }
-
     /// One open session.
-    pub fn get(&self, client_id: &ClientId) -> Option<Connection> {
+    fn get(&self, client_id: &ClientId) -> Option<Connection> {
         self.open.read().get(client_id).cloned()
     }
 
@@ -137,39 +123,6 @@ impl Connections {
     pub fn linked(&self, client_id: &ClientId, session_id: &str) -> Option<Connection> {
         self.get(client_id)
             .filter(|connection| connection.session_id == session_id)
-    }
-}
-
-/// The bounded memory of which client message started which utterance.
-///
-/// A long-running host would otherwise keep one entry per sentence ever sent,
-/// so the oldest goes as the newest arrives.
-#[derive(Debug, Default)]
-struct Utterances {
-    by_id: BTreeMap<UtteranceId, String>,
-    order: VecDeque<UtteranceId>,
-}
-
-impl Utterances {
-    /// The client message id one utterance came from, while it is remembered.
-    fn get(&self, utterance_id: &UtteranceId) -> Option<String> {
-        self.by_id.get(utterance_id).cloned()
-    }
-
-    /// Remembers one utterance, forgetting the oldest once the map is full.
-    fn insert(&mut self, utterance_id: UtteranceId, client_message_id: String) {
-        if self
-            .by_id
-            .insert(utterance_id.clone(), client_message_id)
-            .is_none()
-        {
-            self.order.push_back(utterance_id);
-        }
-        while self.order.len() > MAX_REMEMBERED_UTTERANCES {
-            if let Some(oldest) = self.order.pop_front() {
-                self.by_id.remove(&oldest);
-            }
-        }
     }
 }
 
@@ -213,7 +166,6 @@ pub struct HostState {
     /// `1012` (`docs/api.md` 3-1, `CLOSE_SERVICE_RESTART`).
     pub shutdown: CancellationToken,
     version: AtomicU64,
-    utterances: RwLock<Utterances>,
     /// Held while one area is announced, so an older frame never follows a
     /// newer one.
     announcing: tokio::sync::Mutex<()>,
@@ -241,27 +193,13 @@ impl HostState {
             sessions: tokio::sync::Mutex::new(()),
             shutdown,
             version: AtomicU64::new(1),
-            utterances: RwLock::new(Utterances::default()),
             announcing: tokio::sync::Mutex::new(()),
         }
     }
 
     /// The generation of the saved settings, sent as `host_version`.
-    pub fn host_version(&self) -> u64 {
+    fn host_version(&self) -> u64 {
         self.version.load(Ordering::Relaxed)
-    }
-
-    /// Remembers which turn one client message started, so
-    /// `POST /v1/utterances/{id}/stop` can find it.
-    pub fn remember_utterance(&self, utterance_id: &UtteranceId, client_message_id: &str) {
-        self.utterances
-            .write()
-            .insert(utterance_id.clone(), client_message_id.to_owned());
-    }
-
-    /// The client message id one utterance came from, while it is remembered.
-    pub fn client_message_of(&self, utterance_id: &UtteranceId) -> Option<String> {
-        self.utterances.read().get(utterance_id)
     }
 
     /// Marks the saved state one generation newer and tells every connection
@@ -321,7 +259,7 @@ impl HostState {
     }
 
     /// Every companion as the settings and state frames show it.
-    pub async fn companions(&self) -> ApiResult<Vec<CompanionState>> {
+    async fn companions(&self) -> ApiResult<Vec<CompanionState>> {
         Ok(self
             .kernel
             .list_companions()
@@ -384,21 +322,15 @@ impl HostState {
         subscription: &Subscription,
     ) -> ApiResult<(StateSnapshotPayload, u64)> {
         let page = self.store.list_history(None, None, None, 1).await?;
-        let latest_message_id = page.latest_message_id.clone();
-        let newest_seq = match &latest_message_id {
-            Some(message_id) => {
-                let seq = self
-                    .store
-                    .message_seq(message_id)
-                    .await?
-                    .unwrap_or_default();
-                u64::try_from(seq).unwrap_or_default()
-            }
-            None => 0,
-        };
+        // The page holds the newest message itself, so its own sequence is the
+        // newest the snapshot covers.
+        let newest_seq = page
+            .messages
+            .last()
+            .map_or(0, |message| u64::try_from(message.seq).unwrap_or_default());
         let snapshot = StateSnapshotPayload {
             host_version: self.host_version(),
-            latest_message_id,
+            latest_message_id: page.latest_message_id,
             history_epoch: subscription.history_epoch,
             companions: self.companions().await?,
             presences: subscription.presences.clone(),
@@ -580,7 +512,12 @@ mod tests {
         );
         connections.close(&ClientId::from("desk"));
         assert!(closed.is_cancelled());
-        assert!(connections.nodes().is_empty());
+        assert!(
+            connections
+                .linked(&ClientId::from("desk"), "sess_1")
+                .is_none(),
+            "a closed session is forgotten"
+        );
     }
 
     #[test]
@@ -611,30 +548,5 @@ mod tests {
 
         assert!(connections.close_session(&desk, "sess_2"));
         assert!(newer.is_cancelled());
-        assert!(connections.get(&desk).is_none());
-    }
-
-    #[test]
-    fn the_remembered_utterances_stay_bounded() {
-        let mut utterances = Utterances::default();
-        let first = UtteranceId::new_uuid();
-        utterances.insert(first.clone(), "client_msg_0".to_owned());
-        for index in 1..=MAX_REMEMBERED_UTTERANCES + 8 {
-            utterances.insert(UtteranceId::new_uuid(), format!("client_msg_{index}"));
-        }
-        assert_eq!(
-            utterances.by_id.len(),
-            MAX_REMEMBERED_UTTERANCES,
-            "the memory stops growing"
-        );
-        assert_eq!(
-            utterances.by_id.len(),
-            utterances.order.len(),
-            "the order and the map never drift apart"
-        );
-        assert!(
-            utterances.get(&first).is_none(),
-            "the oldest utterance is forgotten first"
-        );
     }
 }

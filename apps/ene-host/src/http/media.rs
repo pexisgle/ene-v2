@@ -120,11 +120,14 @@ pub async fn delete_companion(
     Path(companion_id): Path<CompanionId>,
     Query(query): Query<SharedMessagesQuery>,
 ) -> ApiResult<StatusCode> {
-    state
+    // A plugin that did not confirm is reported, but the companion is gone
+    // either way, so the others are told before the answer goes out.
+    let deleted = state
         .kernel
         .delete_companion(&companion_id, query.deletes_shared())
-        .await?;
+        .await;
     state.announce(Area::Companions).await;
+    deleted?;
     Ok(StatusCode::NO_CONTENT)
 }
 

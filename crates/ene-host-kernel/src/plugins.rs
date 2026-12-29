@@ -326,6 +326,17 @@ impl PluginRegistry {
         }
     }
 
+    /// Stops every plugin that loaded this run. A plugin that fails is logged
+    /// and the next one still runs, so one broken plugin cannot hold the stop.
+    pub async fn shutdown_all(&self) {
+        let loaded = self.loaded.read().values().cloned().collect::<Vec<_>>();
+        for plugin in loaded {
+            if let Err(error) = plugin.plugin.shutdown().await {
+                tracing::warn!(%error, plugin = %plugin.descriptor.id, "the plugin did not stop cleanly");
+            }
+        }
+    }
+
     /// Every plugin the settings screen shows, in id order.
     pub fn views(&self) -> Vec<PluginView> {
         let persisted = self.persisted.read();

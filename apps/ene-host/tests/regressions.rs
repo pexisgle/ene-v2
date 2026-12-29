@@ -5,23 +5,25 @@ mod support;
 
 use anyhow::{Context as _, bail, ensure};
 use ene_client_sdk::SdkError;
-use ene_client_sdk::control::ControlSession;
+use ene_client_sdk::control::{CONTROL_WS_PATH, ControlSession};
 use ene_client_sdk::voice::VOICE_WS_PATH;
 use ene_domain::id::{BlobId, ClientId, CompanionId, ConnectionId, PluginId};
 use ene_domain::types::{ClientRole, ErrorReason, SpeakerKind};
 use ene_protocol::control::{
-    ClientControlMessage, ClientUpdatePayload, CompanionTarget, HelloAuth, ModelAssignmentEntry,
-    ServerControlMessage, StateSnapshotPayload, TurnFailure, TurnPhase,
+    ClientControlMessage, ClientUpdatePayload, CompanionTarget, HelloAuth, HelloPayload,
+    ModelAssignmentEntry, ServerControlMessage, StateSnapshotPayload, TurnFailure, TurnPhase,
 };
-use ene_protocol::envelope::CLOSE_FORBIDDEN;
+use ene_protocol::envelope::{CLOSE_FORBIDDEN, CLOSE_STATE_UNAVAILABLE};
 use ene_protocol::http::PutModelAssignmentsRequest;
 use ene_protocol::http::{ChatSendRequest, PutCompanionRequest, PutConnectionRequest};
 use ene_protocol::voice::{ClientVoiceMessage, VoiceHelloPayload};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use support::{
     ANSWER, COMPANION, FRAME_TIMEOUT, HeldModel, LOCAL_CLIENT, MockModel, RawFrame, RawWs,
-    TestHost, assign_language_model, pair_device, read_settings_frame,
+    TestHost, UnconfirmedDelete, assign_language_model, pair_device, presence_with,
+    read_settings_frame,
 };
 
 #[tokio::test]
@@ -547,6 +549,95 @@ async fn a_voice_socket_naming_a_previous_session_is_refused() -> anyhow::Result
         matches!(&welcome, RawFrame::Text(text) if text.contains(second.session_id())),
         "the voice socket names the current session: {welcome:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_connection_whose_state_cannot_be_read_leaves_no_presence_behind() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    // A stored check that no longer decodes makes the settings unreadable, so
+    // the connection closes with `1011` instead of showing an empty world.
+    host.host
+        .store
+        .put_record(
+            ene_host::state::KIND_CONNECTION_CHECK,
+            "broken",
+            0,
+            &json!({ "this": "is not a connection check" }),
+            "2026-01-01T00:00:00Z",
+        )
+        .await?;
+
+    let token = host.host.local_token.clone();
+    let mut raw = RawWs::connect(host.addr(), CONTROL_WS_PATH, Some(&token)).await?;
+    raw.send_text(&control_hello(&token)?).await?;
+    let refused = raw
+        .wait_for(|frame| matches!(frame, RawFrame::Close(_)))
+        .await?;
+    ensure!(
+        refused == RawFrame::Close(CLOSE_STATE_UNAVAILABLE),
+        "a state this host cannot read closes with 1011: {refused:?}"
+    );
+
+    // The session that never finished starting leaves no ghost behind, so it
+    // holds no companion either.
+    let presences = host.host.kernel.subscribe().presences;
+    ensure!(
+        presences.is_empty(),
+        "no presence is left behind: {presences:?}"
+    );
+    Ok(())
+}
+
+/// A control `hello` as a client writes it on the wire.
+fn control_hello(token: &str) -> anyhow::Result<String> {
+    let hello = ClientControlMessage::Hello(HelloPayload {
+        auth: Some(HelloAuth {
+            token: token.to_owned(),
+        }),
+        client_id: ClientId::from(LOCAL_CLIENT),
+        label: "書斎の PC".to_owned(),
+        watch_kinds: Vec::new(),
+        presence: Some(presence_with(None, false)),
+        node: None,
+    });
+    Ok(serde_json::to_string(&hello.to_envelope(None)?)?)
+}
+
+#[tokio::test]
+async fn a_deleted_companion_is_announced_even_when_a_plugin_does_not_confirm() -> anyhow::Result<()>
+{
+    let host = TestHost::start_with(vec![Arc::new(UnconfirmedDelete)]).await?;
+    let config = host.control_config(LOCAL_CLIENT, &host.host.local_token);
+    let mut desk = ControlSession::connect(&config).await?;
+    read_settings_frame(&mut desk).await?;
+
+    // The plugin never confirms, so the route answers the typed partial-erase
+    // error even though the companion is gone.
+    match host
+        .http
+        .delete_companion(&CompanionId::from(COMPANION), false)
+        .await
+    {
+        Err(SdkError::Http { status, error }) => ensure!(
+            status == 500 && error.reason == ErrorReason::PartialEraseFailed,
+            "{status} {error:?}"
+        ),
+        other => bail!("a deletion without every confirmation must be reported: {other:?}"),
+    }
+
+    // The other devices are told what is left, instead of keeping a companion
+    // that no longer exists.
+    wait_for(&mut desk, |message| {
+        matches!(
+            message,
+            ServerControlMessage::StateCompanions { companions }
+                if companions
+                    .iter()
+                    .all(|companion| companion.companion_id != CompanionId::from(COMPANION))
+        )
+    })
+    .await?;
     Ok(())
 }
 

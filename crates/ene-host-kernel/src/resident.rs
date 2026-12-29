@@ -373,11 +373,13 @@ impl Resident {
         let local_only = plan.local_only;
         let utterance_id = plan.utterance_id.clone();
         // Only a turn that answers the person's own words names their utterance
-        // and their device; a turn something else woke carries neither.
-        let said = plan.said.clone();
-        let (origin_utterance_id, origin_client_id) = match &said {
-            Some(_) => (Some(utterance_id.clone()), Some(plan.client_id.clone())),
-            None => (None, None),
+        // and their device; a turn something else woke carries neither. The
+        // words are counted, never held here: the job must be their last owner,
+        // or a failure cannot take them back.
+        let (origin_utterance_id, origin_client_id) = if plan.said.is_some() {
+            (Some(utterance_id.clone()), Some(plan.client_id.clone()))
+        } else {
+            (None, None)
         };
         inner.with_state(|state| {
             state.begin_turn(RunningTurn {

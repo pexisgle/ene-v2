@@ -826,29 +826,24 @@ async fn a_finished_turn_is_never_handed_over_again() {
         .await
         .expect("the phone connects");
 
-    // The turn closes its row just after it broadcasts its last frame, so the
-    // call is retried until the finished turn has left the core state too.
-    let mut deltas_when_idle = None;
-    for _ in 0..100 {
-        harness
-            .kernel
-            .call_companion(&ClientId::from("phone"), &CompanionId::from(COMPANION))
-            .await
-            .expect("the phone calls the companion");
-        let deltas = harness
-            .waiting()
-            .iter()
-            .filter(|frame| matches!(&frame.message, ServerControlMessage::TurnDelta(_)))
-            .count();
-        if harness.kernel.subscribe().active_turns.is_empty() {
-            deltas_when_idle = Some(deltas);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // The end of a turn and its last frame are one transition, so the call that
+    // follows a closed turn has nothing left to redraw.
+    assert!(
+        harness.kernel.subscribe().active_turns.is_empty(),
+        "the finished turn left the core state with its last frame"
+    );
+    harness
+        .kernel
+        .call_companion(&ClientId::from("phone"), &CompanionId::from(COMPANION))
+        .await
+        .expect("the phone calls the companion");
+    let deltas = harness
+        .waiting()
+        .iter()
+        .filter(|frame| matches!(&frame.message, ServerControlMessage::TurnDelta(_)))
+        .count();
     assert_eq!(
-        deltas_when_idle,
-        Some(0),
+        deltas, 0,
         "a turn that already finished is never handed over, so no old text is redrawn"
     );
 }

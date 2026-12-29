@@ -383,6 +383,20 @@ impl Kernel {
         self.inner.with_state(|state| state.announce(message));
     }
 
+    /// Stops every loop and every loaded plugin, once, when the host stops
+    /// serving. A turn still running is recorded as stopped, not failed.
+    pub async fn shutdown(&self) {
+        let accepting = self.inner.accepting.lock().await;
+        // Each loop closes its turn and its record before it answers, so
+        // nothing is half-written when the process goes away.
+        let paused = self.pause_loops(None).await;
+        // No mailbox is left, so every loop ends once it is let go.
+        self.inner.loops.lock().clear();
+        drop(paused);
+        self.inner.plugins.shutdown_all().await;
+        drop(accepting);
+    }
+
     /// Every companion that has a loop, in id order.
     fn companions(&self) -> Vec<CompanionId> {
         self.inner.loops.lock().keys().cloned().collect()
@@ -838,12 +852,14 @@ impl Kernel {
         }
     }
 
-    /// Stops the turns one client message started.
-    pub async fn stop_utterance(&self, client_msg_id: &str) -> KernelResult<()> {
-        let utterance_id = self
+    /// Stops the turns one utterance started.
+    pub async fn stop_utterance(&self, utterance_id: &UtteranceId) -> KernelResult<()> {
+        if !self
             .inner
-            .with_state(|state| state.utterance(client_msg_id).cloned())
-            .ok_or_else(|| KernelError::not_found(format!("message {client_msg_id}")))?;
+            .with_state(|state| state.knows_utterance(utterance_id))
+        {
+            return Err(KernelError::not_found(format!("utterance {utterance_id}")));
+        }
         for companion_id in self.companions() {
             self.send_order(
                 &companion_id,

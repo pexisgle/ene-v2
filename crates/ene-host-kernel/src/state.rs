@@ -207,7 +207,7 @@ impl CoreState {
     }
 
     /// Tells every connection where the companions and the voice floor are.
-    pub fn send_presences(&self) {
+    fn send_presences(&self) {
         self.send(
             None,
             ServerControlMessage::StatePresences {
@@ -417,24 +417,9 @@ impl CoreState {
         self.presences.get(client_id)
     }
 
-    /// One connected presence.
-    pub fn presence(&self, client_id: &ClientId) -> Option<&ConnectedPresence> {
-        self.presences.get(client_id)
-    }
-
-    /// One connected node.
-    pub fn node(&self, client_id: &ClientId) -> Option<&ConnectedNode> {
-        self.nodes.get(client_id)
-    }
-
     /// Every connected presence, in client id order.
     pub fn presences(&self) -> impl Iterator<Item = &ConnectedPresence> {
         self.presences.values()
-    }
-
-    /// Every connected node, in client id order.
-    pub fn nodes(&self) -> impl Iterator<Item = &ConnectedNode> {
-        self.nodes.values()
     }
 
     /// Which roles one client holds right now.
@@ -564,6 +549,14 @@ impl CoreState {
             .find_map(|(id, utterance_id)| (id == client_msg_id).then_some(utterance_id))
     }
 
+    /// Whether this host still remembers one utterance, so stopping it can be
+    /// told apart from a request naming something it never saw.
+    pub fn knows_utterance(&self, utterance_id: &UtteranceId) -> bool {
+        self.utterances
+            .iter()
+            .any(|(_, known)| known == utterance_id)
+    }
+
     /// Registers a turn that is starting, and tells every connection it began.
     pub fn begin_turn(&mut self, turn: RunningTurn) {
         let message = ServerControlMessage::TurnState(turn_state(&turn, None));
@@ -582,7 +575,7 @@ impl CoreState {
     }
 
     /// Appends what a turn just wrote and sends it to the presence its companion
-    /// is on, if any.
+    /// is on. A companion nobody holds draws nothing, though its text is kept.
     pub fn turn_text(&mut self, turn_id: &TurnId, phase: TurnStreamPhase, text: &str) {
         let Some(turn) = self.active_turns.get_mut(turn_id) else {
             return;
@@ -596,13 +589,14 @@ impl CoreState {
             text: text.to_owned(),
             cleared: false,
         };
-        self.send(self.holder(&message.companion_id), {
-            ServerControlMessage::TurnDelta(message)
-        });
+        let Some(client_id) = self.holder(&message.companion_id) else {
+            return;
+        };
+        self.send(Some(client_id), ServerControlMessage::TurnDelta(message));
     }
 
-    /// Sends the expressions a turn just played to the presence its companion
-    /// is on, if any.
+    /// Sends the expressions a turn just played to the presence its companion is
+    /// on, and to nobody while it is on none.
     pub fn turn_expressions(&mut self, turn_id: &TurnId, expressions: Vec<Expression>) {
         let Some(turn) = self.active_turns.get(turn_id) else {
             return;
@@ -613,9 +607,13 @@ impl CoreState {
             origin_utterance_id: turn.state.origin_utterance_id.clone(),
             expressions,
         };
-        self.send(self.holder(&message.companion_id), {
-            ServerControlMessage::TurnExpression(message)
-        });
+        let Some(client_id) = self.holder(&message.companion_id) else {
+            return;
+        };
+        self.send(
+            Some(client_id),
+            ServerControlMessage::TurnExpression(message),
+        );
     }
 
     /// Ends a running turn and sends its last state in the same transition.
@@ -628,14 +626,6 @@ impl CoreState {
             None,
             ServerControlMessage::TurnState(turn_state(&turn, failure)),
         );
-    }
-
-    /// The turn one companion is answering right now.
-    pub fn active_turn_for(&self, companion_id: &CompanionId) -> Option<&ActiveTurnState> {
-        self.active_turns
-            .values()
-            .find(|turn| &turn.state.companion_id == companion_id)
-            .map(|turn| &turn.state)
     }
 
     /// Every turn in flight, in turn id order.
@@ -1142,7 +1132,9 @@ mod tests {
         assert_eq!(epoch, 2);
 
         let running = state
-            .active_turn_for(&CompanionId::from("ene"))
+            .active_turns()
+            .into_iter()
+            .find(|turn| turn.companion_id == CompanionId::from("ene"))
             .expect("the turn keeps running");
         assert_eq!(running.phase, TurnPhase::Speaking, "no phase was forced");
         assert_eq!(
