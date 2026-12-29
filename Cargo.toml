@@ -89,11 +89,11 @@ reqwest-websocket = "0.6"
 rig-core = { version = "0.47.1", default-features = false }
 rig-reqwest = { version = "0.47.1", features = ["rustls"] }
 rmcp = { version = "3.11.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-sqlx = { version = "0.9.1", default-features = false }
 subtle = "2"
 sysinfo = { version = "0.40", default-features = false }
 tar = "0.4"

@@ -59,6 +59,66 @@ pub enum Risk {
     External,
 }
 
+impl Risk {
+    /// The MCP annotations this risk normalizes to when a tool declares none.
+    pub fn default_annotations(self) -> ToolAnnotations {
+        match self {
+            Self::ReadOnly => ToolAnnotations {
+                read_only_hint: Some(true),
+                destructive_hint: Some(false),
+                open_world_hint: Some(false),
+            },
+            Self::Mutating => ToolAnnotations {
+                read_only_hint: Some(false),
+                destructive_hint: Some(false),
+                open_world_hint: Some(false),
+            },
+            Self::External => ToolAnnotations {
+                read_only_hint: Some(false),
+                destructive_hint: Some(true),
+                open_world_hint: Some(true),
+            },
+        }
+    }
+}
+
+/// The MCP-standard hints about what a tool does, carried next to its schema.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolAnnotations {
+    #[serde(
+        rename = "readOnlyHint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub read_only_hint: Option<bool>,
+    #[serde(
+        rename = "destructiveHint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub destructive_hint: Option<bool>,
+    #[serde(
+        rename = "openWorldHint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub open_world_hint: Option<bool>,
+}
+
+impl ToolAnnotations {
+    /// The risk the hints imply: read-only, else external, else mutating.
+    pub fn inferred_risk(self) -> Risk {
+        if self.read_only_hint == Some(true) {
+            Risk::ReadOnly
+        } else if self.open_world_hint == Some(true) {
+            Risk::External
+        } else {
+            // `destructive_hint == Some(true)` and no hints both land here.
+            Risk::Mutating
+        }
+    }
+}
+
 /// How insistently a stimulus asks for a turn.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -207,10 +267,15 @@ pub struct ToolDef {
     pub name: String,
     pub title: LocalizedText,
     pub description: String,
+    #[serde(alias = "inputSchema")]
     pub input_schema: serde_json::Value,
     #[serde(default)]
     pub exposure: ToolExposure,
+    #[serde(default = "default_risk")]
     pub risk: Risk,
+    /// The MCP-standard hints; when given they say what the tool does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<ToolAnnotations>,
     #[serde(default)]
     pub command: bool,
     #[serde(default)]
@@ -221,6 +286,20 @@ pub struct ToolDef {
     pub subjects: Vec<ToolSubject>,
     #[serde(default)]
     pub immediate: bool,
+}
+
+/// The risk a tool is held to when it declares none: mutating.
+fn default_risk() -> Risk {
+    Risk::Mutating
+}
+
+impl ToolDef {
+    /// The risk that applies to the call: what the annotations imply when
+    /// they are given, else the declared risk.
+    pub fn effective_risk(&self) -> Risk {
+        self.annotations
+            .map_or(self.risk, ToolAnnotations::inferred_risk)
+    }
 }
 
 /// The longest a model-facing tool name may be.
@@ -305,6 +384,9 @@ pub enum ErrorReason {
     Unavailable,
     Timeout,
     PartialEraseFailed,
+    /// A typed standard resource route whose capability-providing plugin is
+    /// turned off.
+    PluginDisabled,
     Internal,
     /// The provider refused the key: it is wrong, expired or not allowed.
     ProviderAuth,
@@ -318,6 +400,109 @@ pub enum ErrorReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mcp_shaped_tool_defs_deserialize() -> anyhow::Result<()> {
+        // MCP-shaped JSON: `inputSchema`, camelCase annotations, no `risk`.
+        let def: ToolDef = serde_json::from_value(json!({
+            "name": "workspace.read",
+            "title": "ファイルを読み取る",
+            "description": "Read a UTF-8 text file.",
+            "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+        }))?;
+        assert_eq!(
+            def.input_schema,
+            json!({ "type": "object", "properties": { "path": { "type": "string" } } })
+        );
+        assert_eq!(
+            def.risk,
+            Risk::Mutating,
+            "no risk declared defaults to mutating"
+        );
+        assert_eq!(def.effective_risk(), Risk::ReadOnly);
+        assert_eq!(
+            def.annotations,
+            Some(ToolAnnotations {
+                read_only_hint: Some(true),
+                destructive_hint: Some(false),
+                open_world_hint: Some(false),
+            })
+        );
+
+        // The existing snake_case shape keeps working.
+        let def: ToolDef = serde_json::from_value(json!({
+            "name": "workspace.write",
+            "title": "書く",
+            "description": "Write a file.",
+            "input_schema": { "type": "object" },
+            "risk": "external",
+        }))?;
+        assert_eq!(def.risk, Risk::External);
+        assert_eq!(def.annotations, None);
+        assert_eq!(def.effective_risk(), Risk::External);
+        Ok(())
+    }
+
+    #[test]
+    fn annotations_serialize_with_mcp_names() -> anyhow::Result<()> {
+        let annotations = ToolAnnotations {
+            read_only_hint: Some(true),
+            ..ToolAnnotations::default()
+        };
+        assert_eq!(
+            serde_json::to_value(annotations)?,
+            json!({ "readOnlyHint": true })
+        );
+        assert_eq!(serde_json::to_value(ToolAnnotations::default())?, json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn annotations_and_risk_interconvert() {
+        assert_eq!(
+            ToolAnnotations {
+                read_only_hint: Some(true),
+                ..ToolAnnotations::default()
+            }
+            .inferred_risk(),
+            Risk::ReadOnly
+        );
+        assert_eq!(
+            ToolAnnotations {
+                open_world_hint: Some(true),
+                ..ToolAnnotations::default()
+            }
+            .inferred_risk(),
+            Risk::External
+        );
+        assert_eq!(
+            ToolAnnotations {
+                destructive_hint: Some(true),
+                ..ToolAnnotations::default()
+            }
+            .inferred_risk(),
+            Risk::Mutating
+        );
+        assert_eq!(ToolAnnotations::default().inferred_risk(), Risk::Mutating);
+        for risk in [Risk::ReadOnly, Risk::Mutating, Risk::External] {
+            assert_eq!(risk.default_annotations().inferred_risk(), risk);
+        }
+    }
+
+    #[test]
+    fn plugin_disabled_has_its_wire_spelling() -> anyhow::Result<()> {
+        assert_eq!(
+            serde_json::to_value(ErrorReason::PluginDisabled)?,
+            json!("plugin_disabled")
+        );
+        assert_eq!(
+            serde_json::from_value::<ErrorReason>(json!("plugin_disabled"))?,
+            ErrorReason::PluginDisabled
+        );
+        Ok(())
+    }
 
     #[test]
     fn urgency_ranks_in_order() {

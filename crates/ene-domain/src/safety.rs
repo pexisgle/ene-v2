@@ -4,7 +4,7 @@
 
 use crate::{
     id::{BlobId, ClientId, CompanionId, PluginId, TurnId, WatchId, WorkRunId, WorkSessionId},
-    types::{LocalizedText, Risk, Urgency, WorkOrigin},
+    types::{LocalizedText, Risk, SpeakerKind, Urgency, WorkOrigin},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -208,6 +208,15 @@ impl FrozenCall {
     }
 }
 
+/// One turn of the recent conversation, given to the hooks so the Auto
+/// screening can judge the call against what was just said.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConversationTurn {
+    pub speaker_kind: SpeakerKind,
+    pub speaker_name: String,
+    pub text: String,
+}
+
 /// What a `before_tool` hook may read about the call's context: the work
 /// session's goal and origin, and the previous step's observation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -219,6 +228,9 @@ pub struct ToolApprovalContext {
     pub recent_observation_text: Option<String>,
     #[serde(default)]
     pub recent_blob_ids: Vec<BlobId>,
+    /// The recent conversation turns, for one-roundtrip Auto screening.
+    #[serde(default)]
+    pub recent_turns: Vec<ConversationTurn>,
     /// Set only when the hooks run again right before a confirmed call runs.
     #[serde(default)]
     pub answer: Option<ApprovalAnswer>,
@@ -280,6 +292,19 @@ pub struct InteractionRequest {
     pub choices: Vec<InteractionChoice>,
     #[serde(default)]
     pub ttl_seconds: Option<u64>,
+}
+
+impl InteractionRequest {
+    /// Moves the confirmation from the companion to the person, the
+    /// `companion -> user` escalation. Returns `true` when it escalated,
+    /// `false` when the person's answer was already required.
+    pub fn escalate_to_user(&mut self) -> bool {
+        if self.answerer == Answerer::User {
+            return false;
+        }
+        self.answerer = Answerer::User;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -479,6 +504,59 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    fn request(answerer: Answerer) -> InteractionRequest {
+        InteractionRequest {
+            answerer,
+            title: LocalizedText::Plain("Confirm".to_owned()),
+            source_label: "ene.approval".to_owned(),
+            operation: "send".to_owned(),
+            subjects: Vec::new(),
+            arguments_json: "{}".to_owned(),
+            risk: Risk::External,
+            command: false,
+            choices: Vec::new(),
+            ttl_seconds: None,
+        }
+    }
+
+    #[test]
+    fn a_companion_confirmation_escalates_to_the_user() {
+        let mut req = request(Answerer::Companion);
+        assert!(req.escalate_to_user(), "companion escalates");
+        assert_eq!(req.answerer, Answerer::User);
+        assert!(!req.escalate_to_user(), "escalating again changes nothing");
+        assert_eq!(req.answerer, Answerer::User);
+
+        let mut req = request(Answerer::User);
+        assert!(!req.escalate_to_user(), "already the user's answer");
+        assert_eq!(req.answerer, Answerer::User);
+    }
+
+    #[test]
+    fn approval_context_carries_recent_turns() -> anyhow::Result<()> {
+        let context: ToolApprovalContext = serde_json::from_value(json!({
+            "work_session_id": "s",
+            "goal": "g",
+            "origin": "user",
+        }))?;
+        assert_eq!(context.recent_turns, Vec::new());
+
+        let context: ToolApprovalContext = serde_json::from_value(json!({
+            "work_session_id": "s",
+            "goal": "g",
+            "origin": "user",
+            "recent_turns": [
+                { "speaker_kind": "user", "speaker_name": "me", "text": "send it" },
+                { "speaker_kind": "companion", "speaker_name": "ene", "text": "ok" },
+            ],
+        }))?;
+        assert_eq!(context.recent_turns.len(), 2);
+        assert_eq!(context.recent_turns[0].speaker_kind, SpeakerKind::User);
+        assert_eq!(context.recent_turns[1].speaker_kind, SpeakerKind::Companion);
+        assert_eq!(context.recent_turns[1].text, "ok");
+        Ok(())
     }
 
     #[test]

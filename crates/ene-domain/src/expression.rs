@@ -2,12 +2,20 @@
 //! the text the voice reads, and the body expressions between them.
 //!
 //! A reply may carry inline body tags `[[<kind>:<name> key=value ...]]` with
-//! `<kind>` one of `expr`, `motion`, `look`, `effect`, the mark `<silent/>`,
-//! and the voice's own markup such as `[laughs]`. Everything else — WikiLinks,
-//! `[[todo:item]]`, code — passes through as ordinary text. The parser is fed
-//! deltas as the model writes them and never lets a half-written tag leak into
-//! either text; feeding it the whole reply or one character at a time gives
-//! the same concatenated result.
+//! `<kind>` one of `expr`, `motion`, `look`, `effect`, the silent mark
+//! `[[silent]]`, and the voice's own markup such as `[laughs]`. Everything
+//! else — WikiLinks, `[[todo:item]]`, code — passes through as ordinary text.
+//! The parser is fed deltas as the model writes them and never lets a
+//! half-written tag leak into either text; feeding it the whole reply or one
+//! character at a time gives the same concatenated result.
+//!
+//! Code spans are protected from tag parsing: a fenced block (``` ... ```)
+//! protects across lines, and an inline span (`` `...` ``) buffers its text
+//! until the matching closing backticks arrive. An inline span that meets a
+//! newline, grows past `INLINE_LIMIT` chars, or is still open at `finish()`
+//! is aborted: the opening backticks go out literally and the buffered text
+//! is replayed through normal tag parsing, so one unclosed backtick never
+//! mutes the `[[...]]` stripping for the rest of the reply.
 
 use crate::{
     speech::{MarkupFilter, SpeechGuide},
@@ -62,11 +70,15 @@ pub struct ParsedChunk {
 /// The tag prefixes that mark a body expression.
 const BODY_TAGS: [&str; 4] = ["expr:", "motion:", "look:", "effect:"];
 
-/// The mark that silences a reply.
-const SILENT: &str = "<silent/>";
+/// The inside of the `[[silent]]` mark that silences a reply.
+const SILENT_TAG: &str = "silent";
 
 /// How many backticks open or close a fenced code block.
 const FENCE: u8 = 3;
+
+/// The most chars an inline code span may buffer while waiting for its
+/// closing backticks before it is given up on and replayed as ordinary text.
+const INLINE_LIMIT: usize = 256;
 
 #[derive(Debug)]
 enum State {
@@ -86,8 +98,6 @@ enum State {
     Tag,
     /// Inside a confirmed body tag, waiting for `]]`.
     BodyTag,
-    /// Inside a possible `<silent/>`.
-    Silent,
 }
 
 /// The parser for one reply. See the module documentation for the grammar.
@@ -99,11 +109,16 @@ pub struct ExpressionParser {
     state: State,
     /// The text the current state is holding back until it is resolved.
     buf: String,
-    /// Consecutive backticks just emitted, not yet resolved into code state.
+    /// Consecutive backticks just seen, not yet resolved into code state.
     tick_run: u8,
     in_fence: bool,
+    /// Buffering a possible inline code span until its closing backticks.
     in_inline: bool,
-    /// `<silent/>` was emitted.
+    /// How many backticks opened the buffered inline span.
+    inline_open: u8,
+    /// The text buffered inside the inline span, without the opening ticks.
+    inline_buf: String,
+    /// `[[silent]]` was emitted.
     silent: bool,
     /// The display text produced so far is not only whitespace.
     audible: bool,
@@ -139,6 +154,8 @@ impl ExpressionParser {
             tick_run: 0,
             in_fence: false,
             in_inline: false,
+            inline_open: 0,
+            inline_buf: String::new(),
             silent: false,
             audible: false,
         }
@@ -155,16 +172,25 @@ impl ExpressionParser {
 
     /// Ends the reply, flushing whatever is still held back. An unclosed body
     /// tag is dropped without a sound; any other held-back text is emitted as
-    /// it was written.
+    /// it was written. An inline code span still open here is aborted: its
+    /// opening backticks go out literally and its text is replayed through
+    /// normal tag parsing.
     pub fn finish(&mut self) -> ParsedChunk {
         let mut chunk = ParsedChunk::default();
+        // Resolve any code state still open before flushing held text: a
+        // pending backtick run and an unclosed inline span go out as written,
+        // their text replayed through normal tag parsing. Each pass emits at
+        // least one backtick literally, so this always terminates.
+        while self.tick_run > 0 || self.in_inline {
+            if self.tick_run > 0 {
+                self.end_ticks(&mut chunk);
+            }
+            if self.in_inline {
+                self.abort_inline(&mut chunk);
+            }
+        }
         match self.state {
-            State::Prefix
-            | State::Escape
-            | State::EscapeBracket
-            | State::Bracket
-            | State::Tag
-            | State::Silent => {
+            State::Prefix | State::Escape | State::EscapeBracket | State::Bracket | State::Tag => {
                 let held = std::mem::take(&mut self.buf);
                 self.emit(&held, &mut chunk);
             }
@@ -178,7 +204,7 @@ impl ExpressionParser {
         chunk
     }
 
-    /// Whether the reply was marked `<silent/>` and the display text produced
+    /// Whether the reply was marked `[[silent]]` and the display text produced
     /// is whitespace-only. Safe to call after `finish()`.
     pub fn is_silent(&self) -> bool {
         self.silent && !self.audible
@@ -194,7 +220,6 @@ impl ExpressionParser {
             State::Bracket => self.step_bracket(ch, chunk),
             State::Tag => self.step_tag(ch, chunk),
             State::BodyTag => self.step_body_tag(ch, chunk),
-            State::Silent => self.step_silent(ch, chunk),
         }
     }
 
@@ -211,7 +236,7 @@ impl ExpressionParser {
             return;
         }
         // Not the prefix after all: replay every held char through the normal state machine
-        // so an opening `[[expr:...]]` or `<silent/>` is parsed instead of emitted literally.
+        // so an opening `[[expr:...]]` or `[[silent]]` is parsed instead of emitted literally.
         self.state = State::Text;
         let held = std::mem::take(&mut self.buf);
         for c in held.chars() {
@@ -229,39 +254,92 @@ impl ExpressionParser {
 
     fn step_text(&mut self, ch: char, chunk: &mut ParsedChunk) {
         if ch == '`' {
-            self.emit_char(ch, chunk);
+            // Held back until the run ends, so an inline span can still be
+            // given up on and replayed as ordinary text.
             self.tick_run = self.tick_run.saturating_add(1);
             return;
         }
         if self.tick_run > 0 {
-            self.end_ticks();
+            self.end_ticks(chunk);
         }
-        if self.in_fence || self.in_inline {
-            // Inside code, everything is literal text.
+        if self.in_fence {
+            // Inside a fenced code block, everything is literal text.
             self.emit_char(ch, chunk);
+            return;
+        }
+        if self.in_inline {
+            if ch == '\n' {
+                // An unclosed inline span ends at the line boundary.
+                self.abort_inline(chunk);
+                self.step(ch, chunk);
+            } else {
+                let mut text = [0; 4];
+                self.buffer_inline(ch.encode_utf8(&mut text), chunk);
+            }
             return;
         }
         match ch {
             '\\' => self.hold(State::Escape, ch),
             '[' => self.hold(State::Bracket, ch),
-            '<' => self.hold(State::Silent, ch),
             _ => self.emit_char(ch, chunk),
         }
     }
 
     /// Applies what a run of backticks means now that the run has ended.
-    fn end_ticks(&mut self) {
+    fn end_ticks(&mut self, chunk: &mut ParsedChunk) {
         let run = std::mem::take(&mut self.tick_run);
         if self.in_fence {
+            self.emit_ticks(run, chunk);
             if run >= FENCE {
                 self.in_fence = false;
             }
         } else if self.in_inline {
-            self.in_inline = false;
+            if run == self.inline_open {
+                // The matching close: the whole span is literal code text.
+                self.in_inline = false;
+                self.emit_ticks(self.inline_open, chunk);
+                let held = std::mem::take(&mut self.inline_buf);
+                self.emit(&held, chunk);
+                self.emit_ticks(run, chunk);
+            } else {
+                // Not the matching close: the run is part of the span's text.
+                self.buffer_inline(&"`".repeat(run as usize), chunk);
+            }
         } else if run >= FENCE {
+            self.emit_ticks(run, chunk);
             self.in_fence = true;
         } else {
+            // A possible inline code span: buffer it until it closes, so an
+            // unclosed backtick cannot mute the tags that follow.
             self.in_inline = true;
+            self.inline_open = run;
+            self.inline_buf.clear();
+        }
+    }
+
+    /// Emits `run` backticks as literal text.
+    fn emit_ticks(&mut self, run: u8, chunk: &mut ParsedChunk) {
+        self.emit(&"`".repeat(run as usize), chunk);
+    }
+
+    /// Adds text to the buffered inline span, aborting the span when it grows
+    /// past the limit: an unclosed backtick must not mute the rest of the reply.
+    fn buffer_inline(&mut self, text: &str, chunk: &mut ParsedChunk) {
+        self.inline_buf.push_str(text);
+        if self.inline_buf.chars().count() > INLINE_LIMIT {
+            self.abort_inline(chunk);
+        }
+    }
+
+    /// Gives up on the buffered inline span: the opening backticks go out
+    /// literally and the held text is replayed through the normal state
+    /// machine, so any tag inside it is parsed after all.
+    fn abort_inline(&mut self, chunk: &mut ParsedChunk) {
+        self.in_inline = false;
+        self.emit_ticks(self.inline_open, chunk);
+        let held = std::mem::take(&mut self.inline_buf);
+        for c in held.chars() {
+            self.step(c, chunk);
         }
     }
 
@@ -308,7 +386,9 @@ impl ExpressionParser {
             let inner = self.buf[2..self.buf.len() - 2].to_owned();
             self.state = State::Text;
             self.buf.clear();
-            if is_body_tag(&inner) {
+            if inner == SILENT_TAG {
+                self.silent = true;
+            } else if is_body_tag(&inner) {
                 self.finish_body_tag(&inner, chunk);
             } else {
                 // A complete bracket pair that is not a body tag: ordinary text.
@@ -316,10 +396,14 @@ impl ExpressionParser {
             }
             return;
         }
+        if ch == ']' {
+            // A trailing `]` may still become the `]]` that closes a tag.
+            return;
+        }
         let inner = &self.buf[2..];
         if is_body_tag(inner) {
             self.state = State::BodyTag;
-        } else if !could_be_body_tag(inner) {
+        } else if !could_be_body_tag(inner) && !could_be_silent(inner) {
             // Not a body tag after all: the held text is ordinary text.
             self.state = State::Text;
             let held = std::mem::take(&mut self.buf);
@@ -368,23 +452,6 @@ impl ExpressionParser {
         });
     }
 
-    fn step_silent(&mut self, ch: char, chunk: &mut ParsedChunk) {
-        let candidate = format!("{}{ch}", self.buf);
-        if SILENT.starts_with(&candidate) {
-            self.buf = candidate;
-            if self.buf == SILENT {
-                self.silent = true;
-                self.state = State::Text;
-                self.buf.clear();
-            }
-            return;
-        }
-        self.state = State::Text;
-        let held = std::mem::take(&mut self.buf);
-        self.emit(&held, chunk);
-        self.step_text(ch, chunk);
-    }
-
     /// Moves to `state`, holding `ch` in the buffer until it is resolved.
     fn hold(&mut self, state: State, ch: char) {
         self.state = state;
@@ -423,6 +490,11 @@ fn is_body_tag(inner: &str) -> bool {
 /// Whether `inner` could still grow into a body tag prefix.
 fn could_be_body_tag(inner: &str) -> bool {
     BODY_TAGS.iter().any(|tag| tag.starts_with(inner))
+}
+
+/// Whether `inner` could still grow into the `[[silent]]` mark.
+fn could_be_silent(inner: &str) -> bool {
+    SILENT_TAG.starts_with(inner)
 }
 
 #[cfg(test)]
@@ -578,6 +650,11 @@ mod tests {
         assert_eq!(out.expressions, Vec::<Expression>::new());
         assert_eq!(parse(r"a\[b").display, r"a\[b");
         assert_eq!(parse("end\\").display, "end\\");
+
+        // The escape works for the silent mark too.
+        let out = parse(r"\[[silent]]");
+        assert_eq!(out.display, "[[silent]]");
+        assert!(!out.silent);
     }
 
     #[test]
@@ -600,31 +677,78 @@ mod tests {
     }
 
     #[test]
+    fn an_unclosed_backtick_never_mutes_the_tags() {
+        // Unclosed on the same line: finish() replays the span as text.
+        let out = parse("`oops [[expr:happy]]");
+        assert_eq!(out.display, "`oops ");
+        assert_eq!(out.expressions.len(), 1);
+
+        // Unclosed at a newline: the span is replayed right away.
+        let out = parse("`oops\n[[expr:happy]]");
+        assert_eq!(out.display, "`oops\n");
+        assert_eq!(out.tts, "`oops\n");
+        assert_eq!(out.expressions.len(), 1);
+
+        // The silent mark is stripped after an unclosed backtick too.
+        let out = parse("`oops\n[[silent]]");
+        assert_eq!(out.display, "`oops\n");
+        assert_eq!(out.tts, "`oops\n");
+
+        // A span that grows past the limit is given up on and replayed.
+        let long = format!("`{}[[expr:happy]]", "a".repeat(300));
+        let out = parse(&long);
+        assert_eq!(out.display, format!("`{}", "a".repeat(300)));
+        assert_eq!(out.expressions.len(), 1);
+
+        // A lone trailing backtick is emitted as written.
+        assert_eq!(parse("end`").display, "end`");
+        assert_eq!(parse("end``").display, "end``");
+    }
+
+    #[test]
+    fn the_old_xml_silent_mark_is_ordinary_text() {
+        // `<silent/>` no longer collides with the voice's own XML-like tags.
+        for text in [
+            "<silent/>",
+            "1 < 2",
+            "<silent",
+            "<silentx/>",
+            "a <silent/> b",
+        ] {
+            let out = parse(text);
+            assert_eq!(out.display, text, "{text:?}");
+            assert_eq!(out.tts, text, "{text:?}");
+            assert!(!out.silent, "{text:?}");
+        }
+    }
+
+    #[test]
     fn silent_marker_is_stripped_and_tracked() {
-        let out = parse("<silent/>");
+        let out = parse("[[silent]]");
         assert_eq!(out.display, "");
         assert_eq!(out.tts, "");
         assert!(out.silent);
 
-        let out = parse("[[expr:nod]]<silent/>");
+        let out = parse("[[expr:nod]][[silent]]");
         assert_eq!(out.display, "");
         assert_eq!(out.expressions.len(), 1);
         assert!(out.silent);
 
-        let out = parse("<silent/>  \n");
+        let out = parse("[[silent]]  \n");
         assert!(out.silent, "whitespace-only display stays silent");
 
-        let out = parse("はい<silent/>");
+        let out = parse("はい[[silent]]");
         assert_eq!(out.display, "はい");
         assert!(!out.silent);
 
-        let out = parse("<silent/>はい");
+        let out = parse("[[silent]]はい");
         assert!(!out.silent);
 
-        // A lone `<` or a near miss is ordinary text.
-        assert_eq!(parse("1 < 2").display, "1 < 2");
-        assert_eq!(parse("<silent").display, "<silent");
-        assert_eq!(parse("<silentx/>").display, "<silentx/>");
+        // A near miss is ordinary text.
+        assert_eq!(parse("[[silent]").display, "[[silent]");
+        assert_eq!(parse("[[silen]]").display, "[[silen]]");
+        assert_eq!(parse("[[silentx]]").display, "[[silentx]]");
+        assert_eq!(parse("[[silent").display, "[[silent");
     }
 
     #[test]
