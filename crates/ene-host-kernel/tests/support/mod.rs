@@ -28,10 +28,10 @@ use ene_plugin_abi::{
         BeforeToolOutput, HookInput, HookOutput, OnStimulusOutput, PromptContribution,
         ToolCallOutput,
     },
-    host::{BoxFuture, HostPlugin, LanguageDeltaSink, ProviderProbeResult},
+    host::{BoxFuture, HostContext, HostPlugin, LanguageDeltaSink, ProviderProbeResult},
     model::{
-        LanguageDelta, LanguageRequest, LanguageResponse, MessagePart, ProviderConnectionConfig,
-        ProviderModelInfo, StopReason, TokenUsage,
+        EmbeddingRequest, EmbeddingResponse, LanguageDelta, LanguageRequest, LanguageResponse,
+        MessagePart, ProviderConnectionConfig, ProviderModelInfo, StopReason, TokenUsage,
     },
 };
 use ene_store::{
@@ -40,7 +40,10 @@ use ene_store::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{Barrier, broadcast};
@@ -68,6 +71,14 @@ pub enum Step {
         name: &'static str,
         arguments: Value,
     },
+    /// Say something and ask for one tool call in the same answer.
+    SayAndTool {
+        text: &'static str,
+        name: &'static str,
+        arguments: Value,
+    },
+    /// Say something, then fail the call.
+    BreakOff(&'static str),
     /// Fail the call.
     Fail(&'static str),
 }
@@ -127,6 +138,18 @@ pub struct FakePlugin {
     before_tool_replies: Mutex<VecDeque<BeforeToolOutput>>,
     contributions: Mutex<VecDeque<PromptContribution>>,
     fail_hooks: bool,
+    /// Every hook input the plugin was handed, in order.
+    pub seen_hooks: Mutex<Vec<HookInput>>,
+    /// Whether the next start is refused.
+    pub refuse_start: AtomicBool,
+    /// The callback surface of the last start, dropped when the plugin stops.
+    pub host: Mutex<Option<Arc<dyn HostContext>>>,
+    /// The settings this plugin declares.
+    pub settings: Vec<ene_domain::settings::SettingField>,
+    /// The settings of the last start.
+    pub started_with: Mutex<serde_json::Map<String, Value>>,
+    /// The model every embedding call named.
+    pub embedding_models: Mutex<Vec<String>>,
     gates: Mutex<Option<Gates>>,
     dialogue_gates: Mutex<Option<Gates>>,
 }
@@ -150,6 +173,12 @@ impl FakePlugin {
             before_tool_replies: Mutex::new(VecDeque::new()),
             contributions: Mutex::new(VecDeque::new()),
             fail_hooks: false,
+            seen_hooks: Mutex::new(Vec::new()),
+            refuse_start: AtomicBool::new(false),
+            host: Mutex::new(None),
+            settings: Vec::new(),
+            started_with: Mutex::new(serde_json::Map::new()),
+            embedding_models: Mutex::new(Vec::new()),
             gates: Mutex::new(None),
             dialogue_gates: Mutex::new(None),
         }
@@ -246,6 +275,40 @@ impl FakePlugin {
         self.script.lock().expect("script").extend(steps);
     }
 
+    /// Declares the settings this plugin reads.
+    pub fn with_settings(mut self, settings: Vec<ene_domain::settings::SettingField>) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// The callback surface the running plugin was given.
+    pub fn host(&self) -> Arc<dyn HostContext> {
+        self.host
+            .lock()
+            .expect("host")
+            .clone()
+            .expect("the plugin is running")
+    }
+
+    /// Which hooks the plugin was called for, in order.
+    pub fn hook_events(&self) -> Vec<HookEvent> {
+        self.seen_hooks
+            .lock()
+            .expect("hooks")
+            .iter()
+            .map(|input| match input {
+                HookInput::OnStimulus(_) => HookEvent::OnStimulus,
+                HookInput::BeforeTurn(_) => HookEvent::BeforeTurn,
+                HookInput::BeforeTool(_) => HookEvent::BeforeTool,
+                HookInput::AfterTool(_) => HookEvent::AfterTool,
+                HookInput::OnCompact(_) => HookEvent::OnCompact,
+                HookInput::OnAction(_) => HookEvent::OnAction,
+                HookInput::OnHistoryErased(_) => HookEvent::OnHistoryErased,
+                HookInput::OnCompanionDeleted(_) => HookEvent::OnCompanionDeleted,
+            })
+            .collect()
+    }
+
     /// The language requests the model received, in order.
     pub fn requests(&self) -> Vec<LanguageRequest> {
         self.requests.lock().expect("requests").clone()
@@ -302,6 +365,7 @@ impl HostPlugin for FakePlugin {
         descriptor.hooks = self.hooks.clone();
         descriptor.tools = self.tools.clone();
         descriptor.model_slots = self.slots.clone();
+        descriptor.settings = self.settings.clone();
         if let Some(adapter) = &self.adapter {
             descriptor.providers = vec![ProviderDecl {
                 id: adapter.clone(),
@@ -318,8 +382,49 @@ impl HostPlugin for FakePlugin {
         descriptor
     }
 
+    fn initialize(
+        &self,
+        context: Arc<dyn HostContext>,
+        settings: serde_json::Map<String, Value>,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            if self.refuse_start.load(Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("the plugin cannot start"));
+            }
+            *self.host.lock().expect("host") = Some(context);
+            *self.started_with.lock().expect("settings") = settings;
+            Ok(())
+        })
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            *self.host.lock().expect("host") = None;
+            Ok(())
+        })
+    }
+
+    fn provider_embedding(
+        &self,
+        _connection: &ProviderConnectionConfig,
+        request: EmbeddingRequest,
+    ) -> BoxFuture<'_, anyhow::Result<EmbeddingResponse>> {
+        Box::pin(async move {
+            self.embedding_models
+                .lock()
+                .expect("models")
+                .push(request.model.clone());
+            Ok(EmbeddingResponse {
+                vectors: vec![vec![0.0]],
+                space_id: request.model,
+                usage: None,
+            })
+        })
+    }
+
     fn invoke_hook(&self, input: HookInput) -> BoxFuture<'_, anyhow::Result<HookOutput>> {
         Box::pin(async move {
+            self.seen_hooks.lock().expect("hooks").push(input.clone());
             if self.fail_hooks {
                 return Err(anyhow::anyhow!("the plugin is down"));
             }
@@ -497,6 +602,44 @@ impl HostPlugin for FakePlugin {
                     stop_reason: StopReason::ToolCalls,
                     raw_stop_reason: None,
                 }),
+                Step::SayAndTool {
+                    text,
+                    name,
+                    arguments,
+                } => {
+                    if let Some(sink) = &sink {
+                        sink.on_delta(LanguageDelta::Text {
+                            text: text.to_owned(),
+                            provider_data: None,
+                        });
+                    }
+                    Ok(LanguageResponse {
+                        parts: vec![
+                            MessagePart::Text {
+                                text: text.to_owned(),
+                                provider_data: None,
+                            },
+                            MessagePart::ToolCall {
+                                id: format!("call-{name}"),
+                                name: name.to_owned(),
+                                arguments,
+                                provider_data: None,
+                            },
+                        ],
+                        usage,
+                        stop_reason: StopReason::ToolCalls,
+                        raw_stop_reason: None,
+                    })
+                }
+                Step::BreakOff(text) => {
+                    if let Some(sink) = &sink {
+                        sink.on_delta(LanguageDelta::Text {
+                            text: text.to_owned(),
+                            provider_data: None,
+                        });
+                    }
+                    Err(anyhow::anyhow!("the stream broke off"))
+                }
                 Step::Fail(reason) => Err(anyhow::anyhow!(reason)),
             }
         })
@@ -570,20 +713,16 @@ impl Harness {
         self.sent += 1;
         let stimulus = Stimulus {
             id: format!("client-{}", self.sent),
+            ..typed("", text)
+        };
+        let stimulus = Stimulus {
             kind,
             urgency,
-            source_client_id: Some(ClientId::from(CLIENT)),
-            target_companion_id: None,
-            text: Some(text.to_owned()),
-            attachments: Vec::new(),
-            watch_ids: Vec::new(),
-            blob_ids: Vec::new(),
-            local_only: false,
-            metadata: BTreeMap::new(),
+            ..stimulus
         };
         let accepted = self
             .kernel
-            .submit_stimulus(&ClientId::from(CLIENT), stimulus)
+            .submit_stimulus(&ClientId::from(CLIENT), stimulus, Vec::new())
             .await
             .expect("the stimulus is accepted");
         accepted.utterance_id.to_string()
@@ -629,6 +768,23 @@ impl Harness {
     pub async fn exchange(&mut self, text: &str) -> Vec<KernelEvent> {
         self.send(text).await;
         self.turn_events().await
+    }
+}
+
+/// One sentence the person typed, under the id their device gave it.
+pub fn typed(id: &str, text: &str) -> Stimulus {
+    Stimulus {
+        id: id.to_owned(),
+        kind: StimulusKind::UserText,
+        urgency: Urgency::Interrupt,
+        source_client_id: Some(ClientId::from(CLIENT)),
+        target_companion_id: None,
+        text: Some(text.to_owned()),
+        attachments: Vec::new(),
+        watch_ids: Vec::new(),
+        blob_ids: Vec::new(),
+        local_only: false,
+        metadata: BTreeMap::new(),
     }
 }
 
@@ -898,4 +1054,46 @@ pub fn message_id(events: &[KernelEvent], text: &str) -> MessageId {
         .find(|message| message.text == text)
         .map(|message| message.id)
         .expect("the message was broadcast")
+}
+
+/// One declared setting.
+pub fn field(
+    key: &str,
+    kind: ene_domain::settings::SettingType,
+    required: bool,
+) -> ene_domain::settings::SettingField {
+    ene_domain::settings::SettingField {
+        key: key.to_owned(),
+        label: LocalizedText::Plain(key.to_owned()),
+        description: None,
+        kind,
+        required,
+        choices: Vec::new(),
+        default_value: None,
+        fields: Vec::new(),
+        item_fields: Vec::new(),
+    }
+}
+
+/// The settings map a JSON object spells.
+pub fn settings(values: Value) -> serde_json::Map<String, Value> {
+    match values {
+        Value::Object(map) => map,
+        other => panic!("not an object: {other}"),
+    }
+}
+
+/// What the tests read off a registry in one word.
+pub trait PluginRegistryExt {
+    fn health_of(&self, plugin_id: &PluginId) -> ene_host_kernel::plugins::PluginHealth;
+}
+
+impl PluginRegistryExt for PluginRegistry {
+    fn health_of(&self, plugin_id: &PluginId) -> ene_host_kernel::plugins::PluginHealth {
+        self.views()
+            .into_iter()
+            .find(|view| &view.descriptor.id == plugin_id)
+            .map(|view| view.health)
+            .expect("a registered plugin")
+    }
 }

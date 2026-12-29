@@ -318,6 +318,13 @@ impl AuthStore {
         }
         let created = Timestamp::now();
         let mut snapshot = self.pairings().await?;
+        // An approval nobody collected expires with its application, so no
+        // usable token waits on disk for ever.
+        for (pairing_id, record) in &snapshot {
+            if record.status == PairingStatus::Approved && expired(record, created) {
+                self.take_token(pairing_id);
+            }
+        }
         snapshot.retain(|(_, record)| {
             record.status == PairingStatus::Pending && !expired(record, created)
         });
@@ -406,6 +413,14 @@ impl AuthStore {
         }
     }
 
+    /// Takes the token of one application from wherever it waits, so it is
+    /// handed out once and no copy stays behind.
+    fn take_token(&self, pairing_id: &str) -> Option<String> {
+        let held = self.approved.lock().remove(pairing_id);
+        let parked = self.take_parked_token(pairing_id);
+        held.or(parked)
+    }
+
     /// Takes the parked token of one application, so it is handed out once.
     fn take_parked_token(&self, pairing_id: &str) -> Option<String> {
         let directory = self.token_dir.as_deref()?;
@@ -437,16 +452,15 @@ impl AuthStore {
             ));
         }
         let mut status = record.status;
-        if status == PairingStatus::Pending && expired(&record, Timestamp::now()) {
+        let collectable = matches!(status, PairingStatus::Pending | PairingStatus::Approved);
+        if collectable && expired(&record, Timestamp::now()) {
+            self.take_token(pairing_id);
             self.set_status(pairing_id, &record, revision, PairingStatus::Expired)
                 .await?;
             status = PairingStatus::Expired;
         }
         let token = if status == PairingStatus::Approved {
-            self.approved
-                .lock()
-                .remove(pairing_id)
-                .or_else(|| self.take_parked_token(pairing_id))
+            self.take_token(pairing_id)
         } else {
             None
         };
@@ -465,11 +479,10 @@ impl AuthStore {
 
     /// Cancels an application; cancelling one that is gone is not an error.
     pub async fn cancel_pairing(&self, pairing_id: &str) -> ApiResult<()> {
-        self.approved.lock().remove(pairing_id);
         // An approval started by another process (the CLI) parks its token in
         // an owner-only file; a cancellation takes it back, so a cancelled
         // pairing never leaves a usable token on disk.
-        let _parked = self.take_parked_token(pairing_id);
+        let _token = self.take_token(pairing_id);
         let Some((record, revision)) = self.maybe_pairing(pairing_id).await? else {
             return Ok(());
         };

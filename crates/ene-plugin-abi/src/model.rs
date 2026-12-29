@@ -39,7 +39,10 @@ pub enum MessagePart {
         provider_data: Option<Value>,
     },
     Image {
-        blob_id: BlobId,
+        media_type: String,
+        /// The image's bytes: a plugin cannot read the host's blobs.
+        #[serde(default)]
+        data: Vec<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_data: Option<Value>,
     },
@@ -78,6 +81,14 @@ impl MessagePart {
             | Self::Reasoning { provider_data, .. } => *provider_data = None,
         }
     }
+}
+
+/// An image as the model reads it. It travels with its bytes, because a plugin
+/// cannot read the host's blobs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ChatImage {
+    pub media_type: String,
+    pub data: Vec<u8>,
 }
 
 /// One tool call a model asked for.
@@ -518,7 +529,8 @@ mod tests {
                 provider_data: None,
             },
             MessagePart::Image {
-                blob_id: BlobId::new_uuid(),
+                media_type: "image/png".to_owned(),
+                data: vec![1, 2, 3],
                 provider_data: Some(json!({"mime": "image/png"})),
             },
             MessagePart::ToolCall {

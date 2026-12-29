@@ -26,6 +26,10 @@ use ene_domain::{
 use ene_plugin_abi::model::{ChatMessage, MessagePart};
 use ene_store::timeline::StoredMessage;
 
+/// How the person is labelled in the history and in the instructions: their
+/// device's name says where they are, not who they are.
+pub const USER_NAME: &str = "ユーザー";
+
 /// What the presence the companion is on can do.
 #[derive(Clone, Copy, Debug)]
 pub struct PresenceView<'a> {

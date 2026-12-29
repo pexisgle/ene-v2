@@ -31,8 +31,11 @@ pub async fn send_chat(
     Extension(principal): Extension<AuthPrincipal>,
     Json(request): Json<ChatSendRequest>,
 ) -> ApiResult<(StatusCode, Json<ChatSendResponse>)> {
-    if request.text.trim().is_empty() {
-        return Err(ApiError::invalid("text", "a message needs some text"));
+    if request.text.trim().is_empty()
+        && request.attachments.is_empty()
+        && request.blob_ids.is_empty()
+    {
+        return Err(ApiError::invalid("text", "a message needs some content"));
     }
     if request.message_id.trim().is_empty() {
         return Err(ApiError::invalid(
@@ -40,6 +43,7 @@ pub async fn send_chat(
             "a message needs its idempotency id",
         ));
     }
+    let images = state.blobs.images(&request.blob_ids, &principal)?;
     let stimulus = Stimulus {
         id: request.message_id.clone(),
         kind: StimulusKind::UserText,
@@ -55,7 +59,7 @@ pub async fn send_chat(
     };
     let accepted = state
         .kernel
-        .submit_stimulus(&principal.client_id, stimulus)
+        .submit_stimulus(&principal.client_id, stimulus, images)
         .await?;
     state.remember_utterance(&accepted.utterance_id, &request.message_id);
     Ok((

@@ -21,8 +21,8 @@ use futures_util::StreamExt as _;
 use rig_core::audio_generation::AudioGenerationRequestBuilder;
 use rig_core::catalog::ModelFacts;
 use rig_core::completion::message::{
-    AssistantContent, AssistantMessage, CallId, ToolChoice as RigToolChoice, ToolName, ToolResult,
-    ToolResultContent, UserContent,
+    AssistantContent, AssistantMessage, CallId, ImageMediaType, MimeType as _,
+    ToolChoice as RigToolChoice, ToolName, ToolResult, ToolResultContent, UserContent,
 };
 use rig_core::completion::{
     CompletionRequest, CompletionResponse, Effort, FinishReason, Message, ToolDefinition, Usage,
@@ -458,14 +458,20 @@ fn chat_message(message: &ChatMessage, history: &[ChatMessage]) -> Result<Messag
     }
 }
 
-/// A user turn: its text and the tool results it carries. Image parts
-/// name blobs this plugin cannot read, so they stay out, as before.
+/// A user turn: its text, its images and the tool results it carries.
 fn user_message(message: &ChatMessage, history: &[ChatMessage]) -> Result<Message> {
     let mut content = Vec::new();
     for part in &message.parts {
         match part {
             MessagePart::Text { text, .. } => {
                 content.push(UserContent::text(text.clone()));
+            }
+            MessagePart::Image {
+                media_type, data, ..
+            } => {
+                let media_type = ImageMediaType::from_mime_type(media_type)
+                    .ok_or_else(|| anyhow!("'{media_type}' is not an image a model reads"))?;
+                content.push(UserContent::image_raw(data.clone(), Some(media_type), None));
             }
             MessagePart::ToolResult {
                 tool_call_id,

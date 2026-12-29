@@ -873,10 +873,18 @@ impl Session {
             local_only: stimulus.local_only,
             metadata: BTreeMap::new(),
         };
+        let images = match self.state.blobs.images(&request.blob_ids, &self.principal) {
+            Ok(images) => images,
+            Err(error) => {
+                return self
+                    .reject(id, error.payload.reason, error.payload.message)
+                    .await;
+            }
+        };
         let accepted = match self
             .state
             .kernel
-            .submit_stimulus(&self.principal.client_id, request)
+            .submit_stimulus(&self.principal.client_id, request, images)
             .await
         {
             Ok(accepted) => accepted,
@@ -1113,7 +1121,7 @@ fn wire_phase(phase: TurnPhase) -> WirePhase {
 /// The wire failure of a kernel failure.
 fn wire_failure(failure: &TurnFailure) -> WireFailure {
     WireFailure {
-        reason: ErrorReason::Internal,
+        reason: failure.kind,
         retracted_text: failure.retracted_text.clone(),
     }
 }

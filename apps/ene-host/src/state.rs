@@ -13,6 +13,7 @@ use crate::auth::{AuthStore, HostGuard};
 use crate::blobs::{AvatarStore, BlobStore};
 use ene_domain::id::{ClientId, CompanionId, TurnId, UtteranceId};
 use ene_domain::safety::Attachment;
+use ene_domain::settings::redact_secrets;
 use ene_domain::types::ClientRole;
 use ene_host_kernel::{
     Kernel, KernelEvent, PluginView, TurnPhase, models::StoredConnection,
@@ -551,7 +552,10 @@ impl HostState {
                 connection_id: record.value.id,
                 display_name: record.value.label,
                 provider: ene_domain::id::PluginId::from(record.value.adapter),
-                settings: redacted(record.value.settings),
+                settings: connection_settings(
+                    record.value.settings,
+                    record.value.secret_slot.is_some(),
+                ),
                 revision: record.revision,
             })
             .collect()
@@ -664,12 +668,20 @@ fn attachments_of(attachments_json: &str) -> Vec<Attachment> {
     serde_json::from_str(attachments_json).unwrap_or_default()
 }
 
-/// One plugin as the settings frame names it.
+/// One plugin as the settings frame names it, without its secrets. Only the
+/// declaration says which settings are secret, so a plugin that did not load
+/// this run shows none of them.
 fn plugin_view(plugin: &PluginView, revisions: &BTreeMap<String, u64>) -> PluginSettingsView {
     PluginSettingsView {
         plugin_id: plugin.descriptor.id.clone(),
         enabled: plugin.enabled,
-        settings: plugin.settings.clone().into_iter().collect(),
+        settings: if plugin.loaded {
+            redact_secrets(&plugin.descriptor.settings, &plugin.settings)
+                .into_iter()
+                .collect()
+        } else {
+            BTreeMap::new()
+        },
         revision: revisions
             .get(plugin.descriptor.id.as_str())
             .copied()
@@ -677,20 +689,18 @@ fn plugin_view(plugin: &PluginView, revisions: &BTreeMap<String, u64>) -> Plugin
     }
 }
 
-/// A connection's settings with every secret value replaced by `null`.
-fn redacted(
+/// A connection's settings as a client may see them: a saved key shows as
+/// `null`, and a connection without one has no `api_key` at all.
+fn connection_settings(
     settings: serde_json::Map<String, serde_json::Value>,
+    has_key: bool,
 ) -> BTreeMap<String, serde_json::Value> {
-    settings
-        .into_iter()
-        .map(|(key, value)| {
-            if key == "api_key" {
-                (key, serde_json::Value::Null)
-            } else {
-                (key, value)
-            }
-        })
-        .collect()
+    let mut view: BTreeMap<_, _> = settings.into_iter().collect();
+    view.remove("api_key");
+    if has_key {
+        view.insert("api_key".to_owned(), serde_json::Value::Null);
+    }
+    view
 }
 
 /// The wire phase of a kernel phase.
@@ -732,8 +742,13 @@ mod tests {
         let mut settings = serde_json::Map::new();
         settings.insert("api_key".to_owned(), serde_json::json!("sk-secret"));
         settings.insert("endpoint".to_owned(), serde_json::json!("http://x"));
-        let view = redacted(settings);
+        let view = connection_settings(settings.clone(), true);
         assert_eq!(view.get("api_key"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            connection_settings(settings, false).get("api_key"),
+            None,
+            "a connection without a key names none at all"
+        );
         assert_eq!(view.get("endpoint"), Some(&serde_json::json!("http://x")));
     }
 

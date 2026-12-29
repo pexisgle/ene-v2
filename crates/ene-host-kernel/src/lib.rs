@@ -42,7 +42,7 @@ use ene_domain::{
 };
 use ene_plugin_abi::{
     host::{HostContext, HostPlugin, ProviderProbeResult},
-    model::ProviderModelInfo,
+    model::{ChatImage, ProviderModelInfo},
 };
 use ene_store::{
     CoreStore,
@@ -94,6 +94,9 @@ pub(crate) struct KernelInner {
     /// Counts every erase of conversation data, so a summary computed before one
     /// is thrown away instead of describing a history that no longer exists.
     erase_generation: AtomicU64,
+    /// Held while one stimulus is accepted, and while the history is erased or a
+    /// companion is deleted, so neither lands in the middle of the other.
+    accepting: tokio::sync::Mutex<()>,
 }
 
 /// One dialogue turn in flight, and the token that stops it.
@@ -153,6 +156,17 @@ impl KernelInner {
     pub(crate) fn finish_turn(&self, turn_id: &TurnId) {
         self.turns.lock().remove(turn_id);
         self.with_state(|state| state.end_turn(turn_id));
+    }
+
+    /// Takes one turn out of the running ones and answers whether it was the
+    /// last one its utterance had. Two turns failing together cannot both take
+    /// the other for one that still answers.
+    pub(crate) fn was_last_turn_of(&self, turn_id: &TurnId, utterance_id: &UtteranceId) -> bool {
+        let mut turns = self.turns.lock();
+        turns.remove(turn_id);
+        !turns
+            .values()
+            .any(|turn| &turn.utterance_id == utterance_id)
     }
 
     /// Stops every turn the filter accepts and answers how many were stopped.
@@ -289,6 +303,7 @@ impl Kernel {
                 events,
                 compacting: Mutex::new(BTreeSet::new()),
                 erase_generation: AtomicU64::new(0),
+                accepting: tokio::sync::Mutex::new(()),
             }),
         })
     }
@@ -507,6 +522,7 @@ impl Kernel {
         delete_shared_messages: bool,
     ) -> KernelResult<()> {
         self.stop_turn(companion_id).await;
+        let _accepting = self.inner.accepting.lock().await;
         // A turn still finishing, and a summary being written, must not write
         // into the data that is about to go: the generation moves first.
         self.inner.bump_erase_generation();
@@ -675,14 +691,24 @@ impl Kernel {
 
     /// Accepts one stimulus, records the person's words and starts the turns
     /// that answer it.
+    ///
+    /// Only `user.text` is the person speaking: it is saved as typed, before any
+    /// hook, and counts as received once it is saved. Nothing else enters the
+    /// history as their words, which could answer a confirmation.
+    ///
+    /// `images` are the contents of the stimulus's blobs.
     pub async fn submit_stimulus(
         &self,
         client_id: &ClientId,
         mut stimulus: Stimulus,
+        images: Vec<ChatImage>,
     ) -> KernelResult<StimulusAccepted> {
         let roles = self.inner.with_state(|state| state.roles_of(client_id));
         self.inner
             .with_state(|state| state.validate_client_stimulus(client_id, &roles, &stimulus))?;
+        // Held while this one is accepted, so the same message sent twice at once
+        // is still saved once.
+        let accepting = self.inner.accepting.lock().await;
         if let Some(utterance_id) = self
             .inner
             .with_state(|state| state.utterance(&stimulus.id).cloned())
@@ -693,8 +719,18 @@ impl Kernel {
             });
         }
         let utterance_id = UtteranceId::new_uuid();
+        let targets = self.targets(client_id, &stimulus)?;
+        let said = if stimulus.kind == StimulusKind::UserText {
+            Some(
+                self.save_user_words(client_id, &stimulus, &utterance_id, &targets)
+                    .await?,
+            )
+        } else {
+            None
+        };
         self.inner
             .with_state(|state| state.remember_utterance(&stimulus.id, &utterance_id));
+        drop(accepting);
         let cancel = CancellationToken::new();
         if self
             .inner
@@ -708,42 +744,22 @@ impl Kernel {
                 dropped: true,
             });
         }
-        let targets = self.targets(client_id, &stimulus)?;
         if stimulus.urgency >= ene_domain::types::Urgency::Interrupt {
             for companion_id in &targets {
                 self.stop_turn(companion_id).await;
             }
         }
-        let text = stimulus.text.clone().unwrap_or_default();
-        let witnesses = self.witnesses(client_id, &targets);
-        let message = NewMessage {
-            id: MessageId::new_uuid(),
-            speaker_kind: SpeakerKind::User,
-            companion_id: None,
-            speaker_name: self.user_name(client_id),
-            turn_id: None,
-            origin_utterance_id: Some(utterance_id.clone()),
-            origin_client_id: Some(client_id.clone()),
-            input: message_input(&stimulus),
-            text: text.clone(),
-            attachments_json: serde_json::to_string(&stimulus.attachments)
-                .unwrap_or_else(|_| "[]".to_owned()),
-            interrupted: false,
-            client_message_id: Some(stimulus.id.clone()),
-            internal_tool_json: None,
-            created_at: now_iso8601(),
-        };
-        let stored = self
-            .inner
-            .store
-            .append_message(&message, &witnesses)
-            .await?;
         let context = StimulusRecord {
             client_id,
             stimulus: &stimulus,
             utterance_id: &utterance_id,
-            stored: &stored,
-            text: &text,
+            said: said.as_ref(),
+            // A hook may have dropped the blobs.
+            images: if stimulus.blob_ids.is_empty() {
+                Vec::new()
+            } else {
+                images
+            },
         };
         for companion_id in targets {
             self.spawn_turn(context.plan(&self.inner, companion_id));
@@ -752,6 +768,39 @@ impl Kernel {
             utterance_id,
             dropped: false,
         })
+    }
+
+    /// Writes what the person said into the timeline of everyone present.
+    async fn save_user_words(
+        &self,
+        client_id: &ClientId,
+        stimulus: &Stimulus,
+        utterance_id: &UtteranceId,
+        targets: &[CompanionId],
+    ) -> KernelResult<StoredMessage> {
+        let message = NewMessage {
+            id: MessageId::new_uuid(),
+            speaker_kind: SpeakerKind::User,
+            companion_id: None,
+            speaker_name: prompt::USER_NAME.to_owned(),
+            turn_id: None,
+            origin_utterance_id: Some(utterance_id.clone()),
+            origin_client_id: Some(client_id.clone()),
+            input: message_input(stimulus),
+            text: stimulus.text.clone().unwrap_or_default(),
+            attachments_json: serde_json::to_string(&stimulus.attachments)
+                .unwrap_or_else(|_| "[]".to_owned()),
+            interrupted: false,
+            client_message_id: Some(stimulus.id.clone()),
+            internal_tool_json: None,
+            created_at: now_iso8601(),
+        };
+        let witnesses = self.witnesses(client_id, targets);
+        Ok(self
+            .inner
+            .store
+            .append_message(&message, &witnesses)
+            .await?)
     }
 
     /// Stops whatever one companion is answering.
@@ -793,6 +842,7 @@ impl Kernel {
                 self.inner.stop_turns(|_| true);
             }
         }
+        let _accepting = self.inner.accepting.lock().await;
         // A compaction already running, and a reply that is still finishing,
         // must not write back the history that was just erased.
         self.inner.bump_erase_generation();
@@ -917,25 +967,15 @@ impl Kernel {
     }
 
     fn witnesses(&self, client_id: &ClientId, targets: &[CompanionId]) -> Vec<CompanionId> {
-        let present = self
+        let mut witnesses = self
             .inner
             .with_state(|state| state.companions_on(client_id));
-        if present.is_empty() {
-            targets.to_vec()
-        } else {
-            present
+        for target in targets {
+            if !witnesses.contains(target) {
+                witnesses.push(target.clone());
+            }
         }
-    }
-
-    fn user_name(&self, client_id: &ClientId) -> String {
-        self.inner
-            .with_state(|state| {
-                state
-                    .presence(client_id)
-                    .map(|presence| presence.label.clone())
-            })
-            .filter(|label| !label.trim().is_empty())
-            .unwrap_or_else(|| "ユーザー".to_owned())
+        witnesses
     }
 
     fn spawn_turn(&self, plan: dialogue::TurnPlan) {
@@ -956,8 +996,10 @@ struct StimulusRecord<'a> {
     client_id: &'a ClientId,
     stimulus: &'a Stimulus,
     utterance_id: &'a UtteranceId,
-    stored: &'a StoredMessage,
-    text: &'a str,
+    /// The person's own message, or nothing when something else woke the
+    /// companion.
+    said: Option<&'a StoredMessage>,
+    images: Vec<ChatImage>,
 }
 
 impl StimulusRecord<'_> {
@@ -967,14 +1009,28 @@ impl StimulusRecord<'_> {
                 .residency_of(&companion_id)
                 .map_or(0, |residency| residency.presence_epoch)
         });
+        let mut text = self.stimulus.text.clone().unwrap_or_default();
+        for file in &self.stimulus.attachments {
+            text.push_str(&format!(
+                "\n\n（添付ファイル: {}）\n{}",
+                file.name, file.content
+            ));
+        }
         dialogue::TurnPlan {
             companion_id,
             client_id: self.client_id.clone(),
             presence_epoch,
             utterance_id: self.utterance_id.clone(),
-            user_message_id: self.stored.id.clone(),
-            user_message_seq: self.stored.seq,
-            text: self.text.to_owned(),
+            said: self.said.cloned(),
+            text: if self.said.is_some() {
+                text
+            } else {
+                format!(
+                    "（{:?} の知らせ。ユーザーの発言ではありません）\n{text}",
+                    self.stimulus.kind
+                )
+            },
+            images: self.images.clone(),
             local_only: self.stimulus.local_only,
             cause_kind: stimulus_kind_name(self.stimulus.kind).to_owned(),
             cause_label: stimulus_label(self.stimulus),

@@ -82,6 +82,74 @@ pub fn validate_settings(
     validate_fields(fields, values, reject_unknown, "")
 }
 
+/// The values a client may see: every saved secret becomes `null`, and an unset
+/// one is left out.
+pub fn redact_secrets(fields: &[SettingField], values: &Map<String, Value>) -> Map<String, Value> {
+    let mut view = values.clone();
+    for field in fields {
+        match (field.kind, view.get_mut(&field.key)) {
+            (SettingType::Secret, Some(value)) if is_set(value) => *value = Value::Null,
+            (SettingType::Secret, Some(_)) => {
+                view.remove(&field.key);
+            }
+            (SettingType::Object, Some(Value::Object(inner))) => {
+                *inner = redact_secrets(&field.fields, inner);
+            }
+            (SettingType::List, Some(Value::Array(rows))) => {
+                for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                    *row = redact_secrets(&field.item_fields, row);
+                }
+            }
+            _ => {}
+        }
+    }
+    view
+}
+
+/// Puts the saved secrets back into values a client sends after it saw them
+/// redacted: a missing or `null` secret keeps the saved one, and an empty
+/// string removes it.
+///
+/// A row of a `list` has no identity, so it keeps its secrets only while it is
+/// exactly what the client was shown. Guessing could hand them to another row.
+pub fn keep_secrets(
+    fields: &[SettingField],
+    saved: &Map<String, Value>,
+    mut given: Map<String, Value>,
+) -> Map<String, Value> {
+    for field in fields {
+        let before = saved.get(&field.key);
+        match (field.kind, given.get_mut(&field.key), before) {
+            (SettingType::Secret, None | Some(Value::Null), Some(secret)) => {
+                given.insert(field.key.clone(), secret.clone());
+            }
+            (SettingType::Secret, Some(value), _) if !is_set(value) => {
+                given.remove(&field.key);
+            }
+            (SettingType::Object, Some(Value::Object(now)), Some(Value::Object(before))) => {
+                *now = keep_secrets(&field.fields, before, std::mem::take(now));
+            }
+            (SettingType::List, Some(Value::Array(now)), Some(Value::Array(before))) => {
+                let mut left: Vec<_> = before.iter().filter_map(Value::as_object).collect();
+                for row in now.iter_mut().filter_map(Value::as_object_mut) {
+                    let shown =
+                        |saved: &&Map<_, _>| redact_secrets(&field.item_fields, saved) == *row;
+                    if let Some(index) = left.iter().position(shown) {
+                        *row = left.remove(index).clone();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    given
+}
+
+/// Whether a secret holds anything.
+fn is_set(value: &Value) -> bool {
+    !value.is_null() && value.as_str() != Some("")
+}
+
 fn validate_fields(
     fields: &[SettingField],
     values: &Map<String, Value>,
@@ -274,6 +342,91 @@ mod tests {
         let given = values(&json!({"a": "x", "b": "y"}));
         assert!(validate_settings(&fields, &given, true).is_err());
         assert!(validate_settings(&fields, &given, false).is_ok());
+    }
+
+    /// A token at the top, one in an object and one per list row.
+    fn secret_fields() -> [SettingField; 4] {
+        let mut account = field("account", SettingType::Object);
+        account.fields = vec![
+            field("user", SettingType::Text),
+            field("password", SettingType::Secret),
+        ];
+        let mut hosts = field("hosts", SettingType::List);
+        hosts.item_fields = vec![
+            field("host", SettingType::Text),
+            field("key", SettingType::Secret),
+        ];
+        [
+            field("token", SettingType::Secret),
+            field("name", SettingType::Text),
+            account,
+            hosts,
+        ]
+    }
+
+    #[test]
+    fn a_redacted_view_carries_no_secret_at_any_depth() {
+        let saved = values(&json!({
+            "token": "t-1",
+            "name": "x",
+            "account": {"user": "me", "password": "p-1"},
+            "hosts": [{"host": "a", "key": "k-a"}, {"host": "b"}]
+        }));
+        assert_eq!(
+            Value::Object(redact_secrets(&secret_fields(), &saved)),
+            json!({
+                "token": null,
+                "name": "x",
+                "account": {"user": "me", "password": null},
+                "hosts": [{"host": "a", "key": null}, {"host": "b"}]
+            })
+        );
+    }
+
+    #[test]
+    fn saving_a_redacted_view_changes_no_secret() {
+        let fields = secret_fields();
+        let saved = values(&json!({
+            "token": "t-1",
+            "name": "x",
+            "account": {"user": "me", "password": "p-1"},
+            "hosts": [{"host": "a", "key": "k-a"}, {"host": "b", "key": "k-b"}]
+        }));
+        let view = redact_secrets(&fields, &saved);
+        assert_eq!(keep_secrets(&fields, &saved, view), saved);
+    }
+
+    #[test]
+    fn a_secret_is_replaced_removed_or_kept_by_what_is_sent() {
+        let fields = secret_fields();
+        let saved = values(&json!({"token": "t-1"}));
+        for (given, expected) in [
+            (json!({"token": "t-2"}), json!({"token": "t-2"})),
+            (json!({"token": ""}), json!({})),
+            (json!({"token": null}), json!({"token": "t-1"})),
+            (json!({"name": "y"}), json!({"name": "y", "token": "t-1"})),
+        ] {
+            assert_eq!(
+                Value::Object(keep_secrets(&fields, &saved, values(&given))),
+                expected,
+                "{given}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_row_never_takes_the_secret_of_another_row() {
+        let fields = secret_fields();
+        let saved = values(&json!({
+            "hosts": [{"host": "a", "key": "k-a"}, {"host": "b", "key": "k-b"}]
+        }));
+        let given = values(&json!({
+            "hosts": [{"host": "b", "key": null}, {"host": "c", "key": null}]
+        }));
+        assert_eq!(
+            Value::Object(keep_secrets(&fields, &saved, given)),
+            json!({"hosts": [{"host": "b", "key": "k-b"}, {"host": "c", "key": null}]})
+        );
     }
 
     #[test]

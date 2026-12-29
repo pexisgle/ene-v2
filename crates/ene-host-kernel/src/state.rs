@@ -140,7 +140,11 @@ pub enum DeltaPhase {
 /// Why a turn ended without an answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnFailure {
+    /// The stable reason a client translates.
+    pub kind: ene_domain::types::ErrorReason,
+    /// One sentence for the log.
     pub reason: String,
+    /// What to put back in the input box, when the message was taken back.
     pub retracted_text: Option<String>,
 }
 

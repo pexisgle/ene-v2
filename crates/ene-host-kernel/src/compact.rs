@@ -111,7 +111,8 @@ pub(crate) async fn compact_now(inner: &Arc<KernelInner>, companion_id: &Compani
             "some plugins did not finish their compaction hooks"
         );
     }
-    let Ok(summary) = summary else {
+    // An empty answer would replace a summary that still describes the history.
+    let Some(summary) = summary.ok().filter(|summary| !summary.is_empty()) else {
         return;
     };
     commit(inner, companion_id, &range, &summary).await;

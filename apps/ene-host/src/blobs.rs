@@ -12,6 +12,7 @@
 use crate::auth::AuthPrincipal;
 use crate::error::{ApiError, ApiResult};
 use ene_domain::id::{BlobId, ClientId};
+use ene_plugin_abi::model::ChatImage;
 use ene_protocol::http::BlobUploadResponse;
 use jiff::Timestamp;
 use parking_lot::Mutex;
@@ -145,6 +146,21 @@ impl BlobStore {
             )));
         }
         Ok((blob.bytes.clone(), blob.content_type.clone()))
+    }
+
+    /// The images a message names, ready for the model.
+    pub fn images(
+        &self,
+        blob_ids: &[BlobId],
+        principal: &AuthPrincipal,
+    ) -> ApiResult<Vec<ChatImage>> {
+        blob_ids
+            .iter()
+            .map(|blob_id| {
+                let (data, media_type) = self.get(blob_id, principal)?;
+                Ok(ChatImage { media_type, data })
+            })
+            .collect()
     }
 
     /// Opens one blob to a node device, as `node.invoke.readable_blob_ids`

@@ -14,7 +14,7 @@ use crate::{
     error::{KernelError, KernelResult},
     models::{LanguageCall, ResolvedModel, SLOT_LANGUAGE, SLOT_QUICK_REPLY},
     plugins::BeforeToolDecision,
-    prompt::{DialoguePrompt, PresenceView, PromptContext, build_dialogue_messages},
+    prompt::{DialoguePrompt, PresenceView, PromptContext, USER_NAME, build_dialogue_messages},
     state::{ActiveTurn, DeltaPhase, KernelEvent, TurnFailure, TurnPhase},
 };
 use ene_domain::{
@@ -31,8 +31,8 @@ use ene_plugin_abi::{
     hooks::{AfterToolInput, ToolCallOutput},
     host::LanguageDeltaSink,
     model::{
-        ChatMessage, ChatRole, LanguageDelta, LanguageResponse, MessagePart, ModelToolCall,
-        ReasoningDepth, ToolChoice,
+        ChatImage, ChatMessage, ChatRole, LanguageDelta, LanguageResponse, MessagePart,
+        ModelToolCall, ReasoningDepth, ToolChoice,
     },
 };
 use ene_store::{
@@ -78,10 +78,14 @@ pub(crate) struct TurnPlan {
     pub client_id: ClientId,
     pub presence_epoch: u64,
     pub utterance_id: UtteranceId,
-    pub user_message_id: MessageId,
-    pub user_message_seq: i64,
+    /// The person's own message, or nothing when something else woke the
+    /// companion.
+    pub said: Option<StoredMessage>,
+    /// The latest input as the model reads it, after the hooks.
     pub text: String,
     pub local_only: bool,
+    /// The images of the stimulus, as their bytes.
+    pub images: Vec<ChatImage>,
     /// The stimulus kind that caused the turn, as the turn record keeps it.
     pub cause_kind: String,
     /// The heading the answer is shown under, when the cause has one.
@@ -319,16 +323,20 @@ async fn prepare(
     let summary = summary_record
         .as_ref()
         .map(|record| record.summary_text.clone());
-    let timeline = inner
+    let mut timeline = inner
         .store
         .list_history(
             Some(&plan.companion_id),
-            Some(plan.user_message_seq),
+            plan.said.as_ref().map(|said| said.seq),
             None,
             HISTORY_MESSAGES,
         )
         .await?
         .messages;
+    if let Some(record) = &summary_record {
+        // What the summary covers is read once, in the summary.
+        timeline.retain(|message| message.seq > record.up_to_message_seq);
+    }
     let model = inner
         .router
         .resolve_slot(
@@ -352,7 +360,7 @@ async fn prepare(
         companion_id: plan.companion_id.clone(),
         is_work_session: false,
         work_session_id: None,
-        user_text: Some(plan.text.clone()),
+        user_text: plan.said.is_some().then(|| plan.text.clone()),
         recent_summary: summary.clone(),
     };
     let (static_prefixes, dynamic_tails) = inner.plugins.run_before_turn(&input, cancel).await;
@@ -517,7 +525,7 @@ fn dialogue_prompt<'a>(
             speech: &prepared.speech,
             audio_output: prepared.audio_output,
         },
-        user_name: "ユーザー",
+        user_name: USER_NAME,
         now,
         summary: prepared.summary.as_deref(),
         timeline: &prepared.timeline,
@@ -647,8 +655,13 @@ async fn quick_reply(
     match outcome {
         Ok(Ok(_)) => {}
         // A QuickReply that failed before it spoke costs the person nothing but
-        // the silence it was meant to fill, so the main reply goes ahead.
-        Ok(Err(error)) if early || error.reason == ene_domain::types::ErrorReason::Timeout => {
+        // the silence it was meant to fill, so the main reply goes ahead. After
+        // it spoke, the main reply is what continues it.
+        Ok(Err(error))
+            if early
+                || context.emitted()
+                || error.reason == ene_domain::types::ErrorReason::Timeout =>
+        {
             return Ok(None);
         }
         Ok(Err(error)) => return Err(error),
@@ -764,6 +777,15 @@ async fn stream_reply(
     let prompt = dialogue_prompt(plan, prepared, &now);
     let context_layers = prompt_context(prepared, quick_note.as_deref());
     let mut messages = build_dialogue_messages(&prompt, &context_layers, &plan.text);
+    if let Some(latest) = messages.last_mut() {
+        latest
+            .parts
+            .extend(plan.images.iter().map(|image| MessagePart::Image {
+                media_type: image.media_type.clone(),
+                data: image.data.clone(),
+                provider_data: None,
+            }));
+    }
     let sink = Arc::new(TurnSink {
         inner: inner.clone(),
         state: context.state.clone(),
@@ -828,7 +850,17 @@ async fn stream_reply(
         )
         .await;
         let calls = response.tool_calls();
-        if calls.is_empty() || final_round {
+        if calls.is_empty() {
+            break;
+        }
+        if final_round {
+            // The tools are already forbidden, so a call now is the model
+            // choosing silence: answering nothing would look like a reply.
+            if !context.emitted() {
+                return Err(KernelError::unavailable(
+                    "the model kept calling tools instead of answering",
+                ));
+            }
             break;
         }
         messages.push(ChatMessage {
@@ -1133,7 +1165,7 @@ async fn end_with(
     }
 }
 
-/// Ends a turn that could not answer, retracting what was never heard.
+/// Ends a turn that could not answer, retracting what nobody answered.
 async fn fail(
     inner: &Arc<KernelInner>,
     plan: &TurnPlan,
@@ -1141,10 +1173,12 @@ async fn fail(
     error: KernelError,
     emitted: bool,
 ) {
-    let retracted_text = if emitted {
-        None
-    } else {
+    // The last turn of an utterance answers whether anyone still may.
+    let last = inner.was_last_turn_of(turn_id, &plan.utterance_id);
+    let retracted_text = if last && !emitted {
         retract(inner, plan).await
+    } else {
+        None
     };
     tracing::warn!(reason = %error, companion = %plan.companion_id, "the turn failed");
     inner.emit(KernelEvent::TurnState {
@@ -1152,6 +1186,7 @@ async fn fail(
         turn_id: turn_id.clone(),
         phase: TurnPhase::Failed,
         failure: Some(TurnFailure {
+            kind: error.reason,
             reason: error.message.clone(),
             retracted_text,
         }),
@@ -1160,28 +1195,29 @@ async fn fail(
     inner.finish_turn(turn_id);
 }
 
-/// Takes an unanswered message back out of the companion's timeline, and
-/// answers the text the person may resend.
+/// Takes an unanswered message back out of the timeline of everyone who
+/// witnessed it, and answers the text the person may resend.
 ///
-/// Only the trailing message is retracted: a message another turn already
+/// Only a trailing message is retracted: a message another turn already
 /// answered is behind this one, so history is left alone rather than rewritten.
 async fn retract(inner: &Arc<KernelInner>, plan: &TurnPlan) -> Option<String> {
-    match inner
-        .store
-        .delete_message_if_trailing(&plan.companion_id, &plan.user_message_id)
-        .await
-    {
-        Ok(true) => Some(plan.text.clone()),
-        Ok(false) => {
-            tracing::info!(
-                companion = %plan.companion_id,
+    let said = plan.said.as_ref()?;
+    let mut retracted = false;
+    for companion_id in &said.witness_companion_ids {
+        match inner
+            .store
+            .delete_message_if_trailing(companion_id, &said.id)
+            .await
+        {
+            Ok(true) => retracted = true,
+            Ok(false) => tracing::info!(
+                companion = %companion_id,
                 "the unanswered message was not the trailing one, so it stays"
-            );
-            None
-        }
-        Err(failure) => {
-            tracing::warn!(%failure, "the unanswered message was not retracted");
-            None
+            ),
+            Err(failure) => {
+                tracing::warn!(%failure, "the unanswered message was not retracted");
+            }
         }
     }
+    retracted.then(|| said.text.clone())
 }

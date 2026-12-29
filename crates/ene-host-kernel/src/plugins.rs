@@ -24,6 +24,7 @@ use crate::{
 use ene_domain::{
     id::{CompanionId, PluginId},
     safety::{CallScope, FrozenCall, Stimulus, ToolApprovalContext},
+    settings::{keep_secrets, validate_settings},
     types::{Modality, Risk, ToolDef, ToolExposure},
 };
 use ene_plugin_abi::{
@@ -269,20 +270,24 @@ impl PluginRegistry {
             .read()
             .get(plugin_id)
             .map(|loaded| loaded.descriptor.clone());
-        if let Some(descriptor) = &descriptor
-            && !settings.is_empty()
-        {
-            ene_domain::settings::validate_settings(&descriptor.settings, &settings, false)
-                .map_err(|error| KernelError::invalid(error.path.clone(), error.message.clone()))?;
-        }
         let mut state = self
             .persisted
             .read()
             .get(plugin_id)
             .cloned()
             .ok_or_else(|| KernelError::not_found(format!("plugin {plugin_id}")))?;
+        // Without the declaration nothing says which settings are secret, so a
+        // plugin that did not load keeps the ones it has.
+        if let Some(descriptor) = &descriptor {
+            let settings = keep_secrets(&descriptor.settings, &state.settings, settings);
+            if !settings.is_empty() {
+                validate_settings(&descriptor.settings, &settings, false).map_err(|error| {
+                    KernelError::invalid(error.path.clone(), error.message.clone())
+                })?;
+            }
+            state.settings = settings;
+        }
         state.enabled = enabled;
-        state.settings = settings;
         state.approved_tools = approved_tools;
         self.persisted
             .write()
@@ -733,12 +738,21 @@ impl PluginRegistry {
         let Some(host) = host else {
             return;
         };
-        if let Err(error) = plugin
+        match plugin
             .initialize(host.context_for(plugin_id), settings)
             .await
         {
-            tracing::warn!(%error, plugin = %plugin_id, "the plugin did not start");
-            self.mark_tripped(plugin_id, error.to_string());
+            Ok(()) => {
+                // A plugin that starts is no longer down, so its critical hooks
+                // block nothing again.
+                if let Some(loaded) = self.loaded.write().get_mut(plugin_id) {
+                    loaded.health = PluginHealth::Healthy;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, plugin = %plugin_id, "the plugin did not start");
+                self.mark_tripped(plugin_id, error.to_string());
+            }
         }
     }
 
@@ -1088,7 +1102,8 @@ impl HostContext for KernelHostContext {
                     crate::models::EmbeddingCall {
                         slot: &slot,
                         companion_id: None,
-                        model: &request.model,
+                        // `request.model` names the slot, never a model.
+                        model: "",
                         input: request.input,
                         purpose: request.purpose,
                         priority: request.priority,

@@ -762,10 +762,17 @@ impl PriorityGate {
             self.interactive.fetch_add(1, Ordering::SeqCst);
             return Some(InteractiveGuard { gate: self });
         }
-        while self.interactive.load(Ordering::SeqCst) > 0 {
-            self.released.notified().await;
+        loop {
+            // Listen before looking: a release between the look and the wait
+            // would otherwise be missed, and this call would wait for good.
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if self.interactive.load(Ordering::SeqCst) == 0 {
+                return None;
+            }
+            released.await;
         }
-        None
     }
 }
 
@@ -794,6 +801,10 @@ pub async fn list_connections(store: &CoreStore) -> KernelResult<Vec<StoredConne
 }
 
 /// Writes one connection, keeping its secret in the secret store.
+///
+/// `secret` is `None` to leave the saved key alone, `Some("")` to remove it and
+/// anything else to replace it: the person never sees the key again, so saving
+/// a name or an address must not cost them the key.
 pub async fn put_connection(
     store: &CoreStore,
     secrets: &SecretStore,
@@ -809,16 +820,31 @@ pub async fn put_connection(
             "a connection needs the provider adapter it speaks",
         ));
     }
+    let saved_slot = store
+        .get_record::<StoredConnection>(KIND_CONNECTION, connection.id.as_str())
+        .await?
+        .and_then(|record| record.value.secret_slot);
+    let removed = secret == Some("");
+    let mut connection = connection.clone();
+    connection.secret_slot = if removed {
+        None
+    } else {
+        connection.secret_slot.or_else(|| saved_slot.clone())
+    };
     let revision = store
         .put_record(
             KIND_CONNECTION,
             connection.id.as_str(),
             expected_revision,
-            connection,
+            &connection,
             &now_iso8601(),
         )
         .await?;
-    if let (Some(slot), Some(secret)) = (connection.secret_slot.as_deref(), secret) {
+    if removed {
+        if let Some(slot) = saved_slot.as_deref() {
+            secrets.delete(slot).await?;
+        }
+    } else if let (Some(slot), Some(secret)) = (connection.secret_slot.as_deref(), secret) {
         secrets.set(slot, Some(secret)).await?;
     }
     Ok(revision)
@@ -925,6 +951,24 @@ pub async fn query_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_background_call_never_misses_the_release() {
+        // The release used to slip between the look and the wait, which left
+        // the background call waiting for good.
+        for _ in 0..2_000 {
+            let gate = Arc::new(PriorityGate::default());
+            let held = gate.enter(ModelPriority::Interactive).await;
+            let waiting = tokio::spawn({
+                let gate = gate.clone();
+                async move { gate.enter(ModelPriority::Background).await.is_none() }
+            });
+            tokio::task::yield_now().await;
+            drop(held);
+            let entered = tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await;
+            assert!(matches!(entered, Ok(Ok(true))), "{entered:?}");
+        }
+    }
 
     fn connection(id: &str, adapter: &str, endpoint: Option<&str>) -> StoredConnection {
         StoredConnection {

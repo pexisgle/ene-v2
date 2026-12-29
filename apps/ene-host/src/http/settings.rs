@@ -15,7 +15,7 @@ use axum::{
     http::StatusCode,
 };
 use ene_domain::id::{ConnectionId, PluginId};
-use ene_host_kernel::models::{StoredConnection, StoredModelAssignment};
+use ene_host_kernel::models::{KIND_MODEL_ASSIGNMENT, StoredConnection, StoredModelAssignment};
 use ene_host_kernel::{PluginConfig, plugins::KIND_PLUGIN_STATE};
 use ene_protocol::control::ConnectionCheckView;
 use ene_protocol::http::{
@@ -29,8 +29,8 @@ use std::sync::Arc;
 /// `PUT /v1/connections/{id}`: save a connection and its key in one request.
 /// The key moves to the secret store and never into the record.
 ///
-/// An update that carries no `api_key` keeps the secret slot the connection
-/// already had, so changing a display name never strands the stored key.
+/// A request without `api_key`, or with the `null` a view shows, leaves the
+/// saved key alone; an empty one removes it.
 pub async fn put_connection(
     State(state): State<Arc<HostState>>,
     Path(connection_id): Path<ConnectionId>,
@@ -44,18 +44,18 @@ pub async fn put_connection(
         .remove("adapter")
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(|| adapter_of(&state, &request.provider));
-    let secret = settings
-        .remove("api_key")
-        .and_then(|value| value.as_str().map(str::to_owned));
+    let secret = match settings.remove("api_key") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(key)) => Some(key.trim().to_owned()),
+        Some(_) => return Err(ApiError::invalid("api_key", "must be a string")),
+    };
     let endpoint = settings
         .get("endpoint")
         .and_then(|value| value.as_str())
         .map(str::to_owned);
-    let secret_slot = match (&secret, request.revision) {
-        (Some(_), _) => Some(secret_slot_of(&connection_id)),
-        (None, revision) if revision > 0 => stored_secret_slot(&state, &connection_id).await?,
-        (None, _) => None,
-    };
+    // The kernel keeps the slot the saved key lives under when this request
+    // carries none, and drops it when the key is emptied.
+    let secret_slot = secret.is_some().then(|| secret_slot_of(&connection_id));
     let mut connection = StoredConnection {
         id: connection_id,
         adapter,
@@ -77,22 +77,6 @@ pub async fn put_connection(
 /// The secret-store account a connection's API key lives under.
 fn secret_slot_of(connection_id: &ConnectionId) -> String {
     format!("connection.{connection_id}.api_key")
-}
-
-/// The secret slot a stored connection already points at, so an update that
-/// carries no new key leaves the one on disk reachable.
-async fn stored_secret_slot(
-    state: &HostState,
-    connection_id: &ConnectionId,
-) -> ApiResult<Option<String>> {
-    let stored = state
-        .store
-        .get_record::<StoredConnection>(
-            ene_host_kernel::models::KIND_CONNECTION,
-            connection_id.as_str(),
-        )
-        .await?;
-    Ok(stored.and_then(|record| record.value.secret_slot))
 }
 
 /// `DELETE /v1/connections/{id}`: remove a connection and its secret.
@@ -126,22 +110,35 @@ pub async fn probe_connection(
     Ok(Json(check))
 }
 
-/// `PUT /v1/models/assignments`: replace every model assignment at once.
+/// `PUT /v1/models/assignments`: replace every model assignment at once. Every
+/// entry names the revision it was edited from, so a stale screen cannot undo
+/// what another device saved.
 pub async fn put_model_assignments(
     State(state): State<Arc<HostState>>,
     Json(request): Json<PutModelAssignmentsRequest>,
 ) -> ApiResult<StatusCode> {
-    let assignments = request
-        .assignments
-        .into_iter()
-        .map(|entry| StoredModelAssignment {
+    let mut assignments = Vec::with_capacity(request.assignments.len());
+    for entry in request.assignments {
+        let assignment = StoredModelAssignment {
             slot: entry.slot,
             companion_id: None,
             connection_id: entry.connection_id,
             model_id: entry.model,
             settings: entry.settings.into_iter().collect(),
-        })
-        .collect();
+        };
+        let revision = state
+            .store
+            .get_record::<serde_json::Value>(KIND_MODEL_ASSIGNMENT, &assignment.key())
+            .await?
+            .map_or(0, |record| record.revision);
+        if revision != entry.revision {
+            return Err(ApiError::changed_elsewhere(format!(
+                "the `{}` assignment is at revision {revision}, not {}",
+                assignment.slot, entry.revision
+            )));
+        }
+        assignments.push(assignment);
+    }
     state.kernel.put_model_assignments(assignments).await?;
     state.bump_host_version();
     Ok(StatusCode::NO_CONTENT)

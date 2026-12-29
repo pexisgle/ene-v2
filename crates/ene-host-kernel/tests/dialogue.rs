@@ -387,7 +387,7 @@ async fn a_node_only_client_cannot_speak() {
     };
     let refusal = harness
         .kernel
-        .submit_stimulus(&ClientId::from("sensor"), stimulus)
+        .submit_stimulus(&ClientId::from("sensor"), stimulus, Vec::new())
         .await
         .expect_err("a node may not put words in the person's mouth");
     assert_eq!(refusal.reason, ene_domain::types::ErrorReason::Forbidden);

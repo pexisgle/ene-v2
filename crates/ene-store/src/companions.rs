@@ -206,12 +206,13 @@ impl CoreStore {
     /// Deletes a companion and the messages only it witnessed.
     ///
     /// The companion's timeline rows, summary and turns go with the row
-    /// through the foreign key cascades. A message no other companion's
-    /// timeline references any more leaves the master log and the search
-    /// index with it. When `delete_shared_messages` is set, the messages this
-    /// companion authored additionally leave every other timeline and the
-    /// master log; the companions whose timelines lose them have their stale
-    /// summaries deleted, exactly as if their history had been erased.
+    /// through the foreign key cascades, and its work, confirmations and inbox
+    /// rows explicitly. A message no other companion's timeline references any
+    /// more leaves the master log and the search index with it. When
+    /// `delete_shared_messages` is set, the messages this companion authored
+    /// additionally leave every other timeline and the master log; the
+    /// companions whose timelines lose them have their stale summaries deleted,
+    /// exactly as if their history had been erased.
     pub async fn delete_companion(
         &self,
         companion_id: &CompanionId,
@@ -228,8 +229,19 @@ impl CoreStore {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        // These keep a companion id without a foreign key, so nothing else
+        // removes them: a deleted companion must leave no work, confirmation or
+        // inbox row behind.
+        for table in ["work_sessions", "interactions", "inbox"] {
+            sqlx::query(safe_sql(&format!(
+                "DELETE FROM {table} WHERE companion_id = ?1"
+            )))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
-        Ok(())
+        self.flush_erasure().await
     }
 }
 
@@ -499,6 +511,38 @@ mod tests {
         assert_eq!(mio.messages[0].id, shared.id);
         // The exclusive message is gone from the master log too.
         assert!(master.messages.iter().all(|m| m.id != exclusive.id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_deleted_companion_leaves_no_work_behind() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        for companion in ["ene", "mio"] {
+            store
+                .put_companion(0, &new_companion(companion), "2026-01-01T00:00:00Z")
+                .await?;
+            for statement in [
+                "INSERT INTO work_sessions VALUES (?1, ?1, 'g', 'user', 'idle', 'h', NULL, 't', 't')",
+                "INSERT INTO work_runs VALUES (?1, ?1, 'i', 'done', NULL, NULL, 't', NULL)",
+                "INSERT INTO interactions VALUES (?1, ?1, NULL, NULL, 'p', '{}', '{}', 'pending', 't', NULL)",
+                "INSERT INTO inbox VALUES (?1, ?1, 'k', '{}', NULL, 0, NULL, 't')",
+            ] {
+                sqlx::query(statement)
+                    .bind(companion)
+                    .execute(&store.pool)
+                    .await?;
+            }
+        }
+        store
+            .delete_companion(&CompanionId::from("ene"), false, "2026-01-01T00:00:05Z")
+            .await?;
+        for table in ["work_sessions", "work_runs", "interactions", "inbox"] {
+            let left: Vec<String> =
+                sqlx::query_scalar(safe_sql(&format!("SELECT id FROM {table}")))
+                    .fetch_all(&store.pool)
+                    .await?;
+            assert_eq!(left, ["mio"], "{table}");
+        }
         Ok(())
     }
 
