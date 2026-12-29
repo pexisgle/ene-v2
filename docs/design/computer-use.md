@@ -1,6 +1,6 @@
 # 画面操作の設計
 
-> **ステータス: 未実装（目標とする設計）**　ここに書くのは ene の理想の姿で、クレート名・API・画面は現行のコードにまだ存在しないものを含みます。現在の動作はソースコードとテストを確かめてください。
+> **ステータス: 目標とする設計（一部だけ実装済み）**　ここに書くのは ene の理想の姿で、クレート名・API・画面は現行のコードにまだ存在しないものを含みます。現在の動作はソースコードとテストを確かめてください。
 
 画面操作は Windows と X11 では [cua-driver](https://github.com/trycua/cua)、Wayland では [computer-use-linux](https://github.com/agent-sh/computer-use-linux) を内部バックエンドとして動かす画面操作ヘルパー（`apps/ene-node-computer-use`）で提供します。公式デスクトップ（`apps/ene-desktop`）では利用者がオンにしたときだけ子プロセスとして起動し、この PC（ペアリング済み端末）が束ねる `Node` 能力の一部として `client.update` で動的に追加・中継します（画面のない別端末等で単独 `Node` として起動することも可能です）。
 `Node` 通信仕様は [ホスト API](../api.md#3-7-node-ツール実行1-往復-invoke--call_id-冪等性--unfinished-突合)、承認スコープは [作業実行の設計](work.md#3-操作の確認利用者に意識させない-auto-first-承認--軽量-os-サンドボックス) を参照してください。

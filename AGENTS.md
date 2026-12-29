@@ -7,8 +7,8 @@ Read README.md and the specifications under docs/ for the area you touch before 
 | | Legacy | New crates | Target design |
 | --- | --- | --- | --- |
 | Where | `legacy/` | `apps/ene-host` and the new crates below | docs/ and DESIGN.md |
-| Status | The complete app, frozen | Being built beside it; text conversation so far | Partly implemented by the new crates |
-| Trust it for | How the desktop app behaves now | What is already built | Where ene is going |
+| Status | Frozen and no longer used | The host, with text conversation so far | Partly implemented by the new crates |
+| Trust it for | Nothing new | What is already built | Where ene is going |
 
 - Any other crate named in docs/ or under "Target design" below, such as `apps/ene-desktop` or `ene-plugin-memory`, does not exist yet. Do not look for it.
 - A difference between the code and docs/ is expected, in the new crates too. Do not rewrite one to match the other unless that is the task.
@@ -16,8 +16,8 @@ Read README.md and the specifications under docs/ for the area you touch before 
 The workspace today:
 
 - New: `apps/ene-host`, `crates/ene-domain`, `crates/ene-protocol`, `crates/ene-plugin-abi`, `crates/ene-store`, `crates/ene-host-kernel`, `crates/ene-plugin-providers` and `crates/ene-client-sdk`.
-- Legacy: `legacy/ene-host` (package `legacy-ene-host`), `legacy/ene-client`, `legacy/ene-core` and `legacy/ene-rpc` (Connect-RPC).
-- Shared: `crates/ene-sidecar`, `crates/ene-workspace`, `crates/ene-platform-os`, `crates/ene-vrm-wgpu` and `host-plugins/web-search` (which still uses `ene-core`).
+- Legacy, outside the workspace: everything under `legacy/`, with its own plugins and packaging.
+- Carried over for the crates to come, and not used by the new host yet: `crates/ene-sidecar`, `crates/ene-workspace`, `crates/ene-platform-os`, `crates/ene-vrm-wgpu` and `host-plugins/web-search`.
 
 ## Always
 
@@ -35,12 +35,8 @@ The workspace today:
 
 ## Legacy code
 
-- Fix only bugs that block daily use. Add no features, and never make a new crate depend on `legacy/`.
-- Change host state only on the single actor.
-- Translate failures into Connect statuses.
-- Never publish a tool call before its approval is bound to the exact receiver, the normalized arguments and the applicable run or device.
-- Keep pure approval and prompt rules in `ene-core`. Share the generated RPC types directly between host and desktop.
-- Keep window, tray, observation and input code in `ene-platform-os` and at the edge of `ene-client`.
+- Do not change `legacy/`, report its bugs or make a new crate depend on it. It stays only until the new desktop replaces it.
+- It is kept to read, not to build: the workspace, the tests and CI leave it out.
 
 ## Target design
 
@@ -86,6 +82,7 @@ The detailed specs (types, DB columns, states, frames, limits) are a starting po
 
 ## Checks
 
-- `just verify`: `buf lint`, formatting and clippy with warnings denied.
-- `just test`: `cargo nextest run --workspace --locked`.
+- `just verify`: formatting and clippy with warnings denied.
+- `just test`: `cargo nextest run --locked`.
+- CI runs both on Linux and Windows, and on Linux `cargo deny check` and `cargo shear` (unused dependencies) too.
 - For a change to docs/ only, check the relative links and anchors instead.

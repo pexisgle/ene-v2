@@ -1,3 +1,5 @@
+# Packages the legacy desktop, which the new ene-host does not serve. Do not ship
+# what it builds: it waits for apps/ene-desktop.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 

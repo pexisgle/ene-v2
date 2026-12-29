@@ -38,7 +38,7 @@ impl reqwest::dns::Resolve for GuardedResolver {
         Box::pin(async move {
             let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
             let allowed: Vec<_> = resolved
-                .filter(|a| ene_core::net::allowed_ip(a.ip()))
+                .filter(|a| crate::net::allowed_ip(a.ip()))
                 .collect();
             if allowed.is_empty() {
                 return Err("no allowed addresses".into());
@@ -196,7 +196,7 @@ fn parse_hits(provider: Provider, data: &Value, limit: u8) -> Value {
     };
     let hits = items.into_iter().flatten().filter_map(|hit| {
         let url = url::Url::parse(hit["url"].as_str()?).ok()?;
-        if !ene_core::net::safe_http_url(&url) || url.as_str().len() > 2048 {
+        if !crate::net::safe_http_url(&url) || url.as_str().len() > 2048 {
             return None;
         }
         let title = hit["title"].as_str().filter(|v| !v.trim().is_empty());

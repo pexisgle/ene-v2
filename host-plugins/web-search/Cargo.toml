@@ -3,12 +3,10 @@ name = "ene-web-search"
 description = "Standalone MCP stdio server that searches the public web through a configured provider"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-ene-core.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 rmcp = { workspace = true, features = ["server", "transport-io", "macros"] }
 schemars.workspace = true

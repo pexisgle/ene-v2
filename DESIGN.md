@@ -6,7 +6,7 @@ world: grounded-milk
 
 # Design system: ene-desktop
 
-> **Status: not implemented yet (target design).** `apps/ene-desktop` does not exist yet; the current desktop is `apps/ene-client`.
+> **Status: not implemented yet (target design).** `apps/ene-desktop` does not exist yet.
 
 `ene-desktop` (`apps/ene-desktop`) is the official desktop client (`Presence` + bundled local `Node` capabilities such as workspace and optional screen control): a warm strawberry-milk cutout that floats over whatever is on the desktop, and a plain settings window behind it. People talk in the first and rarely open the second.
 

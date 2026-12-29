@@ -309,9 +309,11 @@ mod tests {
         #[cfg(unix)]
         let script = "sleep 60 & echo $!; wait";
         #[cfg(windows)]
-        let script = "$ping = Start-Process -NoNewWindow -PassThru ping '-n 60 127.0.0.1'
-            $ping.Id
-            Start-Sleep 60";
+        // No cmdlet: loading the first one can take a minute on a CI machine.
+        let script = "$ping = [Diagnostics.ProcessStartInfo]@{
+                FileName = 'ping'; Arguments = '-n 60 127.0.0.1'; UseShellExecute = $false }
+            [Console]::Out.WriteLine([Diagnostics.Process]::Start($ping).Id)
+            [Threading.Thread]::Sleep(60000)";
 
         let (child, _input, output) = spawn(shell(script))?;
         let mut lines = BufReader::new(output).lines();

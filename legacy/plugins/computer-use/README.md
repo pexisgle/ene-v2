@@ -8,4 +8,4 @@
 - [main.js](main.js) が、実行の直前に ene 自身とその子プロセスへの操作、相手がわからない操作、前面に出す操作、承認カードや設定を表示している間の操作を断ります。
 - ライセンスは [LICENSE-cua-driver.txt](LICENSE-cua-driver.txt) と [LICENSE-computer-use-linux.txt](LICENSE-computer-use-linux.txt) です（どちらも MIT）。
 
-仕組みは [これからの設計（未実装）](../../docs/design/plugins.md) と [画面操作の設計](../../docs/design/computer-use.md) にあります。
+これは以前の版の形式で、今の `apps/ene-host` はまだ読み込みません。これからの形は [プラグイン拡張の設計](../../../docs/design/plugins.md) と [画面操作の設計](../../../docs/design/computer-use.md) にあります。

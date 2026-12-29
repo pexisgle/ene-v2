@@ -71,7 +71,7 @@ pub(crate) fn from_lookup(
     let endpoint = given(endpoint)
         .or_else(|| provider.default_endpoint().map(str::to_owned))
         .ok_or(NO_ENDPOINT)?;
-    let endpoint = ene_core::net::service_url(&endpoint).ok_or(BAD_ENDPOINT)?;
+    let endpoint = crate::net::service_url(&endpoint).ok_or(BAD_ENDPOINT)?;
     let api_key = given(api_key);
     if provider.needs_key() && api_key.is_none() {
         return Err(NO_KEY);

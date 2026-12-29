@@ -1,2 +1,1 @@
-plugins/**/manifest.json text eol=lf
 assets/**/*.toml text eol=lf

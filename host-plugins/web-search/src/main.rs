@@ -1,6 +1,7 @@
 //! Stdout is the MCP channel, so this binary logs only to stderr.
 
 mod config;
+mod net;
 mod search;
 mod server;
 #[cfg(test)]

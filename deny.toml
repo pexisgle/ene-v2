@@ -1,9 +1,6 @@
 [graph]
 all-features = true
 
-[advisories]
-ignore = []
-
 [licenses]
 allow = [
     "0BSD",
@@ -22,23 +19,10 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
-confidence-threshold = 0.8
+private.ignore = true
 
-[licenses.private]
-ignore = true
-
-[bans]
-multiple-versions = "warn"
-wildcards = "allow"
-
-# The generated types of the wire belong to the two programs that speak over it.
-# This reads the resolved dependency graph, so it also refuses a crate that would
-# reach `ene-rpc` through another one.
-[[bans.deny]]
-name = "ene-rpc"
-wrappers = ["ene-client", "legacy-ene-host"]
-reason = "only the two legacy programs speak the legacy wire protocol"
-
+# These read the resolved dependency graph, so they also refuse a crate that
+# would reach one of them through another.
 [[bans.deny]]
 name = "ene-host-kernel"
 wrappers = ["ene-host"]
@@ -52,4 +36,3 @@ reason = "plugins and clients cannot access the core SQLite store directly"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-registry = ["https://github.com/rust-lang/crates.io-index"]
