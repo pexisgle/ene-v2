@@ -87,7 +87,11 @@ async fn pairings(auth: &AuthStore, action: &PairingAction) -> anyhow::Result<()
             for (pairing_id, record) in auth.pairings().await? {
                 println!(
                     "{pairing_id}\tcode {}\t{:?}\t{}\t{}\texpires {}",
-                    record.code, record.status, record.client_id, record.label, record.expires_at
+                    record.sas_code(&pairing_id),
+                    record.status,
+                    record.client_id,
+                    record.label,
+                    record.expires_at
                 );
             }
         }
@@ -133,7 +137,7 @@ fn split(value: &str) -> Vec<String> {
 /// `RUST_LOG`, or a quiet default that still says when the host is ready.
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,ene_host_kernel=info,sqlx=warn"));
+        .unwrap_or_else(|_| EnvFilter::new("info,ene_host_kernel=info"));
     if let Err(error) = tracing_subscriber::registry()
         .with(filter)
         .with(tracing_subscriber::fmt::layer())

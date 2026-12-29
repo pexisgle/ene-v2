@@ -12,6 +12,7 @@
 use crate::auth::AuthPrincipal;
 use crate::error::{ApiError, ApiResult};
 use ene_domain::id::{BlobId, ClientId};
+use ene_plugin_abi::host::{BlobData, BlobReader, BoxFuture};
 use ene_plugin_abi::model::ChatImage;
 use ene_protocol::http::BlobUploadResponse;
 use jiff::Timestamp;
@@ -179,6 +180,31 @@ impl BlobStore {
     pub fn size(&self) -> (usize, usize) {
         let inner = self.inner.lock();
         (inner.blobs.len(), inner.total)
+    }
+
+    /// One live blob's bytes and media type, whoever asks for it.
+    ///
+    /// This is the read a plugin makes through
+    /// [`BlobReader`](ene_plugin_abi::host::BlobReader): a plugin runs in this
+    /// process with the person's own authority, so the per-device rule of
+    /// [`BlobStore::get`] is not applied to it. A blob that expired, or that
+    /// this host never held, answers `None` rather than empty bytes.
+    pub fn read(&self, blob_id: &BlobId) -> Option<BlobData> {
+        let mut inner = self.inner.lock();
+        evict_expired(&mut inner);
+        inner.blobs.get(blob_id).map(|blob| BlobData {
+            bytes: blob.bytes.clone(),
+            media_type: blob.content_type.clone(),
+        })
+    }
+}
+
+impl BlobReader for BlobStore {
+    fn read_blob<'a>(&'a self, blob_id: &'a BlobId) -> BoxFuture<'a, anyhow::Result<BlobData>> {
+        Box::pin(async move {
+            self.read(blob_id)
+                .ok_or_else(|| anyhow::anyhow!("blob {blob_id} not found or expired"))
+        })
     }
 }
 
@@ -375,6 +401,32 @@ mod tests {
         assert_eq!(store.get(&sha)?, b"vrm bytes");
         assert!(store.get(&"0".repeat(64)).is_err());
         assert!(store.get("not-a-digest").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_plugin_reads_a_live_blob_by_id_and_an_expired_one_says_so() -> anyhow::Result<()> {
+        use std::sync::Arc;
+
+        let store = BlobStore::new();
+        let uploaded = store.put(b"png".to_vec(), "image/png", &ClientId::from("phone"))?;
+        let reader: Arc<dyn BlobReader> = Arc::new(store);
+        let blob = reader.read_blob(&uploaded.blob_id).await?;
+        assert_eq!(blob.bytes, b"png");
+        assert_eq!(blob.media_type, "image/png");
+        assert!(
+            reader.read_blob(&BlobId::new_uuid()).await.is_err(),
+            "an unknown blob is an error, never empty bytes"
+        );
+
+        let expired = BlobStore::with_limits(64, Duration::from_secs(0));
+        let gone = expired.put(b"1234".to_vec(), "", &ClientId::from("desk"))?;
+        assert!(
+            BlobReader::read_blob(&expired, &gone.blob_id)
+                .await
+                .is_err(),
+            "an expired blob is reported as gone"
+        );
         Ok(())
     }
 

@@ -17,12 +17,13 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use ene_client_sdk::HostHttpClient;
 use ene_client_sdk::control::ControlConfig;
-use ene_domain::id::{ClientId, PluginId};
+use ene_domain::id::{BlobId, ClientId, PluginId};
 use ene_domain::types::LocalizedText;
 use ene_host::{HostConfig, HostServer, RunningHost};
+use ene_plugin_abi::actions::{MEMORY_V1, memory_actions};
 use ene_plugin_abi::descriptor::{HookEvent, HookSubscription, PluginDescriptor};
 use ene_plugin_abi::hooks::{OnCompanionDeletedInput, OnStimulusInput, OnStimulusOutput};
-use ene_plugin_abi::host::{BoxFuture, Extension, HostPlugin};
+use ene_plugin_abi::host::{BlobData, BoxFuture, Extension, HostContext, HostPlugin};
 use ene_protocol::control::{NodeCaps, PresenceAudioCaps, PresenceCaps};
 use ene_store::credentials::SecretStore;
 use serde_json::Value;
@@ -248,6 +249,107 @@ impl Extension for HeldStimulus {
             permit.forget();
             Ok(OnStimulusOutput::Continue)
         })
+    }
+}
+
+/// A plugin that provides the standard `memory.v1` action set, so a test can
+/// see the kernel route `/v1/memories`, `/v1/mind` and `/v1/schedules` to it.
+#[derive(Debug, Default)]
+pub struct MemoryActionSet;
+
+/// The action every `MemoryActionSet` answer names, so a test reads back which
+/// action the page actually dispatched.
+pub const MEMORY_PLUGIN: &str = "test.memory";
+
+impl HostPlugin for MemoryActionSet {
+    fn descriptor(&self) -> PluginDescriptor {
+        let mut descriptor = PluginDescriptor::new(
+            PluginId::from(MEMORY_PLUGIN),
+            LocalizedText::Plain("Test memory".to_owned()),
+            "0.1.0",
+            LocalizedText::Plain("the memory page behind a test".to_owned()),
+        );
+        descriptor.action_sets.insert(
+            MEMORY_V1.to_owned(),
+            vec![
+                memory_actions::LIST.to_owned(),
+                memory_actions::UPDATE.to_owned(),
+                memory_actions::DELETE.to_owned(),
+                memory_actions::MIND_GET.to_owned(),
+                memory_actions::MIND_UPDATE.to_owned(),
+            ],
+        );
+        descriptor
+    }
+
+    fn extension(&self) -> Option<&dyn Extension> {
+        Some(self)
+    }
+}
+
+impl Extension for MemoryActionSet {
+    fn invoke_action(&self, action: &str, params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
+        let action = action.to_owned();
+        Box::pin(async move {
+            Ok(serde_json::json!({
+                "plugin": MEMORY_PLUGIN,
+                "action": action,
+                "params": params,
+            }))
+        })
+    }
+}
+
+/// A plugin that reads a blob through its host context, so a test can prove the
+/// bytes a client uploaded are the bytes a plugin is handed.
+#[derive(Default)]
+pub struct BlobReadingPlugin {
+    host: Mutex<Option<Arc<dyn HostContext>>>,
+}
+
+impl std::fmt::Debug for BlobReadingPlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobReadingPlugin")
+            .field(
+                "initialized",
+                &self.host.lock().is_ok_and(|held| held.is_some()),
+            )
+            .finish()
+    }
+}
+
+impl BlobReadingPlugin {
+    /// The bytes and media type the host hands this plugin for `blob_id`.
+    pub async fn read_blob(&self, blob_id: &BlobId) -> anyhow::Result<BlobData> {
+        let host = self
+            .host
+            .lock()
+            .ok()
+            .and_then(|held| held.clone())
+            .context("the plugin was never initialized by the host")?;
+        host.read_blob(blob_id).await
+    }
+}
+
+impl HostPlugin for BlobReadingPlugin {
+    fn descriptor(&self) -> PluginDescriptor {
+        PluginDescriptor::new(
+            PluginId::from("test.blobs"),
+            LocalizedText::Plain("Test blobs".to_owned()),
+            "0.1.0",
+            LocalizedText::Plain("a plugin that reads the host's blobs".to_owned()),
+        )
+    }
+
+    fn initialize(
+        &self,
+        context: Arc<dyn HostContext>,
+        _settings: serde_json::Map<String, Value>,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        if let Ok(mut held) = self.host.lock() {
+            *held = Some(context);
+        }
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -724,22 +826,16 @@ pub fn init_logging() {
 }
 
 /// Pairs one device as this host's owner and answers its token.
+///
+/// The device half of the SAS material is made here for the test, exactly as a
+/// real client would: the host's answer carries only its own nonce, so the code
+/// both screens show is derived from the two.
 pub async fn pair_device(
     host: &TestHost,
     client_id: &str,
     roles: Vec<ene_domain::types::ClientRole>,
 ) -> anyhow::Result<String> {
-    use ene_protocol::http::CreatePairingRequest;
-
-    let created = host
-        .http
-        .create_pairing(&CreatePairingRequest {
-            client_id: ClientId::from(client_id),
-            label: format!("{client_id} device"),
-            roles,
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("the pairing was refused: {error}"))?;
+    let created = create_pairing(host, client_id, roles).await?;
     host.http.approve_pairing(&created.pairing_id).await?;
     let polled = host
         .anonymous()
@@ -748,6 +844,25 @@ pub async fn pair_device(
     polled
         .token
         .context("the approved token was collected by the device")
+}
+
+/// Applies for one device's token, without approving it.
+pub async fn create_pairing(
+    host: &TestHost,
+    client_id: &str,
+    roles: Vec<ene_domain::types::ClientRole>,
+) -> anyhow::Result<ene_protocol::http::CreatePairingResponse> {
+    use ene_protocol::http::CreatePairingRequest;
+
+    host.http
+        .create_pairing(&CreatePairingRequest {
+            client_id: ClientId::from(client_id),
+            label: format!("{client_id} device"),
+            roles,
+            client_nonce: format!("{client_id}-nonce"),
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("the pairing was refused: {error}"))
 }
 
 /// A raw authenticated HTTP client, for the `/v1/*` routes `ene-client-sdk`
@@ -808,6 +923,44 @@ impl RawHttp {
             .bearer_auth(&self.token)
             .send()
             .await?)
+    }
+
+    /// One request of any method with no body, answered raw so a test can read
+    /// the status and the typed error body it carries.
+    pub async fn request(&self, method: &str, path: &str) -> anyhow::Result<reqwest::Response> {
+        Ok(self
+            .client
+            .request(
+                reqwest::Method::from_bytes(method.as_bytes())?,
+                self.url(path),
+            )
+            .bearer_auth(&self.token)
+            .send()
+            .await?)
+    }
+
+    /// The same, with a JSON body.
+    pub async fn request_json(
+        &self,
+        method: &str,
+        path: &str,
+        body: &Value,
+    ) -> anyhow::Result<reqwest::Response> {
+        Ok(self
+            .client
+            .request(
+                reqwest::Method::from_bytes(method.as_bytes())?,
+                self.url(path),
+            )
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await?)
+    }
+
+    /// `path` on this host's base URL.
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
     }
 
     /// A `PUT` of raw bytes under `content_type`, answered as JSON.

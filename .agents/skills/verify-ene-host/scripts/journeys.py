@@ -19,7 +19,7 @@ WORDS = "Reply with the word apricot."
 CONNECTION = "verify-provider"
 RENAMED = "Verification companion"
 DEVICE = "verify-phone"
-TERMINAL = {"completed", "failed", "stopped", "yielded"}
+TERMINAL = {"completed", "failed", "stopped"}
 
 
 def expect(held, what):
@@ -194,8 +194,10 @@ def profile(host, _endpoint):
 def pairing(host, _endpoint):
     created = host.call("POST", "/v1/pairings", {
         "client_id": DEVICE, "label": "Verification phone", "roles": ["presence"],
+        "client_nonce": "verify-client-nonce",
     }, owner=False)
-    expect(len(created["code"]) == 6, "the person compares no 6-digit code")
+    expect("code" not in created, "the host sent the pairing code over HTTP")
+    expect(bool(created.get("server_nonce")), "the host answered no server_nonce")
     pairing_id, secret = created["pairing_id"], created["secret"]
     claim = {"x-pairing-secret": secret}
     poll = lambda: host.call("GET", f"/v1/pairings/{pairing_id}", owner=False, headers=claim)
@@ -214,6 +216,16 @@ def pairing(host, _endpoint):
     used = host.call("GET", "/v1/clients", owner=False, headers=device)
     expect(any(one["client_id"] == DEVICE for one in used["clients"]),
            "the device token did not work")
+    # A remote paired presence cannot disable ene.approval (local authorization only).
+    try:
+        host.call("PUT", "/v1/plugins/ene.approval",
+                  {"enabled": False, "settings": {}, "revision": 0},
+                  owner=False, headers=device)
+    except Refused as refused:
+        expect(refused.status == 403,
+               f"remote approval disable got HTTP {refused.status}")
+    else:
+        raise AssertionError("a remote device disabled ene.approval")
     host.call("DELETE", f"/v1/clients/{DEVICE}")
     try:
         host.call("GET", "/v1/clients", owner=False, headers=device)
@@ -231,5 +243,29 @@ def pairing(host, _endpoint):
         raise AssertionError("a revoked token worked again after the restart")
 
 
+def host_settings_and_resources(host, _endpoint):
+    before = host.call("GET", "/v1/settings/host")
+    expect(before["revision"] == 0, f"fresh host settings had revision {before['revision']}")
+    host.call("PUT", "/v1/settings/host", {
+        "timezone": "Asia/Tokyo",
+        "lan_direct_enabled": False,
+        "revision": before["revision"],
+    })
+    saved = host.call("GET", "/v1/settings/host")
+    expect(saved["timezone"] == "Asia/Tokyo" and saved["revision"] == 1,
+           f"host settings did not save: {saved}")
+    try:
+        host.call("GET", "/v1/memories")
+    except Refused as refused:
+        expect(refused.status == 409 and "plugin_disabled" in str(refused),
+               f"disabled memory route got {refused}")
+    else:
+        raise AssertionError("disabled memory route succeeded")
+    yield
+    kept = host.call("GET", "/v1/settings/host")
+    expect(kept == saved, f"host settings changed over the restart: {kept}")
+
+
 # In the order a new owner meets them: each starts from what the earlier ones left.
-JOURNEYS = [connection, no_model, provider, conversation, profile, pairing]
+JOURNEYS = [connection, no_model, provider, conversation, profile, pairing,
+            host_settings_and_resources]

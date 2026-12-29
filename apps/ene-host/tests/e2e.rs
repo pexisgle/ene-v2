@@ -20,11 +20,14 @@ use ene_protocol::control::{
     ChatMessagePayload, ClientControlMessage, ClientUpdatePayload, ReplyPayload,
     ServerControlMessage, StimulusInput, TurnPhase,
 };
+use ene_protocol::derive_pairing_sas;
 use ene_protocol::http::{
     ChatSendRequest, CreatePairingRequest, HistoryQuery, PairingStatus, StimulusRequest, UsageQuery,
 };
 use ene_protocol::voice::{ClientVoiceMessage, VoiceBinaryHeader, VoiceFormat, VoiceStartPayload};
-use support::{COMPANION, FRAME_TIMEOUT, LOCAL_CLIENT, MockModel, RawFrame, RawWs, TestHost};
+use support::{
+    COMPANION, FRAME_TIMEOUT, LOCAL_CLIENT, MockModel, RawFrame, RawHttp, RawWs, TestHost,
+};
 
 /// One turn as the Control WS showed it.
 #[derive(Debug, Default)]
@@ -108,11 +111,12 @@ async fn a_pairing_hands_its_token_out_once_and_the_device_then_connects() -> an
             client_id: ClientId::from("phone"),
             label: "Phone".to_owned(),
             roles: vec![ClientRole::Presence],
+            client_nonce: "phone-nonce".to_owned(),
         })
         .await?;
     ensure!(
-        created.code.len() == 6,
-        "the person compares a 6-digit code"
+        !created.server_nonce.is_empty(),
+        "the host answers with its own half of the SAS material"
     );
     ensure!(
         created.secret.len() == 64,
@@ -168,6 +172,74 @@ async fn a_pairing_hands_its_token_out_once_and_the_device_then_connects() -> an
         host.with_token(&token).list_clients().await.is_err(),
         "a revoked token stops working"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pairing_shows_the_same_sas_on_both_screens_and_never_over_http() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let answer = RawHttp::new(&host)
+        .request_json(
+            "POST",
+            "/v1/pairings",
+            &serde_json::json!({
+                "client_id": "phone",
+                "label": "Phone",
+                "roles": ["presence"],
+                "client_nonce": "phone-nonce",
+            }),
+        )
+        .await?;
+    ensure!(
+        answer.status().is_success(),
+        "the application is accepted: {}",
+        answer.status()
+    );
+    let body: serde_json::Value = answer.json().await?;
+    ensure!(
+        body.get("code").is_none(),
+        "the verification code is never sent over HTTP: {body}"
+    );
+    let pairing_id = body["pairing_id"]
+        .as_str()
+        .context("the answer names the application")?
+        .to_owned();
+    let server_nonce = body["server_nonce"]
+        .as_str()
+        .context("the answer carries the host's own nonce")?
+        .to_owned();
+
+    // What the person reads on this device, derived from the two nonces exactly
+    // as the phone derives it: the same six digits on both screens.
+    let auth = ene_host::auth::AuthStore::new(host.host.store.clone());
+    let code = auth.pairing_code(&pairing_id).await?;
+    ensure!(
+        code == derive_pairing_sas(&pairing_id, &server_nonce, "phone-nonce", None),
+        "both screens derive one code, got {code}"
+    );
+
+    // And a remote device may never apply for this device's own id: that is how
+    // it would inherit the local authority the backup route requires.
+    let refused = host
+        .http
+        .create_pairing(&CreatePairingRequest {
+            client_id: ClientId::from(LOCAL_CLIENT),
+            label: "Impostor".to_owned(),
+            roles: vec![ClientRole::Presence],
+            client_nonce: "impostor-nonce".to_owned(),
+        })
+        .await;
+    match refused {
+        Err(SdkError::Http { status, error }) => {
+            ensure!(status == 403, "reserved local id answers 403: {status}");
+            ensure!(
+                error.reason == ErrorReason::Forbidden,
+                "the reason is typed: {:?}",
+                error.reason
+            );
+        }
+        other => bail!("applying for the local client id must be refused, got {other:?}"),
+    }
     Ok(())
 }
 
@@ -1114,6 +1186,7 @@ async fn pair_device(
             client_id: ClientId::from(client_id),
             label: format!("{client_id} device"),
             roles,
+            client_nonce: format!("{client_id}-nonce"),
         })
         .await?;
     host.http.approve_pairing(&created.pairing_id).await?;

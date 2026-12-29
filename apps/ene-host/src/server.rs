@@ -10,7 +10,8 @@
 //! `base_url` and `local_token` a client can talk to at once.
 
 use crate::auth::HostGuard;
-use crate::state::HostState;
+use crate::blobs::BlobStore;
+use crate::state::{HostFolders, HostState};
 use ene_domain::character::{BundledCharacter, MANIFEST};
 use ene_domain::id::ClientId;
 use ene_domain::types::ClientRole;
@@ -172,7 +173,10 @@ impl HostServer {
             create_folders(&[parent])?;
         }
         let store = CoreStore::open(&config.state_dir).await?;
-        let kernel = open_kernel(&store, &config).await?;
+        // One blob store serves both sides: the HTTP routes that accept an
+        // upload, and the kernel's plugins, which read the bytes by id.
+        let blobs = Arc::new(BlobStore::new());
+        let kernel = open_kernel(&store, &config, blobs.clone()).await?;
         let listener = tokio::net::TcpListener::bind(config.bind).await?;
         let addr = listener.local_addr()?;
         let base_url = Url::parse(&format!("http://{addr}/"))?;
@@ -181,9 +185,12 @@ impl HostServer {
         let state = Arc::new(HostState::new(
             kernel.clone(),
             store.clone(),
-            &config.state_dir,
-            &config.runtime_dir,
+            HostFolders {
+                state: &config.state_dir,
+                runtime: &config.runtime_dir,
+            },
             guard,
+            blobs,
             shutdown.clone(),
         ));
         let issued = state
@@ -221,9 +228,18 @@ impl HostServer {
 }
 
 /// Opens the kernel over the store and registers every plugin this host wires.
-async fn open_kernel(store: &CoreStore, config: &HostConfig) -> anyhow::Result<Kernel> {
+///
+/// The kernel is given the host's own `BlobStore`, so a plugin that needs an
+/// image's bytes asks for them by id instead of being handed every byte of
+/// every message.
+async fn open_kernel(
+    store: &CoreStore,
+    config: &HostConfig,
+    blobs: Arc<BlobStore>,
+) -> anyhow::Result<Kernel> {
     let registry = Arc::new(PluginRegistry::load(store.clone()).await?);
-    let kernel = Kernel::new(store.clone(), config.secrets.clone(), registry).await?;
+    let kernel =
+        Kernel::with_blob_reader(store.clone(), config.secrets.clone(), registry, blobs).await?;
     kernel
         .register_plugin(Arc::new(CloudProvidersPlugin), true)
         .await?;

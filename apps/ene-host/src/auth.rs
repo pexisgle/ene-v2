@@ -19,6 +19,7 @@ use ene_domain::id::ClientId;
 use ene_domain::types::ClientRole;
 use ene_protocol::http::{
     ClientSummary, CreatePairingRequest, CreatePairingResponse, PairingPollResponse, PairingStatus,
+    derive_pairing_sas,
 };
 use ene_store::CoreStore;
 use jiff::Timestamp;
@@ -48,6 +49,9 @@ pub const PAIRING_TTL_SECONDS: i64 = 600;
 pub const MAX_PENDING_PAIRINGS: usize = 16;
 /// The longest display name a device may declare (`docs/api.md` 3-2).
 pub const MAX_LABEL_CHARS: usize = 256;
+/// The longest half of the SAS material a device may send: it is a nonce, and
+/// the code is derived from it, so a long one adds nothing but work.
+pub const MAX_NONCE_CHARS: usize = 256;
 
 /// A device that authenticated with its bearer token.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +111,11 @@ struct NodeRecord {
 /// One pairing application as stored. Neither the claim secret nor the token
 /// is kept: the first is represented by its hash, the second waits in memory
 /// or in an owner-only file until the device collects it once.
+///
+/// The verification code is not stored either: both sides derive it from the
+/// two nonces and the pairing id with
+/// [`derive_pairing_sas`](ene_protocol::http::derive_pairing_sas), so the code
+/// itself never travels over HTTP or into the database.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PairingRecord {
     /// The device that asked.
@@ -115,8 +124,10 @@ pub struct PairingRecord {
     pub label: String,
     /// The roles it asked for.
     pub roles: Vec<ClientRole>,
-    /// The six-digit code the person compares on both screens.
-    pub code: String,
+    /// The device's half of the SAS material.
+    pub client_nonce: String,
+    /// The host's half of the SAS material.
+    pub server_nonce: String,
     /// The SHA-256 of the claim secret, never the secret itself.
     pub claim_sha256: String,
     /// Where the application stands.
@@ -125,6 +136,15 @@ pub struct PairingRecord {
     pub created_at: String,
     /// When it stops being answerable.
     pub expires_at: String,
+}
+
+impl PairingRecord {
+    /// The six-digit code the person compares on both screens, derived from the
+    /// two nonces and the pairing id. Nothing derived from a TLS certificate is
+    /// mixed in here: the host's answer is plain HTTP on this device.
+    pub fn sas_code(&self, pairing_id: &str) -> String {
+        derive_pairing_sas(pairing_id, &self.server_nonce, &self.client_nonce, None)
+    }
 }
 
 /// The connection details the local desktop reads to find its host.
@@ -301,12 +321,22 @@ impl AuthStore {
     }
 
     /// Applies for a token bound to the request's `client_id`.
+    ///
+    /// The application carries both halves of the SAS material and never the
+    /// verification code: the device compares the code it derives with the one
+    /// the person sees here. The host's own client id is refused, so a paired
+    /// device can never take this device's local authority.
     pub async fn create_pairing(
         &self,
         request: &CreatePairingRequest,
     ) -> ApiResult<CreatePairingResponse> {
         ene_domain::id::validate_slug(request.client_id.as_str())
             .map_err(|error| ApiError::invalid("client_id", error.to_string()))?;
+        if request.client_id.as_str() == crate::server::LOCAL_CLIENT_ID {
+            return Err(ApiError::forbidden(
+                "the local client id is reserved for this host",
+            ));
+        }
         if request.label.trim().is_empty() || request.label.chars().count() > MAX_LABEL_CHARS {
             return Err(ApiError::invalid(
                 "label",
@@ -315,6 +345,13 @@ impl AuthStore {
         }
         if request.roles.is_empty() {
             return Err(ApiError::invalid("roles", "at least one role is required"));
+        }
+        let client_nonce = request.client_nonce.trim();
+        if client_nonce.is_empty() || client_nonce.chars().count() > MAX_NONCE_CHARS {
+            return Err(ApiError::invalid(
+                "client_nonce",
+                format!("a client nonce of 1 to {MAX_NONCE_CHARS} characters is required"),
+            ));
         }
         let created = Timestamp::now();
         let mut snapshot = self.pairings().await?;
@@ -334,13 +371,14 @@ impl AuthStore {
             )));
         }
         let pairing_id = format!("pair_{}", random_hex(8)?);
-        let code = verification_code()?;
+        let server_nonce = random_hex(16)?;
         let secret = random_token()?;
         let record = PairingRecord {
             client_id: request.client_id.clone(),
             label: request.label.trim().to_owned(),
             roles: request.roles.clone(),
-            code,
+            client_nonce: client_nonce.to_owned(),
+            server_nonce: server_nonce.clone(),
             claim_sha256: token_hash(&secret),
             status: PairingStatus::Pending,
             created_at: created.to_string(),
@@ -356,7 +394,7 @@ impl AuthStore {
         );
         Ok(CreatePairingResponse {
             pairing_id,
-            code: record.code,
+            server_nonce,
             secret,
             expires_at: record.expires_at,
         })
@@ -493,9 +531,10 @@ impl AuthStore {
             .await
     }
 
-    /// The verification code one application shows on both screens.
+    /// The verification code one application shows on both screens, derived
+    /// from its two nonces and its id.
     pub async fn pairing_code(&self, pairing_id: &str) -> ApiResult<String> {
-        Ok(self.pairing(pairing_id).await?.0.code)
+        Ok(self.pairing(pairing_id).await?.0.sas_code(pairing_id))
     }
 
     /// Every paired device, in id order.
@@ -641,15 +680,6 @@ fn random_hex(count: usize) -> ApiResult<String> {
     Ok(hex::encode(bytes))
 }
 
-/// A six-digit code the person compares on both screens.
-fn verification_code() -> ApiResult<String> {
-    let mut bytes = [0_u8; 4];
-    getrandom::fill(&mut bytes)
-        .map_err(|error| ApiError::internal(format!("no randomness is available: {error}")))?;
-    let value = u32::from_be_bytes(bytes) % 1_000_000;
-    Ok(format!("{value:06}"))
-}
-
 /// Now, as an ISO 8601 instant.
 fn now() -> String {
     Timestamp::now().to_string()
@@ -751,6 +781,17 @@ mod tests {
         AuthStore::new(CoreStore::open_in_memory().await.expect("store"))
     }
 
+    /// An application from `client_id`, carrying `nonce` as its half of the SAS
+    /// material.
+    fn application(client_id: &str, nonce: &str) -> CreatePairingRequest {
+        CreatePairingRequest {
+            client_id: client(client_id),
+            label: format!("{client_id} device"),
+            roles: vec![ClientRole::Presence],
+            client_nonce: nonce.to_owned(),
+        }
+    }
+
     #[tokio::test]
     async fn a_token_is_stored_only_as_its_hash_and_authenticates() -> ApiResult<()> {
         let auth = auth().await;
@@ -772,14 +813,20 @@ mod tests {
     async fn a_pairing_hands_the_token_out_exactly_once() -> ApiResult<()> {
         let auth = auth().await;
         let created = auth
-            .create_pairing(&CreatePairingRequest {
-                client_id: client("phone"),
-                label: "Phone".to_owned(),
-                roles: vec![ClientRole::Presence],
-            })
+            .create_pairing(&application("phone", "client-nonce-1"))
             .await?;
-        assert_eq!(created.code.len(), 6);
+        assert_eq!(created.server_nonce.len(), 32);
         assert_eq!(created.pairing_id.len(), 5 + 16);
+        assert_eq!(
+            auth.pairing_code(&created.pairing_id).await?,
+            derive_pairing_sas(
+                &created.pairing_id,
+                &created.server_nonce,
+                "client-nonce-1",
+                None
+            ),
+            "the code the person sees is the one the device derives"
+        );
 
         let waiting = auth
             .poll_pairing(&created.pairing_id, &created.secret)
@@ -819,11 +866,7 @@ mod tests {
     async fn a_cancelled_pairing_never_hands_out_a_token() -> ApiResult<()> {
         let auth = auth().await;
         let created = auth
-            .create_pairing(&CreatePairingRequest {
-                client_id: client("phone"),
-                label: "Phone".to_owned(),
-                roles: vec![ClientRole::Node],
-            })
+            .create_pairing(&application("phone", "client-nonce-2"))
             .await?;
         auth.cancel_pairing(&created.pairing_id).await?;
         let polled = auth
@@ -874,11 +917,7 @@ mod tests {
             runtime.path(),
         );
         let created = auth
-            .create_pairing(&CreatePairingRequest {
-                client_id: client("laptop"),
-                label: "Laptop".to_owned(),
-                roles: vec![ClientRole::Presence],
-            })
+            .create_pairing(&application("laptop", "client-nonce-3"))
             .await?;
         auth.approve_pairing(&created.pairing_id).await?;
         let parked = runtime
@@ -929,13 +968,58 @@ mod tests {
         assert_eq!(guard.cors_origin(None), None);
     }
 
-    #[test]
-    fn the_verification_code_is_six_digits() -> ApiResult<()> {
-        for _ in 0..64 {
-            let code = verification_code()?;
-            assert_eq!(code.len(), 6);
-            assert!(code.chars().all(|c| c.is_ascii_digit()));
+    #[tokio::test]
+    async fn the_sas_code_is_six_digits_and_differs_with_either_nonce() -> ApiResult<()> {
+        let auth = auth().await;
+        let one = auth
+            .create_pairing(&application("phone", "nonce-a"))
+            .await?;
+        let code = auth.pairing_code(&one.pairing_id).await?;
+        assert_eq!(code.len(), 6);
+        assert!(code.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(
+            code,
+            derive_pairing_sas(&one.pairing_id, &one.server_nonce, "nonce-a", None),
+            "both sides derive the same number"
+        );
+
+        let two = auth
+            .create_pairing(&application("watch", "nonce-b"))
+            .await?;
+        assert_ne!(
+            auth.pairing_code(&two.pairing_id).await?,
+            derive_pairing_sas(&two.pairing_id, &two.server_nonce, "nonce-a", None),
+            "a device that sends another nonce shows another code"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_local_client_id_cannot_be_applied_for_and_a_nonce_is_required() -> ApiResult<()> {
+        let auth = auth().await;
+        let refused = auth
+            .create_pairing(&application(crate::server::LOCAL_CLIENT_ID, "nonce"))
+            .await
+            .expect_err("a remote device may not become this host's own client");
+        assert_eq!(refused.status, axum::http::StatusCode::FORBIDDEN);
+
+        for nonce in ["", "   "] {
+            let refused = auth
+                .create_pairing(&application("phone", nonce))
+                .await
+                .expect_err("an empty nonce is refused");
+            assert_eq!(refused.payload.field.as_deref(), Some("client_nonce"));
         }
+        let long = "a".repeat(MAX_NONCE_CHARS + 1);
+        let refused = auth
+            .create_pairing(&application("phone", &long))
+            .await
+            .expect_err("an over-long nonce is refused");
+        assert_eq!(refused.payload.field.as_deref(), Some("client_nonce"));
+        assert!(
+            auth.pairings().await?.is_empty(),
+            "a refused application is never stored"
+        );
         Ok(())
     }
 }

@@ -9,9 +9,10 @@
 //! message the host broadcast (so `before` / `after` can be resolved to a page),
 //! and a counter the settings screen uses as `host_version`.
 
-use crate::auth::{AuthStore, HostGuard};
+use crate::auth::{AuthPrincipal, AuthStore, HostGuard};
 use crate::blobs::{AvatarStore, BlobStore};
 use crate::error::ApiResult;
+use crate::server::LOCAL_CLIENT_ID;
 use ene_domain::id::{ClientId, CompanionId};
 use ene_domain::settings::redact_secrets;
 use ene_domain::types::ClientRole;
@@ -148,12 +149,17 @@ pub struct HostState {
     pub store: ene_store::CoreStore,
     /// Device tokens and pairing applications.
     pub auth: AuthStore,
-    /// Short-lived binaries.
-    pub blobs: BlobStore,
+    /// Short-lived binaries. The same store is the kernel's
+    /// [`BlobReader`](ene_plugin_abi::host::BlobReader), so a plugin reads the
+    /// bytes a client uploaded through `POST /v1/blobs`.
+    pub blobs: Arc<BlobStore>,
     /// Content-addressed avatars.
     pub avatars: AvatarStore,
     /// The `Host` / `Origin` / CORS rules.
     pub guard: HostGuard,
+    /// The client id this device's own token is bound to, which the routes that
+    /// need the person's own authority compare against.
+    pub local_client_id: ClientId,
     /// The Control WS sessions.
     pub connections: Connections,
     /// Bounds how many sockets may wait for their `hello` at once, so an
@@ -171,23 +177,36 @@ pub struct HostState {
     announcing: tokio::sync::Mutex<()>,
 }
 
+/// The two folders a running host keeps its state in.
+#[derive(Clone, Copy, Debug)]
+pub struct HostFolders<'a> {
+    /// `ene.sqlite`, the avatars and the plugin data.
+    pub state: &'a std::path::Path,
+    /// `connection.json` and the approved tokens a pairing parks.
+    pub runtime: &'a std::path::Path,
+}
+
 impl HostState {
     /// The state over one wired kernel.
+    ///
+    /// `blobs` is the store the kernel's plugins read through, so the bytes a
+    /// client uploads are the bytes a plugin is handed.
     pub fn new(
         kernel: Kernel,
         store: ene_store::CoreStore,
-        state_dir: &std::path::Path,
-        runtime_dir: &std::path::Path,
+        folders: HostFolders<'_>,
         guard: HostGuard,
+        blobs: Arc<BlobStore>,
         shutdown: CancellationToken,
     ) -> Self {
         Self {
-            auth: AuthStore::with_token_dir(store.clone(), runtime_dir),
-            blobs: BlobStore::new(),
-            avatars: AvatarStore::new(state_dir),
+            auth: AuthStore::with_token_dir(store.clone(), folders.runtime),
+            blobs,
+            avatars: AvatarStore::new(folders.state),
             kernel,
             store,
             guard,
+            local_client_id: ClientId::from(LOCAL_CLIENT_ID),
             connections: Connections::default(),
             handshakes: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES)),
             sessions: tokio::sync::Mutex::new(()),
@@ -195,6 +214,13 @@ impl HostState {
             version: AtomicU64::new(1),
             announcing: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Whether this principal is the person's own device, rather than a paired
+    /// phone or laptop: the two routes that act with local authority (the online
+    /// backup and turning `ene.approval` off) require it.
+    pub fn is_local(&self, principal: &AuthPrincipal) -> bool {
+        principal.client_id == self.local_client_id
     }
 
     /// The generation of the saved settings, sent as `host_version`.

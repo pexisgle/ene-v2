@@ -7,10 +7,11 @@
 //! `409 changed_elsewhere` when the row moved; every view leaves a secret out.
 
 use super::{CompanionQuery, HistoryEraseRequest, PluginListResponse, ProviderModelsResponse};
+use crate::auth::AuthPrincipal;
 use crate::error::{ApiError, ApiResult};
 use crate::state::{Area, HostState};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
 };
@@ -19,9 +20,9 @@ use ene_host_kernel::models::{KIND_MODEL_ASSIGNMENT, StoredConnection, StoredMod
 use ene_host_kernel::{PluginConfig, plugins::KIND_PLUGIN_STATE};
 use ene_protocol::control::ConnectionCheckView;
 use ene_protocol::http::{
-    HistoryEraseResponse, PluginActionRequest, PluginActionResponse, PutConnectionRequest,
-    PutModelAssignmentsRequest, PutPluginRequest, UsageCost, UsageCostKind, UsageQuery,
-    UsageResponse, UsageRowView,
+    BackupRequest, BackupResponse, HistoryEraseResponse, HostSettingsView, PluginActionRequest,
+    PluginActionResponse, PutConnectionRequest, PutHostSettingsRequest, PutModelAssignmentsRequest,
+    PutPluginRequest, UsageCost, UsageCostKind, UsageQuery, UsageResponse, UsageRowView,
 };
 use jiff::Timestamp;
 use std::sync::Arc;
@@ -181,12 +182,21 @@ pub async fn list_plugins(
 /// `PUT /v1/plugins/{id}`: enable or disable a plugin and save its settings.
 ///
 /// A plugin is never turned off on the person's behalf: this body is only what
-/// they explicitly saved.
+/// they explicitly saved. Turning `ene.approval` off takes this device's own
+/// authority, because it is the guard every other call is screened by — the
+/// check runs before the revision or the lookup, so a remote presence can
+/// neither bypass it nor use it to probe which plugins exist.
 pub async fn put_plugin(
     State(state): State<Arc<HostState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(plugin_id): Path<PluginId>,
     Json(request): Json<PutPluginRequest>,
 ) -> ApiResult<StatusCode> {
+    if plugin_id.as_str() == APPROVAL_PLUGIN && !request.enabled && !state.is_local(&principal) {
+        return Err(ApiError::forbidden(
+            "disabling ene.approval requires local host authorization",
+        ));
+    }
     let stored = state
         .store
         .get_record::<serde_json::Value>(KIND_PLUGIN_STATE, plugin_id.as_str())
@@ -305,6 +315,62 @@ fn usage_row(row: ene_store::usage::UsageRow) -> UsageRowView {
 /// The `records` kind one connection check is kept under, re-exported so both
 /// the settings frame and this route name one constant.
 pub use crate::state::KIND_CONNECTION_CHECK;
+
+/// The plugin that screens every tool call: turning it off is the person's own
+/// decision on this device, never a paired screen's.
+const APPROVAL_PLUGIN: &str = "ene.approval";
+
+/// `GET /v1/settings/host`: the host-wide settings, with the revision a save
+/// must base on.
+pub async fn get_host_settings(
+    State(state): State<Arc<HostState>>,
+) -> ApiResult<Json<HostSettingsView>> {
+    Ok(Json(state.kernel.host_settings().await?))
+}
+
+/// `PUT /v1/settings/host`: save the host-wide settings.
+///
+/// An unknown IANA timezone is `400 invalid_input` naming `timezone`, and a
+/// stale `revision` is `409 changed_elsewhere`; the kernel decides both and the
+/// types carry them here unchanged.
+pub async fn put_host_settings(
+    State(state): State<Arc<HostState>>,
+    Json(request): Json<PutHostSettingsRequest>,
+) -> ApiResult<StatusCode> {
+    state.kernel.put_host_settings(request).await?;
+    state.announce(Area::Settings).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/backup`: write one consistent copy of the whole database to
+/// `path` while the host keeps serving.
+///
+/// This route touches the person's file system, so it is the one call a paired
+/// device may not make: a `presence` token on a phone is enough to talk to the
+/// companion, not to read this machine's disk.
+pub async fn backup(
+    State(state): State<Arc<HostState>>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(request): Json<BackupRequest>,
+) -> ApiResult<Json<BackupResponse>> {
+    if !state.is_local(&principal) {
+        return Err(ApiError::forbidden(
+            "backup requires local host authorization",
+        ));
+    }
+    let path = request.path.trim();
+    if path.is_empty() {
+        return Err(ApiError::invalid("path", "a backup path is required"));
+    }
+    let bytes = state
+        .kernel
+        .backup_database(std::path::Path::new(path))
+        .await?;
+    Ok(Json(BackupResponse {
+        path: path.to_owned(),
+        bytes,
+    }))
+}
 
 #[cfg(test)]
 mod tests {

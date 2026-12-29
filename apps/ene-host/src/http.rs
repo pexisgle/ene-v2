@@ -13,6 +13,7 @@
 pub mod chat;
 pub mod media;
 pub mod pairings;
+pub mod resources;
 pub mod settings;
 
 use crate::auth::{AuthPrincipal, PAIRING_SECRET_HEADER};
@@ -227,6 +228,39 @@ fn presence_routes() -> Router<Arc<HostState>> {
             "/v1/plugins/{plugin_id}/data",
             delete(settings::erase_plugin_data),
         )
+        .route(
+            "/v1/settings/host",
+            get(settings::get_host_settings).put(settings::put_host_settings),
+        )
+        // The online snapshot and the approval-plugin switch act with this
+        // device's own authority, which the handlers themselves check: a paired
+        // phone is still a `presence`, so a role never decides it.
+        .route("/v1/backup", post(settings::backup))
+        // The typed standard resource routes: thin faces over whichever enabled
+        // plugin declares the action set behind them (`docs/design/plugins.md`
+        // 3-6).
+        .route("/v1/memories", get(resources::list_memories))
+        .route(
+            "/v1/memories/{id}",
+            put(resources::put_memory).delete(resources::delete_memory),
+        )
+        .route(
+            "/v1/mind/{companion_id}",
+            get(resources::get_mind).put(resources::put_mind),
+        )
+        .route("/v1/skills", get(resources::list_skills))
+        .route(
+            "/v1/skills/{name}",
+            get(resources::get_skill)
+                .put(resources::put_skill)
+                .delete(resources::delete_skill),
+        )
+        .route("/v1/schedules", get(resources::list_schedules))
+        .route(
+            "/v1/schedules/{id}",
+            put(resources::put_schedule).delete(resources::delete_schedule),
+        )
+        .route("/v1/audit", get(resources::list_audit))
 }
 
 /// `GET /v1/health`: the host is up and which protocol versions it speaks.

@@ -19,11 +19,18 @@ use ene_domain::types::{ClientRole, ErrorReason, Profile};
 use ene_host::{HostConfig, HostServer};
 use ene_protocol::control::ModelAssignmentEntry;
 use ene_protocol::http::{
-    CreatePairingRequest, HistoryQuery, PairingStatus, PluginActionRequest, PutCompanionRequest,
-    PutConnectionRequest, PutModelAssignmentsRequest, PutPluginRequest,
+    BackupRequest, CreatePairingRequest, HistoryQuery, PairingStatus, PluginActionRequest,
+    PutCompanionRequest, PutConnectionRequest, PutHostSettingsRequest, PutModelAssignmentsRequest,
+    PutPluginRequest,
 };
+use ene_store::CoreStore;
 use ene_store::credentials::SecretStore;
-use support::{COMPANION, LOCAL_CLIENT, MockModel, RawHttp, TestHost};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use support::{
+    BlobReadingPlugin, COMPANION, LOCAL_CLIENT, MEMORY_PLUGIN, MemoryActionSet, MockModel, RawHttp,
+    TestHost,
+};
 
 #[tokio::test]
 async fn blobs_avatars_and_companions_round_trip() -> anyhow::Result<()> {
@@ -525,9 +532,10 @@ async fn a_pairing_application_can_be_cancelled() -> anyhow::Result<()> {
     let created = host
         .http
         .create_pairing(&CreatePairingRequest {
-            client_id: ClientId::from("tablet"),
+            client_id: ClientId::from("tablet".to_owned()),
             label: "Tablet".to_owned(),
             roles: vec![ClientRole::Presence, ClientRole::Node],
+            client_nonce: "tablet-nonce".to_owned(),
         })
         .await?;
     let cancelled = RawHttp::new(&host)
@@ -723,6 +731,311 @@ async fn the_guard_refuses_a_split_origin_and_a_wildcard_authority() -> anyhow::
         "a preflight carries the same credentials flag as a real answer: {credentials:?}"
     );
     host.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_settings_read_save_and_refuse_a_bad_or_stale_value() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let defaults = host.http.host_settings().await?;
+    ensure!(
+        !defaults.timezone.trim().is_empty(),
+        "a fresh host names the timezone it counts the day in: {defaults:?}"
+    );
+    ensure!(defaults.revision == 0, "nothing is saved yet: {defaults:?}");
+    ensure!(
+        !defaults.lan_direct_enabled,
+        "a fresh host opens no LAN port: {defaults:?}"
+    );
+
+    host.http
+        .put_host_settings(&PutHostSettingsRequest {
+            timezone: "Asia/Tokyo".to_owned(),
+            lan_direct_enabled: true,
+            revision: 0,
+        })
+        .await?;
+    let saved = host.http.host_settings().await?;
+    ensure!(saved.timezone == "Asia/Tokyo", "{saved:?}");
+    ensure!(saved.lan_direct_enabled, "{saved:?}");
+    ensure!(
+        saved.revision == 1,
+        "the save moved the revision: {saved:?}"
+    );
+
+    match host
+        .http
+        .put_host_settings(&PutHostSettingsRequest {
+            timezone: "Mars/Olympus_Mons".to_owned(),
+            lan_direct_enabled: true,
+            revision: 1,
+        })
+        .await
+    {
+        Err(SdkError::Http { status, error }) => {
+            ensure!(status == 400, "an unknown timezone is a 400: {status}");
+            ensure!(
+                error.reason == ErrorReason::InvalidInput,
+                "the reason is typed: {:?}",
+                error.reason
+            );
+            ensure!(
+                error.field.as_deref() == Some("timezone"),
+                "the refused field is named: {:?}",
+                error.field
+            );
+        }
+        other => bail!("an unknown timezone must be refused, got {other:?}"),
+    }
+    expect_refusal(
+        host.http
+            .put_host_settings(&PutHostSettingsRequest {
+                timezone: "UTC".to_owned(),
+                lan_direct_enabled: false,
+                revision: 0,
+            })
+            .await,
+        409,
+        ErrorReason::ChangedElsewhere,
+        "a save from a screen that was left open",
+    )?;
+    ensure!(
+        host.http.host_settings().await?.timezone == "Asia/Tokyo",
+        "the refused saves changed nothing"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_local_client_may_take_an_online_backup() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let target = tempfile::tempdir()?;
+    let path = target.path().join("ene.sqlite");
+    let written = host
+        .http
+        .backup(&BackupRequest {
+            path: path.display().to_string(),
+        })
+        .await?;
+    ensure!(written.bytes > 0, "the snapshot carries bytes: {written:?}");
+    ensure!(
+        std::fs::metadata(&path)?.len() == written.bytes,
+        "the file is as long as the answer says: {written:?}"
+    );
+
+    // A snapshot is worth nothing unless it opens: the copy holds what the
+    // running host holds.
+    let copy = CoreStore::open(target.path()).await?;
+    ensure!(
+        copy.list_companions()
+            .await?
+            .iter()
+            .any(|companion| companion.id.as_str() == COMPANION),
+        "the snapshot opens as a store and holds the companions"
+    );
+
+    let token = support::pair_device(&host, "phone", vec![ClientRole::Presence]).await?;
+    let refused_path = target.path().join("from-the-phone.sqlite");
+    expect_refusal(
+        host.with_token(&token)
+            .backup(&BackupRequest {
+                path: refused_path.display().to_string(),
+            })
+            .await,
+        403,
+        ErrorReason::Forbidden,
+        "a paired phone taking a backup",
+    )?;
+    ensure!(
+        !refused_path.exists(),
+        "a refused backup writes no file at all"
+    );
+
+    // An empty path is the input fault it is, not a write anywhere.
+    match host
+        .http
+        .backup(&BackupRequest {
+            path: "   ".to_owned(),
+        })
+        .await
+    {
+        Err(SdkError::Http { status, error }) => {
+            ensure!(status == 400, "an empty path is a 400: {status}");
+            ensure!(
+                error.field.as_deref() == Some("path"),
+                "the refused field is named: {:?}",
+                error.field
+            );
+        }
+        other => bail!("an empty backup path must be refused, got {other:?}"),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn turning_the_approval_plugin_off_takes_local_authorization() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let token = support::pair_device(&host, "phone", vec![ClientRole::Presence]).await?;
+    let approval = PluginId::from("ene.approval");
+
+    // The guard answers before the revision is even looked at, so a paired
+    // presence can neither bypass it nor use it to probe which plugins exist.
+    expect_refusal(
+        host.with_token(&token)
+            .put_plugin(
+                &approval,
+                &PutPluginRequest {
+                    enabled: false,
+                    settings: BTreeMap::new(),
+                    revision: 9,
+                },
+            )
+            .await,
+        403,
+        ErrorReason::Forbidden,
+        "a paired phone turning ene.approval off",
+    )?;
+
+    // The same body from this device reaches the plugin lookup instead.
+    expect_refusal(
+        host.http
+            .put_plugin(
+                &approval,
+                &PutPluginRequest {
+                    enabled: false,
+                    settings: BTreeMap::new(),
+                    revision: 0,
+                },
+            )
+            .await,
+        404,
+        ErrorReason::NotFound,
+        "this device turning off a plugin this host does not run",
+    )?;
+    Ok(())
+}
+
+/// Every typed standard resource route, as the method and path a client uses.
+const RESOURCE_ROUTES: [(&str, &str); 13] = [
+    ("GET", "/v1/memories"),
+    ("PUT", "/v1/memories/memory-1"),
+    ("DELETE", "/v1/memories/memory-1"),
+    ("GET", "/v1/mind/ene"),
+    ("PUT", "/v1/mind/ene"),
+    ("GET", "/v1/skills"),
+    ("GET", "/v1/skills/walk"),
+    ("PUT", "/v1/skills/walk"),
+    ("DELETE", "/v1/skills/walk"),
+    ("GET", "/v1/schedules"),
+    ("PUT", "/v1/schedules/morning"),
+    ("DELETE", "/v1/schedules/morning"),
+    ("GET", "/v1/audit"),
+];
+
+#[tokio::test]
+async fn standard_resource_routes_say_when_the_plugin_behind_them_is_off() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let raw = RawHttp::new(&host);
+    for (method, path) in RESOURCE_ROUTES {
+        let answer = raw
+            .request_json(method, path, &serde_json::json!({ "body": "typed" }))
+            .await?;
+        let status = answer.status();
+        let body: serde_json::Value = answer.json().await?;
+        ensure!(
+            status == reqwest::StatusCode::CONFLICT,
+            "{method} {path} answers 409 when no plugin provides it: {status}"
+        );
+        ensure!(
+            body["error"]["reason"] == "plugin_disabled",
+            "{method} {path} says why: {body}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn standard_resource_routes_answer_the_plugin_result_when_it_is_on() -> anyhow::Result<()> {
+    let host = TestHost::start_with(vec![Arc::new(MemoryActionSet)]).await?;
+    let raw = RawHttp::new(&host);
+
+    let memories = raw.get_json("/v1/memories?limit=5").await?;
+    ensure!(memories["plugin"] == MEMORY_PLUGIN, "{memories}");
+    ensure!(memories["action"] == "memory.list", "{memories}");
+    ensure!(
+        memories["params"]["limit"] == "5",
+        "the query string is handed on: {memories}"
+    );
+
+    let mind = raw.get_json("/v1/mind/ene").await?;
+    ensure!(mind["action"] == "mind.get", "{mind}");
+    ensure!(mind["params"]["companion_id"] == "ene", "{mind}");
+
+    let updated = raw
+        .request_json(
+            "PUT",
+            "/v1/memories/memory-1",
+            &serde_json::json!({ "text": "we walked" }),
+        )
+        .await?;
+    let updated: serde_json::Value = updated.json().await?;
+    ensure!(updated["action"] == "memory.update", "{updated}");
+    ensure!(
+        updated["params"]["body"]["text"] == "we walked",
+        "the body is handed on as it came: {updated}"
+    );
+
+    let mind_updated = raw
+        .request_json(
+            "PUT",
+            "/v1/mind/ene",
+            &serde_json::json!({ "growth": "calmer" }),
+        )
+        .await?;
+    let mind_updated: serde_json::Value = mind_updated.json().await?;
+    ensure!(mind_updated["action"] == "mind.update", "{mind_updated}");
+
+    let deleted = raw.request("DELETE", "/v1/memories/memory-1").await?;
+    ensure!(
+        deleted.status() == reqwest::StatusCode::NO_CONTENT,
+        "a delete answers 204: {}",
+        deleted.status()
+    );
+
+    // The plugin declares `memory.v1` only, so a page whose capability it does
+    // not provide stays off rather than answering an empty list.
+    let skills = raw.request("GET", "/v1/skills").await?;
+    ensure!(
+        skills.status() == reqwest::StatusCode::CONFLICT,
+        "only the declared action set is answered: {}",
+        skills.status()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plugin_reads_the_blob_a_client_uploaded() -> anyhow::Result<()> {
+    let plugin = Arc::new(BlobReadingPlugin::default());
+    let host = TestHost::start_with(vec![plugin.clone()]).await?;
+    let uploaded = host
+        .http
+        .upload_blob(b"png bytes".to_vec(), "image/png")
+        .await?;
+
+    let blob = plugin.read_blob(&uploaded.blob_id).await?;
+    ensure!(
+        blob.bytes == b"png bytes",
+        "the plugin is handed exactly the bytes that were uploaded"
+    );
+    ensure!(
+        blob.media_type == "image/png",
+        "with the media type they were uploaded under: {}",
+        blob.media_type
+    );
+    ensure!(
+        plugin.read_blob(&BlobId::new_uuid()).await.is_err(),
+        "a blob the host never held is an error, never empty bytes"
+    );
     Ok(())
 }
 
