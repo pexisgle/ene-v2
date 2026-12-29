@@ -1,15 +1,24 @@
-"""What a person can do with a host, driven through the calls the desktop makes.
+"""What a person can do with a host, driven through its HTTP API and Control WS.
 
-A journey is a generator. It yields once, where the host is restarted, and goes on
-to prove what was kept. The features/ pages say what each one stands for.
+A journey is a generator. It yields once, where the host is restarted, and goes
+on to prove what was kept. docs/api.md says what each call stands for; where
+the host answers differently, the journey asserts what the host really does.
 """
 
+from pathlib import Path
+import tomllib
+
 from connect import Refused
+from model_fixture import MODEL, REPLY
 
 
+REPO = Path(__file__).resolve().parents[4]
 COMPANION = "ene"
 WORDS = "Reply with the word apricot."
-MODEL = {"role": "ROLE_DIALOGUE", "connectionId": "verify-provider", "model": "fixture"}
+CONNECTION = "verify-provider"
+RENAMED = "Verification companion"
+DEVICE = "verify-phone"
+TERMINAL = {"completed", "failed", "stopped", "yielded"}
 
 
 def expect(held, what):
@@ -17,124 +26,199 @@ def expect(held, what):
         raise AssertionError(what)
 
 
-def state(host):
-    """The whole state, which a subscription begins with."""
-    with host.subscribe() as events:
-        return next(events)["snapshot"], next(events)["settings"]
+def read_until(frames, kind):
+    """The next frame of `kind`, answering every frame before it."""
+    for frame in frames:
+        if frame.get("type") == kind:
+            return frame
+    raise AssertionError(f"the socket ended before `{kind}`")
 
 
-def snapshot(host):
-    return state(host)[0]
+def opening(frames):
+    """Reads welcome, snapshot and settings off a fresh Control WS."""
+    welcome = next(frames)
+    expect(welcome.get("type") == "welcome", f"the socket began with {welcome.get('type')}")
+    snapshot = next(frames)
+    expect(snapshot.get("type") == "state.snapshot",
+           f"no snapshot followed the welcome: {snapshot.get('type')}")
+    settings = read_until(frames, "state.settings")
+    return snapshot["payload"], settings["payload"]
 
 
-def settings(host):
-    return state(host)[1]
+def snapshot_of(host):
+    with host.control() as frames:
+        return opening(frames)[0]
 
 
-def companion(host):
-    return next(one for one in snapshot(host)["companions"] if one["id"] == COMPANION)
+def settings_of(host):
+    with host.control() as frames:
+        return opening(frames)[1]
+
+
+def companion_of(host):
+    return next(one for one in snapshot_of(host)["companions"]
+                if one["companion_id"] == COMPANION)
 
 
 def history(host):
-    request = {"companionId": COMPANION, "limit": 10}
-    return host.call("ChatService/GetHistory", request).get("messages", [])
+    answer = host.call("GET", f"/v1/history?companion_id={COMPANION}&limit=50")
+    return answer["messages"]
 
 
-def say(host, message_id):
-    """Sends the words, and answers every event of the turn up to its end."""
-    with host.subscribe() as events:
-        next(events), next(events)
-        request = {"messageId": message_id, "companionId": COMPANION, "text": WORDS}
-        host.call("ChatService/Send", request)
-        seen = []
-        for event in events:
-            seen.append(event)
-            if event.get("turn", {}).get("outcome", "OUTCOME_RUNNING") != "OUTCOME_RUNNING":
-                return seen
-    raise AssertionError("the stream ended before the turn did")
+def turn(host, frames, message_id):
+    """Sends the words, and answers the turn they started as the WS reports it."""
+    accepted = host.call("POST", "/v1/chat/send",
+                         {"message_id": message_id, "companion_id": COMPANION, "text": WORDS})
+    messages = []
+    for frame in frames:
+        if frame.get("type") == "chat.message":
+            messages.append(frame["payload"])
+        if frame.get("type") == "turn.state":
+            state = frame["payload"]
+            if (state.get("origin_utterance_id") == accepted["utterance_id"]
+                    and state["phase"] in TERMINAL):
+                return accepted, state, messages
+    raise AssertionError("the socket ended before the turn did")
+
+
+def bundled_profile():
+    """The profile the host seeded the companion with, from its character file."""
+    text = (REPO / "assets" / "characters" / COMPANION / "character.toml").read_text(
+        encoding="utf-8")
+    return tomllib.loads(text)["profile"]
 
 
 def connection(host, _endpoint):
     try:
-        host.call("ChatService/GetHistory", owner=False)
+        host.call("GET", "/v1/clients", owner=False)
     except Refused as refused:
         expect(refused.status == 401, f"a stranger got HTTP {refused.status}")
     else:
         raise AssertionError("a stranger was answered")
-    before = snapshot(host)
-    expect(before["hostVersion"], "the snapshot names no version")
+    snapshot = snapshot_of(host)
+    expect(any(one["companion_id"] == COMPANION for one in snapshot["companions"]),
+           "the snapshot names no companion")
     yield
-    after = snapshot(host)
-    expect(after["hostVersion"] == before["hostVersion"], "another version came back")
+    snapshot = snapshot_of(host)
+    expect(any(one["companion_id"] == COMPANION for one in snapshot["companions"]),
+           "the snapshot after the restart names no companion")
 
 
 def no_model(host, _endpoint):
-    seen = say(host, "verify-no-model")
-    turn = seen[-1]["turn"]
-    expect(turn["outcome"] == "OUTCOME_FAILED", f"the turn ended as {turn['outcome']}")
-    failure = turn["failure"]
-    expect(failure.get("reason") == "ERROR_REASON_MODEL_UNASSIGNED", f"the person was told {failure}")
-    expect(failure.get("retractedText") == WORDS, "the words did not come back")
+    with host.control() as frames:
+        opening(frames)
+        _, state, _ = turn(host, frames, "verify-no-model")
+        expect(state["phase"] == "failed", f"the turn ended as {state['phase']}")
+        failure = state.get("failure") or {}
+        expect(failure.get("reason") == "unavailable", f"the person was told {failure}")
+        expect(failure.get("retracted_text") == WORDS, "the words did not come back")
     expect(not history(host), "a message nothing answered stayed")
     yield
 
 
 def provider(host, endpoint):
-    connection = {
-        "id": MODEL["connectionId"],
-        "name": "Verification provider",
-        "enabled": True,
-        "model": {"adapter": "openai-compatible", "endpoint": endpoint},
-    }
-    host.call("SettingsService/PutConnection", {"connection": connection})
-    wanted = {"connectionId": connection["id"], "role": MODEL["role"]}
-    listed = host.call("ProviderService/ListModels", wanted)
-    expect(MODEL["model"] in [model["id"] for model in listed["models"]], "the model is not listed")
-    host.call("SettingsService/Probe", {"model": MODEL})
-    checked = settings(host)["lastChecks"]
-    expect(checked and "failure" not in checked[0], f"the probe left {checked}")
-    host.call("SettingsService/PutAssignments", {"models": [MODEL]})
+    host.call("PUT", f"/v1/connections/{CONNECTION}", {
+        "display_name": "Verification provider",
+        "provider": "ene.providers",
+        "settings": {"adapter": "openai_compatible", "endpoint": endpoint},
+        "revision": 0,
+    })
+    listed = host.call("GET", f"/v1/providers/{CONNECTION}/models")
+    expect(MODEL in [one["id"] for one in listed["models"]], "the model is not listed")
+    checked = host.call("POST", f"/v1/connections/{CONNECTION}/probe")
+    expect(checked.get("ok") is True, f"the probe left {checked}")
+    host.call("PUT", "/v1/models/assignments", {"assignments": [{
+        "slot": "language", "connection_id": CONNECTION, "model": MODEL,
+        "settings": {}, "revision": 0,
+    }]})
     yield
-    kept = settings(host)
-    expect(connection["id"] in [one["id"] for one in kept["connections"]], "the connection was lost")
-    expect(kept["assignments"]["models"] == [MODEL], "the assignment was lost")
+    kept = settings_of(host)
+    expect(CONNECTION in [one["connection_id"] for one in kept["connections"]],
+           "the connection was lost")
+    expect(any(one["slot"] == "language" and one["connection_id"] == CONNECTION
+               and one["model"] == MODEL for one in kept["model_assignments"]),
+           "the assignment was lost")
 
 
 def conversation(host, _endpoint):
-    seen = say(host, "verify-conversation")
-    expect(seen[-1]["turn"]["outcome"] == "OUTCOME_COMPLETED", "the turn did not complete")
-    kept = history(host)
-    said = [(message["role"], message["text"]) for message in kept]
-    expect(said == [("ROLE_USER", WORDS), ("ROLE_ASSISTANT", "apricot")], f"history reads {said}")
-    host.call(
-        "ChatService/Send",
-        {"messageId": "verify-conversation", "companionId": COMPANION, "text": WORDS},
-    )
-    expect(history(host) == kept, "a message sent twice was taken twice")
+    with host.control() as frames:
+        opening(frames)
+        accepted, state, messages = turn(host, frames, "verify-conversation")
+        expect(state["phase"] == "completed", f"the turn ended as {state['phase']}")
+        said = [(one["speaker_kind"], one["text"]) for one in messages]
+        expect(("companion", REPLY) in said, f"the reply did not arrive: {said}")
+        kept = history(host)
+        texts = [(one["speaker_kind"], one["text"]) for one in kept]
+        expect(texts == [("user", WORDS), ("companion", REPLY)], f"history reads {texts}")
+        again = host.call("POST", "/v1/chat/send",
+                          {"message_id": "verify-conversation", "companion_id": COMPANION,
+                           "text": WORDS})
+        expect(again["utterance_id"] == accepted["utterance_id"],
+               "a resend was stored as a new utterance")
+        expect(history(host) == kept, "a message sent twice was taken twice")
     yield
     expect(history(host) == kept, "the conversation changed over the restart")
 
 
 def profile(host, _endpoint):
-    before = companion(host)
-    saved = host.call("HostService/PutCompanion", {**before, "name": "Verification companion"})
-    expect(int(saved["revision"]) > int(before["revision"]), "the revision stood still")
+    before = companion_of(host)
+    renamed = bundled_profile()
+    renamed["name"] = RENAMED
+    edit = {"profile": renamed, "revision": before["revision"]}
+    host.call("PUT", f"/v1/companions/{COMPANION}", edit)
+    saved = companion_of(host)
+    expect(saved["name"] == RENAMED, "the rename did not take")
+    expect(saved["revision"] > before["revision"], "the revision stood still")
     try:
-        host.call("HostService/PutCompanion", {**before, "name": "Overwritten"})
-    except Refused:
-        pass
+        host.call("PUT", f"/v1/companions/{COMPANION}", edit)
+    except Refused as refused:
+        expect(refused.status == 409,
+               f"an edit of an older revision got HTTP {refused.status}")
     else:
         raise AssertionError("an edit of an older revision overwrote a newer one")
     yield
-    expect(companion(host) == saved, "the edit was lost")
+    expect(companion_of(host) == saved, "the edit was lost")
 
 
-def policy(host, _endpoint):
-    before = settings(host).get("policy", {})
-    saved = host.call("SettingsService/PutPolicy", {**before, "text": "Ask before writing files."})
+def pairing(host, _endpoint):
+    created = host.call("POST", "/v1/pairings", {
+        "client_id": DEVICE, "label": "Verification phone", "roles": ["presence"],
+    }, owner=False)
+    expect(len(created["code"]) == 6, "the person compares no 6-digit code")
+    pairing_id, secret = created["pairing_id"], created["secret"]
+    claim = {"x-pairing-secret": secret}
+    poll = lambda: host.call("GET", f"/v1/pairings/{pairing_id}", owner=False, headers=claim)
+    waiting = poll()
+    expect(waiting["status"] == "pending" and "token" not in waiting,
+           f"the application was not waiting: {waiting}")
+    host.call("POST", f"/v1/pairings/{pairing_id}/approve")
+    collected = poll()
+    token = collected.get("token")
+    expect(collected["status"] == "approved" and token,
+           f"the token was not handed out: {collected}")
+    again = poll()
+    expect(again["status"] == "consumed" and "token" not in again,
+           "the token was handed out twice")
+    device = {"Authorization": f"Bearer {token}"}
+    used = host.call("GET", "/v1/clients", owner=False, headers=device)
+    expect(any(one["client_id"] == DEVICE for one in used["clients"]),
+           "the device token did not work")
+    host.call("DELETE", f"/v1/clients/{DEVICE}")
+    try:
+        host.call("GET", "/v1/clients", owner=False, headers=device)
+    except Refused as refused:
+        expect(refused.status == 401, f"a revoked token got HTTP {refused.status}")
+    else:
+        raise AssertionError("a revoked token still worked")
     yield
-    expect(settings(host)["policy"] == saved, "the policy was lost")
+    try:
+        host.call("GET", "/v1/clients", owner=False, headers=device)
+    except Refused as refused:
+        expect(refused.status == 401,
+               f"a revoked token came back over the restart: HTTP {refused.status}")
+    else:
+        raise AssertionError("a revoked token worked again after the restart")
 
 
 # In the order a new owner meets them: each starts from what the earlier ones left.
-JOURNEYS = [connection, no_model, provider, conversation, profile, policy]
+JOURNEYS = [connection, no_model, provider, conversation, profile, pairing]

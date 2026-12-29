@@ -1,67 +1,55 @@
 ---
 name: verify-ene-host
-description: Verify the real ene-host through its authenticated Connect API. Use for ene companion settings, provider setup, chat history, state synchronization, or approval policy changes that need proof from an isolated host.
+description: Verify the real ene-host through its authenticated HTTP `/v1/*` API and Control WebSocket. Use for ene companion settings, provider setup, chat history, state synchronization, or pairing changes that need proof from an isolated host.
 ---
 
 # Verify ene-host
 
 The scripts here build the real host, start it on empty scratch state, and drive it
-through the calls the desktop makes. They need the
-[build prerequisites](../../../README.md#ビルドと起動) and Python 3.9 or newer. Run them
-from the checkout root, in PowerShell or Bash alike. With uv, write
-`uv run --offline python` for `python`.
+through the HTTP `/v1/*` API and the Control WebSocket (`/v1/ws/control`) the host
+serves. They need the [build prerequisites](../../../README.md#ビルドと起動) and `uv`.
+Run them from the checkout root, in PowerShell or Bash alike.
 
 ## Check everything
 
 ```sh
-python .agents/skills/verify-ene-host/scripts/host.py check <new-name>
+uv run .agents/skills/verify-ene-host/scripts/host.py check <new-name>
 ```
 
 It takes every journey of [`journeys.py`](scripts/journeys.py), restarts the host, and
 proves what was kept. Exit 0 means that all of them held. Otherwise the last line names the
 journey and what it expected.
 
-| Journey | What it proves | Where a person does it on the desktop |
-| --- | --- | --- |
-| `connection` | A caller without the owner's token gets HTTP 401. A subscription begins with a snapshot, before and after a restart. | Starting the desktop |
-| `no_model` | Without a dialogue model the person is told so, the turn fails, and the words come back unsent. | Sending a message before the first setup |
-| `provider` | A connection is saved, lists its models, answers a probe, and a model of it becomes the host's for dialogue. | 設定 → モデルの提供元, then モデル割り当て |
-| `conversation` | A message gets its reply. Both are kept, and the same message sent twice is taken once. | The conversation window |
-| `profile` | A companion is renamed, and an edit of an older revision is refused. | 設定 → コンパニオン → 編集 |
-| `policy` | The owner's guidance is saved. | 設定 → 操作の確認 |
+| Journey | What it proves |
+| --- | --- |
+| `connection` | A caller without the owner's token gets HTTP 401. The Control WS begins with a snapshot, before and after a restart. |
+| `no_model` | Without a dialogue model a sent message ends its turn as failed, with a reason, and the words come back. |
+| `provider` | A connection is saved, lists its models, answers a probe, and its model becomes the host's for dialogue; kept over the restart. |
+| `conversation` | A message gets the reply `apricot`. Both are kept in the history, and the same message id sent twice is taken once; kept over the restart. |
+| `profile` | A companion is renamed, and an edit based on an older revision is refused; kept over the restart. |
+| `pairing` | A new device applies, the owner approves, the device collects its token once, uses it, and is refused once revoked; the revocation is kept over the restart. |
 
 When a change adds something a person can do, add its journey. A journey is a generator that
-yields where the host is restarted. The approval card and the call behind it have a test
-of their own: `cargo nextest run -p ene-host -E 'test(approved_mcp_tool)'`.
+yields where the host is restarted.
 
 ## Drive it by hand
 
-`host.py run <new-name>` keeps the host open and prints the path of its discovery file.
+`host.py run <new-name>` keeps the host open and prints the path of its `connection.json`.
 Type `restart` to start it again on the same state, or `quit` to end it. In a second
 terminal, set `ENE_HOST_CONNECTION` to that path:
 
 ```sh
-python .agents/skills/verify-ene-host/scripts/connect.py HostService/Subscribe --events 1
-python .agents/skills/verify-ene-host/scripts/connect.py ChatService/GetHistory '{"companionId":"ene"}'
+uv run .agents/skills/verify-ene-host/scripts/connect.py GET /v1/history?companion_id=ene
+uv run .agents/skills/verify-ene-host/scripts/connect.py watch --events 3
 ```
 
-[`host.proto`](../../../crates/ene-rpc/proto/host.proto) has the services and their
-messages. `model_fixture.py` prints the address of a model server that answers `apricot` to
-everything.
-
-## The desktop
-
-The desktop is a window over the desktop behind it, so only a picture of the screen shows
-that it works. Start it against the host above, with preferences of its own:
+`connect.py` reads `endpoint`, `token` and `client_id` from the discovery file again for
+every call, because each start of the host rewrites it. `model_fixture.py` prints the
+address of a model server that answers `apricot` to everything:
 
 ```sh
-cargo run --locked -p ene-client -- --connect-only --connection <discovery-file> --config-dir <new-folder>
+uv run .agents/skills/verify-ene-host/scripts/model_fixture.py
 ```
-
-Look for the avatar and the conversation window with the desktop showing through around
-them. Add `--open-settings` for the settings window. Drive the change you verify through its
-controls, then read the result back with `connect.py`. Quit with `ene を終了` in the tray, or
-close the conversation window, and check that the host still answers.
 
 ## Evidence
 
