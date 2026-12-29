@@ -8,7 +8,8 @@
 <a id="alpha-rig"></a>
 ### ホストカーネルとプラグイン境界（`ene-host-kernel` ＋ `ene-plugin-abi`）
 
-初期検討では `rig-ecs` への全面委譲も比較しましたが、物理（`Host` / `Client`）と論理（`Presence` / `Node`）の分離、統一 `Stimulus` / Attention、薄い安全不変条件と軽量 OS サンドボックス、およびサードパーティ製と同一仕様で差し替え可能な拡張性を両立するため、コンパニオンごとの常駐ループを持つ最小マイクロカーネル（`ene-host-kernel`）と汎用プラグイン境界（`ene-plugin-abi`）を採用します。標準機能（承認・記憶・見守り選別・作業戦略・クラウドプロバイダー・ホストツール）とローカル推論 sidecar（`apps/ene-plugin-local-runtime`：制御 `stdio` と推論 HTTP ストリーミングを分離）はすべて `ene-plugin-abi` 越しに接続し、コアに特定プラグイン専用のエンドポイントや非公開経路を作りません。接続・状態同期・停止制御は [全体アーキテクチャ](architecture.md) と [ホスト API](api.md) に定めます。
+初期検討では `rig-ecs` への全面委譲や、すべての内部プラグインを双方向 `stdio` JSON-RPC sidecar と同一のシリアライズ DTO 境界に閉じ込める案も比較しました。しかし `deepseek-harness`（Cordis）・`Pi`・`OpenCode`・`Claude Code` の実績ある構造にならい、コンパニオンごとの常駐ループを持つ最小マイクロカーネル（`ene-host-kernel`）の上に、**「同一プロセス内の役割別型付きプラグイン（`Extension` / `ModelProvider` / `WorkHarness` を実装する個別クレート `crates/ene-plugin-*`）」と「標準規格ベースの外部 `plugin.json` パッケージ（MCP・ACP・単発 1 往復 Hook・`SKILL.md`）」を明確に分ける二層設計**を採用します。
+これにより、コアを最小核に保ったまま、組み込みプラグイン（承認・記憶・見守り選別・作業戦略・クラウドプロバイダー・ローカル推論ランタイム・ホストツール）は `HostContext` 越しに単一 `rusqlite` の名前空間ストレージ／日本語ハイブリッド検索索引・`rig-core` ネイティブ型・`BlobStore` を損失ゼロかつ原子的なトランザクションで共有でき、実行時に利用者が追加する拡張も独自 RPC を学ばずに MCP・ACP・1 往復 Hook で完結します。接続・状態同期・停止制御は [全体アーキテクチャ](architecture.md) と [ホスト API](api.md) に定めます。
 
 <a id="alpha-mind"></a>
 ### 人格・心
@@ -30,30 +31,29 @@
 
 [Letta](https://docs.letta.com/configuration/memory) と [LangMem の遅延処理](https://langchain-ai.github.io/langmem/guides/delayed_processing/) を参考に、会話中の即時ツール更新と、裏側の会話圧縮と並列に走る整理（`on_compact` による記憶・心の整理および長期熟成）を分けます。[Mem0](https://arxiv.org/html/2504.19413v1) の既存記憶との照合、[Nemori](https://arxiv.org/html/2508.03341) の経験をまとまりとして扱う考え方、[Hermes Agent](#hermes-agent) の上限付きプロンプトメモ・過去会話検索（`session_search`）・自律スキル管理（`SKILL.md` / `skill_manage` / `skill_nudge`）を組み合わせ、差し替え可能なプラグイン `ene-plugin-memory` と専用データ領域へ収めます（「手」の `SKILL.md` と `context_memory` は「手」だけに隔離します）。
 
-[RisuAI](https://github.com/kwaroran/Risuai/blob/main/src/ts/process/memory/hypav3.ts) の複数の想起手掛かりを参考に、全文・意味・時間・関連およびスコープ分離（`Companion` / `Shared`、および「手」専用の作業先 `Context`）を利用します。[Graphiti](https://help.getzep.com/v2/graphiti/getting-started/overview) や [A-Mem](https://arxiv.org/html/2502.12110) は比較対象にとどめ、全記憶をグラフ DB へは入れません。[MemoryBank](https://arxiv.org/abs/2305.10250) 等の時間減衰の考え方も固定の自動消去式には変換しません。検索基盤には [SQLite FTS5](https://www.sqlite.org/fts5.html) の trigram 全文検索と、SQLite BLOB に保存した埋め込みベクトルの Rust 内コサイン類似度計算によるハイブリッド検索を採用します。
+[RisuAI](https://github.com/kwaroran/Risuai/blob/main/src/ts/process/memory/hypav3.ts) の複数の想起手掛かりを参考に、全文・意味・時間・関連およびスコープ分離（`Companion` / `Shared`、および「手」専用の作業先 `Context`）を利用します。[Graphiti](https://help.getzep.com/v2/graphiti/getting-started/overview) や [A-Mem](https://arxiv.org/html/2502.12110) は比較対象にとどめ、全記憶をグラフ DB へは入れません。[MemoryBank](https://arxiv.org/abs/2305.10250) 等の時間減衰の考え方も固定の自動消去式には変換しません。検索基盤には `rusqlite` 上に登録した日本語対応 FTS5（1〜2 文字の日本語名詞・人名も索引ヒットする文字 unigram/bigram トークナイザ）と、SQLite BLOB を永続化マスターとしつつメモリ上の連続配列キャッシュ（または `sqlite-vec`）で高速コサイン類似度計算を行うハイブリッド検索を採用し、`HostContext` の名前空間付き検索索引を通じてコアと記憶プラグインで単一実装を共用します。
 
 <a id="alpha-reasoning"></a>
 ### 推論の持ち回り
 
-[OpenCode](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/session/runner/to-llm-message.ts)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/llm/llm-pi-ai/src/prefix-binding.ts)、[Hermes Agent](https://github.com/NousResearch/hermes-agent/blob/main/agent/turn_context.py) は、どれも推論と提供元の署名を会話と一緒に保存し、ターンをまたいで返します。ene も同じ形にします（[設計](design/models.md#7-2-推論の持ち回り)）。
+[OpenCode](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/session/runner/to-llm-message.ts)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/llm/llm-pi-ai/src/prefix-binding.ts)、[Hermes Agent](https://github.com/NousResearch/hermes-agent/blob/main/agent/turn_context.py) は、どれも推論と提供元の署名を会話と一緒に保存し、ターンをまたいで返します。ene では `rig-core`（`AssistantMessage` の生成元プロバイダー・モデル追跡と `native_item` 保持、`foreign_reasoning` 切り替え）を内部標準として活用し、同じ効果をより少ない自作コードで実現します（[設計](design/models.md#7-2-推論の持ち回り)）。
 
-- OpenCode：別のモデルや別の鍵へは署名を送らず、読める推論の文だけを渡します。
-- DeepSeek Harness：推論を作ったときに送った内容の照合値を保存し、次に送る内容と合わない推論を外します。
-- Hermes Agent：想起した記憶などを足した「送ったままの文」を発言と一緒に保存し、次のターンでも同じ文を送ります。提供元が署名を断ったら、その推論を外して送り直します。
+- `rig-core` 生成元追跡：同じ接続・ワイヤ・モデルへの呼び出しでは `native_item`（署名付き推論ブロック等）をそのまま再生し、別モデルや別プロバイダーへ切り替えたときは署名を落として読める推論テキストのみを渡します。
+- 過去ターンの不変維持：一時的な想起記憶や現在日時（`dynamic_tail`）は過去ターンの `turn_steps` へ焼き込まず最新入力の直前にのみ置き、また未圧縮ターンが参照する画像 `Blob` は次の `on_compact` まで保持することで、プレフィックス変化による KV キャッシュ破棄や推論署名の失効を防ぎます（それでも提供元が署名を断ったら推論を外して 1 回再送します）。
 
 提供元の決まりは [Claude](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)、[OpenAI](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged.md)、[Gemini](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures)、[DeepSeek](https://api-docs.deepseek.com/guides/thinking_mode) の文書で確かめました。
 
 <a id="alpha-permissions"></a>
 ### 権限・隔離
 
-承認ロジックは差し替え可能なプラグイン `ene-plugin-approval` へ分離しつつ、カーネル側の 5 つの安全不変条件（拒否権・Fail-Closed 区分・`FrozenCall` 引数凍結＋直前観測コンテキスト `ToolApprovalContext` の読み取り付与・プラグイン管理境界と `on_stimulus` 改ざん禁止・回答者の区別）を前提とします。`ene-sidecar` の非特権 OS 軽量サンドボックスは [Sandbox Runtime](https://github.com/anthropics/sandbox-runtime/blob/main/README.md) や [Codex](https://learn.chatgpt.com/docs/agent-approvals-security) を参考にした各ツール／Node 側の補助的な誤書き込み防止機構として位置づけ、ユーザーの上位フォルダー ACL は書き換えません。Codex が作業中の通信を既定で切るのに対し、ene は日常作業を止めない利便性を優先して既定で許可します。そのうえで既定を 3 段 Auto-First（①高速静的ルールと広い許可スコープ → ②自然言語ポリシーを設定できる Auto判断LLM `approval.decision` → ③「頭」による会話文脈での承認、および外部送信・決済など重要な操作のみの [Rig 型 `Interaction(Suspend)`](https://github.com/0xPlaygrounds/rig/blob/v0.46.0/plugins/rig-basics/src/approval.rs) 本人確認）とすることで、普段の確認負担を最小限に抑えます。
+承認ロジックは差し替え可能なプラグイン `ene-plugin-approval` へ分離しつつ、カーネル側の 5 つの安全不変条件（拒否権・Fail-Closed 区分・`FrozenCall` 引数凍結＋直前観測コンテキスト `ToolApprovalContext` の読み取り付与・プラグイン管理境界と `on_stimulus` 改ざん禁止・回答者の区別）を前提とします。`ene-sidecar` の非特権 OS 軽量サンドボックスは [Sandbox Runtime](https://github.com/anthropics/sandbox-runtime/blob/main/README.md) や [Codex](https://learn.chatgpt.com/docs/agent-approvals-security) を参考にした各ツール／Node 側の補助的な誤書き込み防止機構として位置づけ、ユーザーの上位フォルダー ACL は書き換えません。Codex が作業中の通信を既定で切るのに対し、ene は日常作業を止めない利便性を優先して既定で許可します。そのうえで既定を 3 段 Auto-First（①高速静的ルールと広い許可スコープ → ②自然言語ポリシーを設定できる Auto判断LLM `approval.decision` → ③「頭」による会話文脈での承認 `Ask(companion)`、および外部送信・決済など重要な操作のみの [Rig の承認待機](https://github.com/0xPlaygrounds/rig/blob/v0.46.0/plugins/rig-basics/src/approval.rs) を参考にした `Ask(user)` 本人確認）とすることで、普段の確認負担を最小限に抑えます。
 
 MCP サーバーは [MCP のツール注釈](https://blog.modelcontextprotocol.io/posts/2026-03-16-tool-annotations/)（`readOnlyHint` / `destructiveHint`）を尊重しつつ、未指定ツールも `tools/list` 取得時に「読み取り／通常更新／外部送信・破壊」へ自動分類してサーバー別プリセット（おまかせ／すべて許可／慎重）と組み合わせます。[Cedar](https://docs.cedarpolicy.com/) 等の専用ポリシー DSL は現段階では採用しません。
 
 <a id="alpha-work"></a>
 ### 作業相手と ACP・MCP
 
-[ACP セッション](https://agentclientprotocol.com/protocol/session-setup)、[prompt turn](https://agentclientprotocol.com/protocol/prompt-turn)、[公式 Rust SDK](https://agentclientprotocol.com/libraries/rust) を基準に、ene の `WorkSession`・入力・更新・停止を `WorkHarness` 仕様のアダプターへ対応づけます。ACP v1 の型には `agent-client-protocol-schema` を利用でき、ホストプラグインの `WorkHarness` として外部エージェントを差し替え可能にします。外部常駐 RPC プラグインおよび子プロセスの閉じ込め・kill-on-drop は `ene-sidecar`（`process-wrap`）に委譲し、MCP 接続および宣言型 MCP ラッパー（`mcp_servers`）は [MCP 公式 Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)（`rmcp`）を用いる `ene-plugin-host-tools` が担います。
+[ACP セッション](https://agentclientprotocol.com/protocol/session-setup)、[prompt turn](https://agentclientprotocol.com/protocol/prompt-turn)、[公式 Rust SDK](https://agentclientprotocol.com/libraries/rust) を基準に、ene の `WorkSession`・入力・更新・停止を `WorkHarness` 仕様のアダプターへ対応づけます。ACP v1 の型には `agent-client-protocol-schema` を利用でき、ホストプラグインの `WorkHarness` として外部エージェントを差し替え可能にします。外部常駐プロセス（MCP サーバー・ACP エージェント・ローカル推論エンジン・単発 Hook）の閉じ込め・kill-on-drop は `ene-sidecar`（`process-wrap`）に委譲し、MCP 接続・宣言型 MCP ラッパー（`mcp_servers`）・および `Node` ツール契約の共通型には [MCP 公式 Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)（`rmcp`）を用います。
 
 <a id="alpha-evaluation"></a>
 ### 評価の採り方

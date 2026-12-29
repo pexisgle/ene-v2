@@ -39,16 +39,16 @@ ene の目的・設計原則・共通の言葉を押さえたいときは、ま�
 
 | ドキュメント | 内容 |
 | --- | --- |
-| [全体アーキテクチャ](architecture.md) | 物理（Host/Client）× 論理（Presence/Node）分離、端末によるローカル Node 束ね、最小マイクロカーネル、クレート依存グラフ |
-| [中核概念モデル](design/core-concepts.md) | `Presence`（排他常駐）×`Node`、`Tool`×`Expression`（`[[kind:name]]`）、連続タイムラインと統一 `Stimulus`/Attention・キャラ間リレー、頭と手の完全分業 |
-| [ホスト API 仕様](api.md) | HTTP + WebSocket（純粋 JSON の Control WS / PCM・Opus 対応 Voice WS / 端末ペアリング・短命 Blob・汎用プラグイン HTTP API）の通信プロトコル詳細仕様 |
-| [プラグイン拡張（`ene-plugin-abi`）](design/plugins.md) | 完全差し替え可能な Host 単一プラグイン基盤、並列 `on_compact`・観測文脈付き `before_tool` フック、制御 `stdio`＋ローカル HTTP 分離 sidecar、宣言型 MCP ラッパー |
-| [心・記憶・成長の設計](design/mind.md) | 不変 `Profile` と `ene-plugin-memory`（`Growth`/ユーザー前提メモ/`Mind`/`Memory`/`SKILL.md`）、ゼロ待ち並列 `on_compact`、4 層プロンプト配置 |
-| [作業実行・確認・接続保護の設計](design/work.md) | 並列 `WorkSession`、`inbox`（不在時完了保存＋再接続声かけ）、3 段 Auto-First 承認（静的ルール → Auto判断LLM → 頭/本人）、アクセス保護境界 |
-| [クライアント・音声・知覚・表現の設計](design/client.md) | `ene-client-sdk`、OS 再生音エコー除去（AEC）付き音声パイプライン、文章単位の音声×`Expression` 同期、公式デスクトップのローカル Node 束ね統合設計 |
-| [画面操作の設計](design/computer-use.md) | デスクトップが束ねる画面操作ヘルパー、前面/背面・ブラウザ・クリップボード・連続操作対応、誤操作防止ガードと緊急停止 |
-| [ローカル推論ランタイム](design/local-models.md) | 同梱 sidecar プラグイン `apps/ene-plugin-local-runtime`（制御 `stdio`＋推論 HTTP 分離）、カタログ検証導入と任意カスタム GGUF 対応、資源予算 |
-| [モデルとプロバイダー](design/models.md) | 基本 4 モダリティとプラグイン宣言モデル用途（9 役割固定の廃止）、コンテキスト長設定連携、設定 3 層、プロバイダーのプラグイン化、言語モデルの共通の型と推論の持ち回り |
+| [全体アーキテクチャ](architecture.md) | 物理（Host/Client）× 論理（Presence/Node）分離、端末によるローカル Node 束ね、最小マイクロカーネル、単一 `rusqlite` 永続化、クレート依存グラフ |
+| [中核概念モデル](design/core-concepts.md) | `Presence`（排他常駐）×`Node`（MCP 互換）、`Tool`×`Expression`（`[[kind:name]]`）、連続タイムラインと統一 `Stimulus`/Attention・事前ルーティング＋掛け合いリレー、頭と手の完全分業 |
+| [ホスト API 仕様](api.md) | HTTP/OpenAPI + WebSocket（純粋 JSON の Control WS / PCM・Opus 対応 Voice WS / ローカル SAS 導出ペアリング・短命 Blob・型付きプラグインリソース＆管理 API）の通信プロトコル詳細仕様 |
+| [プラグイン拡張（`ene-plugin-abi`）](design/plugins.md) | In-Process Rust `HostPlugin`（個別クレート `ene-plugin-*`、単一 `rusqlite` 名前空間 KV・日本語ハイブリッド索引・`rig-core`・`BlobStore` 共有）＋ 宣言的バンドル `plugin.json`（MCP / ACP / 1 往復 Hook / `SKILL.md`） |
+| [心・記憶・成長の設計](design/mind.md) | 不変 `Profile` と `ene-plugin-memory`（`Growth`/ユーザー前提メモ/`Mind`/`Memory`/`SKILL.md`）、日本語 FTS5＋キャッシュ付き Vector 検索、訂正記憶を残さない 4 層プロンプト配置 |
+| [作業実行・確認・接続保護の設計](design/work.md) | 並列 `WorkSession`、固定メタツール段階的開示、`inbox`、会話文脈付き 3 段 Auto-First 承認（静的ルール → Auto判断LLM → 頭/本人＋昇格遷移）、アクセス保護境界 |
+| [クライアント・音声・知覚・表現の設計](design/client.md) | `ene-client-sdk`、クロックドリフト補償・ヘッドホン配慮の AEC 付き音声パイプライン、文章単位＋位置比率の音声×`Expression` 同期、公式デスクトップのローカル MCP/Node 束ね設計 |
+| [画面操作の設計](design/computer-use.md) | デスクトップが束ねる MCP 互換の画面操作ヘルパー、前面/背面・ブラウザ・クリップボード・連続操作対応、誤操作防止ガードと緊急停止 |
+| [ローカル推論ランタイム](design/local-models.md) | 標準プラグイン `crates/ene-plugin-local-runtime`（`llama-server` 等の直接子プロセス管理、`wgpu` による GPU 検出）、カタログ検証導入と任意カスタム GGUF 対応、資源予算 |
+| [モデルとプロバイダー](design/models.md) | 基本 4 モダリティとプラグイン宣言モデル用途、設定 3 層、プロバイダーのプラグイン化、`rig-core` ネイティブ型による推論署名リプレイと画像 `Blob` 連携 |
 
 ## 調査資料
 

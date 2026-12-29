@@ -46,10 +46,10 @@ The detailed specs (types, DB columns, states, frames, limits) are a starting po
 
 **Crate boundaries** ([architecture](docs/architecture.md))
 
-- Separate `ene-domain` (pure types and invariants), `ene-protocol` (HTTP + WebSocket DTOs and JSON Schema), `ene-plugin-abi` (the `Extension`, `ModelProvider` and `WorkHarness` contracts), `ene-store` and `ene-host-kernel`.
+- Separate `ene-domain` (pure types and invariants), `ene-protocol` (HTTP/OpenAPI + WebSocket DTOs, MCP-aligned `Node` tool schemas), `ene-plugin-abi` (in-process `Extension`, `ModelProvider`, `WorkHarness`, and `HostContext` contracts), `ene-store` (single `rusqlite` DB with 1 Writer + N Readers, Japanese FTS5, and namespaced plugin KV/index) and `ene-host-kernel`.
 - `ene-host-kernel` builds client notifications and snapshots directly as `ene-protocol` types. It holds no HTTP or WebSocket transport.
-- Host plugins (`ene-plugin-*`) and sidecar plugins (`apps/ene-plugin-local-runtime`) depend only on `ene-plugin-abi`, `ene-workspace` and `ene-sidecar`: never on the kernel, `ene-store` or each other.
-- `ene-client-sdk` depends only on `ene-protocol`.
+- Built-in Host plugins (`crates/ene-plugin-*`, including optional `ene-plugin-local-runtime`) are independent crates that depend only on `ene-plugin-abi`, `ene-workspace`, `ene-sidecar`, and external ecosystem crates (`rig-core`, `rmcp`, `agent-client-protocol`, `wgpu`): never on the kernel, `ene-store` or each other.
+- `ene-client-sdk` depends only on `ene-protocol` (and pure ID/value types from `ene-domain`).
 - Keep window, tray, observation and input code in `ene-platform-os` and at the edge of `apps/ene-desktop`, which bundles local `Node` helpers such as `apps/ene-node-computer-use`.
 
 **Kernel**
@@ -66,18 +66,18 @@ The detailed specs (types, DB columns, states, frames, limits) are a starting po
 
 1. Veto: the strictest verdict of all `before_tool` hooks wins (`Allow` < `Ask` companion < `Ask` user < `Deny`). One `Deny` is final, even against an answered confirmation.
 2. Fail-closed: a `critical` hook of a plugin the person has enabled blocks the call while it is down. The hooks run again, with the answer attached, right before a confirmed call executes.
-3. `FrozenCall` + read-only `ToolApprovalContext`: the target, tool, arguments and scope cannot change after the hooks start, while hooks receive task goal and prior-step observation context for 1-roundtrip Auto screening (`static rules -> decision model -> companion / user`).
-4. Plugin management stays off the AI tool table, and `on_stimulus` cannot forge the person's words or raise urgency.
-5. A confirmation marked `answerer: user` passes only on the person's own answer. The companion may absorb the ones marked `companion` when conversation context already authorizes them. When hooks disagree, `user` wins.
+3. `FrozenCall` + read-only `ToolApprovalContext`: the target, tool, arguments and scope cannot change after the hooks start, while hooks receive task goal, origin, prior-step observation context, and recent conversation turns for 1-roundtrip Auto screening (`static rules -> decision model -> companion / user`, with explicit `companion -> user` escalation).
+4. Plugin management stays off the AI tool table (and native command-spawning plugin installs require local authorization), and `on_stimulus` cannot forge the person's words or raise urgency.
+5. A confirmation marked `answerer: user` passes only on the person's own UI card answer (verified directly by the kernel) or a post-prompt `user.text` utterance (whose existence and ordering the kernel verifies while model intent parsing interprets consent). The companion may absorb the ones marked `companion` when conversation context already authorizes them, or escalate them to `user`. When hooks disagree, `user` wins.
 
 **Sandbox**
 
-- `ene-sidecar` runs the official `shell` in a lightweight unprivileged OS sandbox as a standard tool/Node-side guard against mistaken writes outside the dedicated work folder. It is not a kernel invariant, and on Windows it never recursively rewrites Low-Integrity labels onto broad parent user folders (see [the Windows test results](docs/research/windows-sandbox.md)).
+- `ene-sidecar` runs the official `shell` in a lightweight unprivileged OS sandbox as a standard tool/Node-side guard against mistaken writes outside the dedicated work folder. It is not a kernel invariant, and on Windows it applies Low-Integrity (`LW`) labels strictly to `ene`'s dedicated `~/ene` workspace and `ene`-owned temp/cache directories—never to existing user folders referenced in conversation or broad parent user folders (see [the Windows test results](docs/research/windows-sandbox.md)).
 
 **Plugins** ([plugins](docs/design/plugins.md))
 
-- Keep every Host plugin, including `ene-plugin-memory` and `ene-plugin-approval`, replaceable through `/v1/plugins/*` and the standard hooks (`on_compact`, `before_turn`, `before_tool`). Add no core route for one plugin.
-- `before_tool` hooks only return verdicts. The kernel owns the confirmation card, its storage and the resume.
+- Keep every Host plugin (`crates/ene-plugin-*`, including `ene-plugin-memory`, `ene-plugin-approval`, and `ene-plugin-local-runtime`) independently toggleable and replaceable through `Extension` / `ModelProvider` / `WorkHarness` and `HostContext` (sharing atomic single-`rusqlite` namespaced KV & hybrid search index, `rig-core` native messages, and `BlobStore`), while runtime `plugin.json` packages compose MCP (`mcp_servers`), ACP (`acp_agent`), stateless 1-roundtrip Hooks (`hooks`), and `SKILL.md` (`skills/`). Typed standard resource routes (`/v1/memories`, `/v1/mind`, `/v1/skills`, `/v1/schedules`, `/v1/audit`) dispatch to the active capability-providing plugin (returning a disabled error when turned off).
+- `before_tool` hooks only return verdicts (`Allow` / `Ask` / `Deny`). The kernel owns the confirmation card, its storage and the resume.
 - Never turn a plugin off on the person's behalf.
 
 ## Checks

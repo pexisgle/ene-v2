@@ -1,31 +1,31 @@
-# ローカル推論ランタイムの設計（`apps/ene-plugin-local-runtime`）
+# ローカル推論ランタイムの設計（`crates/ene-plugin-local-runtime`）
 
 > **ステータス: 目標とする設計（一部だけ実装済み）**　ここに書くのは ene の理想の姿で、クレート名・API・画面は現行のコードにまだ存在しないものを含みます。現在の動作はソースコードとテストを確かめてください。
 
-この文書では同梱の独立 sidecar プラグイン `apps/ene-plugin-local-runtime`（プラグイン ID `ene.local-runtime`）が導入・起動・更新を担うローカル推論ランタイムをまとめます。ホスト本体（`ene-host`）には静的結合せず、サードパーティの外部常駐 RPC プラグインとまったく同じ `ene-plugin-abi` の `providers` および `model_lifecycle` 能力越しに接続します（制御プレーンは `stdio` JSON-RPC 2.0、推論・音声のストリーミング転送は sidecar が開いた `127.0.0.1:<空きポート>` のローカル HTTP エンドポイントへホストから直結して単一パイプの詰まりを防ぎます）。利用者は「既定のモデル」でモデルを選ぶだけで、埋め込み・判定（安全確認やイベント選別）・見守り・対話・作業・音声認識・読み上げを手元のハードウェアで動かせます。ene は常駐するソフトなので、ローカルモデルも普通のアプリ程度の資源に収まることを優先し、ローカル LLM 利用時は同時稼働コンパニオンを 1 体に絞る運用を推奨します。
+この文書では独立クレートの標準 In-Process `HostPlugin` である `crates/ene-plugin-local-runtime`（プラグイン ID `ene.local-runtime`、ヘッドレス VPS 等では Cargo feature `local-runtime` で除外可能）が導入・起動・更新を担うローカル推論ランタイムをまとめます。中間に別バイナリの supervisor sidecar プロセスを挟む二重管理は行わず、`ene-plugin-abi` の `providers` および `model_lifecycle` 能力を同一プロセス内で実装し、`ene-sidecar` を用いて各推論エンジン子プロセス（`127.0.0.1:<空きポート>` のローカル HTTP サーバー）を直接起動・監視します。利用者は「既定のモデル」でモデルを選ぶだけで、埋め込み・判定（安全確認やイベント選別）・見守り・対話・作業・音声認識・読み上げを手元のハードウェアで動かせます。ene は常駐するソフトなので、ローカルモデルも普通のアプリ程度の資源に収まることを優先し、ローカル LLM 利用時は同時稼働コンパニオンを 1 体に絞る運用を推奨します。
 
 ## 構成
 
 ```
-apps/ene-plugin-local-runtime（同梱 sidecar プラグイン。ene-plugin-abi と ene-sidecar のみに依存）
-  rpc                     常駐 JSON-RPC 2.0 アダプター（providers / model_lifecycle 契約）
+crates/ene-plugin-local-runtime（独立クレートの HostPlugin。ene-plugin-abi と ene-sidecar に依存）
+  plugin                  In-Process HostPlugin 実装（providers / model_lifecycle 契約）
   local                   導入済みかどうかの判定、モデルの一覧、起動の依頼
   local/catalog           エンジンの違いと、このマシンで動くビルド・用途ごとのおすすめモデルを選ぶ規則
   local/catalog/builds    エンジンのビルドの表（バージョン・OS・GPU・URL・サイズ・SHA-256）
   local/catalog/models    モデルの表（用途・メモリの目安・ライセンス・URL・サイズ・SHA-256）
-  local/machine           メモリ・プロセッサ・GPU の検出と、いまの空きメモリ・空きディスク
+  local/machine           sysinfo と wgpu アダプタ情報によるメモリ・プロセッサ・内蔵/単体 GPU の検出
   local/budget            資源レベルごとに、モデルが使ってよいメモリ・スレッド・保持時間
-  local/install           導入・更新・削除のジョブ（完了時は host/model_assignments.apply で割り当て依頼）
+  local/install           導入・更新・削除のジョブ（完了時は HostContext 経由で割り当て反映）
   local/supervisor        モデルごとのサーバー子プロセスの起動・停止・入れ替え
 ene-sidecar
   download                固定したファイルの取得・再開・検証・展開（画面操作 Node 等も同じものを使う）
-  process                 子プロセスの閉じ込め
+  process                 子プロセスの閉じ込め（プロセスグループ / Windows Job Object）
 ```
 
-- llama.cpp の `llama-server` が対話・画像入力・埋め込みと Qwen3-ASR による音声認識を、whisper.cpp の `whisper-server` が Whisper による音声認識を、speech.cpp（`nyosegawa/speech.cpp`）の `speech serve` が対話用に調整された日本語音声認識モデルを担当します。いずれも sidecar の子プロセスとして動き、sidecar は OpenAI 互換 API（音声認識は llama.cpp と speech.cpp が `/v1/audio/transcriptions`、whisper.cpp が `/inference`）で話します。エンジンごとの違い（実行ファイル、起動確認の方法、API の場所）は `catalog` の `Profile` にまとめ、ほかの場所ではエンジンの名前を調べません。
+- llama.cpp の `llama-server` が対話・画像入力・埋め込みと Qwen3-ASR による音声認識を、whisper.cpp の `whisper-server` が Whisper による音声認識を、speech.cpp（`nyosegawa/speech.cpp`）の `speech serve` が対話用に調整された日本語音声認識モデルを担当します。いずれも `ene-sidecar` 管理下の子プロセスとして動き、`rig-core` およびローカル HTTP アダプター（音声認識は llama.cpp と speech.cpp が `/v1/audio/transcriptions`、whisper.cpp が `/inference`）で直接話します。エンジンごとの違い（実行ファイル、起動確認の方法、API の場所）は `catalog` の `Profile` にまとめ、ほかの場所ではエンジンの名前を調べません。
 - 接続は `adapter` が `local` で行き先を持たない 1 件（ID `ene-local`）です。実際のポートは起動のたびに変わるため接続には含めず、埋め込みベクトルの空間や資格情報が再起動で失われないようにします。
-- モデル ID はカタログの ID（例 `gemma-4-e2b`）に加え、**利用者が任意のローカル `.gguf` ファイルパスや Hugging Face URL を指定して登録したカスタムモデル**（小規模な汎用 Instruct モデルや安全性・ポリシー判定向け GGUF モデルを含む）も同じように選べます。初心者向けの推奨カタログモデルは SHA-256 検証付きで自動導入し、カスタム GGUF は利用者自身の選択として読み込みます。エンジンの種類はカタログまたはカスタム登録時の用途指定で決め、モデル名から推測しません。
-- sidecar がモデルを開くときに、エンジンの種類からプロトコルを 1 つ決めます。会話・記憶・音声はその後、ローカルかどうかを気にしません（[モデルとプロバイダー](models.md#2-プロバイダーのプラグイン化クラウドもローカルも同じ契約)）。事前の起動も使うモデルを開くだけで、ローカルエンジンなら起動し、VOICEVOX なら話者を読み込みます。
+- モデル ID はカタログの ID（例 `gemma-4-e2b`）に加え、**ローカル認可のもとで利用者が任意のローカル `.gguf` ファイルパスや Hugging Face HTTPS URL を指定して登録したカスタムモデル**（小規模な汎用 Instruct モデルや安全性・ポリシー判定向け GGUF モデルを含む）も同じように選べます。初心者向けの推奨カタログモデルは SHA-256 検証付きで自動導入し、カスタム GGUF はパストラバーサル／SSRF 検証のうえで利用者自身の選択として読み込みます。エンジンの種類はカタログまたはカスタム登録時の用途指定で決め、モデル名から推測しません。
+- プラグインがモデルを開くときに、エンジンの種類からプロトコルを 1 つ決めます。会話・記憶・音声はその後、ローカルかどうかを気にしません（[モデルとプロバイダー](models.md#2-プロバイダーのプラグイン化クラウドもローカルも同じ契約)）。事前の起動も使うモデルを開くだけで、ローカルエンジンなら起動し、VOICEVOX なら話者を読み込みます。
 
 ## モデル
 
@@ -55,9 +55,9 @@ whisper.cpp の公式配布には CPU と CUDA（Windows）のビルドしかな
 
 日本語では、第三者の比較（Ruby-ASR の論文、CommonVoice・JSUT、テレビ等の音声）で Qwen3-ASR-1.7B が Whisper large-v3 / turbo と同等以上で、特に話し言葉や雑音のある音声で誤りが少なく、0.6B は turbo より劣ります。FLEURS のように turbo の方がよい結果もあります。Canary・Voxtral は日本語に対応せず、ReazonSpeech と SenseVoice は llama.cpp で動かないため候補にしていません。Parakeet の通常版も日本語を対象にしていませんが、対話向けに日本語へ調整された `parakeet-tdt-ctc-0.6b-ja-dialogue` と `haas-ja-v1.0-dialogue` は speech.cpp で動くため候補に入ります。どちらも 0.6B でメモリの目安は 1 GB 弱、相づちを含む話し言葉の書き起こしに強く、GPU がなくても CPU で使えます。
 
-音声認識は話している途中にも繰り返し呼ばれるため、CPU に置くのはメモリの目安が 1.5 GB 以下のモデルに限ります。GPU の予算に収まらない CPU だけの PC では qwen3-asr-1.7b を推奨しません。llama-server の応答の先頭に付く `language Japanese<asr_text>` は sidecar が取り除き、prompt はそのまま返ってくる不具合があるため送りません。speech.cpp は独自の Vulkan・Metal ビルドでどの GPU でも動き、モデルを位置引数で受け取ります。
+音声認識は話している途中にも繰り返し呼ばれるため、CPU に置くのはメモリの目安が 1.5 GB 以下のモデルに限ります。GPU の予算に収まらない CPU だけの PC では qwen3-asr-1.7b を推奨しません。llama-server の応答の先頭に付く `language Japanese<asr_text>` はプラグインが取り除き、prompt はそのまま返ってくる不具合があるため送りません。speech.cpp は独自の Vulkan・Metal ビルドでどの GPU でも動き、モデルを位置引数で受け取ります。
 
-埋め込みモデルは問い合わせと文書で異なる前置き（EmbeddingGemma は `task: search result | query: ` と `title: none | text: `）を前提に学習されているため、sidecar は記憶の検索語と保存する文書にそれぞれの前置きを付けます（呼び出しで用途を受け取ります）。
+埋め込みモデルは問い合わせと文書で異なる前置き（EmbeddingGemma は `task: search result | query: ` と `title: none | text: `）を前提に学習されているため、プラグインは記憶の検索語と保存する文書にそれぞれの前置きを付けます（呼び出しで用途を受け取ります）。
 
 ## 資源レベル
 
@@ -103,7 +103,7 @@ whisper.cpp の公式配布には CPU と CUDA（Windows）のビルドしかな
   | CUDA のバージョン | そのバージョン以上に対応する NVIDIA のドライバーがあるもの |
 
   ROCm・SYCL・OpenVINO・Adreno 向け OpenCL のビルドは、配布物の外のランタイムや機器の指定に頼り、Vulkan で足りるため表に入れません。
-- GPU は専用メモリが最も大きい NVIDIA・AMD・Intel・Apple のものを 1 つ見ます。専用メモリが 2 GB 未満のものと、Intel のプロセッサーの GPU の場所（PCI の `00:02.0`）にあるものは内蔵 GPU とみなし、メインメモリの半分を上限に、一つの予算で数えます（Linux では Intel の内蔵 GPU がメインメモリの一部を専用メモリとして申告するため、大きさだけでは見分けられません）。CUDA のバージョンだけは `nvidia-smi` に聞きます。
+- GPU の検出には `nvidia-smi` サブプロセスの文字列パースや PCI アドレスの決め打ちは使わず、`wgpu::Instance::enumerate_adapters`（Vulkan / DX12 の `AdapterInfo`）でベンダーと `DeviceType::DiscreteGpu` / `IntegratedGpu` をポータブルに判別します。統合 GPU（`IntegratedGpu`）または専用メモリ 2 GB 未満のものはメインメモリの半分を上限に一つの予算で数え、NVIDIA 単体 GPU 検出時のみドライバー API（`cuDriverGetVersion`）から対応 CUDA バージョンを確認します。
 - whisper.cpp は Windows（CPU・CUDA）と Linux（CPU）のビルドがあります。AMD・Intel の GPU 向けは配布されていないため、その環境では CPU で動かします。macOS では `ENE_HOST_WHISPER_SERVER` でサーバーを指定します。
 - speech.cpp は Windows と Linux の x64（CPU・Vulkan）と Apple Silicon（Metal）のビルドがあります。
 - VOICEVOX は CPU 版だけを使います（作者が CPU 版をおすすめしているため）。複数のファイルに分かれた配布物はつなげてから展開します。全話者を含むエンジンを 1 つのモデル `voicevox` として扱い、話者は声として選びます。鍵を受け付けないため 127.0.0.1 だけで待ち受けます。利用者が入れた VOICEVOX は探さず、別の PC の VOICEVOX は「VOICEVOX 互換」の接続で URL を指定します。
@@ -112,7 +112,7 @@ whisper.cpp の公式配布には CPU と CUDA（Windows）のビルドしかな
 
 ## 更新と削除
 
-sidecar は起動すると、導入済みのエンジンを表のバージョンにバックグラウンドでそろえます。新しいビルドが動くと確かめるまで古いビルドを使い続け、切り替えるときに古いビルドのサーバーを止めて削除します。
+プラグインは有効化時に、導入済みのエンジンを表のバージョンにバックグラウンドでそろえます。新しいビルドが動くと確かめるまで古いビルドを使い続け、切り替えるときに古いビルドのサーバーを止めて削除します。
 
 モデルを削除すると、ほかに使うモデルがないエンジンも一緒に削除します。声を同梱する VOICEVOX は、エンジンの削除がそのままモデルの削除になります。
 
@@ -120,11 +120,11 @@ sidecar は起動すると、導入済みのエンジンを表のバージョン
 
 - サーバーは最初の利用時に起動します。使うときだけのモデルは資源レベルの保持時間が過ぎると止め、予算を超えて起動するときは最も長く使われていないものから止めます。常駐モデルと、返答中のモデルはこの入れ替えの対象外です。
 - 資源レベルを変えると動作中のサーバーを止め、次の利用で新しい予算のもとで起動します。
-- 子プロセスはプロセスグループ（Windows はジョブオブジェクト）に入れ、sidecar の終了時に一緒に止めます。sidecar 自体はホストが同じ方法で閉じ込めるため、ホストの終了時にもすべて止まります。環境変数は許可したものだけを渡します。
+- 子プロセスは `ene-sidecar`（プロセスグループ、Windows は単一階層のジョブオブジェクト）に入れ、プラグイン無効化またはホストの終了時に確実にすべて止めます。環境変数は許可したものだけを渡します。
 
 ## ジョブと状態管理
 
-セットアップと更新は同時に 1 つだけ実行するキャンセル可能なジョブです。ダウンロードと展開は状態機械の外で進みます。実行中のジョブは `Claim`（導入済みのものを変えられる唯一の権利）を持ち、どう終わっても、それを手放した時点で次のジョブを始められます。割り当てのために始めた導入では、モデルを置いた後に `model_lifecycle` 能力の `host/model_assignments.apply` コールバックでそのモダリティ／スロットだけを割り当てます。導入を頼んだ画面や端末が閉じていても結果は同じです。失敗した導入は何も割り当てません。進行状況は `GET /v1/providers/{connection_id}/models` の各モデルの導入状態で取得し、資源レベルはプラグイン設定（`PUT /v1/plugins/ene.local-runtime`）として保存します。
+セットアップと更新は同時に 1 つだけ実行するキャンセル可能なジョブです。ダウンロードと展開は状態機械の外で進みます。実行中のジョブは `Claim`（導入済みのものを変えられる唯一の権利）を持ち、どう終わっても、それを手放した時点で次のジョブを始められます。割り当てのために始めた導入では、モデルを置いた後に `HostContext` 経由でそのモダリティ／スロットだけを割り当てます。導入を頼んだ画面や端末が閉じていても結果は同じです。失敗した導入は何も割り当てません。進行状況は `GET /v1/providers/{connection_id}/models` の各モデルの導入状態で取得し、資源レベルはプラグイン設定（`PUT /v1/plugins/ene.local-runtime`）として保存します。
 
 ## 保存場所と環境変数
 
@@ -136,7 +136,7 @@ sidecar は起動すると、導入済みのエンジンを表のバージョン
 | 環境変数 | 用途 |
 | --- | --- |
 | `ENE_HOST_LOCAL_DIR` | 上記保存先の代わりに使う絶対パス（大容量ディスク向け） |
-| `ENE_HOST_LLAMA_SERVER` / `ENE_HOST_WHISPER_SERVER` / `ENE_HOST_SPEECH_SERVER` / `ENE_HOST_VOICEVOX_ENGINE` | 自分でビルドしたサーバーの絶対パス。指定するとダウンロードせずに使う。ファイルが無ければローカル推論 sidecar は起動しない |
+| `ENE_HOST_LLAMA_SERVER` / `ENE_HOST_WHISPER_SERVER` / `ENE_HOST_SPEECH_SERVER` / `ENE_HOST_VOICEVOX_ENGINE` | 自分でビルドしたサーバーの絶対パス。指定するとダウンロードせずに使う。ファイルが無ければ該当エンジンの起動を失敗として報告する |
 
 マニフェストで `stores_conversation_data: false` を宣言するため、履歴消去（`POST /v1/history/erase` / `--reset-history`）はローカルランタイムを消しません。
 
@@ -146,6 +146,6 @@ sidecar は起動すると、導入済みのエンジンを表のバージョン
 | --- | --- | --- |
 | 埋め込み（`Embedding`） | ホスト既定の埋め込み（次元数はカタログの値） | 常駐 |
 | 判定・安全確認・イベント選別（`Language` / 任意で画像） | ホスト共通 `decision`・`ene-plugin-approval` の `approval.decision`・`ene-plugin-perception` の `attention.triage`（明示割り当て時） | 常駐 |
-| 対話・即応・作業・整理（`Language`） | ホスト既定の対話・`dialogue.quick_reply`・作業/記憶等の各プラグイン宣言用途枠 | 使うときだけ |
+| 対話・作業・整理（`Language`） | ホスト既定の対話・作業/記憶等の各プラグイン宣言用途枠 | 使うときだけ |
 | 音声認識（`Stt`） | ホスト既定の音声認識 | 使うときだけ |
 | 音声合成（`Tts`） | ホスト既定・コンパニオンの声（VOICEVOX） | 使うときだけ |
