@@ -181,6 +181,15 @@ pub struct FakePlugin {
     pub settings: Vec<ene_domain::settings::SettingField>,
     /// The `<action_set name, actions>` this plugin declares.
     pub action_sets: BTreeMap<String, Vec<String>>,
+    /// The typed failure each action answers with, when the test gives one.
+    action_failures: Mutex<BTreeMap<String, ene_plugin_abi::actions::ActionError>>,
+    /// The flat failure each action answers with, when the test gives one: what
+    /// a plugin whose own error type the host cannot name returns.
+    broken_actions: Mutex<BTreeMap<String, String>>,
+    /// The tool calls the host handed this plugin, as it handed them over.
+    pub seen_tool_calls: Mutex<Vec<ene_plugin_abi::host::PluginToolCall>>,
+    /// Whether this plugin declared itself able to raise stimuli.
+    stimulus_sources: bool,
     /// The settings of the last start.
     pub started_with: Mutex<serde_json::Map<String, Value>>,
     /// How many times the host has stopped this plugin.
@@ -219,6 +228,10 @@ impl FakePlugin {
             host: Mutex::new(None),
             settings: Vec::new(),
             action_sets: BTreeMap::new(),
+            action_failures: Mutex::new(BTreeMap::new()),
+            broken_actions: Mutex::new(BTreeMap::new()),
+            seen_tool_calls: Mutex::new(Vec::new()),
+            stimulus_sources: false,
             started_with: Mutex::new(serde_json::Map::new()),
             shutdown_count: AtomicUsize::new(0),
             embedding_models: Mutex::new(Vec::new()),
@@ -347,6 +360,42 @@ impl FakePlugin {
         self
     }
 
+    /// Declares that this plugin raises stimuli of its own, as a scheduler does.
+    pub fn with_stimulus_sources(mut self) -> Self {
+        self.stimulus_sources = true;
+        self
+    }
+
+    /// Answers these actions with the typed failure a standard page returns.
+    pub fn refusing_actions(
+        mut self,
+        failures: Vec<(&str, ene_plugin_abi::actions::ActionError)>,
+    ) -> Self {
+        self.action_failures = Mutex::new(
+            failures
+                .into_iter()
+                .map(|(action, error)| (action.to_owned(), error))
+                .collect(),
+        );
+        self
+    }
+
+    /// Fails these actions with a message the host cannot type.
+    pub fn breaking_actions(mut self, failures: Vec<(&str, &str)>) -> Self {
+        self.broken_actions = Mutex::new(
+            failures
+                .into_iter()
+                .map(|(action, message)| (action.to_owned(), message.to_owned()))
+                .collect(),
+        );
+        self
+    }
+
+    /// The tool calls the host handed this plugin, in order.
+    pub fn tool_calls(&self) -> Vec<ene_plugin_abi::host::PluginToolCall> {
+        self.seen_tool_calls.lock().expect("tool calls").clone()
+    }
+
     /// The callback surface the running plugin was given.
     pub fn host(&self) -> Arc<dyn HostContext> {
         self.host
@@ -441,6 +490,7 @@ impl HostPlugin for FakePlugin {
         descriptor.model_slots = self.slots.clone();
         descriptor.settings = self.settings.clone();
         descriptor.action_sets = self.action_sets.clone();
+        descriptor.stimulus_sources = self.stimulus_sources;
         if let Some(adapter) = &self.adapter {
             descriptor.providers = vec![ProviderDecl {
                 id: adapter.clone(),
@@ -796,6 +846,10 @@ impl Extension for FakePlugin {
         call: ene_plugin_abi::host::PluginToolCall,
     ) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
         Box::pin(async move {
+            self.seen_tool_calls
+                .lock()
+                .expect("tool calls")
+                .push(call.clone());
             Ok(ToolCallOutput {
                 text: format!("{} の結果", call.name),
                 is_error: false,
@@ -804,8 +858,28 @@ impl Extension for FakePlugin {
         })
     }
 
-    fn invoke_action(&self, _action: &str, _params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
-        Box::pin(async { Ok(json!({ "ok": true })) })
+    fn invoke_action(&self, action: &str, _params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
+        let typed = self
+            .action_failures
+            .lock()
+            .expect("action failures")
+            .get(action)
+            .cloned();
+        let broken = self
+            .broken_actions
+            .lock()
+            .expect("action failures")
+            .get(action)
+            .cloned();
+        Box::pin(async move {
+            if let Some(typed) = typed {
+                return Err(typed.into());
+            }
+            if let Some(broken) = broken {
+                return Err(anyhow::anyhow!("{broken}"));
+            }
+            Ok(json!({ "ok": true }))
+        })
     }
 }
 

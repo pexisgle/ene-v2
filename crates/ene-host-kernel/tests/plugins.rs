@@ -1,0 +1,312 @@
+//! The boundary the core hands a plugin: the call it is given, the refusal it
+//! answers, the settings and the stimulus it reads, and the files an erasure
+//! must reach.
+//!
+//! Every test drives the real kernel through its public API and reads only what
+//! the plugin was shown or what the host left on disk, so a change that widens
+//! what a plugin can do fails here.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![forbid(unsafe_code)]
+
+mod support;
+
+use ene_domain::{
+    id::CompanionId,
+    safety::{CallScope, Stimulus, StimulusKind},
+    types::{ErrorReason, Risk, Urgency},
+};
+use ene_host_kernel::{Kernel, PluginConfig, plugins::PluginRegistry};
+use ene_plugin_abi::actions::{ActionError, MEMORY_V1, memory_actions};
+use ene_protocol::{control::TurnPhase, http::PutHostSettingsRequest};
+use ene_store::{CoreStore, credentials::SecretStore};
+use serde_json::{Map, json};
+use std::{collections::BTreeMap, sync::Arc};
+use support::*;
+
+/// The `memory.v1` page every memory route dispatches to, as a plugin declares
+/// it.
+fn memory_sets() -> BTreeMap<String, Vec<String>> {
+    let mut sets = BTreeMap::new();
+    sets.insert(
+        MEMORY_V1.to_owned(),
+        [
+            memory_actions::LIST,
+            memory_actions::UPDATE,
+            memory_actions::DELETE,
+            memory_actions::MIND_GET,
+            memory_actions::MIND_UPDATE,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    );
+    sets
+}
+
+#[tokio::test]
+async fn a_typed_action_failure_keeps_its_reason_and_field() {
+    let memory = Arc::new(
+        FakePlugin::hook("a.memory")
+            .with_action_sets(memory_sets())
+            .refusing_actions(vec![
+                (
+                    memory_actions::DELETE,
+                    ActionError::not_found("that memory is gone"),
+                ),
+                (
+                    memory_actions::UPDATE,
+                    ActionError::changed_elsewhere("someone else edited it"),
+                ),
+                (
+                    memory_actions::MIND_UPDATE,
+                    ActionError::invalid("emotion", "an emotion is one word"),
+                ),
+                (
+                    memory_actions::MIND_GET,
+                    ActionError::invalid_input("the request named no companion"),
+                ),
+            ])
+            .breaking_actions(vec![(
+                memory_actions::LIST,
+                "the memory store is unreadable",
+            )]),
+    );
+    let harness =
+        Harness::start_with(vec![Arc::new(FakePlugin::provider("fake", "fake")), memory]).await;
+
+    let cases = [
+        (memory_actions::DELETE, ErrorReason::NotFound, None),
+        (memory_actions::UPDATE, ErrorReason::ChangedElsewhere, None),
+        (
+            memory_actions::MIND_UPDATE,
+            ErrorReason::InvalidInput,
+            Some("emotion"),
+        ),
+        (
+            memory_actions::MIND_GET,
+            ErrorReason::InvalidInput,
+            Some("params"),
+        ),
+        (memory_actions::LIST, ErrorReason::Unavailable, None),
+    ];
+    for (action, reason, field) in cases {
+        let refused = harness
+            .kernel
+            .dispatch_action_set(MEMORY_V1, action, json!({}))
+            .await
+            .expect_err("the page refuses");
+        assert_eq!(refused.reason, reason, "`{action}` answers {reason:?}");
+        assert_eq!(
+            refused.field.as_deref(),
+            field,
+            "`{action}` names the field it blames: {refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_head_pinned_tool_is_told_which_companion_asked() {
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake")
+            .with_tools(vec![head_tool(
+                "memory.remember",
+                false,
+                Risk::ReadOnly,
+                false,
+            )])
+            .with_script(vec![
+                Step::Tool {
+                    name: "memory.remember",
+                    arguments: json!({ "text": "we walked by the river" }),
+                },
+                Step::Text(vec!["おぼえたよ"]),
+            ]),
+    );
+    let mut harness = Harness::start(provider.clone()).await;
+    harness.send("川を歩いたの、覚えておいて").await;
+    let events = harness.turn_events().await;
+    assert_eq!(
+        ending(&events).0,
+        TurnPhase::Completed,
+        "the turn that called the tool finished: {:?}",
+        phases(&events)
+    );
+
+    let calls = provider.tool_calls();
+    assert_eq!(calls.len(), 1, "the head called the pinned tool once");
+    assert_eq!(calls[0].name, "memory.remember");
+    assert_eq!(
+        calls[0].companion_id,
+        Some(CompanionId::from(COMPANION)),
+        "the tool acts for the companion whose turn asked, not for a guess"
+    );
+    assert_eq!(
+        calls[0].arguments,
+        json!({ "text": "we walked by the river" }),
+        "the arguments travel unchanged"
+    );
+    assert!(
+        matches!(calls[0].scope, Some(CallScope::DialogueTurn { .. })),
+        "the call is still scoped to the turn it came from: {:?}",
+        calls[0].scope
+    );
+}
+
+#[tokio::test]
+async fn a_plugin_reads_the_timezone_the_host_saved() {
+    let notes = Arc::new(FakePlugin::hook("a.notes"));
+    let harness = Harness::start_with(vec![
+        Arc::new(FakePlugin::provider("fake", "fake")),
+        notes.clone(),
+    ])
+    .await;
+
+    harness
+        .kernel
+        .put_host_settings(PutHostSettingsRequest {
+            timezone: "Asia/Tokyo".to_owned(),
+            lan_direct_enabled: false,
+            revision: 0,
+        })
+        .await
+        .expect("Tokyo is a timezone");
+
+    assert_eq!(
+        notes
+            .host()
+            .host_timezone()
+            .await
+            .expect("the host answers"),
+        "Asia/Tokyo",
+        "a plugin reads the same row the person saved, so a schedule means the same day"
+    );
+}
+
+/// One schedule coming due, which is a kind a plugin may raise.
+fn schedule_due(target: Option<&str>) -> Stimulus {
+    Stimulus {
+        id: "schedule-morning".to_owned(),
+        kind: StimulusKind::ScheduleDue,
+        urgency: Urgency::Queue,
+        source_client_id: None,
+        target_companion_id: target.map(CompanionId::from),
+        text: Some("It is standup time.".to_owned()),
+        attachments: Vec::new(),
+        watch_ids: Vec::new(),
+        blob_ids: Vec::new(),
+        local_only: false,
+        metadata: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn only_a_declared_stimulus_source_reaches_a_companion() {
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["予定の時間だよ"])]),
+    );
+    let scheduler = Arc::new(FakePlugin::hook("a.schedule").with_stimulus_sources());
+    let quiet = Arc::new(FakePlugin::hook("b.quiet"));
+    let mut harness =
+        Harness::start_with(vec![provider.clone(), scheduler.clone(), quiet.clone()]).await;
+
+    let undeclared = quiet
+        .host()
+        .emit_stimulus(schedule_due(None))
+        .await
+        .expect_err("a plugin that declared no stimulus sources may raise none");
+    assert!(
+        undeclared.to_string().contains("stimulus_sources"),
+        "the refusal says what is missing: {undeclared}"
+    );
+
+    let forged = scheduler
+        .host()
+        .emit_stimulus(typed("utterance-1", "やあ"))
+        .await
+        .expect_err("a plugin may not put words in the person's mouth");
+    assert!(
+        forged.to_string().contains("only the host raises"),
+        "the refusal names the kinds a plugin may not raise: {forged}"
+    );
+
+    scheduler
+        .host()
+        .emit_stimulus(schedule_due(Some(COMPANION)))
+        .await
+        .expect("the declared kind is accepted");
+
+    let events = harness.turn_events().await;
+    assert_eq!(
+        ending(&events).0,
+        TurnPhase::Completed,
+        "the companion took the schedule up: {:?}",
+        phases(&events)
+    );
+    let asked = provider.requests().pop().expect("the model was asked");
+    assert!(
+        asked
+            .messages
+            .iter()
+            .any(|message| message_text(message).contains("It is standup time.")),
+        "the schedule reaches the turn it woke: {:?}",
+        asked.messages
+    );
+}
+
+#[tokio::test]
+async fn erasing_the_history_takes_plugin_conversation_files_and_keeps_settings() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let store = CoreStore::open(folder.path()).await.expect("store");
+    let registry = Arc::new(
+        PluginRegistry::load(store.clone(), SecretStore::memory())
+            .await
+            .expect("registry"),
+    );
+    let kernel = Kernel::new(store.clone(), SecretStore::memory(), registry)
+        .await
+        .expect("kernel");
+    let skills = Arc::new(FakePlugin::hook("a.skills"));
+    kernel
+        .register_plugin(skills.clone(), true)
+        .await
+        .expect("registered");
+
+    let data = store.plugin_data_dir(&skills.id()).expect("a data folder");
+    let learned = data.join("skills").join("learned.md");
+    let kept = data.join("settings").join("skills").join("user.md");
+    std::fs::create_dir_all(learned.parent().expect("the skills folder")).expect("made");
+    std::fs::create_dir_all(kept.parent().expect("the settings folder")).expect("made");
+    std::fs::write(&learned, "# learned on the way").expect("written");
+    std::fs::write(&kept, "# how the person builds").expect("written");
+
+    // The person turns the plugin off, and the erase still has to reach files
+    // the plugin is in no position to remove itself.
+    kernel
+        .configure_plugin(
+            &skills.id(),
+            PluginConfig {
+                settings: Map::new(),
+                enabled: false,
+                approved_tools: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .expect("turned off");
+
+    kernel.erase_history(None).await.expect("erased");
+
+    assert!(
+        !learned.exists(),
+        "a skill the companion learned is conversation data"
+    );
+    assert!(
+        !data.join("skills").exists(),
+        "the folder that held it goes with it"
+    );
+    assert!(
+        kept.exists(),
+        "the person's own skill stays: `settings/` is not conversation data"
+    );
+}

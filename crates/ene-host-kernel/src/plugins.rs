@@ -20,6 +20,7 @@
 //!    kernel still refuses any other tool the head asks for.
 
 use crate::{
+    Kernel, KernelInner,
     clock::now_iso8601,
     error::{KernelError, KernelResult},
     models::{LanguageCall, ModelRouter, SLOT_DECISION},
@@ -34,6 +35,7 @@ use ene_domain::{
     types::{LocalizedText, Modality, Risk, ToolDef, ToolExposure},
 };
 use ene_plugin_abi::{
+    actions::ActionError,
     descriptor::{DataClass, HookEvent, HookSubscription, ModelSlotDecl, PluginDescriptor},
     hooks::{
         AfterToolInput, AskRequest, BeforeToolInput, BeforeToolVerdict, BeforeTurnInput,
@@ -55,7 +57,12 @@ use ene_store::{
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, OnceLock, Weak},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 /// The `records` kind of one plugin's saved state.
@@ -85,6 +92,11 @@ pub struct StoredPluginState {
     /// The `critical` hooks the plugin declared the last time it loaded.
     #[serde(default)]
     pub critical_hooks: Vec<HookEvent>,
+    /// Whether it declared it keeps conversation-derived data the last time it
+    /// loaded. Recorded here so a history erase still knows to clean its
+    /// directory while the plugin is off, or failed to load this run.
+    #[serde(default = "keeps_conversation_data")]
+    pub stores_conversation_data: bool,
 }
 
 impl StoredPluginState {
@@ -96,8 +108,16 @@ impl StoredPluginState {
             settings: Map::new(),
             approved_tools: Vec::new(),
             critical_hooks: Vec::new(),
+            stores_conversation_data: keeps_conversation_data(),
         }
     }
+}
+
+/// The default of [`StoredPluginState::stores_conversation_data`], and of the
+/// descriptor field it mirrors: a plugin that says nothing keeps conversation
+/// data, so an erasure errs on forgetting.
+fn keeps_conversation_data() -> bool {
+    true
 }
 
 /// One plugin as the settings screen sees it.
@@ -259,6 +279,7 @@ impl PluginRegistry {
             .filter(|hook| hook.critical)
             .map(|hook| hook.event)
             .collect();
+        state.stores_conversation_data = descriptor.stores_conversation_data;
         if bundled {
             for tool in descriptor
                 .tools
@@ -813,11 +834,15 @@ impl PluginRegistry {
     }
 
     /// Runs one of a plugin's own tools and answers which plugin ran it.
+    ///
+    /// `companion_id` travels with the call, so a `head_pinned` tool acts for
+    /// the companion whose turn asked for it instead of guessing.
     pub async fn call_tool(
         &self,
         tool_name: &str,
         arguments: Value,
         scope: Option<CallScope>,
+        companion_id: Option<CompanionId>,
         cancel: &CancellationToken,
     ) -> KernelResult<(PluginId, ToolCallOutput)> {
         let owner = self.owner_of(tool_name).ok_or_else(|| {
@@ -830,6 +855,7 @@ impl PluginRegistry {
             name: tool_name.to_owned(),
             arguments,
             scope,
+            companion_id,
         };
         let timeout = Duration::from_millis(u64::from(owner.timeout_ms.unwrap_or(120_000).max(1)));
         let execution = tokio::select! {
@@ -853,6 +879,34 @@ impl PluginRegistry {
     pub fn knows(&self, plugin_id: &PluginId) -> bool {
         let known = self.persisted.read().contains_key(plugin_id);
         known || self.loaded.read().contains_key(plugin_id)
+    }
+
+    /// Whether one plugin may raise stimuli right now: it is loaded, the person
+    /// left it on, it answers, and it declared `stimulus_sources`.
+    pub fn declares_stimulus_sources(&self, plugin_id: &PluginId) -> bool {
+        let enabled = self
+            .persisted
+            .read()
+            .get(plugin_id)
+            .is_some_and(|(state, _)| state.enabled);
+        if !enabled {
+            return false;
+        }
+        self.loaded.read().get(plugin_id).is_some_and(|loaded| {
+            loaded.health == PluginHealth::Healthy && loaded.descriptor.stimulus_sources
+        })
+    }
+
+    /// Every plugin whose own directory may hold conversation data, whether the
+    /// person left it on and whether it loaded this run: a history erase must
+    /// reach a plugin it cannot ask.
+    pub fn conversation_data_stores(&self) -> Vec<PluginId> {
+        self.persisted
+            .read()
+            .iter()
+            .filter(|(_, (state, _))| state.stores_conversation_data)
+            .map(|(plugin_id, _)| plugin_id.clone())
+            .collect()
     }
 
     /// Runs one `POST /v1/plugins/{id}/action` action.
@@ -897,9 +951,7 @@ impl PluginRegistry {
         extension
             .invoke_action(action, params)
             .await
-            .map_err(|error| {
-                KernelError::unavailable(format!("{plugin_id} refused `{action}`: {error}"))
-            })
+            .map_err(|error| action_failure(plugin_id, action, &error))
     }
 
     /// Runs one typed standard resource route against the plugin that declares
@@ -1141,6 +1193,25 @@ fn settled(answer: Option<&ApprovalAnswer>, answerer: Answerer) -> bool {
         .is_some_and(|answer| answer.answerer == Answerer::User || answerer == Answerer::Companion)
 }
 
+/// One refused action as the wire boundary reads it.
+///
+/// A plugin that answered with a typed [`ActionError`] keeps its meaning, so
+/// `/v1/memories/{id}` still answers `404 not_found` or `409 changed_elsewhere`
+/// rather than one flat `unavailable`. Anything else stays a plugin that failed.
+fn action_failure(plugin_id: &PluginId, action: &str, error: &anyhow::Error) -> KernelError {
+    match error.downcast_ref::<ActionError>() {
+        Some(ActionError::NotFound(message)) => KernelError::not_found(message.clone()),
+        Some(ActionError::ChangedElsewhere(message)) => {
+            KernelError::changed_elsewhere(message.clone())
+        }
+        Some(ActionError::InvalidInput { field, message }) => KernelError::invalid(
+            field.clone().unwrap_or_else(|| "params".to_owned()),
+            message,
+        ),
+        None => KernelError::unavailable(format!("{plugin_id} refused `{action}`: {error}")),
+    }
+}
+
 /// The choice one hook offered, as that hook sees it again: the merged ids carry
 /// the plugin that offered them, and another plugin's choice is not its own.
 fn own_choice(plugin_id: &PluginId, choice_id: Option<&str>) -> Option<String> {
@@ -1214,6 +1285,36 @@ fn failed_hook(stimulus: &Stimulus, run: &HookRun, error: &anyhow::Error) -> OnS
     );
     OnStimulusOutcome::Continue
 }
+
+/// The way a plugin context reaches the running kernel, and the reason the
+/// kernel can hold contexts without holding them alive: the kernel is kept
+/// weakly, so a plugin that keeps its context keeps no cycle.
+#[derive(Clone, Debug, Default)]
+pub struct StimulusHandle {
+    kernel: Arc<OnceLock<Weak<KernelInner>>>,
+}
+
+impl StimulusHandle {
+    /// Points the handle at the kernel that just started. Nothing else sets it,
+    /// so the first call is the only one that takes.
+    pub(crate) fn attach(&self, kernel: &Arc<KernelInner>) {
+        drop(self.kernel.set(Arc::downgrade(kernel)));
+    }
+
+    /// The kernel, while it still runs.
+    fn kernel(&self) -> Option<Kernel> {
+        self.kernel
+            .get()
+            .and_then(Weak::upgrade)
+            .map(Kernel::from_inner)
+    }
+
+    /// Whether the handle was pointed at a kernel yet.
+    pub fn is_attached(&self) -> bool {
+        self.kernel.get().is_some()
+    }
+}
+
 /// The callback surface one plugin gets: its own KV area, its own half of the
 /// hybrid search index, its companion's history, the host's blobs and the model
 /// router.
@@ -1224,6 +1325,10 @@ pub struct KernelHostContext {
     blobs: Option<Arc<dyn BlobReader>>,
     plugin_id: PluginId,
     data_dir: Option<PathBuf>,
+    /// The kernel this plugin talks to, filled in once the kernel exists: a
+    /// plugin may raise a stimulus, but it does not keep the kernel alive, and
+    /// the kernel keeps no context of its own.
+    stimuli: StimulusHandle,
 }
 
 impl std::fmt::Debug for KernelHostContext {
@@ -1231,6 +1336,7 @@ impl std::fmt::Debug for KernelHostContext {
         f.debug_struct("KernelHostContext")
             .field("plugin_id", &self.plugin_id)
             .field("data_dir", &self.data_dir)
+            .field("stimuli", &self.stimuli.is_attached())
             .finish_non_exhaustive()
     }
 }
@@ -1242,6 +1348,7 @@ impl KernelHostContext {
         router: Arc<ModelRouter>,
         blobs: Option<Arc<dyn BlobReader>>,
         plugin_id: PluginId,
+        stimuli: StimulusHandle,
     ) -> Self {
         let data_dir = store.plugin_data_dir(&plugin_id);
         Self {
@@ -1250,6 +1357,7 @@ impl KernelHostContext {
             blobs,
             plugin_id,
             data_dir,
+            stimuli,
         }
     }
 }
@@ -1418,6 +1526,9 @@ impl HostContext for KernelHostContext {
     /// A plugin may only raise the kinds of stimulus the host leaves to plugins:
     /// a schedule coming due, or an event of its own. What the person said, and
     /// what the host itself observed, cannot be forged through this call.
+    ///
+    /// It also has to have declared itself a stimulus source, and the person has
+    /// to have left it on, before a single stimulus enters the attention layer.
     fn emit_stimulus(&self, stimulus: Stimulus) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
             if !stimulus.kind.plugin_emittable() {
@@ -1426,8 +1537,26 @@ impl HostContext for KernelHostContext {
                     stimulus.kind
                 ));
             }
-            Err(unsupported("host/stimulus.emit"))
+            let kernel = self.stimuli.kernel().ok_or_else(|| {
+                anyhow::anyhow!("the kernel is not running, so it takes no stimulus")
+            })?;
+            if !kernel.declares_stimulus_sources(&self.plugin_id) {
+                return Err(anyhow::anyhow!(
+                    "{} did not declare `stimulus_sources`, so it may not raise a stimulus",
+                    self.plugin_id
+                ));
+            }
+            kernel
+                .emit_plugin_stimulus(&self.plugin_id, stimulus)
+                .await
+                .map_err(anyhow::Error::new)
         })
+    }
+
+    /// The IANA timezone the person's day is counted in, read from the saved
+    /// host settings: a schedule or quiet hours means nothing without it.
+    fn host_timezone(&self) -> BoxFuture<'_, anyhow::Result<String>> {
+        Box::pin(async move { Ok(crate::settings::load(&self.store).await?.timezone) })
     }
 
     /// One blob's bytes, read through the host's own blob store. A host that
@@ -1492,6 +1621,7 @@ impl HostContext for KernelHostContext {
                         embedding: query.embedding,
                         embedding_space_id: query.embedding_space_id,
                         companion_id: query.companion_id,
+                        include_shared: query.include_shared,
                         data_class: None,
                         limit,
                     },

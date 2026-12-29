@@ -20,7 +20,7 @@ use ene_client_sdk::control::ControlConfig;
 use ene_domain::id::{BlobId, ClientId, PluginId};
 use ene_domain::types::LocalizedText;
 use ene_host::{HostConfig, HostServer, RunningHost};
-use ene_plugin_abi::actions::{MEMORY_V1, memory_actions};
+use ene_plugin_abi::actions::{ActionError, MEMORY_V1, memory_actions};
 use ene_plugin_abi::descriptor::{HookEvent, HookSubscription, PluginDescriptor};
 use ene_plugin_abi::hooks::{OnCompanionDeletedInput, OnStimulusInput, OnStimulusOutput};
 use ene_plugin_abi::host::{BlobData, BoxFuture, Extension, HostContext, HostPlugin};
@@ -260,6 +260,12 @@ pub struct MemoryActionSet;
 /// The action every `MemoryActionSet` answer names, so a test reads back which
 /// action the page actually dispatched.
 pub const MEMORY_PLUGIN: &str = "test.memory";
+/// The memory id `MemoryActionSet` answers with `ActionError::NotFound`.
+pub const MISSING_MEMORY: &str = "gone";
+/// The memory id `MemoryActionSet` answers with `ActionError::ChangedElsewhere`.
+pub const STALE_MEMORY: &str = "stale";
+/// The memory text `MemoryActionSet` answers with `ActionError::InvalidInput`.
+pub const EMPTY_MEMORY: &str = "";
 
 impl HostPlugin for MemoryActionSet {
     fn descriptor(&self) -> PluginDescriptor {
@@ -291,6 +297,18 @@ impl Extension for MemoryActionSet {
     fn invoke_action(&self, action: &str, params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
         let action = action.to_owned();
         Box::pin(async move {
+            // A standard page answers a typed `ActionError` for the item it
+            // cannot read or write, and the route must keep that reason on the
+            // wire instead of flattening it into one failure.
+            if params["id"] == serde_json::json!(MISSING_MEMORY) {
+                return Err(ActionError::not_found(format!("memory {MISSING_MEMORY}")).into());
+            }
+            if params["id"] == serde_json::json!(STALE_MEMORY) {
+                return Err(ActionError::changed_elsewhere("someone else edited it").into());
+            }
+            if params["text"] == serde_json::json!(EMPTY_MEMORY) {
+                return Err(ActionError::invalid("text", "a memory needs words").into());
+            }
             Ok(serde_json::json!({
                 "plugin": MEMORY_PLUGIN,
                 "action": action,

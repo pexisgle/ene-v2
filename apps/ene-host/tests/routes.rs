@@ -28,8 +28,8 @@ use ene_store::credentials::SecretStore;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use support::{
-    BlobReadingPlugin, COMPANION, LOCAL_CLIENT, MEMORY_PLUGIN, MemoryActionSet, MockModel, RawHttp,
-    TestHost,
+    BlobReadingPlugin, COMPANION, EMPTY_MEMORY, LOCAL_CLIENT, MEMORY_PLUGIN, MISSING_MEMORY,
+    MemoryActionSet, MockModel, RawHttp, STALE_MEMORY, TestHost,
 };
 
 #[tokio::test]
@@ -915,31 +915,57 @@ async fn turning_the_approval_plugin_off_takes_local_authorization() -> anyhow::
     Ok(())
 }
 
-/// Every typed standard resource route, as the method and path a client uses.
-const RESOURCE_ROUTES: [(&str, &str); 13] = [
-    ("GET", "/v1/memories"),
-    ("PUT", "/v1/memories/memory-1"),
-    ("DELETE", "/v1/memories/memory-1"),
-    ("GET", "/v1/mind/ene"),
-    ("PUT", "/v1/mind/ene"),
-    ("GET", "/v1/skills"),
-    ("GET", "/v1/skills/walk"),
-    ("PUT", "/v1/skills/walk"),
-    ("DELETE", "/v1/skills/walk"),
-    ("GET", "/v1/schedules"),
-    ("PUT", "/v1/schedules/morning"),
-    ("DELETE", "/v1/schedules/morning"),
-    ("GET", "/v1/audit"),
-];
+/// Every typed standard resource route, as a client calls it: the method, the
+/// path, and the body its typed request needs. The body is what the route's own
+/// DTO accepts, so a route that answers `plugin_disabled` here is refused for
+/// the missing plugin rather than for an unreadable request.
+fn resource_routes() -> Vec<(&'static str, &'static str, Option<serde_json::Value>)> {
+    vec![
+        ("GET", "/v1/memories", None),
+        (
+            "PUT",
+            "/v1/memories/memory-1",
+            Some(serde_json::json!({ "text": "we walked" })),
+        ),
+        ("DELETE", "/v1/memories/memory-1", None),
+        ("GET", "/v1/mind/ene", None),
+        (
+            "PUT",
+            "/v1/mind/ene",
+            Some(serde_json::json!({ "emotion": "calm", "base_revision": 1 })),
+        ),
+        ("GET", "/v1/skills", None),
+        ("GET", "/v1/skills/walk", None),
+        (
+            "PUT",
+            "/v1/skills/walk",
+            Some(serde_json::json!({ "body": "# Walk" })),
+        ),
+        ("DELETE", "/v1/skills/walk", None),
+        ("GET", "/v1/schedules", None),
+        (
+            "PUT",
+            "/v1/schedules/morning",
+            Some(serde_json::json!({
+                "title": "standup",
+                "run_at": "0 9 * * 1-5",
+                "text": "it is standup time",
+            })),
+        ),
+        ("DELETE", "/v1/schedules/morning", None),
+        ("GET", "/v1/audit", None),
+    ]
+}
 
 #[tokio::test]
 async fn standard_resource_routes_say_when_the_plugin_behind_them_is_off() -> anyhow::Result<()> {
     let host = TestHost::start().await?;
     let raw = RawHttp::new(&host);
-    for (method, path) in RESOURCE_ROUTES {
-        let answer = raw
-            .request_json(method, path, &serde_json::json!({ "body": "typed" }))
-            .await?;
+    for (method, path, body) in resource_routes() {
+        let answer = match &body {
+            Some(body) => raw.request_json(method, path, body).await?,
+            None => raw.request(method, path).await?,
+        };
         let status = answer.status();
         let body: serde_json::Value = answer.json().await?;
         ensure!(
@@ -963,8 +989,8 @@ async fn standard_resource_routes_answer_the_plugin_result_when_it_is_on() -> an
     ensure!(memories["plugin"] == MEMORY_PLUGIN, "{memories}");
     ensure!(memories["action"] == "memory.list", "{memories}");
     ensure!(
-        memories["params"]["limit"] == "5",
-        "the query string is handed on: {memories}"
+        memories["params"]["limit"] == 5,
+        "the typed query reaches the plugin as the number it declares: {memories}"
     );
 
     let mind = raw.get_json("/v1/mind/ene").await?;
@@ -975,25 +1001,34 @@ async fn standard_resource_routes_answer_the_plugin_result_when_it_is_on() -> an
         .request_json(
             "PUT",
             "/v1/memories/memory-1",
-            &serde_json::json!({ "text": "we walked" }),
+            &serde_json::json!({ "text": "we walked", "base_revision": 3 }),
         )
         .await?;
     let updated: serde_json::Value = updated.json().await?;
     ensure!(updated["action"] == "memory.update", "{updated}");
     ensure!(
-        updated["params"]["body"]["text"] == "we walked",
-        "the body is handed on as it came: {updated}"
+        updated["params"]["id"] == "memory-1",
+        "the path names the memory: {updated}"
+    );
+    ensure!(
+        updated["params"]["text"] == "we walked" && updated["params"]["base_revision"] == 3,
+        "the body reaches the plugin as its own fields: {updated}"
     );
 
     let mind_updated = raw
         .request_json(
             "PUT",
             "/v1/mind/ene",
-            &serde_json::json!({ "growth": "calmer" }),
+            &serde_json::json!({ "emotion": "calm", "base_revision": 2 }),
         )
         .await?;
     let mind_updated: serde_json::Value = mind_updated.json().await?;
     ensure!(mind_updated["action"] == "mind.update", "{mind_updated}");
+    ensure!(
+        mind_updated["params"]["companion_id"] == "ene"
+            && mind_updated["params"]["emotion"] == "calm",
+        "the path and the body are one request: {mind_updated}"
+    );
 
     let deleted = raw.request("DELETE", "/v1/memories/memory-1").await?;
     ensure!(
@@ -1009,6 +1044,66 @@ async fn standard_resource_routes_answer_the_plugin_result_when_it_is_on() -> an
         skills.status() == reqwest::StatusCode::CONFLICT,
         "only the declared action set is answered: {}",
         skills.status()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_typed_action_refusal_keeps_its_reason_over_http() -> anyhow::Result<()> {
+    let host = TestHost::start_with(vec![Arc::new(MemoryActionSet)]).await?;
+    let raw = RawHttp::new(&host);
+
+    // `ActionError::NotFound` is a 404, not one flat failure.
+    let gone = raw
+        .request_json(
+            "PUT",
+            &format!("/v1/memories/{MISSING_MEMORY}"),
+            &serde_json::json!({ "text": "we walked" }),
+        )
+        .await?;
+    ensure!(
+        gone.status() == reqwest::StatusCode::NOT_FOUND,
+        "a memory that is gone answers 404: {}",
+        gone.status()
+    );
+    let body: serde_json::Value = gone.json().await?;
+    ensure!(
+        body["error"]["reason"] == "not_found",
+        "the reason survives the route: {body}"
+    );
+
+    // `ActionError::ChangedElsewhere` is the 409 the client retries from.
+    let stale = raw
+        .request("DELETE", &format!("/v1/memories/{STALE_MEMORY}"))
+        .await?;
+    ensure!(
+        stale.status() == reqwest::StatusCode::CONFLICT,
+        "a memory someone else edited answers 409: {}",
+        stale.status()
+    );
+    let body: serde_json::Value = stale.json().await?;
+    ensure!(
+        body["error"]["reason"] == "changed_elsewhere",
+        "the reason survives the route: {body}"
+    );
+
+    // `ActionError::InvalidInput` names the field it blames.
+    let empty = raw
+        .request_json(
+            "PUT",
+            "/v1/memories/memory-1",
+            &serde_json::json!({ "text": EMPTY_MEMORY }),
+        )
+        .await?;
+    ensure!(
+        empty.status() == reqwest::StatusCode::BAD_REQUEST,
+        "an unusable field answers 400: {}",
+        empty.status()
+    );
+    let body: serde_json::Value = empty.json().await?;
+    ensure!(
+        body["error"]["reason"] == "invalid_input" && body["error"]["field"] == "text",
+        "the refusal names the field: {body}"
     );
     Ok(())
 }

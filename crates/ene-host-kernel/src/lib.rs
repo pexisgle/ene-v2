@@ -35,7 +35,9 @@ use crate::{
         ModelRouter, StoredConnection, StoredModelAssignment, delete_connection, list_connections,
         list_model_assignments, put_connection, put_model_assignments, query_usage,
     },
-    plugins::{HostContextFactory, KernelHostContext, OnStimulusOutcome, PluginRegistry},
+    plugins::{
+        HostContextFactory, KernelHostContext, OnStimulusOutcome, PluginRegistry, StimulusHandle,
+    },
     resident::{Order, StopTarget},
     state::CoreState,
 };
@@ -91,6 +93,14 @@ pub use state::{
 /// How much history the interaction-answer check reads when looking for the
 /// person's own words.
 const EVIDENCE_PAGE: u32 = 200;
+
+/// The device a stimulus is shown as coming from when its sender is a plugin and
+/// no presence is holding the companion: the host's own notice.
+const HOST_CLIENT: &str = "host";
+
+/// The one directory inside a plugin's own folder that belongs to the person's
+/// settings rather than to conversation data.
+const SETTINGS_DIR: &str = "settings";
 
 /// What the kernel is made of, shared by every job it runs.
 pub(crate) struct KernelInner {
@@ -196,6 +206,11 @@ pub struct PluginConfig {
 }
 
 impl Kernel {
+    /// The handle of an already-built kernel, for code that holds its `Arc`.
+    pub(crate) fn from_inner(inner: Arc<KernelInner>) -> Self {
+        Self { inner }
+    }
+
     /// Opens the kernel over one store, one secret store and one plugin
     /// registry, loading the companions that are already stored.
     ///
@@ -238,10 +253,14 @@ impl Kernel {
             plugins.clone(),
             reader.clone(),
         ));
+        // Filled in once the kernel exists, so a plugin can raise a stimulus
+        // without the kernel and its contexts holding each other alive.
+        let stimuli = StimulusHandle::default();
         plugins.attach_host(Arc::new(KernelEnvironment {
             store: store.clone(),
             router: router.clone(),
             blobs: reader,
+            stimuli: stimuli.clone(),
         }));
         let (frames, _) = broadcast::channel(state::FRAME_CAPACITY);
         let mut state = CoreState::new(frames);
@@ -278,6 +297,8 @@ impl Kernel {
             accepting: tokio::sync::Mutex::new(()),
             keeping: tokio::sync::Mutex::new(()),
         });
+        // Nothing else sets it, so the handle takes the kernel exactly once.
+        stimuli.attach(&inner);
         for companion in companions {
             resident::spawn(&inner, companion.id);
         }
@@ -954,6 +975,104 @@ impl Kernel {
         Ok(taken)
     }
 
+    /// Whether one plugin may raise stimuli: it is loaded, the person left it
+    /// on, it answers, and it declared `stimulus_sources`.
+    pub fn declares_stimulus_sources(&self, plugin_id: &PluginId) -> bool {
+        self.inner.plugins.declares_stimulus_sources(plugin_id)
+    }
+
+    /// Accepts one stimulus a plugin raised: the `on_stimulus` chain hears it
+    /// first, then the target companion's loop takes it.
+    ///
+    /// A switch that fires while the person is away has no presence to arrive
+    /// on, so it is delivered as the host's own notice and the inbox keeps it
+    /// for the next turn instead of being lost.
+    pub(crate) async fn emit_plugin_stimulus(
+        &self,
+        plugin_id: &PluginId,
+        mut stimulus: Stimulus,
+    ) -> KernelResult<()> {
+        state::check_urgency(&stimulus)?;
+        let targets = self.stimulus_targets(&stimulus)?;
+        let cancel = CancellationToken::new();
+        if self
+            .inner
+            .plugins
+            .run_on_stimulus(&mut stimulus, &cancel)
+            .await
+            == OnStimulusOutcome::Drop
+        {
+            tracing::info!(
+                plugin = %plugin_id,
+                kind = ?stimulus.kind,
+                "a hook dropped the stimulus a plugin raised"
+            );
+            return Ok(());
+        }
+        for companion_id in targets {
+            self.deliver_stimulus(&companion_id, &stimulus).await?;
+        }
+        Ok(())
+    }
+
+    /// Which companions take one stimulus a plugin raised: the one it named, or
+    /// every companion that has a resident loop.
+    fn stimulus_targets(&self, stimulus: &Stimulus) -> KernelResult<Vec<CompanionId>> {
+        let known = self.companions();
+        let Some(target) = &stimulus.target_companion_id else {
+            if known.is_empty() {
+                return Err(KernelError::not_present(
+                    "no companion has a loop, so nothing can take the stimulus",
+                ));
+            }
+            return Ok(known);
+        };
+        if !known.contains(target) {
+            return Err(KernelError::not_found(format!("companion {target}")));
+        }
+        Ok(vec![target.clone()])
+    }
+
+    /// Hands one stimulus to one companion's loop: queued into its inbox when it
+    /// may wait, or offered to the running turn when it must not.
+    async fn deliver_stimulus(
+        &self,
+        companion_id: &CompanionId,
+        stimulus: &Stimulus,
+    ) -> KernelResult<()> {
+        if stimulus.urgency == Urgency::Queue {
+            self.enqueue_stimulus(companion_id, stimulus).await?;
+            self.send_order(companion_id, Order::Inbox);
+            return Ok(());
+        }
+        let client_id = self
+            .inner
+            .with_state(|state| {
+                state
+                    .residency_of(companion_id)
+                    .and_then(|residency| residency.presence_client_id.clone())
+            })
+            .unwrap_or_else(|| ClientId::from(HOST_CLIENT));
+        let plan = StimulusRecord {
+            client_id: &client_id,
+            stimulus,
+            said: None,
+        }
+        .plan(companion_id.clone());
+        let (accepted, answer) = oneshot::channel();
+        if self.send_order(
+            companion_id,
+            Order::Stimulus {
+                plan,
+                urgency: stimulus.urgency,
+                accepted,
+            },
+        ) {
+            answer.await.ok();
+        }
+        Ok(())
+    }
+
     /// Writes one queued stimulus into the inbox its loop reads, before the
     /// loop is nudged, and keeps the blobs it names alive while it waits.
     async fn enqueue_stimulus(
@@ -1071,22 +1190,22 @@ impl Kernel {
         // orders and wait on each other.
         let accepting = self.inner.accepting.lock().await;
         let paused = self.pause_loops(companion_id).await;
-        let unfinished = self.erase_rows(companion_id).await;
+        let report = self.erase_rows(companion_id).await;
         resume_loops(paused);
         drop(accepting);
-        let unfinished = unfinished?;
-        if unfinished.is_empty() {
-            Ok(())
-        } else {
-            Err(KernelError::partial_erase(format!(
-                "the history is gone, but these plugins did not confirm: {}",
-                plugin_list(&unfinished)
-            )))
+        let report = report?;
+        if report.is_empty() {
+            return Ok(());
         }
+        Err(KernelError::partial_erase(format!(
+            "the history is gone, but {}",
+            report.summary()
+        )))
     }
 
-    /// Erases the rows and tells the plugins, answering what did not confirm.
-    async fn erase_rows(&self, companion_id: Option<&CompanionId>) -> KernelResult<Vec<PluginId>> {
+    /// Erases the rows, the plugins' own files and tells the plugins, answering
+    /// what could not be finished.
+    async fn erase_rows(&self, companion_id: Option<&CompanionId>) -> KernelResult<EraseReport> {
         // A compaction already running must not write back the history that is
         // about to go.
         self.inner.bump_erase_generation();
@@ -1102,7 +1221,7 @@ impl Kernel {
                 }
             }
         }
-        let unfinished = self
+        let plugins = self
             .inner
             .plugins
             .run_on_history_erased(
@@ -1113,9 +1232,41 @@ impl Kernel {
                 &CancellationToken::new(),
             )
             .await;
+        // A whole-history erase forgets the plugins' own files too. A single
+        // companion's erase leaves them: they carry no companion column, so
+        // removing them would erase the other companions' data as well.
+        let files = if companion_id.is_none() {
+            self.erase_plugin_conversation_files()
+        } else {
+            Vec::new()
+        };
         self.inner
             .with_state(|state| state.history_erased(companion_id));
-        Ok(unfinished)
+        Ok(EraseReport { plugins, files })
+    }
+
+    /// Removes the conversation-derived files of every plugin that keeps any,
+    /// leaving each plugin's `settings/` where the person's own edits live
+    /// ([plugins](docs/design/plugins.md) 4).
+    ///
+    /// The plugins are the ones the host knows, whether or not the person left
+    /// them on: a plugin that is off this run still kept files last run, and an
+    /// erase it cannot be asked about must still reach them.
+    fn erase_plugin_conversation_files(&self) -> Vec<String> {
+        let mut failures = Vec::new();
+        for plugin_id in self.inner.plugins.conversation_data_stores() {
+            let Some(directory) = self.inner.store.plugin_data_dir(&plugin_id) else {
+                continue;
+            };
+            failures.extend(erase_conversation_files(&directory));
+        }
+        for failure in &failures {
+            tracing::warn!(
+                failure,
+                "a plugin's conversation file could not be erased, so the erase is partial"
+            );
+        }
+        failures
     }
 
     /// Stops the loops an erasure concerns, and answers the senders that let
@@ -1368,6 +1519,73 @@ fn resume_loops(paused: Vec<oneshot::Sender<()>>) {
     }
 }
 
+/// What one erasure could not finish: the plugins that never confirmed, and the
+/// files that could not be removed.
+#[derive(Debug, Default)]
+struct EraseReport {
+    plugins: Vec<PluginId>,
+    files: Vec<String>,
+}
+
+impl EraseReport {
+    /// Whether everything the erasure promised is done.
+    fn is_empty(&self) -> bool {
+        self.plugins.is_empty() && self.files.is_empty()
+    }
+
+    /// One sentence naming what is left, for the person or the log.
+    fn summary(&self) -> String {
+        let mut left = Vec::new();
+        if !self.plugins.is_empty() {
+            left.push(format!(
+                "these plugins did not confirm: {}",
+                plugin_list(&self.plugins)
+            ));
+        }
+        if !self.files.is_empty() {
+            left.push(format!(
+                "these files could not be removed: {}",
+                self.files.join(", ")
+            ));
+        }
+        left.join("; ")
+    }
+}
+
+/// Removes every child of one plugin's own folder except `settings/`, and
+/// answers what could not be removed.
+///
+/// A folder that does not exist holds nothing conversation-derived, and a child
+/// that cannot be deleted does not stop the rest: what is left is reported as a
+/// partial erase instead of a complete one.
+fn erase_conversation_files(directory: &Path) -> Vec<String> {
+    let mut failures = Vec::new();
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return failures,
+        Err(error) => {
+            failures.push(format!("{}: {error}", directory.display()));
+            return failures;
+        }
+    };
+    for entry in entries.flatten() {
+        if entry.file_name() == SETTINGS_DIR {
+            continue;
+        }
+        let path = entry.path();
+        let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let removed = if is_directory {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(error) = removed {
+            failures.push(format!("{}: {error}", path.display()));
+        }
+    }
+    failures
+}
+
 /// Recomputes the blobs kept alive for one companion from what is stored: the
 /// images its turns since the summary replay, and the ones the stimuli in its
 /// inbox still carry. After an erasure that is nothing.
@@ -1512,6 +1730,7 @@ struct KernelEnvironment {
     store: CoreStore,
     router: Arc<ModelRouter>,
     blobs: Option<Arc<dyn BlobReader>>,
+    stimuli: StimulusHandle,
 }
 
 impl HostContextFactory for KernelEnvironment {
@@ -1521,6 +1740,7 @@ impl HostContextFactory for KernelEnvironment {
             self.router.clone(),
             self.blobs.clone(),
             plugin_id.clone(),
+            self.stimuli.clone(),
         ))
     }
 }

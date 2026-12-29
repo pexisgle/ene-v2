@@ -1915,6 +1915,37 @@ async fn a_plugins_index_answers_short_japanese_and_is_erased_with_the_history()
         .expect("the document is there");
     assert_eq!(read.metadata["kind"], json!("episode"));
 
+    // A companion's search reads the shared documents only when it says so:
+    // `include_shared` is forwarded to the index instead of being dropped.
+    let shared = host
+        .index_search(IndexQuery {
+            text: Some("会議".to_owned()),
+            companion_id: Some(companion.clone()),
+            include_shared: true,
+            limit: 5,
+            ..IndexQuery::default()
+        })
+        .await
+        .expect("the index answers");
+    assert!(
+        shared.iter().any(|hit| hit.id == "setting-1"),
+        "the shared preference is read alongside the companion's own: {shared:?}"
+    );
+
+    let private = host
+        .index_search(IndexQuery {
+            text: Some("会議".to_owned()),
+            companion_id: Some(companion.clone()),
+            limit: 5,
+            ..IndexQuery::default()
+        })
+        .await
+        .expect("the index answers");
+    assert!(
+        private.iter().all(|hit| hit.id != "setting-1"),
+        "a document shared with everyone is left out when it is not asked for: {private:?}"
+    );
+
     // The conversation goes with the history; a setting stays.
     harness
         .kernel

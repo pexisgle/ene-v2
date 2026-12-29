@@ -51,6 +51,7 @@ cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"
 cap-tempfile = "4.0.3"
 clap = { version = "4.6", features = ["derive", "env"] }
+croner = { version = "5", default-features = false, features = ["std", "jiff"] }
 data-url = "0.3"
 directories = "6"
 ene-client-sdk = { path = "crates/ene-client-sdk" }

@@ -874,6 +874,7 @@ async fn run_tool(
                 name,
                 call.function.arguments_value(),
                 Some(frozen.scope().clone()),
+                Some(context.plan.companion_id.clone()),
                 cancel,
             )
             .await
