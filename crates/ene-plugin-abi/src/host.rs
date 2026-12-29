@@ -85,9 +85,14 @@ pub struct IndexDocument {
 /// the two scores merged.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct IndexQuery {
-    /// Only this companion's documents; `None` also reads the shared ones.
+    /// Only this companion's documents, plus the shared ones when
+    /// `include_shared` is set; `None` applies no companion filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_id: Option<CompanionId>,
+    /// Also read the shared (`companion_id: None`) documents alongside the
+    /// companion's own, never another companion's private ones.
+    #[serde(default)]
+    pub include_shared: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,6 +235,10 @@ pub struct PluginToolCall {
     /// The run or turn the call belongs to.
     #[serde(default)]
     pub scope: Option<CallScope>,
+    /// The calling companion, when the kernel knows it from its context; a
+    /// `head_pinned` tool reads it to act for the right companion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_id: Option<CompanionId>,
 }
 
 /// What a `provider/probe` call found out about a connection.
@@ -335,6 +344,11 @@ pub trait HostContext: Send + Sync {
         _query: IndexQuery,
     ) -> BoxFuture<'a, anyhow::Result<Vec<IndexHit>>> {
         Box::pin(async { Err(unsupported("host/index.search")) })
+    }
+
+    /// The host's configured IANA timezone (e.g. `Asia/Tokyo`, or `UTC`).
+    fn host_timezone(&self) -> BoxFuture<'_, anyhow::Result<String>> {
+        Box::pin(async { Ok("UTC".to_owned()) })
     }
 
     /// The plugin's own data directory (`<state>/plugins-data/<id>/`), when
@@ -683,6 +697,21 @@ mod tests {
     }
 
     #[test]
+    fn host_timezone_defaults_to_utc_and_include_shared_to_false() -> anyhow::Result<()> {
+        let context: Arc<dyn HostContext> = Arc::new(StubContext);
+        assert_eq!(block_on(context.host_timezone())?, "UTC");
+        assert!(!IndexQuery::default().include_shared);
+        let query: IndexQuery = serde_json::from_value(serde_json::json!({"limit": 5}))?;
+        assert!(!query.include_shared);
+        assert_eq!(query.companion_id, None);
+        // A tool call that names no companion still deserializes.
+        let call: PluginToolCall =
+            serde_json::from_value(serde_json::json!({"name": "t", "arguments": null}))?;
+        assert_eq!(call.companion_id, None);
+        Ok(())
+    }
+
+    #[test]
     fn a_plugin_that_offers_nothing_answers_none_to_every_contract() {
         let plugin: &dyn HostPlugin = &MinimalPlugin;
         assert_eq!(plugin.descriptor().id.as_str(), "ene.minimal");
@@ -787,6 +816,7 @@ mod tests {
                 name: "t".to_owned(),
                 arguments: Value::Null,
                 scope: None,
+                companion_id: None,
             }))
             .is_err()
         );
@@ -923,6 +953,7 @@ mod tests {
 
         let query = IndexQuery {
             companion_id: Some(CompanionId::from("ene")),
+            include_shared: false,
             text: Some("散歩".to_owned()),
             embedding: None,
             embedding_space_id: None,
@@ -930,6 +961,7 @@ mod tests {
         };
         let value = serde_json::to_value(&query)?;
         assert_eq!(value["limit"], serde_json::json!(5));
+        assert_eq!(value["include_shared"], serde_json::json!(false));
         assert!(value.get("embedding").is_none());
         assert_eq!(serde_json::from_value::<IndexQuery>(value)?, query);
 

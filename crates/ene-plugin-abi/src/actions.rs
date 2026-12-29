@@ -62,6 +62,77 @@ pub mod audit_actions {
     pub const LIST: &str = "audit.list";
 }
 
+/// The typed failure of a standard `action_sets` call. The host translates
+/// it into the HTTP status of the route the call came in on, so a plugin
+/// answers with this instead of a bare string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionError {
+    /// The named item does not exist.
+    NotFound(String),
+    /// The item changed since the caller read it (a stale revision).
+    ChangedElsewhere(String),
+    /// The request itself is unusable.
+    InvalidInput {
+        /// The field that is wrong, when one field is to blame.
+        field: Option<String>,
+        /// What is wrong with the input.
+        message: String,
+    },
+}
+
+impl ActionError {
+    /// A `NotFound` error with `message`.
+    #[must_use]
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::NotFound(message.into())
+    }
+
+    /// A `ChangedElsewhere` error with `message`.
+    #[must_use]
+    pub fn changed_elsewhere(message: impl Into<String>) -> Self {
+        Self::ChangedElsewhere(message.into())
+    }
+
+    /// An `InvalidInput` error blaming `field`.
+    #[must_use]
+    pub fn invalid(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::InvalidInput {
+            field: Some(field.into()),
+            message: message.into(),
+        }
+    }
+
+    /// An `InvalidInput` error no single field is to blame for.
+    #[must_use]
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::InvalidInput {
+            field: None,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ActionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(message) => write!(formatter, "not found: {message}"),
+            Self::ChangedElsewhere(message) => {
+                write!(formatter, "changed elsewhere: {message}")
+            }
+            Self::InvalidInput {
+                field: Some(field),
+                message,
+            } => write!(formatter, "invalid input for {field}: {message}"),
+            Self::InvalidInput {
+                field: None,
+                message,
+            } => write!(formatter, "invalid input: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ActionError {}
+
 /// Which long-term knowledge one memory item belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -107,7 +178,7 @@ pub struct MemoryListRequest {
     pub kind: Option<MemoryKind>,
     #[serde(default)]
     pub companion_id: Option<CompanionId>,
-    #[serde(default)]
+    #[serde(default, alias = "q")]
     pub query: Option<String>,
     #[serde(default)]
     pub limit: Option<u32>,
@@ -390,6 +461,63 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<MemoryListResponse>(value)?,
             response
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn action_error_downcasts_through_anyhow() {
+        let error: anyhow::Error = ActionError::not_found("memory m1").into();
+        assert_eq!(
+            error.downcast_ref::<ActionError>(),
+            Some(&ActionError::NotFound("memory m1".to_owned()))
+        );
+        assert_eq!(error.to_string(), "not found: memory m1");
+
+        let error: anyhow::Error = ActionError::changed_elsewhere("memory m1").into();
+        assert_eq!(
+            error.downcast_ref::<ActionError>(),
+            Some(&ActionError::ChangedElsewhere("memory m1".to_owned()))
+        );
+
+        let error: anyhow::Error = ActionError::invalid("importance", "must be 0..=9").into();
+        assert_eq!(
+            error.downcast_ref::<ActionError>(),
+            Some(&ActionError::InvalidInput {
+                field: Some("importance".to_owned()),
+                message: "must be 0..=9".to_owned(),
+            })
+        );
+        assert_eq!(
+            error.to_string(),
+            "invalid input for importance: must be 0..=9"
+        );
+
+        let error: anyhow::Error = ActionError::invalid_input("bad cursor").into();
+        assert_eq!(
+            error.downcast_ref::<ActionError>(),
+            Some(&ActionError::InvalidInput {
+                field: None,
+                message: "bad cursor".to_owned(),
+            })
+        );
+        assert_eq!(error.to_string(), "invalid input: bad cursor");
+    }
+
+    #[test]
+    fn memory_list_request_accepts_the_q_alias() -> anyhow::Result<()> {
+        let request: MemoryListRequest = serde_json::from_value(json!({"q": "tea"}))?;
+        assert_eq!(request.query, Some("tea".to_owned()));
+        assert_eq!(request.kind, None);
+        // The canonical name keeps working, and serialization uses it.
+        let request: MemoryListRequest = serde_json::from_value(json!({"query": "tea"}))?;
+        assert_eq!(request.query, Some("tea".to_owned()));
+        assert_eq!(
+            serde_json::to_value(MemoryListRequest {
+                query: Some("tea".to_owned()),
+                ..MemoryListRequest::default()
+            })?["query"],
+            json!("tea")
         );
         Ok(())
     }

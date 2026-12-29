@@ -98,7 +98,8 @@ impl PluginIndexDoc {
 /// One search over a plugin's index.
 ///
 /// A query with text and an embedding is a hybrid search: both sides run and
-/// their ranks are fused. One with only one of them is that side alone.
+/// their ranks are fused. One with only one of them is that side alone. One
+/// with neither lists the documents the filters allow, newest first.
 #[derive(Clone, Debug, Default)]
 pub struct PluginIndexQuery {
     /// The full-text query, tokenized here; `None` skips the text side.
@@ -108,8 +109,12 @@ pub struct PluginIndexQuery {
     /// The embedding space of `embedding`, which vector search compares
     /// against.
     pub embedding_space_id: Option<String>,
-    /// Only documents of this companion, when set.
+    /// Only documents of this companion, when set; `None` applies no
+    /// companion filter.
     pub companion_id: Option<CompanionId>,
+    /// Also match the shared (`companion_id IS NULL`) documents alongside
+    /// `companion_id`'s own; another companion's documents never match.
+    pub include_shared: bool,
     /// Only documents of this data class, when set.
     pub data_class: Option<String>,
     /// How many hits to return, clamped to 1..=100; 0 reads as 1.
@@ -313,13 +318,17 @@ impl CoreStore {
     ///
     /// The text side matches the Japanese unigram/bigram index and the vector
     /// side compares cosine similarity in memory; a query with both fuses the
-    /// two rankings with reciprocal rank fusion.
+    /// two rankings with reciprocal rank fusion. A query with neither side
+    /// lists the documents the filters allow, newest first, each scoring 1.0.
     pub async fn search_plugin_index(
         &self,
         plugin_id: &PluginId,
         query: &PluginIndexQuery,
     ) -> Result<Vec<PluginIndexHit>> {
         let limit = query.limit.clamp(1, MAX_HITS) as usize;
+        if query.text.is_none() && query.embedding.is_none() {
+            return self.list_plugin_index(plugin_id, query, limit).await;
+        }
         let text_hits = self.search_plugin_text(plugin_id, query, limit).await?;
         let vector_hits = self.search_plugin_vectors(plugin_id, query, limit).await?;
         let ranked = fuse(
@@ -364,13 +373,21 @@ impl CoreStore {
         };
         let plugin = plugin_id.clone();
         let companion = query.companion_id.as_ref().map(|id| id.as_str().to_owned());
+        let include_shared = query.include_shared;
         let data_class = query.data_class.clone();
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.read(move |connection| {
             let mut statement = connection.prepare(TEXT_SEARCH)?;
             let ids = statement
                 .query_map(
-                    params![tokens, plugin.as_str(), companion, data_class, limit],
+                    params![
+                        tokens,
+                        plugin.as_str(),
+                        companion,
+                        include_shared,
+                        data_class,
+                        limit
+                    ],
                     |row| row.get::<_, String>(0),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -405,8 +422,48 @@ impl CoreStore {
                 .unwrap_or(Ordering::Equal)
                 .then_with(|| left.0.cmp(&right.0))
         });
-        scored.truncate(limit);
+        // Gather beyond the page, like `fuse` does, so the companion and data
+        // class filters of `fetch_documents` still leave a full page of hits.
+        scored.truncate(limit.saturating_mul(CANDIDATE_SLACK));
         Ok(scored)
+    }
+
+    /// List mode: no search side ran, so the documents the filters allow come
+    /// straight from `plugin_index`, newest first, each scoring 1.0.
+    async fn list_plugin_index(
+        &self,
+        plugin_id: &PluginId,
+        query: &PluginIndexQuery,
+        limit: usize,
+    ) -> Result<Vec<PluginIndexHit>> {
+        let plugin = plugin_id.clone();
+        let companion = query.companion_id.as_ref().map(|id| id.as_str().to_owned());
+        let include_shared = query.include_shared;
+        let data_class = query.data_class.clone();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read(move |connection| {
+            let mut statement = connection.prepare(LIST_SEARCH)?;
+            let hits = statement
+                .query_map(
+                    params![
+                        plugin.as_str(),
+                        companion,
+                        include_shared,
+                        data_class,
+                        limit
+                    ],
+                    hit_from_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(hits
+                .into_iter()
+                .map(|mut hit| {
+                    hit.score = 1.0;
+                    hit
+                })
+                .collect())
+        })
+        .await
     }
 
     /// The embeddings of one plugin and embedding space, from the cache when it
@@ -436,16 +493,29 @@ const DOCUMENT_BY_ID: &str = "SELECT id, companion_id, data_class, text, metadat
     FROM plugin_index WHERE plugin_id = ?1 AND id = ?2";
 
 /// The full-text side of a search: the best matching documents of one plugin,
-/// filtered by companion and data class when the query asks for it.
+/// filtered by companion and data class when the query asks for it. With
+/// `include_shared` the shared (`companion_id IS NULL`) documents match
+/// alongside the companion's own.
 const TEXT_SEARCH: &str = "SELECT i.id
     FROM plugin_index_fts
     JOIN plugin_index i ON i.plugin_id = plugin_index_fts.plugin_id
         AND i.id = plugin_index_fts.doc_id
     WHERE plugin_index_fts MATCH ?1
       AND plugin_index_fts.plugin_id = ?2
-      AND (?3 IS NULL OR i.companion_id = ?3)
-      AND (?4 IS NULL OR i.data_class = ?4)
+      AND (?3 IS NULL OR i.companion_id = ?3 OR (?4 AND i.companion_id IS NULL))
+      AND (?5 IS NULL OR i.data_class = ?5)
     ORDER BY bm25(plugin_index_fts)
+    LIMIT ?6";
+
+/// List mode: every document of one plugin the companion, `include_shared`
+/// and data class filters allow, newest first.
+const LIST_SEARCH: &str = "SELECT id, companion_id, data_class, text, metadata_json,
+        embedding_space_id, updated_at
+    FROM plugin_index
+    WHERE plugin_id = ?1
+      AND (?2 IS NULL OR companion_id = ?2 OR (?3 AND companion_id IS NULL))
+      AND (?4 IS NULL OR data_class = ?4)
+    ORDER BY updated_at DESC, id ASC
     LIMIT ?5";
 
 /// The search rows of every plugin, and of one plugin, for an erasure.
@@ -668,10 +738,12 @@ fn fetch_documents(
 
 /// Whether one hit passes the companion and data class a query asks for.
 fn matches_filters(hit: &PluginIndexHit, query: &PluginIndexQuery) -> bool {
-    if let Some(companion) = query.companion_id.as_ref()
-        && hit.companion_id.as_ref() != Some(companion)
-    {
-        return false;
+    if let Some(companion) = query.companion_id.as_ref() {
+        let own = hit.companion_id.as_ref() == Some(companion);
+        let shared = query.include_shared && hit.companion_id.is_none();
+        if !own && !shared {
+            return false;
+        }
     }
     match query.data_class.as_deref() {
         Some(data_class) => hit.data_class == data_class,
@@ -817,6 +889,10 @@ mod tests {
         store.put_plugin_index(&plugin(), &doc, NOW).await
     }
 
+    async fn put_at(store: &CoreStore, doc: PluginIndexDoc, now: &str) -> Result<()> {
+        store.put_plugin_index(&plugin(), &doc, now).await
+    }
+
     #[tokio::test]
     async fn a_document_roundtrips_with_its_vector() -> Result<()> {
         let store = CoreStore::open_in_memory().await?;
@@ -957,8 +1033,11 @@ mod tests {
             .len(),
             0
         );
-        // A query with neither side asks for nothing.
-        assert_eq!(ids_of(&store, &PluginIndexQuery::new(10)).await.len(), 0);
+        // A query with neither side lists every document, newest first.
+        assert_eq!(
+            ids_of(&store, &PluginIndexQuery::new(10)).await,
+            strings(&["meeting", "minutes", "shopping"])
+        );
         Ok(())
     }
 
@@ -991,6 +1070,146 @@ mod tests {
         query.companion_id = None;
         query.data_class = Some(DATA_CLASS_SETTINGS.to_owned());
         assert_eq!(found(&store, &query).await, strings(&["rule"]));
+        Ok(())
+    }
+
+    /// One companion's document, one shared document and another companion's
+    /// document, all matching the same text and embedding space.
+    async fn shared_fixture(store: &CoreStore) -> Result<()> {
+        for doc in [
+            PluginIndexDoc::new("ene-1", "予定を立てる")
+                .of_companion(&companion("ene"))
+                .with_embedding(vec![1.0, 0.0], "space"),
+            PluginIndexDoc::new("shared-1", "予定の作り方").with_embedding(vec![0.9, 0.1], "space"),
+            PluginIndexDoc::new("mio-1", "予定を消す")
+                .of_companion(&companion("mio"))
+                .with_embedding(vec![0.8, 0.2], "space"),
+        ] {
+            put(store, doc).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn include_shared_reads_the_companion_and_shared_documents() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        shared_fixture(&store).await?;
+
+        // Full-text search: the companion's own plus the shared documents,
+        // never the other companion's.
+        let mut query = PluginIndexQuery::full_text("予定", 10);
+        query.companion_id = Some(companion("ene"));
+        query.include_shared = true;
+        assert_eq!(found(&store, &query).await, strings(&["ene-1", "shared-1"]));
+        query.include_shared = false;
+        assert_eq!(found(&store, &query).await, strings(&["ene-1"]));
+        query.companion_id = None;
+        query.include_shared = true;
+        assert_eq!(
+            found(&store, &query).await,
+            strings(&["ene-1", "mio-1", "shared-1"])
+        );
+
+        // Vector search applies the same companion filter.
+        let mut query = PluginIndexQuery::vector(vec![1.0, 0.0], "space", 10);
+        query.companion_id = Some(companion("ene"));
+        query.include_shared = true;
+        assert_eq!(found(&store, &query).await, strings(&["ene-1", "shared-1"]));
+        query.include_shared = false;
+        assert_eq!(found(&store, &query).await, strings(&["ene-1"]));
+
+        // List mode applies it too, ordered by id while the timestamps tie.
+        let mut query = PluginIndexQuery::new(10);
+        query.companion_id = Some(companion("ene"));
+        query.include_shared = true;
+        assert_eq!(
+            ids_of(&store, &query).await,
+            strings(&["ene-1", "shared-1"])
+        );
+        query.include_shared = false;
+        assert_eq!(ids_of(&store, &query).await, strings(&["ene-1"]));
+        query.companion_id = None;
+        query.include_shared = true;
+        assert_eq!(
+            ids_of(&store, &query).await,
+            strings(&["ene-1", "mio-1", "shared-1"])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_mode_orders_by_updated_at_then_id_and_respects_the_limit() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        put_at(
+            &store,
+            PluginIndexDoc::new("b", "二番目"),
+            "2026-01-02T00:00:00Z",
+        )
+        .await?;
+        put_at(
+            &store,
+            PluginIndexDoc::new("a", "同じ時刻"),
+            "2026-01-02T00:00:00Z",
+        )
+        .await?;
+        put_at(
+            &store,
+            PluginIndexDoc::new("c", "最も新しい"),
+            "2026-01-03T00:00:00Z",
+        )
+        .await?;
+
+        // Newest first; one timestamp tie breaks by id ascending.
+        let hits = store
+            .search_plugin_index(&plugin(), &PluginIndexQuery::new(10))
+            .await?;
+        assert_eq!(
+            hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+            ["c", "a", "b"]
+        );
+        assert!(hits.iter().all(|hit| hit.score == 1.0));
+
+        // The limit caps the page.
+        let hits = store
+            .search_plugin_index(&plugin(), &PluginIndexQuery::new(2))
+            .await?;
+        assert_eq!(
+            hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+            ["c", "a"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vector_candidates_survive_the_companion_filter() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        // Three of another companion's vectors outrank the one document this
+        // query may see, so a candidate list truncated to the page would
+        // filter down to nothing.
+        for (id, vector) in [
+            ("mio-1", vec![1.0, 0.0]),
+            ("mio-2", vec![0.99, 0.01]),
+            ("mio-3", vec![0.98, 0.02]),
+        ] {
+            put(
+                &store,
+                PluginIndexDoc::new(id, "予定")
+                    .of_companion(&companion("mio"))
+                    .with_embedding(vector, "space"),
+            )
+            .await?;
+        }
+        put(
+            &store,
+            PluginIndexDoc::new("ene-1", "予定")
+                .of_companion(&companion("ene"))
+                .with_embedding(vec![0.5, 0.5], "space"),
+        )
+        .await?;
+
+        let mut query = PluginIndexQuery::vector(vec![1.0, 0.0], "space", 1);
+        query.companion_id = Some(companion("ene"));
+        assert_eq!(ids_of(&store, &query).await, strings(&["ene-1"]));
         Ok(())
     }
 
