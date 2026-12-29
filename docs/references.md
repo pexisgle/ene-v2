@@ -8,7 +8,7 @@
 <a id="alpha-rig"></a>
 ### ホストカーネルとプラグイン境界（`ene-host-kernel` ＋ `ene-plugin-abi`）
 
-初期検討では `rig-ecs` への全面委譲も比較しましたが、物理（`Host` / `Client`）と論理（`Presence` / `Node`）の分離、統一 `Stimulus` / Attention、薄い安全不変条件と軽量 OS サンドボックス、およびサードパーティ製と同一仕様で差し替え可能な拡張性を両立するため、型付き `CoreCommand` / `CoreEvent` 状態機械を持つ最小マイクロカーネル（`ene-host-kernel`）と汎用プラグイン境界（`ene-plugin-abi`）を採用します。標準機能（承認・記憶・見守り選別・作業戦略・クラウドプロバイダー・ホストツール）とローカル推論 sidecar（`apps/ene-plugin-local-runtime`：制御 `stdio` と推論 HTTP ストリーミングを分離）はすべて `ene-plugin-abi` 越しに接続し、コアに特定プラグイン専用のエンドポイントや非公開経路を作りません。接続・状態同期・停止制御は [全体アーキテクチャ](architecture.md) と [ホスト API](api.md) に定めます。
+初期検討では `rig-ecs` への全面委譲も比較しましたが、物理（`Host` / `Client`）と論理（`Presence` / `Node`）の分離、統一 `Stimulus` / Attention、薄い安全不変条件と軽量 OS サンドボックス、およびサードパーティ製と同一仕様で差し替え可能な拡張性を両立するため、コンパニオンごとの常駐ループを持つ最小マイクロカーネル（`ene-host-kernel`）と汎用プラグイン境界（`ene-plugin-abi`）を採用します。標準機能（承認・記憶・見守り選別・作業戦略・クラウドプロバイダー・ホストツール）とローカル推論 sidecar（`apps/ene-plugin-local-runtime`：制御 `stdio` と推論 HTTP ストリーミングを分離）はすべて `ene-plugin-abi` 越しに接続し、コアに特定プラグイン専用のエンドポイントや非公開経路を作りません。接続・状態同期・停止制御は [全体アーキテクチャ](architecture.md) と [ホスト API](api.md) に定めます。
 
 <a id="alpha-mind"></a>
 ### 人格・心

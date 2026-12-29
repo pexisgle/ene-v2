@@ -55,6 +55,20 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 }
 ```
 
+### 役割ごとの 3 つの契約
+
+プラグインが実装する契約は、役割ごとに 3 つに分けます。1 つのプラグインが複数を実装してもかまいません。どれを実装するかは宣言（`hooks` / `tools`、`providers`、`work_harnesses`）から決まります。使わない契約のメソッドを「未対応」で埋める必要はありません。
+
+| 契約 | 受け持つもの | 使えるコールバック（共通分に加えて） | 標準の例 |
+| --- | --- | --- | --- |
+| `Extension` | フック、ツール、アクション | 過去会話の検索、刺激の発行 | 承認、記憶、見守り、ホストツール |
+| `ModelProvider` | 4 モダリティのモデル呼び出し、モデルと話者の一覧、設定項目の宣言、任意の導入・削除（`model_lifecycle`） | モデル割り当ての依頼（`model_lifecycle` のみ） | クラウドプロバイダー、ローカル推論 |
+| `WorkHarness` | 1 回の `WorkRun` の進め方 | 受け持っている `WorkRun` のツール実行、報告、質問、状態の保存 | 標準の作業ループ、ACP ブリッジ |
+
+- 共通：起動と終了、設定、専用ストレージ、宣言した `model_slots` でのモデル呼び出しは、どの契約でも使えます。
+- フックは 1 つずつ専用の入出力を持つ型付きメソッドにします（例：`before_tool` は `BeforeToolVerdict` だけを返す）。違うフックの戻り値を返す誤りは、組み込みではコンパイル時に、常駐 RPC では受け取るときの検証で分かります。検証に落ちた応答は、そのフックの失敗として扱います。
+- `ModelProvider` の入出力は [モデルとプロバイダーの設計](models.md#modelprovider-の契約) に定めます。
+
 ### オプショナル拡張能力（`capabilities`）
 
 | 能力名 | 宣言する代表プラグイン | 内容（コアとの明示契約） |
@@ -88,8 +102,8 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 | --- | --- | --- | --- |
 | `on_stimulus` | 刺激が Attention 層へ届いた直後 | プライバシーマスク、重複・頻度制御、軽量選別（見守り） | `Continue` / `Mutate(payload_only)` / `Drop`（[捨ててよい種類](core-concepts.md#stimulus-の種類)だけ） |
 | `before_turn` | 対話ターン（または `WorkSession`）のプロンプト構築時 | `Growth`・ユーザー前提メモ・`Mind`・想起 `Memory`・（「手」のみ）`Skill` / `context_memory`・`AmbientState` の注入 | `PromptContribution { static_prefix?, dynamic_tail? }` |
-| `before_tool` | **「手（`WorkSession`）」のすべての外部ツール実行直前**（ホストプラグイン・MCP・Node 共通）。`FrozenCall` に加え読み取り専用の `ToolApprovalContext`（作業セッションの目的と発端 `origin`・直前ステップの観測テキスト／最新 `blob_ids`）を受け取る。「頭」の `head_pinned` ツールでは呼ばれない | 3段承認ゲート（静的ルール → Auto判断LLM → 回答者指定 `Interaction` 待機）、カスタム禁止ルール | `Continue` / `Deny(reason)` / `Suspend(InteractionRequest)` |
-| `after_tool` | ツール実行完了後（「頭」の `head_pinned` ツールを含む） | 監査ログ、メトリクス、観察 | なし（通知のみ） |
+| `before_tool` | **「手（`WorkSession`）」のすべての外部ツール実行直前**（ホストプラグイン・MCP・Node 共通）。`FrozenCall` に加え読み取り専用の `ToolApprovalContext`（作業セッションの目的と発端 `origin`・直前ステップの観測テキスト／最新 `blob_ids`）を受け取る。「頭」の `head_pinned` ツールでは呼ばれない | 3段承認ゲート（静的ルール → Auto判断LLM → 回答者を指定した確認）、カスタム禁止ルール | `Allow` / `Ask(AskRequest)` / `Deny(reason)` |
+| `after_tool` | ツール実行完了後（「頭」の `head_pinned` ツールを含む）、および拒否・取り消しで実行しなかったとき（結果に区別を付ける） | 監査ログ、メトリクス、観察 | なし（通知のみ） |
 | `on_compact` | バックグラウンド会話圧縮の実行時（**コアの要約生成と並列に発火**）。対象メッセージ範囲 ID と、発言ごとの ID を付けた生ログ断片を受け取る | エピソード記憶・`Mind`・ユーザー前提メモの抽出整理、長期熟成 `Slow Reflection`（ID 範囲に基づく冪等更新） | `Ok` / `Err` |
 | `on_action` | 設定・管理画面やクライアントから `POST /v1/plugins/{id}/action` が呼ばれたとき | プラグイン固有のリソース取得・編集（記憶・心・`SKILL.md` 一覧管理、監査ログ取得等） | 任意の JSON 応答 |
 | `on_history_erased` | 履歴の全消去（`POST /v1/history/erase`）またはプラグインデータ初期化（`DELETE /v1/plugins/{id}/data`）のとき | プラグイン側ストレージからの物理消去。`scope` が `conversation`（履歴の全消去）なら会話由来のデータだけ、`all`（データ初期化）ならすべてを消す | `Ok` / `Err` |
@@ -103,20 +117,38 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 
 ### 3-2. コアが強制する安全不変条件
 
-承認の方針自体はプラグイン（高速静的ルール＋Auto判断LLM）と「頭」の判断が担い、普段の利用者に承認を意識させません。その前提として、`ene-host-kernel` は次の 5 つの不変条件を強制します。フックは `priority` の小さい順（同値はプラグイン ID 昇順）に実行します（OS サンドボックスは各ツール／Node 実装が備える補助機構です）。
+承認の方針自体はプラグイン（高速静的ルール＋Auto判断LLM）と「頭」の判断が担い、普段の利用者に承認を意識させません。その前提として、`ene-host-kernel` は次の 5 つの不変条件を強制します。`on_stimulus` は `priority` の小さい順（同値はプラグイン ID 昇順）に前の結果を引き継いで実行します。`before_tool` の結果は実行の順番によりません（OS サンドボックスは各ツール／Node 実装が備える補助機構です）。
 
-1. 拒否権（Veto）：`before_tool` の戻り値は `Continue` / `Deny` / `Suspend` のみです。1 つでも `Deny` が返った時点で即座に拒否確定となり、後続フックが許可へ上書きすることはできません。
+1. 拒否権（Veto）：`before_tool` の戻り値は `Allow` / `Ask` / `Deny` のみで、コアは全フックの判定のうち最も厳しいものを採ります。1 つでも `Deny` があれば拒否が確定し、ほかのフックの許可や、利用者・「頭」の回答でも覆りません。
 2. Fail-Closed 区分：利用者が有効にしているプラグインの `critical: true` フック（例：承認プラグイン）が応答できないときは処理を進めません（`before_tool` は `Deny`）。一方、見守り選別などの `critical: false`（`advisory`）フックは一時的な未起動やタイムアウト時も警告ログを出して続行します。詳細は [3-5](#3-5-有効な-critical-プラグインが落ちているときの扱い) に示します。
 3. 実行引数の凍結と観測文脈の読み取り付与：フック鎖へ入る前に「対象（Node / プラグイン ID）・ツール名・正規化済み引数・実行スコープ」を `FrozenCall` として固定し、フック通過後に引数が差し替わらないことを保証します。あわせて `before_tool` には直前ステップの画面情報や作業の目的・発端（`ToolApprovalContext`）を読み取り専用で添え、1 往復のまま高精度な自動スクリーニングを可能にします。
 4. プラグイン管理境界と `on_stimulus` 改ざん禁止：プラグイン自体の導入・有効化・設定変更・データ消去は `presence` ロールの HTTP API のみが受け付け、AI のツールとしては公開しません。また `on_stimulus` の `Mutate` は本文のマスク・要約・メタデータ付与のみを許し、`kind`（`user.text` への偽装等）・`source`・`urgency` の上位昇格は拒否します。確認への返事はフックを通す前の原文で受け取ります。
-5. 回答者の区別：確認要求の `answerer` が `user` のものは、利用者本人のカード操作か、確認を出した後に届いた本人の発言（`user.text`）の ID がなければ通しません。`companion` のものは「頭」が会話文脈から代わりに答えられます。どちらにするかは確認を出すフックが決めます。
+5. 回答者の区別：確認要求の `answerer` が `user` のものは、利用者本人のカード操作か、確認を出した後に届いた本人の発言（`user.text`）の ID がなければ通しません。`companion` のものは「頭」が会話文脈から代わりに答えられます。どちらにするかは確認を出すフックが決め、フックの間で分かれたときは `user` を採ります。
 
-### 3-3. 汎用 `Suspend`（`Interaction` 待機）と 3 段承認の連携
+### 3-3. 判定のまとめ方と確認待ち
 
-1. `before_tool` フック（標準は `ene-plugin-approval`）が、①高速静的ルール と ②Auto判断LLM（`approval.decision` → ホスト共通 `decision` → ホスト既定 `Language`、`policy_note` と `ToolApprovalContext` を参照）で即通過できない操作についてのみ `Suspend(InteractionRequest)` を返します。要求には誰が答えるべきか（`answerer: companion | user`）を付け、カーネルは `FrozenCall` と `WorkHarness` のチェックポイント状態と共に DB へ保存します。
+コアは `before_tool` の判定を、`Allow` ＜ `Ask`（`companion`）＜ `Ask`（`user`）＜ `Deny` の順に厳しいものとして 1 つにまとめます。確認カード・保存・再開はコアが受け持ち、フックは判定だけを返します。
+
+| まとめた判定 | コアの動き |
+| --- | --- |
+| `Allow` | そのまま実行する |
+| `Ask` | 確認を出し、回答を待つ |
+| `Deny` | 実行せず、理由を「手」へ返す |
+
+- `Ask` には、尋ねる理由、答えるべき人（`answerer` が `companion` か `user`）、まとめて許可できる範囲（あれば）を付けます。複数のフックが `Ask` を返したら、理由を並べて 1 回だけ尋ねます。
+- 許可の回答を受けたら、コアは実行の直前に、同じ `FrozenCall` でもう一度全フックを呼びます。このとき `ToolApprovalContext` に、誰がどの選択肢で答えたかを添えます。
+  - フックはここで、一時許可や「次回から常に許可」を自分のストレージへ保存します。回答を受け取るための専用メソッドはありません。
+  - 答えた人の範囲に収まる `Ask` は、回答済みとして扱います。`companion` の回答の後で `user` の `Ask` が出たときだけ、本人へ尋ね直します。
+  - `Deny` と、落ちている `critical` フックは、ここでも実行を止めます。待っている間に設定が変わっても、再起動をまたいでも、不変条件 1 と 2 が保たれます。
+- 断られたとき、または元の作業が終わったときは実行せず、`after_tool` で知らせます。
+
+#### 標準の 3 段承認との対応
+
+
+1. `before_tool` フック（標準は `ene-plugin-approval`）が、①高速静的ルール と ②Auto判断LLM（`approval.decision` → ホスト共通 `decision` → ホスト既定 `Language`、`policy_note` と `ToolApprovalContext` を参照）で即通過できない操作についてのみ `Ask` を返します。カーネルは `FrozenCall` と `WorkHarness` のチェックポイント状態と共に DB へ保存します。
 2. `companion` は Auto判断LLM が「確認が必要だが、会話文脈で既に指示・同意されている可能性がある」と判定したケースです。カーネルは会話文脈を持つ「頭」に別呼び出しで確認を求め、直近の会話ですでに利用者が同意していれば「頭」が `answer_interaction` で裏側承認して続行させます（「頭」へ判断が回る回数自体を最小化します）。同意が見当たらないか迷うときは `user` に切り替えます。判定モデルが答えなかった操作のうち、危険度が `external` でないものもここへ回します。
 3. `user` はメール送信・SNS 投稿・決済・重要削除など、必ず利用者本人の意思確認を要する操作に使います。`approval_ui: true` の Presence へ `interaction.open` カードを出しつつ、コンパニオン自身の言葉で尋ねます（Node には `state.guard` `{ "interaction_pending": true }` のみを通知します）。利用者はカードを押すか、声・文字で自由に答えます。「頭」は返答の意味を読み取り、根拠にした発言の ID を添えて `answer_interaction` を呼びます。
-4. カーネルが回答者を確かめ、フックの `resume_interaction(interaction_id, outcome)`（`FrozenCall` と `InteractionRequest` を含むため再起動後も復元可能）を呼びます。フックは広いスコープ（フォルダー単位・コマンドプレフィックス単位・アプリ単位・MCP サーバー単位）の一時許可またはルール保存を行って `WorkSession` を再開します。
+4. カーネルが回答者を確かめ、回答を添えて `before_tool` をもう一度通します。承認プラグインはここで、広いスコープ（フォルダー単位・コマンドプレフィックス単位・アプリ単位・MCP サーバー単位）の一時許可またはルールを保存し、判定モデルを呼ばずに `Allow` を返します。カーネルは `FrozenCall` を実行し、`WorkSession` を続けます。
 
 ### 3-4. `before_turn` の構造化 2 スロット（プロンプトキャッシュ保護）
 
@@ -132,7 +164,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 | --- | --- | --- |
 | オフ、または未導入 | — | そのフックなしで進める。**承認プラグインをオフにすると、確認なしで実行する** |
 | オン | 正常 | フックの判断に従う |
-| オン | 正常だが、フックの中で使う判定モデルが答えない（時間切れ・接続エラー・未起動） | フックが `Suspend` を返し、`companion` か `user` の確認へ回す（[作業実行の設計](work.md#3-2-標準承認プラグインene-plugin-approvalの-3-段-auto-first-仕様)） |
+| オン | 正常だが、フックの中で使う判定モデルが答えない（時間切れ・接続エラー・未起動） | フックが `Ask` を返し、`companion` か `user` の確認へ回す（[作業実行の設計](work.md#3-2-標準承認プラグインene-plugin-approvalの-3-段-auto-first-仕様)） |
 | オン | 起動中・クラッシュ・フック自体のタイムアウト・読み込み失敗・再起動の中止 | **実行しない** |
 
 - フックの中でモデルを呼ぶプラグインは、モデルの待ち時間をフックの `timeout_ms` より短く切り、答えがないときの戻り値を自分で決めます。モデルの混雑を、プラグインの故障として扱わせないためです。
@@ -186,7 +218,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 `ene-plugin-abi` の内部契約を 1 つに固定したうえで、用途に応じた実行アダプターを提供します。
 
 ### 5-1. 組み込み Rust プラグイン（標準同梱）
-標準のコア周辺機能はそれぞれ独立した Rust クレートとして `HostPlugin` trait を実装し、`apps/ene-host` で配線します。ワークスペース内で依存してよいのは `ene-plugin-abi` と、汎用インフラ部品の `ene-workspace` / `ene-sidecar` だけです。カーネル内部へ依存できないため、標準機能だけの近道は作れません。
+標準のコア周辺機能はそれぞれ独立した Rust クレートとして、[3 つの契約](#役割ごとの-3-つの契約)のうち必要な trait を実装し、`apps/ene-host` で配線します。ワークスペース内で依存してよいのは `ene-plugin-abi` と、汎用インフラ部品の `ene-workspace` / `ene-sidecar` だけです。カーネル内部へ依存できないため、標準機能だけの近道は作れません。
 
 | 標準プラグインクレート | 主な役割 |
 | --- | --- |
@@ -201,8 +233,18 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 ローカル推論ランタイム（`apps/ene-plugin-local-runtime`）およびサードパーティの高機能 Host プラグインは、常駐 sidecar プロセスとして起動し、`stdin` / `stdout` 上で双方向の JSON-RPC 2.0（1 行 1 JSON の NDJSON）を話します（`stderr` は構造化ログ専用）。従来の「イベントごとの OS プロセス起動」は廃止します。
 
 - 双方向 JSON-RPC 契約（制御プレーン）では次のメソッドを使います。
-  - Host → Plugin：`plugin/initialize`, `plugin/shutdown`, `hook/invoke`, `hook/resume_interaction`, `tool/call`, `action/invoke`, `provider/open`, `provider/lifecycle`, `work/{start,input,cancel}`（`work_harnesses` を宣言したプラグインのみ）。
-  - Plugin → Host（コアコールバック）：`host/storage.{get,set,delete,list}`, `host/model.call`（宣言済み `model_slots` 経由の推論依頼。[共通の型](models.md#7-1-呼び出しと応答)でやり取りする。`priority: "interactive"|"work"|"background"` 埋め込み時の `purpose: "query"|"document"`、ローカルの接続だけを使う `local_only` を指定可）, `host/history.search`（該当キャラの `companion_timeline` 上の読み取り専用過去会話検索）, `host/stimulus.emit`（`stimulus_sources: true` のみ）, `host/model_assignments.apply`（`model_lifecycle` 能力のみ）, `host/tool.{search,load,call}` と `host/work.{report,ask,save_state,finish}`（実行中の作業を受け持つプラグインのみ）。
+  - 共通
+    - Host → Plugin：`plugin/initialize`, `plugin/shutdown`。
+    - Plugin → Host：`host/storage.{get,set,delete,list}`, `host/model.call`（宣言済み `model_slots` 経由の推論依頼。[共通の型](models.md#7-1-呼び出しと応答)でやり取りする。`priority: "interactive"|"work"|"background"` 埋め込み時の `purpose: "query"|"document"`、ローカルの接続だけを使う `local_only` を指定可）。
+  - `Extension`
+    - Host → Plugin：`hook/<フック名>`（フックごとに入出力の形が決まる）, `tool/call`, `action/invoke`。
+    - Plugin → Host：`host/history.search`（該当キャラの `companion_timeline` 上の読み取り専用過去会話検索）, `host/stimulus.emit`（`stimulus_sources: true` のみ）。
+  - `ModelProvider`
+    - Host → Plugin：`provider/open`, `provider/lifecycle`（`model_lifecycle` 能力のみ）。
+    - Plugin → Host：`host/model_assignments.apply`（`model_lifecycle` 能力のみ）。
+  - `WorkHarness`
+    - Host → Plugin：`work/{start,input,cancel}`。
+    - Plugin → Host：`host/tool.{search,load,call}`, `host/work.{report,ask,save_state,finish}`（実行中の作業を受け持つ間のみ）。
 - 制御とデータプレーンの分離（パイプ詰まり防止）のため、LLM トークンストリーム・24 kHz TTS 音声・16 kHz STT 音声・画像埋め込みなどの連続データを単一の `stdio` NDJSON パイプへ詰め込む Head-of-Line Blocking や Base64 変換負荷を避け、`ene-plugin-local-runtime` 等のプロバイダープラグインは `provider/open` で `http://127.0.0.1:<port>`（一時 API キー付きのローカル HTTP エンドポイント）を返し、実データのストリーミングはホストからローカル HTTP へ直接接続します（軽量テキストのみの独自外部プロバイダー向けに `stream/chunk` 通知も利用可能とします）。
 
 ### 5-3. 宣言型 MCP ラッパー形式（`mcp_servers` ＋ `settings`）
@@ -272,7 +314,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 | Plugin → Host | `host/tool.call` | ツールを実行する。Host プラグイン・MCP・`Node` のどれでも、フックと承認を通る |
 | Plugin → Host | `host/tool.search` / `host/tool.load` | 段階的開示で、必要なツールを探して読み込む |
 | Plugin → Host | `host/work.report` / `host/work.ask` | 途中経過を伝える／利用者へ質問する。どちらも「頭」がコンパニオンの言葉で伝える |
-| Plugin → Host | `host/work.save_state` | 次の `WorkRun` や再起動の後へ引き継ぐ状態を保存する（`host/tool.call` が `Suspend` 確認待ちに入った際は、同一ステップ内の確定済み並列 `tool_calls` 結果を含むチェックポイント保存を必須とする） |
+| Plugin → Host | `host/work.save_state` | 次の `WorkRun` や再起動の後へ引き継ぐ状態を保存する（`host/tool.call` が確認待ちに入った際は、同一ステップ内の確定済み並列 `tool_calls` 結果を含むチェックポイント保存を必須とする） |
 | Plugin → Host | `host/work.finish` | 結果を返して `WorkRun` を終える |
 
 - モデルは `host/model.call` で使います。API キーはプラグインへ渡しません。応答で受け取った部品は、推論と `provider_data` も含めて、そのまま次の呼び出しへ渡します（[推論の持ち回り](models.md#7-2-推論の持ち回り)）。
