@@ -21,15 +21,18 @@ pub mod error;
 pub mod models;
 pub mod plugins;
 pub mod prompt;
+mod resident;
 pub mod state;
 
 use crate::{
     clock::now_iso8601,
+    dialogue::TurnPlan,
     models::{
         ModelRouter, StoredConnection, StoredModelAssignment, delete_connection, list_connections,
         list_model_assignments, put_connection, put_model_assignments, query_usage,
     },
     plugins::{HostContextFactory, KernelHostContext, OnStimulusOutcome, PluginRegistry},
+    resident::{Move, Order, StopTarget},
     state::CoreState,
 };
 use ene_domain::{
@@ -38,7 +41,7 @@ use ene_domain::{
     safety::{
         Answerer, FrozenCall, InteractionRequest, Stimulus, StimulusKind, ToolApprovalContext,
     },
-    types::SpeakerKind,
+    types::{SpeakerKind, Urgency},
 };
 use ene_plugin_abi::{
     host::{HostContext, HostPlugin, ProviderProbeResult},
@@ -50,6 +53,7 @@ use ene_store::{
     credentials::SecretStore,
     timeline::{HistoryPage, NewMessage, StoredMessage},
     usage::UsageRow,
+    work::NewInboxItem,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
@@ -60,7 +64,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub use error::{KernelError, KernelResult};
@@ -88,22 +92,17 @@ pub(crate) struct KernelInner {
     pub(crate) state: Mutex<CoreState>,
     pub(crate) plugins: Arc<PluginRegistry>,
     pub(crate) router: Arc<ModelRouter>,
-    turns: Mutex<BTreeMap<TurnId, RunningTurn>>,
+    /// The mailbox of each companion's resident loop.
+    pub(crate) loops: Mutex<BTreeMap<CompanionId, mpsc::UnboundedSender<Order>>>,
     pub(crate) events: broadcast::Sender<SequencedEvent>,
     compacting: Mutex<BTreeSet<CompanionId>>,
     /// Counts every erase of conversation data, so a summary computed before one
     /// is thrown away instead of describing a history that no longer exists.
     erase_generation: AtomicU64,
-    /// Held while one stimulus is accepted, and while the history is erased or a
-    /// companion is deleted, so neither lands in the middle of the other.
+    /// Held while one stimulus is accepted, so a message sent twice at once is
+    /// saved once, and while an erasure runs, so nothing is saved in the middle
+    /// of it and two erasures never pause loops in opposite orders.
     accepting: tokio::sync::Mutex<()>,
-}
-
-/// One dialogue turn in flight, and the token that stops it.
-struct RunningTurn {
-    companion_id: CompanionId,
-    utterance_id: UtteranceId,
-    cancel: CancellationToken,
 }
 
 impl KernelInner {
@@ -130,59 +129,6 @@ impl KernelInner {
         if self.events.send(event).is_err() {
             tracing::debug!("no client is listening for kernel events");
         }
-    }
-
-    fn register_turn(
-        &self,
-        turn_id: &TurnId,
-        companion_id: &CompanionId,
-        utterance_id: &UtteranceId,
-    ) -> CancellationToken {
-        let cancel = CancellationToken::new();
-        self.turns.lock().insert(
-            turn_id.clone(),
-            RunningTurn {
-                companion_id: companion_id.clone(),
-                utterance_id: utterance_id.clone(),
-                cancel: cancel.clone(),
-            },
-        );
-        cancel
-    }
-
-    /// Forgets a turn that ended, on the running map and in the core state, so a
-    /// companion called afterwards is never handed the text of a turn that is
-    /// already over.
-    pub(crate) fn finish_turn(&self, turn_id: &TurnId) {
-        self.turns.lock().remove(turn_id);
-        self.with_state(|state| state.end_turn(turn_id));
-    }
-
-    /// Takes one turn out of the running ones and answers whether it was the
-    /// last one its utterance had. Two turns failing together cannot both take
-    /// the other for one that still answers.
-    pub(crate) fn was_last_turn_of(&self, turn_id: &TurnId, utterance_id: &UtteranceId) -> bool {
-        let mut turns = self.turns.lock();
-        turns.remove(turn_id);
-        !turns
-            .values()
-            .any(|turn| &turn.utterance_id == utterance_id)
-    }
-
-    /// Stops every turn the filter accepts and answers how many were stopped.
-    fn stop_turns(&self, keep: impl Fn(&RunningTurn) -> bool) -> usize {
-        let mut turns = self.turns.lock();
-        let stopped: Vec<TurnId> = turns
-            .iter()
-            .filter(|(_, turn)| keep(turn))
-            .map(|(turn_id, _)| turn_id.clone())
-            .collect();
-        for turn_id in &stopped {
-            if let Some(turn) = turns.remove(turn_id) {
-                turn.cancel.cancel();
-            }
-        }
-        stopped.len()
     }
 
     fn claim_compaction(&self, companion_id: &CompanionId) -> bool {
@@ -276,10 +222,14 @@ impl Kernel {
             router: router.clone(),
         }));
         let mut state = CoreState::new(uuid::Uuid::new_v4().to_string());
-        for companion in store.list_companions().await? {
+        let companions = store.list_companions().await?;
+        for companion in &companions {
+            // Nobody is connected yet, so a companion left on a device that
+            // never comes back is placed on the next presence instead of
+            // staying stuck where it was.
             state.set_residency(
-                companion.id,
-                companion.presence_client_id,
+                companion.id.clone(),
+                None,
                 companion.presence_epoch,
                 companion.dismissed,
             );
@@ -292,20 +242,22 @@ impl Kernel {
             Err(error) => tracing::warn!(%error, "the turns of the previous run stay open"),
         }
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
-        Ok(Self {
-            inner: Arc::new(KernelInner {
-                store,
-                secrets,
-                state: Mutex::new(state),
-                plugins,
-                router,
-                turns: Mutex::new(BTreeMap::new()),
-                events,
-                compacting: Mutex::new(BTreeSet::new()),
-                erase_generation: AtomicU64::new(0),
-                accepting: tokio::sync::Mutex::new(()),
-            }),
-        })
+        let inner = Arc::new(KernelInner {
+            store,
+            secrets,
+            state: Mutex::new(state),
+            plugins,
+            router,
+            loops: Mutex::new(BTreeMap::new()),
+            events,
+            compacting: Mutex::new(BTreeSet::new()),
+            erase_generation: AtomicU64::new(0),
+            accepting: tokio::sync::Mutex::new(()),
+        });
+        for companion in companions {
+            resident::spawn(&inner, companion.id);
+        }
+        Ok(Self { inner })
     }
 
     /// The four-modality router, for the host app to reach directly.
@@ -353,6 +305,7 @@ impl Kernel {
             let companion_id = character.id;
             self.inner
                 .with_state(|state| state.set_residency(companion_id.clone(), None, 0, false));
+            resident::spawn(&self.inner, companion_id.clone());
             created.push(companion_id);
         }
         Ok(created)
@@ -362,11 +315,14 @@ impl Kernel {
     pub async fn connect_client(&self, hello: ClientHello) -> KernelResult<Vec<CompanionId>> {
         let client_id = hello.client_id.clone();
         let events = self.inner.with_state(|state| state.connect_client(&hello));
-        let placed = placed_companions(&events);
-        self.persist_residency(&placed, Some(&client_id), false)
-            .await;
         self.inner.emit_all(events);
-        Ok(placed)
+        self.move_every_companion(&Move::PlaceIfUnheld {
+            client_id: client_id.clone(),
+        })
+        .await;
+        Ok(self
+            .inner
+            .with_state(|state| state.companions_on(&client_id)))
     }
 
     /// Replaces what a connected client declares, without moving a companion.
@@ -388,13 +344,13 @@ impl Kernel {
 
     /// Forgets a client and frees the companions that were on it.
     pub async fn disconnect_client(&self, client_id: &ClientId) -> KernelResult<()> {
-        let freed = self
-            .inner
-            .with_state(|state| state.companions_on(client_id));
+        self.move_every_companion(&Move::Vacate {
+            client_id: client_id.clone(),
+        })
+        .await;
         let events = self
             .inner
             .with_state(|state| state.disconnect_client(client_id));
-        self.persist_residency(&freed, None, false).await;
         self.inner.emit_all(events);
         Ok(())
     }
@@ -425,13 +381,13 @@ impl Kernel {
         client_id: &ClientId,
         companion_id: &CompanionId,
     ) -> KernelResult<CompanionCall> {
-        let call = self
-            .inner
-            .with_state(|state| state.call_companion(client_id, companion_id))?;
-        self.persist_residency(std::slice::from_ref(companion_id), Some(client_id), false)
-            .await;
-        self.inner.emit_all(call.events.clone());
-        Ok(call)
+        self.move_companion(
+            companion_id,
+            Move::Call {
+                client_id: client_id.clone(),
+            },
+        )
+        .await
     }
 
     /// Puts a companion to rest until it is called again.
@@ -440,17 +396,15 @@ impl Kernel {
         client_id: &ClientId,
         companion_id: &CompanionId,
     ) -> KernelResult<u64> {
-        let events = self
-            .inner
-            .with_state(|state| state.dismiss_companion(client_id, companion_id))?;
-        self.persist_residency(std::slice::from_ref(companion_id), None, true)
-            .await;
-        self.inner.emit_all(events);
-        Ok(self.inner.with_state(|state| {
-            state
-                .residency_of(companion_id)
-                .map_or(0, |residency| residency.presence_epoch)
-        }))
+        Ok(self
+            .move_companion(
+                companion_id,
+                Move::Dismiss {
+                    client_id: client_id.clone(),
+                },
+            )
+            .await?
+            .presence_epoch)
     }
 
     /// The kernel's events, for the host app to fan out to its clients.
@@ -472,21 +426,40 @@ impl Kernel {
         }
     }
 
-    async fn persist_residency(
+    /// Every companion that has a loop, in id order.
+    fn companions(&self) -> Vec<CompanionId> {
+        self.inner.loops.lock().keys().cloned().collect()
+    }
+
+    /// Sends one order to a companion's loop, if it is still there.
+    fn send_order(&self, companion_id: &CompanionId, order: Order) -> bool {
+        self.inner
+            .loops
+            .lock()
+            .get(companion_id)
+            .is_some_and(|loops| loops.send(order).is_ok())
+    }
+
+    /// Asks one loop to move its companion, and waits for the answer.
+    async fn move_companion(
         &self,
-        companions: &[CompanionId],
-        client_id: Option<&ClientId>,
-        dismissed: bool,
-    ) {
-        for companion_id in companions {
-            if let Err(error) = self
-                .inner
-                .store
-                .set_companion_presence(companion_id, client_id, dismissed, &now_iso8601())
-                .await
-            {
-                // The in-memory state stays authoritative; the row is a mirror.
-                tracing::warn!(%error, companion = %companion_id, "the companion presence was not saved");
+        companion_id: &CompanionId,
+        change: Move,
+    ) -> KernelResult<CompanionCall> {
+        let (done, answer) = oneshot::channel();
+        if !self.send_order(companion_id, Order::Move { change, done }) {
+            return Err(KernelError::not_found(format!("companion {companion_id}")));
+        }
+        answer
+            .await
+            .map_err(|_| KernelError::unavailable(format!("the loop of {companion_id} ended")))?
+    }
+
+    /// Sends one move to every loop, and waits for each to apply it.
+    async fn move_every_companion(&self, change: &Move) {
+        for companion_id in self.companions() {
+            if let Err(error) = self.move_companion(&companion_id, change.clone()).await {
+                tracing::debug!(%error, "a companion loop was already gone");
             }
         }
     }
@@ -510,7 +483,8 @@ impl Kernel {
             .await?;
         if expected_revision == 0 {
             self.inner
-                .with_state(|state| state.set_residency(companion_id, None, 0, false));
+                .with_state(|state| state.set_residency(companion_id.clone(), None, 0, false));
+            resident::spawn(&self.inner, companion_id);
         }
         Ok(revision)
     }
@@ -521,22 +495,19 @@ impl Kernel {
         companion_id: &CompanionId,
         delete_shared_messages: bool,
     ) -> KernelResult<()> {
-        self.stop_turn(companion_id).await;
-        let _accepting = self.inner.accepting.lock().await;
-        // A turn still finishing, and a summary being written, must not write
-        // into the data that is about to go: the generation moves first.
-        self.inner.bump_erase_generation();
-        self.inner
-            .store
-            .delete_companion(companion_id, delete_shared_messages, &now_iso8601())
-            .await?;
-        self.inner
-            .with_state(|state| state.forget_companion(companion_id));
+        let accepting = self.inner.accepting.lock().await;
+        let scope = if delete_shared_messages {
+            None
+        } else {
+            Some(companion_id)
+        };
+        let paused = self.pause_loops(scope).await;
         let unfinished = self
-            .inner
-            .plugins
-            .run_on_companion_deleted(companion_id, &CancellationToken::new())
+            .delete_companion_rows(companion_id, delete_shared_messages)
             .await;
+        resume_loops(paused);
+        drop(accepting);
+        let unfinished = unfinished?;
         if unfinished.is_empty() {
             Ok(())
         } else {
@@ -545,6 +516,29 @@ impl Kernel {
                 plugin_list(&unfinished)
             )))
         }
+    }
+
+    /// Deletes the companion's rows and tells the plugins, answering what did
+    /// not confirm.
+    async fn delete_companion_rows(
+        &self,
+        companion_id: &CompanionId,
+        delete_shared_messages: bool,
+    ) -> KernelResult<Vec<PluginId>> {
+        self.inner.bump_erase_generation();
+        self.inner
+            .store
+            .delete_companion(companion_id, delete_shared_messages, &now_iso8601())
+            .await?;
+        self.inner
+            .with_state(|state| state.forget_companion(companion_id));
+        // The sender goes too, and its loop ends with the channel.
+        self.inner.loops.lock().remove(companion_id);
+        Ok(self
+            .inner
+            .plugins
+            .run_on_companion_deleted(companion_id, &CancellationToken::new())
+            .await)
     }
 
     /// Every provider connection, in id order.
@@ -720,11 +714,18 @@ impl Kernel {
         }
         let utterance_id = UtteranceId::new_uuid();
         let targets = self.targets(client_id, &stimulus)?;
+        // A companion no loop holds is refused before the words are saved.
+        if let Some(missing) = targets
+            .iter()
+            .find(|companion_id| !self.inner.loops.lock().contains_key(companion_id))
+        {
+            return Err(KernelError::not_found(format!("companion {missing}")));
+        }
         let said = if stimulus.kind == StimulusKind::UserText {
-            Some(
+            Some(Arc::new(
                 self.save_user_words(client_id, &stimulus, &utterance_id, &targets)
                     .await?,
-            )
+            ))
         } else {
             None
         };
@@ -744,30 +745,85 @@ impl Kernel {
                 dropped: true,
             });
         }
-        if stimulus.urgency >= ene_domain::types::Urgency::Interrupt {
-            for companion_id in &targets {
-                self.stop_turn(companion_id).await;
-            }
+        if stimulus.kind == StimulusKind::UserText {
+            // The person's words are answered whatever a client or a hook said.
+            stimulus.urgency = Urgency::Interrupt;
         }
-        let context = StimulusRecord {
+        let images = if stimulus.blob_ids.is_empty() {
+            Vec::new()
+        } else {
+            images
+        };
+        let record = StimulusRecord {
             client_id,
             stimulus: &stimulus,
             utterance_id: &utterance_id,
-            said: said.as_ref(),
-            // A hook may have dropped the blobs.
-            images: if stimulus.blob_ids.is_empty() {
-                Vec::new()
-            } else {
-                images
-            },
+            said: said.clone(),
         };
-        for companion_id in targets {
-            self.spawn_turn(context.plan(&self.inner, companion_id));
+        let plans: Vec<TurnPlan> = targets
+            .into_iter()
+            .map(|companion_id| record.plan(&self.inner, companion_id, &images))
+            .collect();
+        // Only the plans a loop accepted may still answer, so this one lets go
+        // before any of them is handed over.
+        drop(record);
+        drop(said);
+        let mut taken = false;
+        for plan in plans {
+            let companion_id = plan.companion_id.clone();
+            if stimulus.urgency == Urgency::Queue {
+                self.enqueue_stimulus(&companion_id, &stimulus, &images)
+                    .await?;
+                if self.send_order(&companion_id, Order::Inbox) {
+                    taken = true;
+                }
+                continue;
+            }
+            let (accepted, answer) = oneshot::channel();
+            if !self.send_order(
+                &companion_id,
+                Order::Stimulus {
+                    plan,
+                    urgency: stimulus.urgency,
+                    accepted,
+                },
+            ) {
+                continue;
+            }
+            if let Ok(true) = answer.await {
+                taken = true;
+            }
         }
         Ok(StimulusAccepted {
             utterance_id,
-            dropped: false,
+            dropped: !taken,
         })
+    }
+
+    /// Writes one queued stimulus into the inbox its loop reads, before the
+    /// loop is nudged.
+    async fn enqueue_stimulus(
+        &self,
+        companion_id: &CompanionId,
+        stimulus: &Stimulus,
+        images: &[ChatImage],
+    ) -> KernelResult<()> {
+        let payload = serde_json::to_string(&(stimulus, images))
+            .map_err(|error| KernelError::internal(error.to_string()))?;
+        Ok(self
+            .inner
+            .store
+            .enqueue_inbox_item(
+                &NewInboxItem {
+                    id: format!("{}:{companion_id}", stimulus.id),
+                    companion_id: companion_id.clone(),
+                    kind: "stimulus".to_owned(),
+                    payload_json: payload,
+                    ttl_at: None,
+                },
+                &now_iso8601(),
+            )
+            .await?)
     }
 
     /// Writes what the person said into the timeline of everyone present.
@@ -803,10 +859,26 @@ impl Kernel {
             .await?)
     }
 
-    /// Stops whatever one companion is answering.
-    pub async fn stop_turn(&self, companion_id: &CompanionId) {
-        self.inner
-            .stop_turns(|turn| &turn.companion_id == companion_id);
+    /// Stops one turn. A turn that is no longer running cannot be named here, so
+    /// a later turn is never stopped by an old id.
+    pub async fn stop_turn(&self, turn_id: &TurnId) -> KernelResult<()> {
+        let companion_id = self
+            .inner
+            .with_state(|state| {
+                state
+                    .active_turns()
+                    .find(|turn| &turn.turn_id == turn_id)
+                    .map(|turn| turn.companion_id.clone())
+            })
+            .ok_or_else(|| KernelError::not_found(format!("turn {turn_id}")))?;
+        if self.send_order(
+            &companion_id,
+            Order::Stop(StopTarget::Turn(turn_id.clone())),
+        ) {
+            Ok(())
+        } else {
+            Err(KernelError::not_found(format!("turn {turn_id}")))
+        }
     }
 
     /// Stops the turns one client message started.
@@ -815,8 +887,12 @@ impl Kernel {
             .inner
             .with_state(|state| state.utterance(client_msg_id).cloned())
             .ok_or_else(|| KernelError::not_found(format!("message {client_msg_id}")))?;
-        self.inner
-            .stop_turns(|turn| turn.utterance_id == utterance_id);
+        for companion_id in self.companions() {
+            self.send_order(
+                &companion_id,
+                Order::Stop(StopTarget::Utterance(utterance_id.clone())),
+            );
+        }
         Ok(())
     }
 
@@ -836,15 +912,28 @@ impl Kernel {
 
     /// Erases conversation data everywhere, keeping settings and usage.
     pub async fn erase_history(&self, companion_id: Option<&CompanionId>) -> KernelResult<()> {
-        match companion_id {
-            Some(companion_id) => self.stop_turn(companion_id).await,
-            None => {
-                self.inner.stop_turns(|_| true);
-            }
+        // One erasure at a time, so two of them never pause loops in opposite
+        // orders and wait on each other.
+        let accepting = self.inner.accepting.lock().await;
+        let paused = self.pause_loops(companion_id).await;
+        let unfinished = self.erase_rows(companion_id).await;
+        resume_loops(paused);
+        drop(accepting);
+        let unfinished = unfinished?;
+        if unfinished.is_empty() {
+            Ok(())
+        } else {
+            Err(KernelError::partial_erase(format!(
+                "the history is gone, but these plugins did not confirm: {}",
+                plugin_list(&unfinished)
+            )))
         }
-        let _accepting = self.inner.accepting.lock().await;
-        // A compaction already running, and a reply that is still finishing,
-        // must not write back the history that was just erased.
+    }
+
+    /// Erases the rows and tells the plugins, answering what did not confirm.
+    async fn erase_rows(&self, companion_id: Option<&CompanionId>) -> KernelResult<Vec<PluginId>> {
+        // A compaction already running must not write back the history that is
+        // about to go.
         self.inner.bump_erase_generation();
         self.inner
             .store
@@ -864,14 +953,36 @@ impl Kernel {
         self.inner.emit(KernelEvent::HistoryErased {
             companion_id: companion_id.cloned(),
         });
-        if unfinished.is_empty() {
-            Ok(())
-        } else {
-            Err(KernelError::partial_erase(format!(
-                "the history is gone, but these plugins did not confirm: {}",
-                plugin_list(&unfinished)
-            )))
+        Ok(unfinished)
+    }
+
+    /// Stops the loops an erasure concerns, and answers the senders that let
+    /// them go again.
+    async fn pause_loops(&self, companion_id: Option<&CompanionId>) -> Vec<oneshot::Sender<()>> {
+        let paused = match companion_id {
+            Some(companion_id) => vec![companion_id.clone()],
+            None => self.companions(),
+        };
+        let mut stopped = Vec::new();
+        let mut resume = Vec::new();
+        for companion_id in paused {
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let (resume_tx, resume_rx) = oneshot::channel();
+            if self.send_order(
+                &companion_id,
+                Order::Pause {
+                    stopped: stop_tx,
+                    resume: resume_rx,
+                },
+            ) {
+                stopped.push(stop_rx);
+                resume.push(resume_tx);
+            }
         }
+        for stopped in stopped {
+            stopped.await.ok();
+        }
+        resume
     }
 
     /// Runs the tool safety pipeline for one frozen call.
@@ -977,17 +1088,6 @@ impl Kernel {
         }
         witnesses
     }
-
-    fn spawn_turn(&self, plan: dialogue::TurnPlan) {
-        let turn_id = TurnId::new_uuid();
-        let cancel = self
-            .inner
-            .register_turn(&turn_id, &plan.companion_id, &plan.utterance_id);
-        let inner = self.inner.clone();
-        tokio::spawn(async move {
-            dialogue::run_turn(inner, plan, turn_id, cancel).await;
-        });
-    }
 }
 
 /// What one accepted stimulus is made of, so one plan per answering companion
@@ -996,45 +1096,62 @@ struct StimulusRecord<'a> {
     client_id: &'a ClientId,
     stimulus: &'a Stimulus,
     utterance_id: &'a UtteranceId,
-    /// The person's own message, or nothing when something else woke the
-    /// companion.
-    said: Option<&'a StoredMessage>,
-    images: Vec<ChatImage>,
+    said: Option<Arc<StoredMessage>>,
 }
 
 impl StimulusRecord<'_> {
-    fn plan(&self, inner: &Arc<KernelInner>, companion_id: CompanionId) -> dialogue::TurnPlan {
+    fn plan(
+        &self,
+        inner: &Arc<KernelInner>,
+        companion_id: CompanionId,
+        images: &[ChatImage],
+    ) -> TurnPlan {
         let presence_epoch = inner.with_state(|state| {
             state
                 .residency_of(&companion_id)
                 .map_or(0, |residency| residency.presence_epoch)
         });
-        let mut text = self.stimulus.text.clone().unwrap_or_default();
-        for file in &self.stimulus.attachments {
-            text.push_str(&format!(
-                "\n\n（添付ファイル: {}）\n{}",
-                file.name, file.content
-            ));
-        }
-        dialogue::TurnPlan {
+        TurnPlan {
             companion_id,
             client_id: self.client_id.clone(),
             presence_epoch,
             utterance_id: self.utterance_id.clone(),
-            said: self.said.cloned(),
-            text: if self.said.is_some() {
-                text
-            } else {
-                format!(
-                    "（{:?} の知らせ。ユーザーの発言ではありません）\n{text}",
-                    self.stimulus.kind
-                )
-            },
-            images: self.images.clone(),
+            said: self.said.clone(),
+            text: stimulus_text(self.stimulus, None),
+            images: images.to_vec(),
             local_only: self.stimulus.local_only,
             cause_kind: stimulus_kind_name(self.stimulus.kind).to_owned(),
             cause_label: stimulus_label(self.stimulus),
+            notes: Vec::new(),
+            redelivery: false,
         }
+    }
+}
+
+/// What one stimulus says, with the files it came with. Anything but the
+/// person's words is marked as news, with how long ago it arrived when `ago`
+/// is given.
+pub(crate) fn stimulus_text(stimulus: &Stimulus, ago: Option<i64>) -> String {
+    let mut text = stimulus.text.clone().unwrap_or_default();
+    for file in &stimulus.attachments {
+        text.push_str(&format!(
+            "\n\n（添付ファイル: {}）\n{}",
+            file.name, file.content
+        ));
+    }
+    match (stimulus.kind, ago) {
+        (StimulusKind::UserText, _) => text,
+        (kind, Some(minutes)) => format!(
+            "（{kind:?} の知らせ。ユーザーの発言ではありません・{minutes}分前）\n{text}\n\n"
+        ),
+        (kind, None) => format!("（{kind:?} の知らせ。ユーザーの発言ではありません）\n{text}"),
+    }
+}
+
+/// Lets the loops go again after an erasure.
+fn resume_loops(paused: Vec<oneshot::Sender<()>>) {
+    for resume in paused {
+        resume.send(()).ok();
     }
 }
 
@@ -1048,7 +1165,7 @@ fn message_input(stimulus: &Stimulus) -> Option<String> {
 }
 
 /// The small heading a turn is shown under, when its cause carries one.
-fn stimulus_label(stimulus: &Stimulus) -> Option<String> {
+pub(crate) fn stimulus_label(stimulus: &Stimulus) -> Option<String> {
     stimulus
         .metadata
         .get("label")
@@ -1057,7 +1174,7 @@ fn stimulus_label(stimulus: &Stimulus) -> Option<String> {
 }
 
 /// The stored name of one stimulus kind, as the turn record keeps it.
-fn stimulus_kind_name(kind: StimulusKind) -> &'static str {
+pub(crate) fn stimulus_kind_name(kind: StimulusKind) -> &'static str {
     match kind {
         StimulusKind::UserText => "user.text",
         StimulusKind::PresenceTouch => "presence.touch",
@@ -1073,17 +1190,6 @@ fn stimulus_kind_name(kind: StimulusKind) -> &'static str {
         StimulusKind::CompanionRelay => "companion.relay",
         StimulusKind::PluginEvent => "plugin.event",
     }
-}
-
-/// The companions a transition placed onto one client.
-fn placed_companions(events: &[SequencedEvent]) -> Vec<CompanionId> {
-    events
-        .iter()
-        .filter_map(|event| match &event.event {
-            KernelEvent::CompanionPlaced { companion_id, .. } => Some(companion_id.clone()),
-            _ => None,
-        })
-        .collect()
 }
 
 fn plugin_list(plugins: &[PluginId]) -> String {

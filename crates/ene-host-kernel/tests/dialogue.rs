@@ -913,25 +913,15 @@ async fn an_erase_while_a_turn_finishes_never_writes_the_reply() {
         FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["消える前の返事"])]),
     );
     let mut harness = Harness::start(provider.clone()).await;
-    harness
-        .kernel
-        .put_companion(companion_named("other"), 0)
-        .await
-        .expect("a second companion exists");
     provider.hold_dialogue(gates.clone());
     harness.send("やあ").await;
     tokio::time::timeout(Duration::from_secs(10), gates.wait_started())
         .await
         .expect("the reply started");
 
-    // The erase lands between the model answering and the reply being stored.
-    harness
-        .kernel
-        .erase_history(Some(&CompanionId::from("other")))
-        .await
-        .expect("the other history is erased");
+    // The erase lands while the reply is still inside the model call.
+    harness.kernel.erase_history(None).await.expect("erased");
 
-    gates.proceed().await;
     let events = harness.turn_events().await;
     assert_eq!(
         ending(&events).0,
@@ -947,11 +937,7 @@ async fn an_erase_while_a_turn_finishes_never_writes_the_reply() {
         .list_history(Some(&CompanionId::from(COMPANION)), None, 10)
         .await
         .expect("history");
-    assert_eq!(
-        page.messages.len(),
-        1,
-        "only the person's own message stays"
-    );
+    assert_eq!(page.messages.len(), 0, "the erased history stays empty");
 }
 
 #[tokio::test]

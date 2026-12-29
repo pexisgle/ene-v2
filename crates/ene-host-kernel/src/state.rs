@@ -337,9 +337,8 @@ impl CoreState {
         }
     }
 
-    /// Registers what a client declares and gives it the companions no other
-    /// presence holds. A reconnect never takes a companion away from the
-    /// presence the person last called it to.
+    /// Registers what a client declares. A reconnect never takes a companion
+    /// away from the presence the person last called it to.
     pub fn connect_client(&mut self, hello: &ClientHello) -> Vec<SequencedEvent> {
         let client_id = hello.client_id.clone();
         let mut events = Vec::new();
@@ -350,7 +349,6 @@ impl CoreState {
             roles: hello.roles.clone(),
         }));
         if hello.presence.is_some() {
-            events.extend(self.place_unheld_companions(&client_id));
             events.extend(self.refresh_voice_floor());
         }
         events
@@ -381,16 +379,49 @@ impl CoreState {
     pub fn disconnect_client(&mut self, client_id: &ClientId) -> Vec<SequencedEvent> {
         self.presences.remove(client_id);
         self.nodes.remove(client_id);
-        for residency in self.residency.values_mut() {
-            if residency.presence_client_id.as_ref() == Some(client_id) {
-                residency.presence_client_id = None;
-            }
-        }
         let mut events = vec![self.push_event(KernelEvent::ClientDisconnected {
             client_id: client_id.clone(),
         })];
         events.extend(self.refresh_voice_floor());
         events
+    }
+
+    /// Gives one companion that no presence holds to this presence.
+    pub fn place_companion_if_unheld(
+        &mut self,
+        client_id: &ClientId,
+        companion_id: &CompanionId,
+    ) -> Vec<SequencedEvent> {
+        if !self.presences.contains_key(client_id) {
+            return Vec::new();
+        }
+        let Some(residency) = self.residency.get_mut(companion_id) else {
+            return Vec::new();
+        };
+        if residency.presence_client_id.is_some() || residency.dismissed {
+            return Vec::new();
+        }
+        residency.presence_client_id = Some(client_id.clone());
+        residency.presence_epoch = residency.presence_epoch.saturating_add(1);
+        let presence_epoch = residency.presence_epoch;
+        vec![self.push_event(KernelEvent::CompanionPlaced {
+            companion_id: companion_id.clone(),
+            presence_client_id: client_id.clone(),
+            presence_epoch,
+        })]
+    }
+
+    /// Frees one companion from a presence that went away, answering whether it
+    /// was still there.
+    pub fn vacate_companion(&mut self, client_id: &ClientId, companion_id: &CompanionId) -> bool {
+        let Some(residency) = self.residency.get_mut(companion_id) else {
+            return false;
+        };
+        if residency.presence_client_id.as_ref() != Some(client_id) {
+            return false;
+        }
+        residency.presence_client_id = None;
+        true
     }
 
     /// Moves a companion to the presence the person just called it to.
@@ -755,27 +786,6 @@ impl CoreState {
         );
     }
 
-    fn place_unheld_companions(&mut self, client_id: &ClientId) -> Vec<SequencedEvent> {
-        let mut placed = Vec::new();
-        for (companion_id, residency) in &mut self.residency {
-            if residency.presence_client_id.is_some() || residency.dismissed {
-                continue;
-            }
-            residency.presence_client_id = Some(client_id.clone());
-            residency.presence_epoch = residency.presence_epoch.saturating_add(1);
-            placed.push((companion_id.clone(), residency.presence_epoch));
-        }
-        let mut events = Vec::new();
-        for (companion_id, presence_epoch) in placed {
-            events.push(self.push_event(KernelEvent::CompanionPlaced {
-                companion_id,
-                presence_client_id: client_id.clone(),
-                presence_epoch,
-            }));
-        }
-        events
-    }
-
     fn refresh_voice_floor(&mut self) -> Vec<SequencedEvent> {
         let current_is_audible = self
             .voice_floor_client_id
@@ -878,6 +888,7 @@ mod tests {
             false,
         );
         state.connect_client(&hello("desk"));
+        state.place_companion_if_unheld(&ClientId::from("desk"), &CompanionId::from("ene"));
 
         assert_eq!(state.companions_on(&ClientId::from("desk")), Vec::new());
         assert_eq!(holds(&state, "ene"), (Some(ClientId::from("phone")), false));
@@ -894,6 +905,12 @@ mod tests {
             false,
         );
         state.connect_client(&hello("desk"));
+        for companion_id in ["ene", "shizuku"] {
+            state.place_companion_if_unheld(
+                &ClientId::from("desk"),
+                &CompanionId::from(companion_id),
+            );
+        }
 
         assert_eq!(
             state.companions_on(&ClientId::from("desk")),
@@ -916,6 +933,7 @@ mod tests {
         node.node = Some(NodeDeclaration::default());
         node.roles = vec![ClientRole::Node];
         state.connect_client(&node);
+        state.place_companion_if_unheld(&ClientId::from("raspi"), &CompanionId::from("ene"));
 
         assert_eq!(state.presences().count(), 0);
         assert_eq!(
@@ -988,6 +1006,11 @@ mod tests {
             false,
         );
         state.connect_client(&hello("desk"));
+        assert!(state.vacate_companion(&ClientId::from("desk"), &CompanionId::from("ene")));
+        assert!(
+            !state.vacate_companion(&ClientId::from("phone"), &CompanionId::from("ene")),
+            "a companion is only freed by the presence it is on"
+        );
         state.disconnect_client(&ClientId::from("desk"));
 
         let freed = state.residency_of(&CompanionId::from("ene")).expect("held");

@@ -46,7 +46,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Barrier, broadcast};
+use tokio::sync::broadcast;
 
 /// The companion every test talks to.
 pub const COMPANION: &str = "ene";
@@ -83,12 +83,13 @@ pub enum Step {
     Fail(&'static str),
 }
 
-/// Two barriers that hold a model call until the test lets it go, so a race can
-/// be staged deterministically.
+/// Two gates that hold a model call until the test lets it go, so a race can be
+/// staged deterministically. They count permits rather than waiters, so a call
+/// cancelled while it waits leaves nothing behind.
 #[derive(Clone, Debug)]
 pub struct Gates {
-    started: Arc<Barrier>,
-    proceed: Arc<Barrier>,
+    started: Arc<tokio::sync::Semaphore>,
+    proceed: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for Gates {
@@ -100,19 +101,23 @@ impl Default for Gates {
 impl Gates {
     pub fn new() -> Self {
         Self {
-            started: Arc::new(Barrier::new(2)),
-            proceed: Arc::new(Barrier::new(2)),
+            started: Arc::new(tokio::sync::Semaphore::new(0)),
+            proceed: Arc::new(tokio::sync::Semaphore::new(0)),
         }
     }
 
     /// Waits until one scripted call has started.
     pub async fn wait_started(&self) {
-        self.started.wait().await;
+        self.started
+            .acquire()
+            .await
+            .expect("the gate is open")
+            .forget();
     }
 
     /// Releases the held call.
     pub async fn proceed(&self) {
-        self.proceed.wait().await;
+        self.proceed.add_permits(1);
     }
 }
 
@@ -266,6 +271,11 @@ impl FakePlugin {
         *self.dialogue_gates.lock().expect("gates") = Some(gates);
     }
 
+    /// Lets every later dialogue call through without waiting.
+    pub fn release_dialogue(&self) {
+        *self.dialogue_gates.lock().expect("gates") = None;
+    }
+
     pub fn id(&self) -> PluginId {
         self.id.clone()
     }
@@ -330,8 +340,13 @@ impl FakePlugin {
             self.dialogue_gates.lock().expect("gates").clone()
         };
         if let Some(gates) = gates {
-            gates.started.wait().await;
-            gates.proceed.wait().await;
+            gates.started.add_permits(1);
+            gates
+                .proceed
+                .acquire()
+                .await
+                .expect("the gate is open")
+                .forget();
         }
     }
 }
@@ -652,6 +667,7 @@ pub struct Harness {
     pub kernel: Kernel,
     pub plugins: Arc<PluginRegistry>,
     events: broadcast::Receiver<SequencedEvent>,
+    pending: VecDeque<KernelEvent>,
     sent: usize,
 }
 
@@ -698,6 +714,7 @@ impl Harness {
             kernel,
             plugins: registry,
             events,
+            pending: VecDeque::new(),
             sent: 0,
         }
     }
@@ -749,18 +766,51 @@ impl Harness {
     ) -> Vec<KernelEvent> {
         let mut events = Vec::new();
         loop {
-            let received = tokio::time::timeout(Duration::from_secs(10), self.events.recv()).await;
-            match received {
-                Ok(Ok(sequenced)) => {
-                    let done = finished(&sequenced.event);
-                    events.push(sequenced.event);
-                    if done {
-                        return events;
-                    }
-                }
-                Ok(Err(error)) => panic!("the event channel closed: {error}"),
-                Err(_) => panic!("the turn did not finish: {events:#?}"),
+            let event = self.next_event().await;
+            let done = finished(&event);
+            events.push(event);
+            if done {
+                return events;
             }
+        }
+    }
+
+    /// The id of the turn that started, keeping its events for `turn_events`.
+    pub async fn turn_id(&mut self) -> TurnId {
+        let mut scanned = 0;
+        loop {
+            if let Some(turn_id) = self
+                .pending
+                .iter()
+                .skip(scanned)
+                .find_map(|event| match event {
+                    KernelEvent::TurnState { turn_id, .. } => Some(turn_id.clone()),
+                    _ => None,
+                })
+            {
+                return turn_id;
+            }
+            scanned = self.pending.len();
+            let event = self.recv_event().await;
+            self.pending.push_back(event);
+        }
+    }
+
+    /// One kernel event, the ones already read first.
+    async fn next_event(&mut self) -> KernelEvent {
+        match self.pending.pop_front() {
+            Some(event) => event,
+            None => self.recv_event().await,
+        }
+    }
+
+    /// One new kernel event from the channel.
+    async fn recv_event(&mut self) -> KernelEvent {
+        let received = tokio::time::timeout(Duration::from_secs(10), self.events.recv()).await;
+        match received {
+            Ok(Ok(sequenced)) => sequenced.event,
+            Ok(Err(error)) => panic!("the event channel closed: {error}"),
+            Err(_) => panic!("no event arrived"),
         }
     }
 

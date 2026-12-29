@@ -15,7 +15,7 @@ use crate::{
     models::{LanguageCall, ResolvedModel, SLOT_LANGUAGE, SLOT_QUICK_REPLY},
     plugins::BeforeToolDecision,
     prompt::{DialoguePrompt, PresenceView, PromptContext, USER_NAME, build_dialogue_messages},
-    state::{ActiveTurn, DeltaPhase, KernelEvent, TurnFailure, TurnPhase},
+    state::{DeltaPhase, KernelEvent, TurnFailure, TurnPhase},
 };
 use ene_domain::{
     expression::{ExpressionParser, ParsedChunk},
@@ -70,6 +70,8 @@ const QUICK_REPLY_HANDOFF: &str = "直前に短く即応しました。同じ相
                                    返してください。追記が要らないときは <silent/> だけで終えてかまいません。";
 /// The built-in past-conversation search the head always keeps.
 const SESSION_SEARCH: &str = "session_search";
+/// The plugin id the loop's own notes are labelled with.
+const KERNEL_NOTES: &str = "ene.kernel";
 
 /// One turn, fixed before any IO starts.
 #[derive(Clone, Debug)]
@@ -80,7 +82,7 @@ pub(crate) struct TurnPlan {
     pub utterance_id: UtteranceId,
     /// The person's own message, or nothing when something else woke the
     /// companion.
-    pub said: Option<StoredMessage>,
+    pub said: Option<Arc<StoredMessage>>,
     /// The latest input as the model reads it, after the hooks.
     pub text: String,
     pub local_only: bool,
@@ -90,6 +92,33 @@ pub(crate) struct TurnPlan {
     pub cause_kind: String,
     /// The heading the answer is shown under, when the cause has one.
     pub cause_label: Option<String>,
+    /// What the loop kept for this turn, added as one more `dynamic_tail`.
+    pub notes: Vec<String>,
+    /// This turn retries news the person already saw fail.
+    pub redelivery: bool,
+}
+
+/// How one turn ended. The loop tells the clients, once it has applied what
+/// this implies.
+#[derive(Debug)]
+pub(crate) struct TurnEnd {
+    /// The phase the person is told about.
+    pub phase: TurnPhase,
+    /// Why it ended that way, when it failed.
+    pub failure: Option<TurnFailure>,
+    /// Anything was shown to the person.
+    pub spoke: bool,
+}
+
+impl TurnEnd {
+    /// A turn that ended without answering.
+    fn stopped(spoke: bool) -> Self {
+        Self {
+            phase: TurnPhase::Stopped,
+            failure: None,
+            spoke,
+        }
+    }
 }
 
 /// What the prompt, the parser and the tools are built from.
@@ -138,9 +167,6 @@ struct TurnContext<'a> {
     turn_id: &'a TurnId,
     /// The token that stops this turn.
     cancel: &'a CancellationToken,
-    /// The conversation generation this turn reads, so a reply computed over a
-    /// history that was erased meanwhile is never written back.
-    erase_generation: u64,
 }
 
 impl TurnContext<'_> {
@@ -156,43 +182,28 @@ impl TurnContext<'_> {
     fn stopped(&self) -> bool {
         self.cancel.is_cancelled()
     }
-
-    /// Whether an erase landed while this turn was answering.
-    fn erased_since_start(&self, inner: &KernelInner) -> bool {
-        inner.erase_generation() != self.erase_generation
-    }
 }
 
-/// Runs one dialogue turn to its end.
+/// Runs one dialogue turn to its end. The loop has already reported it as
+/// running, and tells the clients how it ended once this job resolves.
 pub(crate) async fn run_turn(
     inner: Arc<KernelInner>,
-    plan: TurnPlan,
+    mut plan: TurnPlan,
     turn_id: TurnId,
     cancel: CancellationToken,
-) {
+) -> TurnEnd {
+    let said = plan.said.take();
     open_record(&inner, &plan, &turn_id).await;
-    // The history this turn reads, so an erase that lands while it answers can
-    // be told apart from the store it would otherwise write into.
-    let erase_generation = inner.erase_generation();
-    let presence_epoch = plan.presence_epoch;
-    let started = inner.with_state(|state| {
-        state.begin_turn(ActiveTurn {
-            turn_id: turn_id.clone(),
-            companion_id: plan.companion_id.clone(),
-            origin_utterance_id: Some(plan.utterance_id.clone()),
-            origin_client_id: Some(plan.client_id.clone()),
-            presence_epoch,
-            phase: TurnPhase::Thinking,
-            buffered_text: String::new(),
-        })
-    });
-    inner.emit_all(started);
 
-    let prepared = match prepare(&inner, &plan, &cancel).await {
-        Ok(prepared) => prepared,
+    let prepared = match prepare(&inner, &plan, said.as_deref(), &cancel).await {
+        Ok(Some(prepared)) => prepared,
+        Ok(None) => return end_unsaved(&inner, &turn_id, false).await,
         Err(error) => {
-            end_with(&inner, &plan, &turn_id, error, false, &cancel).await;
-            return;
+            return if cancel.is_cancelled() {
+                end_unsaved(&inner, &turn_id, false).await
+            } else {
+                fail(&inner, &plan, &turn_id, said, error, false).await
+            };
         }
     };
     let state = Arc::new(Mutex::new(StreamState {
@@ -206,22 +217,18 @@ pub(crate) async fn run_turn(
         state: &state,
         turn_id: &turn_id,
         cancel: &cancel,
-        erase_generation,
     };
 
     let quick_note = match quick_reply(&inner, &context, &cancel).await {
         Ok(note) => note,
-        Err(error) => {
-            end_with(&inner, &plan, &turn_id, error, context.emitted(), &cancel).await;
-            return;
-        }
+        Err(error) => return ended(&inner, &context, said, error).await,
     };
     let speaking = inner.with_state(|state| state.set_turn_phase(&turn_id, TurnPhase::Speaking));
     inner.emit_all(speaking);
 
     match stream_reply(&inner, &context, quick_note, &cancel).await {
         Ok(runs) => complete(inner, &context, runs).await,
-        Err(error) => end_with(&inner, &plan, &turn_id, error, context.emitted(), &cancel).await,
+        Err(error) => ended(&inner, &context, said, error).await,
     }
 }
 
@@ -245,7 +252,7 @@ async fn open_record(inner: &Arc<KernelInner>, plan: &TurnPlan, turn_id: &TurnId
 }
 
 /// Closes the turn's row with what it became.
-async fn close_record(
+pub(crate) async fn close_record(
     inner: &Arc<KernelInner>,
     turn_id: &TurnId,
     phase: TurnPhase,
@@ -300,12 +307,19 @@ fn step_json<T: Serialize + ?Sized>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "[]".to_owned())
 }
 
-/// Reads everything one turn needs before the model is called.
+/// Reads everything one turn needs before the model is called. Answers nothing
+/// when the person's words were erased while this turn waited.
 async fn prepare(
     inner: &Arc<KernelInner>,
     plan: &TurnPlan,
+    said: Option<&StoredMessage>,
     cancel: &CancellationToken,
-) -> KernelResult<PreparedTurn> {
+) -> KernelResult<Option<PreparedTurn>> {
+    if let Some(said) = said
+        && inner.store.message_seq(&said.id).await?.is_none()
+    {
+        return Ok(None);
+    }
     let companion = inner
         .store
         .get_companion(&plan.companion_id)
@@ -327,7 +341,7 @@ async fn prepare(
         .store
         .list_history(
             Some(&plan.companion_id),
-            plan.said.as_ref().map(|said| said.seq),
+            said.map(|said| said.seq),
             None,
             HISTORY_MESSAGES,
         )
@@ -360,12 +374,17 @@ async fn prepare(
         companion_id: plan.companion_id.clone(),
         is_work_session: false,
         work_session_id: None,
-        user_text: plan.said.is_some().then(|| plan.text.clone()),
+        user_text: said.is_some().then(|| plan.text.clone()),
         recent_summary: summary.clone(),
     };
-    let (static_prefixes, dynamic_tails) = inner.plugins.run_before_turn(&input, cancel).await;
+    let (static_prefixes, mut dynamic_tails) = inner.plugins.run_before_turn(&input, cancel).await;
+    if !plan.notes.is_empty() {
+        // What the loop kept for this turn is neither the person's words nor a
+        // plugin's, so it carries its own label.
+        dynamic_tails.push((PluginId::from(KERNEL_NOTES), plan.notes.join("\n\n")));
+    }
     let (tools, pinned_owners) = head_tools(inner);
-    Ok(PreparedTurn {
+    Ok(Some(PreparedTurn {
         companion,
         summary,
         timeline,
@@ -379,7 +398,7 @@ async fn prepare(
         pinned_owners,
         static_prefixes,
         dynamic_tails,
-    })
+    }))
 }
 
 /// The messages of one recorded turn as they were sent, so the provider sees
@@ -1055,52 +1074,50 @@ async fn session_search(
         .join("\n"))
 }
 
-/// Saves the reply, tells the clients, and lets compaction run behind it.
+/// Saves the reply and lets compaction run behind it.
 ///
-/// A turn the person stopped, or one whose history was erased while it spoke,
-/// is closed as stopped without saving: the reply belongs to a conversation that
-/// is no longer there.
-async fn complete(inner: Arc<KernelInner>, context: &TurnContext<'_>, runs: Vec<ToolRun>) {
-    if context.erased_since_start(&inner) || context.stopped() {
-        close_unsaved(&inner, context).await;
-        return;
+/// A turn the person stopped while it was completing is closed as stopped
+/// without saving: the reply was never theirs to keep.
+async fn complete(
+    inner: Arc<KernelInner>,
+    context: &TurnContext<'_>,
+    runs: Vec<ToolRun>,
+) -> TurnEnd {
+    if context.stopped() {
+        tracing::info!(
+            companion = %context.plan.companion_id,
+            "the reply was dropped because the turn was stopped while it was written"
+        );
+        return end_unsaved(&inner, context.turn_id, context.emitted()).await;
     }
+    keep_reply(&inner, context, runs).await;
+    crate::compact::spawn_if_needed(inner.clone(), context.plan.companion_id.clone());
+    close_record(&inner, context.turn_id, TurnPhase::Completed, None).await;
+    TurnEnd {
+        phase: TurnPhase::Completed,
+        failure: None,
+        spoke: context.emitted(),
+    }
+}
+
+/// Stores what the turn said, and tells the clients, when there was anything.
+async fn keep_reply(inner: &Arc<KernelInner>, context: &TurnContext<'_>, runs: Vec<ToolRun>) {
     let (text, silent) = {
         let state = context.state.lock();
         (state.display.clone(), state.parser.is_silent())
     };
     if !silent && !text.trim().is_empty() {
-        match save_reply(&inner, context, &text, &runs).await {
+        match save_reply(inner, context, &text, &runs).await {
             Ok(message) => inner.emit(KernelEvent::ChatMessage { message }),
             Err(error) => tracing::warn!(%error, "the reply was not saved"),
         }
     }
-    inner.emit(KernelEvent::TurnState {
-        companion_id: context.plan.companion_id.clone(),
-        turn_id: context.turn_id.clone(),
-        phase: TurnPhase::Completed,
-        failure: None,
-    });
-    close_record(&inner, context.turn_id, TurnPhase::Completed, None).await;
-    inner.finish_turn(context.turn_id);
-    crate::compact::spawn_if_needed(inner, context.plan.companion_id.clone());
 }
 
-/// Closes a turn whose reply must not be kept, without saving anything and
-/// without letting a compaction run over a history that is gone.
-async fn close_unsaved(inner: &Arc<KernelInner>, context: &TurnContext<'_>) {
-    tracing::info!(
-        companion = %context.plan.companion_id,
-        "the reply was dropped because the turn was stopped, or its history was erased while it was written"
-    );
-    inner.emit(KernelEvent::TurnState {
-        companion_id: context.plan.companion_id.clone(),
-        turn_id: context.turn_id.clone(),
-        phase: TurnPhase::Stopped,
-        failure: None,
-    });
-    close_record(inner, context.turn_id, TurnPhase::Stopped, None).await;
-    inner.finish_turn(context.turn_id);
+/// Ends a turn without saving anything, and closes its record as stopped.
+async fn end_unsaved(inner: &Arc<KernelInner>, turn_id: &TurnId, spoke: bool) -> TurnEnd {
+    close_record(inner, turn_id, TurnPhase::Stopped, None).await;
+    TurnEnd::stopped(spoke)
 }
 
 async fn save_reply(
@@ -1110,7 +1127,19 @@ async fn save_reply(
     runs: &[ToolRun],
 ) -> KernelResult<StoredMessage> {
     let plan = context.plan;
-    let witnesses = inner.with_state(|state| state.companions_on(&plan.client_id));
+    // Everyone on the presence the companion is on now hears it, and so does
+    // the companion itself, even when it answers a device it is not shown on.
+    let witnesses = inner.with_state(|state| {
+        let mut witnesses = state
+            .presence_of(&plan.companion_id)
+            .map_or_else(Vec::new, |presence| {
+                state.companions_on(&presence.client_id)
+            });
+        if !witnesses.contains(&plan.companion_id) {
+            witnesses.push(plan.companion_id.clone());
+        }
+        witnesses
+    });
     let internal_tool_json = (!runs.is_empty()).then(|| {
         json!(
             runs.iter()
@@ -1142,27 +1171,19 @@ async fn save_reply(
     Ok(inner.store.append_message(&message, &witnesses).await?)
 }
 
-/// Reports the end of a turn that did not complete: stopped or failed.
-async fn end_with(
+/// Ends a turn that could not answer: stopped when it was cancelled, failed
+/// otherwise.
+async fn ended(
     inner: &Arc<KernelInner>,
-    plan: &TurnPlan,
-    turn_id: &TurnId,
+    context: &TurnContext<'_>,
+    said: Option<Arc<StoredMessage>>,
     error: KernelError,
-    emitted: bool,
-    cancel: &CancellationToken,
-) {
-    if cancel.is_cancelled() {
-        inner.emit(KernelEvent::TurnState {
-            companion_id: plan.companion_id.clone(),
-            turn_id: turn_id.clone(),
-            phase: TurnPhase::Stopped,
-            failure: None,
-        });
-        close_record(inner, turn_id, TurnPhase::Stopped, None).await;
-        inner.finish_turn(turn_id);
-    } else {
-        fail(inner, plan, turn_id, error, emitted).await;
+) -> TurnEnd {
+    let spoke = context.emitted();
+    if context.stopped() {
+        return end_unsaved(inner, context.turn_id, spoke).await;
     }
+    fail(inner, context.plan, context.turn_id, said, error, spoke).await
 }
 
 /// Ends a turn that could not answer, retracting what nobody answered.
@@ -1170,29 +1191,33 @@ async fn fail(
     inner: &Arc<KernelInner>,
     plan: &TurnPlan,
     turn_id: &TurnId,
+    said: Option<Arc<StoredMessage>>,
     error: KernelError,
-    emitted: bool,
-) {
-    // The last turn of an utterance answers whether anyone still may.
-    let last = inner.was_last_turn_of(turn_id, &plan.utterance_id);
-    let retracted_text = if last && !emitted {
-        retract(inner, plan).await
-    } else {
-        None
+    spoke: bool,
+) -> TurnEnd {
+    if plan.redelivery {
+        // The person already saw this news fail once.
+        return end_unsaved(inner, turn_id, spoke).await;
+    }
+    let retracted_text = match said.filter(|_| !spoke).and_then(Arc::into_inner) {
+        // This was the last turn that could answer it, so the message is taken
+        // back and the client puts the text back in the input box. While
+        // another companion in the room may still answer, it stays: sending it
+        // again would say it twice.
+        Some(said) => retract(inner, &said).await,
+        None => None,
     };
     tracing::warn!(reason = %error, companion = %plan.companion_id, "the turn failed");
-    inner.emit(KernelEvent::TurnState {
-        companion_id: plan.companion_id.clone(),
-        turn_id: turn_id.clone(),
+    close_record(inner, turn_id, TurnPhase::Failed, Some(&error.message)).await;
+    TurnEnd {
         phase: TurnPhase::Failed,
         failure: Some(TurnFailure {
             kind: error.reason,
-            reason: error.message.clone(),
+            reason: error.message,
             retracted_text,
         }),
-    });
-    close_record(inner, turn_id, TurnPhase::Failed, Some(&error.message)).await;
-    inner.finish_turn(turn_id);
+        spoke,
+    }
 }
 
 /// Takes an unanswered message back out of the timeline of everyone who
@@ -1200,8 +1225,7 @@ async fn fail(
 ///
 /// Only a trailing message is retracted: a message another turn already
 /// answered is behind this one, so history is left alone rather than rewritten.
-async fn retract(inner: &Arc<KernelInner>, plan: &TurnPlan) -> Option<String> {
-    let said = plan.said.as_ref()?;
+async fn retract(inner: &Arc<KernelInner>, said: &StoredMessage) -> Option<String> {
     let mut retracted = false;
     for companion_id in &said.witness_companion_ids {
         match inner

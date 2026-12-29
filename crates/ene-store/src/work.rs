@@ -495,6 +495,17 @@ impl CoreStore {
         Ok(rows.into_iter().map(InboxRow::into_record).collect())
     }
 
+    /// Counts one attempt and holds the item back until `next_attempt_at`, so a
+    /// delivery that never started is tried again instead of being lost.
+    pub async fn defer_inbox_item(&self, id: &str, next_attempt_at: &str) -> Result<()> {
+        sqlx::query("UPDATE inbox SET attempts = attempts + 1, next_attempt_at = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(next_attempt_at)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Deletes an inbox item; deleting one that is gone succeeds.
     pub async fn delete_inbox_item(&self, id: &str) -> Result<()> {
         sqlx::query("DELETE FROM inbox WHERE id = ?1")
@@ -608,6 +619,24 @@ mod tests {
             .await;
         assert!(matches!(missing, Err(StoreError::NotFound(_))));
         assert_eq!(store.list_inbox(&CompanionId::from("ene")).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_deferred_item_counts_its_attempt_and_waits() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        store.enqueue_inbox_item(&item("i1", "ene"), NOW).await?;
+        let later = "2026-01-01T00:00:05Z";
+        store.defer_inbox_item("i1", later).await?;
+        let rows = store.list_inbox(&CompanionId::from("ene")).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].attempts, 1);
+        assert_eq!(rows[0].next_attempt_at.as_deref(), Some(later));
+        store.defer_inbox_item("i1", later).await?;
+        store.defer_inbox_item("ghost", later).await?;
+        let rows = store.list_inbox(&CompanionId::from("ene")).await?;
+        assert_eq!(rows.len(), 1, "an unknown id changes nothing");
+        assert_eq!(rows[0].attempts, 2);
         Ok(())
     }
 

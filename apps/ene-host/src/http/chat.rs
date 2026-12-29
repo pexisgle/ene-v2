@@ -82,18 +82,14 @@ pub async fn stop_utterance(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /v1/turns/{id}/stop`: stop the turn one companion is streaming.
+/// `POST /v1/turns/{id}/stop`: stop one turn.
 ///
-/// The kernel stops work per companion, so the companion the turn belongs to
-/// is resolved first; a turn this host never streamed is a `404`.
+/// A turn this host never streamed, or one that already ended, is a `404`.
 pub async fn stop_turn(
     State(state): State<Arc<HostState>>,
     Path(turn_id): Path<TurnId>,
 ) -> ApiResult<StatusCode> {
-    let turn = state
-        .turn(&turn_id)
-        .ok_or_else(|| ApiError::not_found(format!("turn {turn_id}")))?;
-    state.kernel.stop_turn(&turn.companion_id).await;
+    state.kernel.stop_turn(&turn_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

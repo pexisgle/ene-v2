@@ -301,11 +301,6 @@ impl HostState {
         self.residency.write().remove(companion_id);
     }
 
-    /// The turn one companion is streaming right now.
-    pub fn turn(&self, turn_id: &TurnId) -> Option<TurnView> {
-        self.turns.read().get(turn_id).cloned()
-    }
-
     /// Every turn in flight, in turn id order.
     pub fn active_turns(&self) -> Vec<ActiveTurnState> {
         self.turns

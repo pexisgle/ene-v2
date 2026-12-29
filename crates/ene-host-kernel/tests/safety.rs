@@ -723,6 +723,7 @@ async fn stopping_a_turn_reports_itself_and_keeps_the_history() {
     let mut harness = Harness::start(provider.clone()).await;
     provider.hold_dialogue(gates.clone());
     harness.send("やあ").await;
+    let turn_id = harness.turn_id().await;
     // The turn is now inside the model call.
     tokio::time::timeout(std::time::Duration::from_secs(10), gates.wait_started())
         .await
@@ -730,8 +731,9 @@ async fn stopping_a_turn_reports_itself_and_keeps_the_history() {
 
     harness
         .kernel
-        .stop_turn(&CompanionId::from(COMPANION))
-        .await;
+        .stop_turn(&turn_id)
+        .await
+        .expect("the turn is running");
 
     let events = harness.turn_events().await;
     assert_eq!(ending(&events).0, TurnPhase::Stopped);
