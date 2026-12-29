@@ -172,7 +172,9 @@ pub fn status_of(reason: ErrorReason) -> StatusCode {
         ErrorReason::NotFound => StatusCode::NOT_FOUND,
         ErrorReason::CursorGone => StatusCode::GONE,
         ErrorReason::InvalidInput | ErrorReason::UnsupportedVersion => StatusCode::BAD_REQUEST,
-        ErrorReason::ChangedElsewhere | ErrorReason::Conflict => StatusCode::CONFLICT,
+        ErrorReason::ChangedElsewhere | ErrorReason::Conflict | ErrorReason::NotPresent => {
+            StatusCode::CONFLICT
+        }
         ErrorReason::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         ErrorReason::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         ErrorReason::Timeout => StatusCode::GATEWAY_TIMEOUT,
@@ -223,6 +225,7 @@ mod tests {
             (ErrorReason::UnsupportedVersion, StatusCode::BAD_REQUEST),
             (ErrorReason::ChangedElsewhere, StatusCode::CONFLICT),
             (ErrorReason::Conflict, StatusCode::CONFLICT),
+            (ErrorReason::NotPresent, StatusCode::CONFLICT),
             (ErrorReason::RateLimited, StatusCode::TOO_MANY_REQUESTS),
             (ErrorReason::Unavailable, StatusCode::SERVICE_UNAVAILABLE),
             (ErrorReason::Timeout, StatusCode::GATEWAY_TIMEOUT),

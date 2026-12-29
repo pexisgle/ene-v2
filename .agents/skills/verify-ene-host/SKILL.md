@@ -25,7 +25,7 @@ journey and what it expected.
 | `connection` | A caller without the owner's token gets HTTP 401. The Control WS begins with a snapshot, before and after a restart. |
 | `no_model` | Without a dialogue model a sent message ends its turn as failed, with a reason, and the words come back. |
 | `provider` | A connection is saved, lists its models, answers a probe, and its model becomes the host's for dialogue; kept over the restart. |
-| `conversation` | A message gets the reply `apricot`. Both are kept in the history, and the same message id sent twice is taken once; kept over the restart. |
+| `conversation` | A message gets the reply `apricot`. Both are kept in the history, and the same words sent twice are taken once, also after the restart. A companion put to rest is not spoken to until it is called back. |
 | `profile` | A companion is renamed, and an edit based on an older revision is refused; kept over the restart. |
 | `pairing` | A new device applies, the owner approves, the device collects its token once, uses it, and is refused once revoked; the revocation is kept over the restart. |
 

@@ -7,11 +7,11 @@
 use crate::control::{ClientControlMessage, ServerControlMessage};
 use crate::envelope::RawEnvelope;
 use crate::http::{
-    BlobUploadResponse, ChatSendRequest, ChatSendResponse, ClientSummary, CreatePairingRequest,
+    BlobUploadResponse, ChatSendRequest, ClientSummary, CreatePairingRequest,
     CreatePairingResponse, ErrorResponse, HealthResponse, HistoryEraseResponse, HistoryQuery,
     HistoryResponse, InteractionAnswerRequest, PairingPollResponse, PluginActionRequest,
     PluginActionResponse, PutCompanionRequest, PutConnectionRequest, PutModelAssignmentsRequest,
-    PutPluginRequest, SetNodeEnabledRequest, UsageQuery, UsageResponse,
+    PutPluginRequest, SetNodeEnabledRequest, StimulusRequest, UsageQuery, UsageResponse,
 };
 use crate::voice::{ClientVoiceMessage, ServerVoiceMessage};
 use schemars::JsonSchema;
@@ -64,8 +64,8 @@ pub fn protocol_schemas() -> serde_json::Value {
         schema_of::<ChatSendRequest>(),
     );
     schemas.insert(
-        "http.chat.send_response".to_owned(),
-        schema_of::<ChatSendResponse>(),
+        "http.stimuli.request".to_owned(),
+        schema_of::<StimulusRequest>(),
     );
     schemas.insert("http.history.query".to_owned(), schema_of::<HistoryQuery>());
     schemas.insert(
@@ -133,6 +133,7 @@ mod tests {
             "http.health",
             "http.error",
             "http.chat.send_request",
+            "http.stimuli.request",
             "http.history.response",
             "http.usage.response",
             "http.plugins.action_request",
@@ -163,16 +164,24 @@ mod tests {
         for kind in [
             "hello",
             "client.update",
-            "companion.call",
-            "companion.dismiss",
-            "stimulus.emit",
-            "interaction.answer",
-            "interaction.defer",
+            "node.event",
             "node.result",
             "ping",
             "pong",
         ] {
             assert!(client.contains(kind), "control.client misses {kind}");
+        }
+        for removed in [
+            "stimulus.emit",
+            "companion.call",
+            "companion.dismiss",
+            "interaction.answer",
+            "interaction.defer",
+        ] {
+            assert!(
+                !client.contains(removed),
+                "control.client still carries {removed}"
+            );
         }
         let server = schemas["control.server"].to_string();
         for kind in [

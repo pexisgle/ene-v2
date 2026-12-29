@@ -24,13 +24,12 @@ use ene_domain::id::{BlobId, ClientId, CompanionId, MessageId, UtteranceId};
 use ene_domain::safety::{Attachment, StimulusKind};
 use ene_domain::types::{ErrorReason, SpeakerKind, Urgency};
 use ene_protocol::control::{
-    ChatMessagePayload, ClientControlMessage, CompanionTarget, ErrorPayload, HelloPayload,
-    MessageCause, ReplyPayload, ServerControlMessage, StimulusAcceptedResult, StimulusContent,
-    StimulusEmitPayload, WelcomePayload,
+    ChatMessagePayload, ClientControlMessage, ClientUpdatePayload, ErrorPayload, HelloPayload,
+    MessageCause, ReplyPayload, ServerControlMessage, StimulusInput, WelcomePayload,
 };
 use ene_protocol::envelope::RawEnvelope;
 use ene_protocol::http::{
-    ChatSendRequest, ChatSendResponse, ErrorResponse, HealthResponse, HistoryQuery, HistoryResponse,
+    ChatSendRequest, ErrorResponse, HealthResponse, HistoryQuery, HistoryResponse, StimulusRequest,
 };
 use ene_protocol::voice::{
     ClientVoiceMessage, ServerVoiceMessage, VoiceBinaryHeader, VoiceEndPayload, VoiceFormat,
@@ -128,13 +127,32 @@ async fn chat_send_handler(headers: HeaderMap, Json(request): Json<ChatSendReque
         );
     }
     assert_eq!(request.text, "hello there");
-    (
-        StatusCode::ACCEPTED,
-        Json(ChatSendResponse {
-            utterance_id: UtteranceId::from("utt_1"),
-        }),
-    )
-        .into_response()
+    StatusCode::ACCEPTED.into_response()
+}
+
+async fn stimuli_handler(headers: HeaderMap, Json(request): Json<StimulusRequest>) -> Response {
+    if !authorized(&headers) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            ErrorReason::Unauthorized,
+            "bad token",
+        );
+    }
+    assert_eq!(request.kind, StimulusKind::PresenceObservation);
+    assert_eq!(request.input.urgency, Urgency::DropIfBusy);
+    StatusCode::ACCEPTED.into_response()
+}
+
+async fn companion_call_handler(headers: HeaderMap, Path(companion_id): Path<String>) -> Response {
+    if !authorized(&headers) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            ErrorReason::Unauthorized,
+            "bad token",
+        );
+    }
+    assert_eq!(companion_id, "ene");
+    StatusCode::NO_CONTENT.into_response()
 }
 
 /// The blobs the test host holds, by id, with their content type.
@@ -217,15 +235,24 @@ async fn http_json_and_blob_bodies_round_trip() {
     let blobs: BlobStore = Arc::new(Mutex::new(HashMap::new()));
     let router = Router::new()
         .route("/v1/chat/send", post(chat_send_handler))
+        .route("/v1/stimuli", post(stimuli_handler))
+        .route(
+            "/v1/companions/{companion_id}/call",
+            post(companion_call_handler),
+        )
+        .route(
+            "/v1/companions/{companion_id}/dismiss",
+            post(companion_call_handler),
+        )
         .route("/v1/blobs", post(blob_upload_handler))
         .route("/v1/blobs/{id}", get(blob_download_handler))
         .with_state(blobs);
     let host = TestHost::spawn(router).await;
     let client = HostHttpClient::new(host.base_url.clone(), Some(TOKEN.to_owned()));
 
-    let answer = client
+    client
         .send_chat(&ChatSendRequest {
-            message_id: "msg_1".to_owned(),
+            utterance_id: UtteranceId::from("utt_1"),
             text: "hello there".to_owned(),
             companion_id: None,
             attachments: Vec::new(),
@@ -233,7 +260,28 @@ async fn http_json_and_blob_bodies_round_trip() {
         })
         .await
         .expect("send chat");
-    assert_eq!(answer.utterance_id, UtteranceId::from("utt_1"));
+    client
+        .send_stimulus(&StimulusRequest {
+            kind: StimulusKind::PresenceObservation,
+            input: StimulusInput {
+                urgency: Urgency::DropIfBusy,
+                target_companion_id: Some(CompanionId::from("ene")),
+                text: Some("エディターに切り替えた".to_owned()),
+                watch_ids: Vec::new(),
+                blob_ids: Vec::new(),
+                local_only: false,
+            },
+        })
+        .await
+        .expect("send stimulus");
+    client
+        .call_companion(&CompanionId::from("ene"))
+        .await
+        .expect("call companion");
+    client
+        .dismiss_companion(&CompanionId::from("ene"))
+        .await
+        .expect("dismiss companion");
 
     let upload = client
         .upload_blob(b"png-bytes".to_vec(), "image/png")
@@ -588,8 +636,8 @@ async fn control_rejects_unexpected_binary_frames() {
 }
 
 /// A session that answers every frame carrying an `id` with a `reply`
-/// echoing that id: `stimulus.emit` gets an accepted reply, `companion.call`
-/// a refused one.
+/// echoing that id: `node.event` gets an accepted reply, `client.update` a
+/// refused one.
 async fn control_reply_session(mut socket: WebSocket) {
     if read_hello(&mut socket).await.is_none() {
         return;
@@ -609,16 +657,11 @@ async fn control_reply_session(mut socket: WebSocket) {
         };
         let message = ClientControlMessage::from_envelope(envelope).expect("control message");
         let reply = match message {
-            ClientControlMessage::StimulusEmit(_) => ServerControlMessage::Reply(
-                ReplyPayload::ok(StimulusAcceptedResult {
-                    utterance_id: UtteranceId::from("utt_1"),
-                })
-                .expect("reply"),
-            ),
-            ClientControlMessage::CompanionCall(_) => {
+            ClientControlMessage::NodeEvent(_) => ServerControlMessage::Reply(ReplyPayload::ok()),
+            ClientControlMessage::ClientUpdate(_) => {
                 ServerControlMessage::Reply(ReplyPayload::err(ErrorPayload {
                     reason: ErrorReason::NotFound,
-                    message: "no such companion".to_owned(),
+                    message: "no such client".to_owned(),
                     field: None,
                     supported_versions: None,
                 }))
@@ -642,17 +685,13 @@ async fn control_reply_frames_correlate_by_id_and_carry_ok_and_error() {
         .await
         .expect("connect");
 
-    // An accepted reply: `ok` with the typed result, correlated by `id`.
+    // An accepted reply: `ok`, correlated by `id`.
     session
         .send(
-            &ClientControlMessage::StimulusEmit(StimulusEmitPayload {
-                kind: StimulusKind::UserText,
-                urgency: Urgency::Interrupt,
+            &ClientControlMessage::NodeEvent(StimulusInput {
+                urgency: Urgency::DropIfBusy,
                 target_companion_id: None,
-                content: StimulusContent {
-                    text: Some("hello".to_owned()),
-                    attachments: Vec::new(),
-                },
+                text: Some("hello".to_owned()),
                 watch_ids: Vec::new(),
                 blob_ids: Vec::new(),
                 local_only: false,
@@ -660,7 +699,7 @@ async fn control_reply_frames_correlate_by_id_and_carry_ok_and_error() {
             Some("msg_1".to_owned()),
         )
         .await
-        .expect("send stimulus.emit");
+        .expect("send node.event");
     let (envelope, message) = session.recv().await.expect("recv").expect("frame");
     assert_eq!(envelope.id.as_deref(), Some("msg_1"));
     let ServerControlMessage::Reply(reply) = message else {
@@ -668,30 +707,27 @@ async fn control_reply_frames_correlate_by_id_and_carry_ok_and_error() {
     };
     assert!(reply.ok);
     assert!(reply.error.is_none());
-    let result: StimulusAcceptedResult =
-        serde_json::from_value(reply.result.expect("result")).expect("result decodes");
-    assert_eq!(result.utterance_id, UtteranceId::from("utt_1"));
 
     // A refused reply: `ok: false` with the typed error payload.
     session
         .send(
-            &ClientControlMessage::CompanionCall(CompanionTarget {
-                companion_id: CompanionId::from("ene"),
+            &ClientControlMessage::ClientUpdate(ClientUpdatePayload {
+                label: Some("Renamed".to_owned()),
+                ..ClientUpdatePayload::default()
             }),
             Some("msg_2".to_owned()),
         )
         .await
-        .expect("send companion.call");
+        .expect("send client.update");
     let (envelope, message) = session.recv().await.expect("recv").expect("frame");
     assert_eq!(envelope.id.as_deref(), Some("msg_2"));
     let ServerControlMessage::Reply(reply) = message else {
         panic!("expected a reply, got {message:?}");
     };
     assert!(!reply.ok);
-    assert!(reply.result.is_none());
     let error = reply.error.expect("error payload");
     assert_eq!(error.reason, ErrorReason::NotFound);
-    assert_eq!(error.message, "no such companion");
+    assert_eq!(error.message, "no such client");
 
     session.close().await.expect("close");
 }

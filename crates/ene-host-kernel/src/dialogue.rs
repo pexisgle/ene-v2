@@ -1109,7 +1109,6 @@ async fn save_reply(
         text: text.to_owned(),
         attachments_json: "[]".to_owned(),
         interrupted: false,
-        client_message_id: None,
         internal_tool_json,
         created_at: now_iso8601(),
     };

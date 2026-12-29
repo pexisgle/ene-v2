@@ -164,6 +164,14 @@ fn presence_routes() -> Router<Arc<HostState>> {
             delete(media::delete_companion),
         )
         .route(
+            "/v1/companions/{companion_id}/call",
+            post(media::call_companion),
+        )
+        .route(
+            "/v1/companions/{companion_id}/dismiss",
+            post(media::dismiss_companion),
+        )
+        .route(
             "/v1/avatars",
             // A VRM model is much larger than a JSON body, so the route states
             // the avatar store's own bound instead of Axum's 2 MiB default.
@@ -171,6 +179,7 @@ fn presence_routes() -> Router<Arc<HostState>> {
         )
         .route("/v1/avatars/{sha256}", get(media::get_avatar))
         .route("/v1/chat/send", post(chat::send_chat))
+        .route("/v1/stimuli", post(chat::send_stimulus))
         .route(
             "/v1/utterances/{utterance_id}/stop",
             post(chat::stop_utterance),

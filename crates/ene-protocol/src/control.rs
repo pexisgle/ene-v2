@@ -114,30 +114,15 @@ pub struct ClientUpdatePayload {
     pub node: Option<NodeCaps>,
 }
 
-/// Which companion a `companion.call` / `companion.dismiss` targets.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct CompanionTarget {
-    pub companion_id: CompanionId,
-}
-
-/// The text and UTF-8 attachments a stimulus carries.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct StimulusContent {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    pub attachments: Vec<Attachment>,
-}
-
-/// The unified `stimulus.emit` payload: every input from the world, from a
-/// typed sentence to a node sensor event.
+/// What a touch, an observation or a node event carries. The host sets the
+/// kind from the entrance.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct StimulusEmitPayload {
-    pub kind: StimulusKind,
+pub struct StimulusInput {
     pub urgency: Urgency,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_companion_id: Option<CompanionId>,
-    pub content: StimulusContent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     #[serde(default)]
     pub watch_ids: Vec<WatchId>,
     #[serde(default)]
@@ -172,19 +157,8 @@ pub enum ClientControlMessage {
     Hello(HelloPayload),
     #[serde(rename = "client.update")]
     ClientUpdate(ClientUpdatePayload),
-    #[serde(rename = "companion.call")]
-    CompanionCall(CompanionTarget),
-    #[serde(rename = "companion.dismiss")]
-    CompanionDismiss(CompanionTarget),
-    #[serde(rename = "stimulus.emit")]
-    StimulusEmit(StimulusEmitPayload),
-    #[serde(rename = "interaction.answer")]
-    InteractionAnswer {
-        interaction_id: InteractionId,
-        choice_id: String,
-    },
-    #[serde(rename = "interaction.defer")]
-    InteractionDefer { interaction_id: InteractionId },
+    #[serde(rename = "node.event")]
+    NodeEvent(StimulusInput),
     #[serde(rename = "node.result")]
     NodeResult {
         call_id: CallId,
@@ -233,8 +207,7 @@ pub struct ErrorPayload {
 
 /// The one reply the host returns for every client frame that carries an
 /// `id` (`docs/api.md` section 3-1, 返事（`reply`）). `ok` says whether the
-/// host accepted the frame; `result` carries the answer whose shape depends
-/// on the kind sent, and `error` uses the same shape as the HTTP error
+/// host accepted the frame, and `error` uses the same shape as the HTTP error
 /// format. The outcome of the turn or work itself arrives as its own
 /// events, never here. A frame sent without an `id` gets no reply, and
 /// `hello` is answered with `welcome` instead.
@@ -242,38 +215,25 @@ pub struct ErrorPayload {
 pub struct ReplyPayload {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorPayload>,
 }
 
 impl ReplyPayload {
-    /// The accepted reply, with `result` serialized from a typed payload
-    /// such as [`StimulusAcceptedResult`].
-    pub fn ok(result: impl Serialize) -> anyhow::Result<Self> {
-        Ok(Self {
+    /// The accepted reply: the host took the frame.
+    pub fn ok() -> Self {
+        Self {
             ok: true,
-            result: Some(serde_json::to_value(result)?),
             error: None,
-        })
+        }
     }
 
     /// The refused reply, carrying the typed [`ErrorPayload`].
     pub fn err(error: ErrorPayload) -> Self {
         Self {
             ok: false,
-            result: None,
             error: Some(error),
         }
     }
-}
-
-/// The typed `result` a `stimulus.emit` reply carries: the utterance the
-/// host stored for the stimulus (`docs/api.md` section 3-4). Resending the
-/// same frame `id` returns the same value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct StimulusAcceptedResult {
-    pub utterance_id: UtteranceId,
 }
 
 /// One companion as the host knows it.
@@ -855,44 +815,16 @@ mod tests {
             }),
             "client.update",
         )?;
-        let target = CompanionTarget {
-            companion_id: CompanionId::from("ene"),
-        };
         round_trip_client(
-            &ClientControlMessage::CompanionCall(target.clone()),
-            "companion.call",
-        )?;
-        round_trip_client(
-            &ClientControlMessage::CompanionDismiss(target),
-            "companion.dismiss",
-        )?;
-        round_trip_client(
-            &ClientControlMessage::StimulusEmit(StimulusEmitPayload {
-                kind: StimulusKind::UserText,
-                urgency: Urgency::Interrupt,
+            &ClientControlMessage::NodeEvent(StimulusInput {
+                urgency: Urgency::Queue,
                 target_companion_id: Some(CompanionId::from("ene")),
-                content: StimulusContent {
-                    text: Some("昨日のメモを整理しておいて".to_owned()),
-                    attachments: Vec::new(),
-                },
-                watch_ids: Vec::new(),
+                text: Some("エディターに切り替えた".to_owned()),
+                watch_ids: vec![WatchId::from("w_1")],
                 blob_ids: vec![BlobId::from("blob_1")],
                 local_only: false,
             }),
-            "stimulus.emit",
-        )?;
-        round_trip_client(
-            &ClientControlMessage::InteractionAnswer {
-                interaction_id: InteractionId::from("int_01J"),
-                choice_id: "allow_once".to_owned(),
-            },
-            "interaction.answer",
-        )?;
-        round_trip_client(
-            &ClientControlMessage::InteractionDefer {
-                interaction_id: InteractionId::from("int_01J"),
-            },
-            "interaction.defer",
+            "node.event",
         )?;
         round_trip_client(
             &ClientControlMessage::NodeResult {
@@ -912,18 +844,11 @@ mod tests {
     }
 
     #[test]
-    fn stimulus_emit_matches_the_doc_shape() -> anyhow::Result<()> {
-        let message = ClientControlMessage::StimulusEmit(StimulusEmitPayload {
-            kind: StimulusKind::UserText,
-            urgency: Urgency::Interrupt,
+    fn node_event_matches_the_doc_shape() -> anyhow::Result<()> {
+        let message = ClientControlMessage::NodeEvent(StimulusInput {
+            urgency: Urgency::DropIfBusy,
             target_companion_id: Some(CompanionId::from("ene")),
-            content: StimulusContent {
-                text: Some("hello".to_owned()),
-                attachments: vec![Attachment {
-                    name: "note.txt".to_owned(),
-                    content: "body".to_owned(),
-                }],
-            },
+            text: Some("hello".to_owned()),
             watch_ids: vec![WatchId::from("w_1")],
             blob_ids: Vec::new(),
             local_only: true,
@@ -933,16 +858,12 @@ mod tests {
             serde_json::to_value(&envelope)?,
             json!({
                 "v": 1,
-                "type": "stimulus.emit",
+                "type": "node.event",
                 "id": "client_msg_01J",
                 "payload": {
-                    "kind": "user.text",
-                    "urgency": "interrupt",
+                    "urgency": "drop_if_busy",
                     "target_companion_id": "ene",
-                    "content": {
-                        "text": "hello",
-                        "attachments": [{ "name": "note.txt", "content": "body" }]
-                    },
+                    "text": "hello",
                     "watch_ids": ["w_1"],
                     "blob_ids": [],
                     "local_only": true
@@ -1176,12 +1097,7 @@ mod tests {
             },
             "state.guard",
         )?;
-        round_trip_server(
-            &ServerControlMessage::Reply(ReplyPayload::ok(StimulusAcceptedResult {
-                utterance_id: UtteranceId::from("utt_01J"),
-            })?),
-            "reply",
-        )?;
+        round_trip_server(&ServerControlMessage::Reply(ReplyPayload::ok()), "reply")?;
         round_trip_server(
             &ServerControlMessage::Reply(ReplyPayload::err(ErrorPayload {
                 reason: ErrorReason::ChangedElsewhere,
@@ -1310,9 +1226,7 @@ mod tests {
 
     #[test]
     fn reply_matches_the_doc_shape() -> anyhow::Result<()> {
-        let accepted = ServerControlMessage::Reply(ReplyPayload::ok(StimulusAcceptedResult {
-            utterance_id: UtteranceId::from("utt_01J"),
-        })?);
+        let accepted = ServerControlMessage::Reply(ReplyPayload::ok());
         let envelope = accepted.to_envelope(Some("client_msg_01J".to_owned()))?;
         assert_eq!(
             serde_json::to_value(&envelope)?,
@@ -1320,7 +1234,7 @@ mod tests {
                 "v": 1,
                 "type": "reply",
                 "id": "client_msg_01J",
-                "payload": { "ok": true, "result": { "utterance_id": "utt_01J" } }
+                "payload": { "ok": true }
             })
         );
 

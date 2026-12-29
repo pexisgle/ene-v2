@@ -351,7 +351,7 @@ async fn erasing_the_history_discards_the_compaction_that_was_running() {
 }
 
 #[tokio::test]
-async fn a_node_only_client_cannot_speak() {
+async fn a_node_only_client_has_no_companion_to_speak_to() {
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let harness = Harness::start(provider).await;
     harness
@@ -378,7 +378,7 @@ async fn a_node_only_client_cannot_speak() {
         .submit_stimulus(&ClientId::from("sensor"), stimulus, Vec::new())
         .await
         .expect_err("a node may not put words in the person's mouth");
-    assert_eq!(refusal.reason, ene_domain::types::ErrorReason::Forbidden);
+    assert_eq!(refusal.reason, ene_domain::types::ErrorReason::NotPresent);
 }
 
 /// The parts of one recorded step, decoded the way the kernel writes them.
@@ -782,7 +782,6 @@ async fn a_failed_turn_only_takes_back_its_own_trailing_message() {
                 text: "先に話しておくね".to_owned(),
                 attachments_json: "[]".to_owned(),
                 interrupted: false,
-                client_message_id: None,
                 internal_tool_json: None,
                 created_at: "2026-01-01T00:00:05Z".to_owned(),
             },

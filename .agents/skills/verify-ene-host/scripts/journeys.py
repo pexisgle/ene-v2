@@ -7,6 +7,7 @@ the host answers differently, the journey asserts what the host really does.
 
 from pathlib import Path
 import tomllib
+from uuid import uuid4
 
 from connect import Refused
 from model_fixture import MODEL, REPLY
@@ -65,19 +66,23 @@ def history(host):
     return answer["messages"]
 
 
-def turn(host, frames, message_id):
+def say(host, utterance_id):
+    host.call("POST", "/v1/chat/send",
+              {"utterance_id": utterance_id, "companion_id": COMPANION, "text": WORDS})
+
+
+def turn(host, frames, utterance_id):
     """Sends the words, and answers the turn they started as the WS reports it."""
-    accepted = host.call("POST", "/v1/chat/send",
-                         {"message_id": message_id, "companion_id": COMPANION, "text": WORDS})
+    say(host, utterance_id)
     messages = []
     for frame in frames:
         if frame.get("type") == "chat.message":
             messages.append(frame["payload"])
         if frame.get("type") == "turn.state":
             state = frame["payload"]
-            if (state.get("origin_utterance_id") == accepted["utterance_id"]
+            if (state.get("origin_utterance_id") == utterance_id
                     and state["phase"] in TERMINAL):
-                return accepted, state, messages
+                return state, messages
     raise AssertionError("the socket ended before the turn did")
 
 
@@ -107,7 +112,7 @@ def connection(host, _endpoint):
 def no_model(host, _endpoint):
     with host.control() as frames:
         opening(frames)
-        _, state, _ = turn(host, frames, "verify-no-model")
+        state, _ = turn(host, frames, str(uuid4()))
         expect(state["phase"] == "failed", f"the turn ended as {state['phase']}")
         failure = state.get("failure") or {}
         expect(failure.get("reason") == "unavailable", f"the person was told {failure}")
@@ -141,22 +146,28 @@ def provider(host, endpoint):
 
 
 def conversation(host, _endpoint):
+    utterance_id = str(uuid4())
     with host.control() as frames:
         opening(frames)
-        accepted, state, messages = turn(host, frames, "verify-conversation")
+        state, messages = turn(host, frames, utterance_id)
         expect(state["phase"] == "completed", f"the turn ended as {state['phase']}")
         said = [(one["speaker_kind"], one["text"]) for one in messages]
         expect(("companion", REPLY) in said, f"the reply did not arrive: {said}")
         kept = history(host)
         texts = [(one["speaker_kind"], one["text"]) for one in kept]
         expect(texts == [("user", WORDS), ("companion", REPLY)], f"history reads {texts}")
-        again = host.call("POST", "/v1/chat/send",
-                          {"message_id": "verify-conversation", "companion_id": COMPANION,
-                           "text": WORDS})
-        expect(again["utterance_id"] == accepted["utterance_id"],
-               "a resend was stored as a new utterance")
+        say(host, utterance_id)
         expect(history(host) == kept, "a message sent twice was taken twice")
+        host.call("POST", f"/v1/companions/{COMPANION}/dismiss")
+        try:
+            say(host, str(uuid4()))
+        except Refused as refused:
+            expect(refused.status == 409, f"a resting companion got HTTP {refused.status}")
+        else:
+            raise AssertionError("a resting companion was spoken to")
+        host.call("POST", f"/v1/companions/{COMPANION}/call")
     yield
+    say(host, utterance_id)
     expect(history(host) == kept, "the conversation changed over the restart")
 
 

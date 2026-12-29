@@ -63,7 +63,6 @@ async fn say(store: &CoreStore, text: &str, witnesses: &[&str]) -> TestResult {
                 text: text.to_owned(),
                 attachments_json: "[]".to_owned(),
                 interrupted: false,
-                client_message_id: None,
                 internal_tool_json: None,
                 created_at: NOW.to_owned(),
             },

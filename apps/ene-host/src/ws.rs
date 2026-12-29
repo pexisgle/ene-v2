@@ -8,10 +8,13 @@
 //! then declares its roles, receives `welcome` with a session id of its own,
 //! and from then on carries JSON only — a binary frame is a protocol violation.
 //! Every connection starts from one snapshot and is told only what happens
-//! after it. A Voice WS is tied to one Control WS session id and closes when
-//! that session does.
+//! after it. What the person does is sent over HTTP; the socket carries what
+//! only a connection can (`hello`, `client.update`, `node.event`, `node.result`
+//! and the keepalive). A Voice WS is tied to one Control WS session id and
+//! closes when that session does.
 
 use crate::auth::AuthPrincipal;
+use crate::http::chat;
 use crate::state::{Area, Connection, HostState};
 use axum::{
     extract::{
@@ -22,13 +25,12 @@ use axum::{
     response::Response,
 };
 use ene_domain::id::ClientId;
-use ene_domain::safety::{Stimulus, StimulusKind};
+use ene_domain::safety::StimulusKind;
 use ene_domain::types::{ClientRole, ErrorReason};
 use ene_host_kernel::{ClientHello, Frame, NodeDeclaration, PresenceDeclaration, Subscription};
 use ene_protocol::control::{
-    ClientControlMessage, ClientUpdatePayload, CompanionTarget, ErrorPayload, HelloPayload,
-    NodeCaps, PresenceCaps, ReplyPayload, ServerControlMessage, StimulusAcceptedResult,
-    StimulusEmitPayload, WelcomePayload,
+    ClientControlMessage, ClientUpdatePayload, ErrorPayload, HelloPayload, NodeCaps, PresenceCaps,
+    ReplyPayload, ServerControlMessage, StimulusInput, WelcomePayload,
 };
 use ene_protocol::envelope::{
     CLOSE_FORBIDDEN, CLOSE_LAGGED, CLOSE_MESSAGE_TOO_BIG, CLOSE_REPLACED, CLOSE_SERVICE_RESTART,
@@ -38,7 +40,6 @@ use ene_protocol::envelope::{
 use ene_protocol::voice::{
     ClientVoiceMessage, ServerVoiceMessage, VoiceBinaryHeader, VoiceWelcomePayload,
 };
-use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::OwnedSemaphorePermit;
@@ -51,10 +52,6 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a silent connection lives before it counts as gone.
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(25);
-/// How many `reply` frames one connection remembers so a resend of the same
-/// `id` is answered from the map instead of being run twice
-/// (`docs/api.md` 3-1, 返事（`reply`）).
-const REMEMBERED_REPLIES: usize = 256;
 
 /// `GET /v1/ws/control`: the Control WS.
 pub async fn control(
@@ -132,36 +129,6 @@ struct Session {
     /// Cancelled when a newer connection of the same device replaces this one,
     /// or when this session is closed for good.
     closed: CancellationToken,
-    /// The `reply` this connection already gave for each `id` it was sent.
-    replies: Replies,
-}
-
-/// A bounded memory of the `reply` frames one connection has handed out, so a
-/// client that resends a frame after a lost answer is answered from here and
-/// the host does not run the frame twice (`docs/api.md` 3-1).
-#[derive(Debug, Default)]
-struct Replies {
-    by_id: BTreeMap<String, ReplyPayload>,
-    order: VecDeque<String>,
-}
-
-impl Replies {
-    /// The reply already given for `id`, if this connection still remembers it.
-    fn get(&self, id: &str) -> Option<ReplyPayload> {
-        self.by_id.get(id).cloned()
-    }
-
-    /// Remembers one reply, forgetting the oldest once the map is full.
-    fn insert(&mut self, id: String, reply: ReplyPayload) {
-        if self.by_id.insert(id.clone(), reply).is_none() {
-            self.order.push_back(id);
-        }
-        while self.order.len() > REMEMBERED_REPLIES {
-            if let Some(oldest) = self.order.pop_front() {
-                self.by_id.remove(&oldest);
-            }
-        }
-    }
 }
 
 /// Reads the `hello`, authenticates the device, answers `welcome` and syncs.
@@ -188,7 +155,6 @@ async fn serve_control(state: Arc<HostState>, mut socket: WebSocket, bearer: Opt
         node: declaration.node,
         newest_seq: 0,
         closed: CancellationToken::new(),
-        replies: Replies::default(),
     };
     if let Err(refusal) = session.start().await {
         // The declaration already reached the kernel, so a connection that
@@ -611,13 +577,6 @@ impl Session {
             return false;
         }
         let id = envelope.id.clone();
-        // A frame resent under the same `id` is answered from memory and never
-        // run a second time.
-        if let Some(remembered) = id.as_deref().and_then(|id| self.replies.get(id)) {
-            return self
-                .send_with(&ServerControlMessage::Reply(remembered), id)
-                .await;
-        }
         let message = match ClientControlMessage::from_envelope(envelope) {
             Ok(message) => message,
             Err(error) => {
@@ -631,35 +590,24 @@ impl Session {
         self.answer(id, outcome).await
     }
 
-    /// Carries out one client message and answers what it was accepted with.
+    /// Carries out one client message.
     ///
-    /// Every frame in the table of `docs/api.md` 3-1 is handled here; `hello`
-    /// is answered by `welcome` before this loop runs, so a second one is a
-    /// refusal like any other.
+    /// Only what a connection itself holds is here: its declaration, its node's
+    /// events and results, and the keepalive. Everything the person does goes
+    /// over HTTP (`docs/api.md` 3-4).
     async fn dispatch(&mut self, message: ClientControlMessage, id: Option<&str>) -> Outcome {
         match message {
             ClientControlMessage::ClientUpdate(update) => self.on_update(update, id).await,
-            ClientControlMessage::CompanionCall(target) => self.on_call(target, id).await,
-            ClientControlMessage::CompanionDismiss(target) => self.on_dismiss(target, id).await,
-            ClientControlMessage::StimulusEmit(stimulus) => self.on_stimulus(stimulus, id).await,
-            ClientControlMessage::InteractionAnswer { interaction_id, .. }
-            | ClientControlMessage::InteractionDefer { interaction_id } => {
-                self.reject(
-                    id,
-                    ErrorReason::NotFound,
-                    format!("interaction {interaction_id} is not waiting on this host"),
-                )
-                .await
-            }
+            ClientControlMessage::NodeEvent(input) => self.on_node_event(input, id).await,
             ClientControlMessage::NodeResult { call_id, .. } => {
                 tracing::debug!(%call_id, client = %self.principal.client_id, "a node result arrived");
-                Ok(serde_json::json!({}))
+                Ok(())
             }
             ClientControlMessage::Ping => {
                 self.send(&ServerControlMessage::Pong).await;
-                Ok(serde_json::json!({}))
+                Ok(())
             }
-            ClientControlMessage::Pong => Ok(serde_json::json!({})),
+            ClientControlMessage::Pong => Ok(()),
             ClientControlMessage::Hello(_) => {
                 self.reject(
                     id,
@@ -678,14 +626,9 @@ impl Session {
             return true;
         };
         let reply = match outcome {
-            Ok(result) => ReplyPayload {
-                ok: true,
-                result: Some(result),
-                error: None,
-            },
+            Ok(()) => ReplyPayload::ok(),
             Err(error) => ReplyPayload::err(error),
         };
-        self.replies.insert(id.clone(), reply.clone());
         self.send_with(&ServerControlMessage::Reply(reply), Some(id))
             .await
     }
@@ -699,12 +642,8 @@ impl Session {
         reason: ErrorReason,
         message: impl Into<String>,
     ) -> Outcome {
-        let refusal = error_payload(reason, message);
-        if id.is_none() {
-            self.send(&ServerControlMessage::Error(refusal.clone()))
-                .await;
-        }
-        Err(refusal)
+        self.reject_payload(id, error_payload(reason, message))
+            .await
     }
 
     /// Re-declares what this device holds without moving a companion.
@@ -765,93 +704,40 @@ impl Session {
         if is_node || was_node {
             self.state.announce(Area::Nodes).await;
         }
-        Ok(serde_json::json!({}))
+        Ok(())
     }
 
-    /// Moves a companion onto this presence; the kernel redraws the part of a
-    /// reply that was already in flight (`docs/api.md` 3-2,
-    /// コンパニオンの居場所).
-    async fn on_call(&mut self, target: CompanionTarget, id: Option<&str>) -> Outcome {
-        let client_id = self.principal.client_id.clone();
-        match self
-            .state
-            .kernel
-            .call_companion(&client_id, &target.companion_id)
-            .await
-        {
-            Ok(_) => Ok(serde_json::json!({})),
-            Err(error) => self.reject(id, error.reason, error.message).await,
-        }
-    }
-
-    /// Puts a companion to rest until the person calls it again.
-    async fn on_dismiss(&mut self, target: CompanionTarget, id: Option<&str>) -> Outcome {
-        let client_id = self.principal.client_id.clone();
-        match self
-            .state
-            .kernel
-            .dismiss_companion(&client_id, &target.companion_id)
-            .await
-        {
-            Ok(_) => Ok(serde_json::json!({})),
-            Err(error) => self.reject(id, error.reason, error.message).await,
-        }
-    }
-
-    /// Accepts one stimulus, answering the utterance it was stored as.
+    /// Accepts one event from this device's node.
     ///
-    /// `user.text` must carry an `id`, because resending it has to be accepted
-    /// exactly once (`docs/api.md` 3-4).
-    async fn on_stimulus(&mut self, stimulus: StimulusEmitPayload, id: Option<&str>) -> Outcome {
-        let client_message_id = match id {
-            Some(id) => id.to_owned(),
-            None if stimulus.kind == StimulusKind::UserText => {
-                return self
-                    .reject(
-                        id,
-                        ErrorReason::InvalidInput,
-                        "`user.text` must carry an `id` so a resend is accepted once",
-                    )
-                    .await;
-            }
-            None => uuid::Uuid::new_v4().to_string(),
-        };
-        let request = Stimulus {
-            id: client_message_id.clone(),
-            kind: stimulus.kind,
-            urgency: stimulus.urgency,
-            source_client_id: Some(self.principal.client_id.clone()),
-            target_companion_id: stimulus.target_companion_id,
-            text: stimulus.content.text,
-            attachments: stimulus.content.attachments,
-            watch_ids: stimulus.watch_ids,
-            blob_ids: stimulus.blob_ids,
-            local_only: stimulus.local_only,
-            metadata: BTreeMap::new(),
-        };
-        let images = match self.state.blobs.images(&request.blob_ids, &self.principal) {
-            Ok(images) => images,
-            Err(error) => {
-                return self
-                    .reject(id, error.payload.reason, error.payload.message)
-                    .await;
-            }
-        };
-        let accepted = match self
-            .state
-            .kernel
-            .submit_stimulus(&self.principal.client_id, request, images)
-            .await
+    /// The kind is `node.event` whatever the payload says, and the id is the
+    /// host's, so a node cannot name the person's words nor a sentence to be
+    /// answered twice (`docs/api.md` 3-4).
+    async fn on_node_event(&mut self, input: StimulusInput, id: Option<&str>) -> Outcome {
+        match chat::submit(
+            &self.state,
+            &self.principal,
+            StimulusKind::NodeEvent,
+            input,
+            None,
+            Vec::new(),
+        )
+        .await
         {
-            Ok(accepted) => accepted,
-            Err(error) => return self.reject(id, error.reason, error.message).await,
-        };
-        match serde_json::to_value(StimulusAcceptedResult {
-            utterance_id: accepted.utterance_id,
-        }) {
-            Ok(result) => Ok(result),
-            Err(error) => Err(error_payload(ErrorReason::Internal, error.to_string())),
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let payload = error.into_payload();
+                self.reject_payload(id, payload).await
+            }
         }
+    }
+
+    /// Refuses one frame with a payload that is already typed.
+    async fn reject_payload(&mut self, id: Option<&str>, refusal: ErrorPayload) -> Outcome {
+        if id.is_none() {
+            self.send(&ServerControlMessage::Error(refusal.clone()))
+                .await;
+        }
+        Err(refusal)
     }
 
     /// Sends one `error` frame; the connection stays open.
@@ -920,9 +806,9 @@ impl Session {
     }
 }
 
-/// What one client frame was accepted as: the `result` its `reply` carries, or
-/// the typed refusal that goes back instead (`docs/api.md` 3-1).
-type Outcome = Result<serde_json::Value, ErrorPayload>;
+/// What one client frame was accepted as: nothing, or the typed refusal that
+/// goes back instead (`docs/api.md` 3-1).
+type Outcome = Result<(), ErrorPayload>;
 
 /// How a Control WS connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1360,29 +1246,5 @@ mod tests {
             "the kinds a presence watches reach the kernel with its caps"
         );
         assert!(declaration.audio_output, "the audio caps still arrive");
-    }
-
-    #[test]
-    fn a_remembered_reply_is_answered_from_the_map_and_the_map_stays_bounded() {
-        let mut replies = Replies::default();
-        let first = ReplyPayload::err(error_payload(ErrorReason::NotFound, "no"));
-        replies.insert("first".to_owned(), first.clone());
-        assert_eq!(replies.get("first"), Some(first));
-        for index in 0..REMEMBERED_REPLIES + 8 {
-            replies.insert(
-                format!("id-{index}"),
-                ReplyPayload::err(error_payload(ErrorReason::Internal, "later")),
-            );
-        }
-        assert!(
-            replies.get("first").is_none(),
-            "the oldest reply is forgotten first"
-        );
-        assert!(replies.order.len() <= REMEMBERED_REPLIES);
-        assert_eq!(
-            replies.by_id.len(),
-            replies.order.len(),
-            "the order and the map never drift apart"
-        );
     }
 }

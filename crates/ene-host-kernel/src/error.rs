@@ -29,11 +29,6 @@ impl KernelError {
         }
     }
 
-    /// The caller is not the device or role it claims to be.
-    pub fn unauthorized(message: impl Into<String>) -> Self {
-        Self::of(ErrorReason::Unauthorized, message)
-    }
-
     /// The role or the state forbids this command.
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::of(ErrorReason::Forbidden, message)
@@ -42,6 +37,12 @@ impl KernelError {
     /// What the command names does not exist.
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::of(ErrorReason::NotFound, message)
+    }
+
+    /// The companion is not on this device, or the device is not connected as
+    /// a presence.
+    pub fn not_present(message: impl Into<String>) -> Self {
+        Self::of(ErrorReason::NotPresent, message)
     }
 
     /// A value broke its declaration; `field` names it.

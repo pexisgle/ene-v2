@@ -40,9 +40,6 @@ pub struct NewMessage {
     pub attachments_json: String,
     /// Whether the message was cut off mid-stream.
     pub interrupted: bool,
-    /// The client's own id for the message, so a resend is accepted only
-    /// once.
-    pub client_message_id: Option<String>,
     /// The internal tool call behind the message, when it is one.
     pub internal_tool_json: Option<String>,
     /// When the message was said.
@@ -77,8 +74,6 @@ pub struct StoredMessage {
     pub attachments_json: String,
     /// Whether the message was cut off mid-stream.
     pub interrupted: bool,
-    /// The client's own id for the message, when it has one.
-    pub client_message_id: Option<String>,
     /// The internal tool call behind the message, when it is one.
     pub internal_tool_json: Option<String>,
     /// When the message was said.
@@ -159,7 +154,6 @@ struct MessageRow {
     text: String,
     attachments_json: String,
     interrupted: bool,
-    client_message_id: Option<String>,
     internal_tool_json: Option<String>,
     created_at: String,
 }
@@ -179,7 +173,6 @@ impl MessageRow {
             text: self.text,
             attachments_json: self.attachments_json,
             interrupted: self.interrupted,
-            client_message_id: self.client_message_id,
             internal_tool_json: self.internal_tool_json,
             created_at: self.created_at,
             witness_companion_ids: witnesses,
@@ -259,8 +252,8 @@ impl CoreStore {
         let row = sqlx::query_as::<_, MessageRow>(
             "INSERT INTO messages (id, speaker_kind, companion_id, speaker_name, turn_id,
                  origin_utterance_id, origin_client_id, input, text, attachments_json,
-                 interrupted, client_message_id, internal_tool_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 interrupted, internal_tool_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              RETURNING *",
         )
         .bind(msg.id.as_str())
@@ -274,7 +267,6 @@ impl CoreStore {
         .bind(&msg.text)
         .bind(&msg.attachments_json)
         .bind(msg.interrupted)
-        .bind(&msg.client_message_id)
         .bind(&msg.internal_tool_json)
         .bind(&msg.created_at)
         .fetch_one(&mut *tx)
@@ -298,6 +290,19 @@ impl CoreStore {
         }
         tx.commit().await?;
         row.into_stored(witnesses.to_vec())
+    }
+
+    /// Whether the person's words for one utterance are stored, so a resend of
+    /// the same sentence is accepted without running again.
+    pub async fn has_user_utterance(&self, utterance_id: &UtteranceId) -> Result<bool> {
+        let found = sqlx::query_scalar::<_, i64>(
+            "SELECT seq FROM messages WHERE origin_utterance_id = ?1 AND speaker_kind = 'user'
+             LIMIT 1",
+        )
+        .bind(utterance_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
     }
 
     /// The stored sequence position of one message id, when it exists.
@@ -345,24 +350,24 @@ impl CoreStore {
     ) -> Result<Vec<MessageRow>> {
         const TIMELINE_FORWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id, \
              m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, \
-             m.text, m.attachments_json, m.interrupted, m.client_message_id, \
+             m.text, m.attachments_json, m.interrupted, \
              m.internal_tool_json, m.created_at
              FROM companion_timeline ct JOIN messages m ON m.id = ct.message_id
              WHERE ct.companion_id = ?1 AND m.seq > ?2 ORDER BY m.seq ASC LIMIT ?3";
         const TIMELINE_BACKWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id, \
              m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, \
-             m.text, m.attachments_json, m.interrupted, m.client_message_id, \
+             m.text, m.attachments_json, m.interrupted, \
              m.internal_tool_json, m.created_at
              FROM companion_timeline ct JOIN messages m ON m.id = ct.message_id
              WHERE ct.companion_id = ?1 AND m.seq < ?2 ORDER BY m.seq DESC LIMIT ?3";
         const MASTER_FORWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id, \
              m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, \
-             m.text, m.attachments_json, m.interrupted, m.client_message_id, \
+             m.text, m.attachments_json, m.interrupted, \
              m.internal_tool_json, m.created_at
              FROM messages m WHERE m.seq > ?1 ORDER BY m.seq ASC LIMIT ?2";
         const MASTER_BACKWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id, \
              m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, \
-             m.text, m.attachments_json, m.interrupted, m.client_message_id, \
+             m.text, m.attachments_json, m.interrupted, \
              m.internal_tool_json, m.created_at
              FROM messages m WHERE m.seq < ?1 ORDER BY m.seq DESC LIMIT ?2";
         let rows = match (companion_id, forward) {
@@ -805,7 +810,6 @@ mod tests {
             text: text.to_owned(),
             attachments_json: "[]".to_owned(),
             interrupted: false,
-            client_message_id: None,
             internal_tool_json: None,
             created_at: NOW.to_owned(),
         }

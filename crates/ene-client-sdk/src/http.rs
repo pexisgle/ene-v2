@@ -20,11 +20,11 @@ use ene_domain::id::{
 };
 use ene_protocol::control::{ConnectionCheckView, ErrorPayload, NodeState, WorkSessionSummary};
 use ene_protocol::http::{
-    BlobUploadResponse, ChatSendRequest, ChatSendResponse, ClientSummary, CreatePairingRequest,
+    BlobUploadResponse, ChatSendRequest, ClientSummary, CreatePairingRequest,
     CreatePairingResponse, ErrorResponse, HealthResponse, HistoryEraseResponse, HistoryQuery,
     HistoryResponse, InteractionAnswerRequest, PairingPollResponse, PluginActionRequest,
     PluginActionResponse, PutCompanionRequest, PutConnectionRequest, PutModelAssignmentsRequest,
-    PutPluginRequest, SetNodeEnabledRequest, UsageQuery, UsageResponse,
+    PutPluginRequest, SetNodeEnabledRequest, StimulusRequest, UsageQuery, UsageResponse,
 };
 use reqwest::Method;
 use serde::Serialize;
@@ -351,11 +351,31 @@ impl HostHttpClient {
         self.send_empty(self.request_at(Method::DELETE, url)).await
     }
 
-    /// `POST /v1/chat/send`: send a typed sentence; `message_id` is the
-    /// idempotency key.
-    pub async fn send_chat(&self, request: &ChatSendRequest) -> Result<ChatSendResponse, SdkError> {
-        self.send(self.request_json(Method::POST, "v1/chat/send", request)?)
+    /// `POST /v1/chat/send`: send a typed sentence. The host accepts it as the
+    /// `utterance_id` the caller made, so a resend is accepted once; the answer
+    /// is `202` with no body and the reply arrives over the Control WS.
+    pub async fn send_chat(&self, request: &ChatSendRequest) -> Result<(), SdkError> {
+        self.send_empty(self.request_json(Method::POST, "v1/chat/send", request)?)
             .await
+    }
+
+    /// `POST /v1/stimuli`: send a touch or an observation.
+    pub async fn send_stimulus(&self, request: &StimulusRequest) -> Result<(), SdkError> {
+        self.send_empty(self.request_json(Method::POST, "v1/stimuli", request)?)
+            .await
+    }
+
+    /// `POST /v1/companions/{id}/call`: call a companion onto this device.
+    pub async fn call_companion(&self, id: &CompanionId) -> Result<(), SdkError> {
+        let path = format!("v1/companions/{id}/call");
+        self.send_empty(self.request(Method::POST, &path)?).await
+    }
+
+    /// `POST /v1/companions/{id}/dismiss`: put a companion on this device to
+    /// rest until it is called again.
+    pub async fn dismiss_companion(&self, id: &CompanionId) -> Result<(), SdkError> {
+        let path = format!("v1/companions/{id}/dismiss");
+        self.send_empty(self.request(Method::POST, &path)?).await
     }
 
     /// `POST /v1/utterances/{id}/stop`: stop every turn that grew from one

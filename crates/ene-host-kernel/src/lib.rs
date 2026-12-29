@@ -163,14 +163,6 @@ pub struct Subscription {
     pub frames: broadcast::Receiver<Frame>,
 }
 
-/// What a stimulus became.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StimulusAccepted {
-    pub utterance_id: UtteranceId,
-    /// A hook dropped it, so no turn started.
-    pub dropped: bool,
-}
-
 /// How a confirmation was answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InteractionAnswer {
@@ -337,7 +329,8 @@ impl Kernel {
 
     /// Moves a companion to the presence the person just called it to, and
     /// answers the new presence generation. A reply already in flight keeps
-    /// running and is redrawn on the new presence.
+    /// running and is redrawn on the new presence. A device that is not
+    /// connected as a presence has no place to call it to.
     pub async fn call_companion(
         &self,
         client_id: &ClientId,
@@ -651,7 +644,11 @@ impl Kernel {
     }
 
     /// Accepts one stimulus, records the person's words and starts the turns
-    /// that answer it.
+    /// that answer it. Answers whether a companion took it up: `false` when a
+    /// hook dropped it or every companion was busy.
+    ///
+    /// The stimulus id of `user.text` is the utterance the client made, so a
+    /// resend is answered here without running again, even after a restart.
     ///
     /// Only `user.text` is the person speaking: it is saved as typed, before any
     /// hook, and counts as received once it is saved. Nothing else enters the
@@ -663,23 +660,20 @@ impl Kernel {
         client_id: &ClientId,
         mut stimulus: Stimulus,
         images: Vec<ChatImage>,
-    ) -> KernelResult<StimulusAccepted> {
-        let roles = self.inner.with_state(|state| state.roles_of(client_id));
-        self.inner
-            .with_state(|state| state.validate_client_stimulus(client_id, &roles, &stimulus))?;
+    ) -> KernelResult<bool> {
+        state::check_urgency(&stimulus)?;
         // Held while this one is accepted, so the same message sent twice at once
         // is still saved once.
         let accepting = self.inner.accepting.lock().await;
-        if let Some(utterance_id) = self
-            .inner
-            .with_state(|state| state.utterance(&stimulus.id).cloned())
+        if stimulus.kind == StimulusKind::UserText
+            && self
+                .inner
+                .store
+                .has_user_utterance(&UtteranceId::from(stimulus.id.clone()))
+                .await?
         {
-            return Ok(StimulusAccepted {
-                utterance_id,
-                dropped: false,
-            });
+            return Ok(true);
         }
-        let utterance_id = UtteranceId::new_uuid();
         let targets = self.targets(client_id, &stimulus)?;
         // A companion no loop holds is refused before the words are saved.
         if let Some(missing) = targets
@@ -690,14 +684,11 @@ impl Kernel {
         }
         let said = if stimulus.kind == StimulusKind::UserText {
             Some(Arc::new(
-                self.save_user_words(client_id, &stimulus, &utterance_id, &targets)
-                    .await?,
+                self.save_user_words(client_id, &stimulus, &targets).await?,
             ))
         } else {
             None
         };
-        self.inner
-            .with_state(|state| state.remember_utterance(&stimulus.id, &utterance_id));
         drop(accepting);
         let cancel = CancellationToken::new();
         if self
@@ -707,10 +698,7 @@ impl Kernel {
             .await
             == OnStimulusOutcome::Drop
         {
-            return Ok(StimulusAccepted {
-                utterance_id,
-                dropped: true,
-            });
+            return Ok(false);
         }
         if stimulus.kind == StimulusKind::UserText {
             // The person's words are answered whatever a client or a hook said.
@@ -724,7 +712,6 @@ impl Kernel {
         let record = StimulusRecord {
             client_id,
             stimulus: &stimulus,
-            utterance_id: &utterance_id,
             said: said.clone(),
         };
         let plans: Vec<TurnPlan> = targets
@@ -761,10 +748,7 @@ impl Kernel {
                 taken = true;
             }
         }
-        Ok(StimulusAccepted {
-            utterance_id,
-            dropped: !taken,
-        })
+        Ok(taken)
     }
 
     /// Writes one queued stimulus into the inbox its loop reads, before the
@@ -799,7 +783,6 @@ impl Kernel {
         &self,
         client_id: &ClientId,
         stimulus: &Stimulus,
-        utterance_id: &UtteranceId,
         targets: &[CompanionId],
     ) -> KernelResult<StoredMessage> {
         let message = NewMessage {
@@ -808,14 +791,13 @@ impl Kernel {
             companion_id: None,
             speaker_name: prompt::USER_NAME.to_owned(),
             turn_id: None,
-            origin_utterance_id: Some(utterance_id.clone()),
+            origin_utterance_id: Some(UtteranceId::from(stimulus.id.clone())),
             origin_client_id: Some(client_id.clone()),
             input: message_input(stimulus),
             text: stimulus.text.clone().unwrap_or_default(),
             attachments_json: serde_json::to_string(&stimulus.attachments)
                 .unwrap_or_else(|_| "[]".to_owned()),
             interrupted: false,
-            client_message_id: Some(stimulus.id.clone()),
             internal_tool_json: None,
             created_at: now_iso8601(),
         };
@@ -854,10 +836,7 @@ impl Kernel {
 
     /// Stops the turns one utterance started.
     pub async fn stop_utterance(&self, utterance_id: &UtteranceId) -> KernelResult<()> {
-        if !self
-            .inner
-            .with_state(|state| state.knows_utterance(utterance_id))
-        {
+        if !self.inner.store.has_user_utterance(utterance_id).await? {
             return Err(KernelError::not_found(format!("utterance {utterance_id}")));
         }
         for companion_id in self.companions() {
@@ -1034,19 +1013,32 @@ impl Kernel {
         Ok(())
     }
 
+    /// Which companions answer one stimulus.
+    ///
+    /// The person's words, a touch and an observation come from what the person
+    /// did on this device, so they are only for the companion here. A node event
+    /// may name a companion anywhere: a sensor reports to the companion that
+    /// asked it to watch.
     fn targets(&self, client_id: &ClientId, stimulus: &Stimulus) -> KernelResult<Vec<CompanionId>> {
-        if let Some(companion_id) = &stimulus.target_companion_id {
-            return Ok(vec![companion_id.clone()]);
-        }
         let present = self
             .inner
             .with_state(|state| state.companions_on(client_id));
-        if present.is_empty() {
-            return Err(KernelError::conflict(format!(
-                "no companion is present on {client_id}"
+        let Some(target) = &stimulus.target_companion_id else {
+            if present.is_empty() {
+                return Err(KernelError::not_present(format!(
+                    "no companion is on {client_id}"
+                )));
+            }
+            return Ok(present);
+        };
+        // The caller refuses a companion that does not exist.
+        let known = self.inner.loops.lock().contains_key(target);
+        if known && stimulus.kind != StimulusKind::NodeEvent && !present.contains(target) {
+            return Err(KernelError::not_present(format!(
+                "{target} is not on {client_id}"
             )));
         }
-        Ok(present)
+        Ok(vec![target.clone()])
     }
 
     fn witnesses(&self, client_id: &ClientId, targets: &[CompanionId]) -> Vec<CompanionId> {
@@ -1067,7 +1059,6 @@ impl Kernel {
 struct StimulusRecord<'a> {
     client_id: &'a ClientId,
     stimulus: &'a Stimulus,
-    utterance_id: &'a UtteranceId,
     said: Option<Arc<StoredMessage>>,
 }
 
@@ -1076,7 +1067,7 @@ impl StimulusRecord<'_> {
         TurnPlan {
             companion_id,
             client_id: self.client_id.clone(),
-            utterance_id: self.utterance_id.clone(),
+            utterance_id: UtteranceId::from(self.stimulus.id.clone()),
             said: self.said.clone(),
             text: stimulus_text(self.stimulus, None),
             images: images.to_vec(),

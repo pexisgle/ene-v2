@@ -131,6 +131,34 @@ pub async fn delete_companion(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /v1/companions/{id}/call`: move a companion onto this device, which is
+/// the one its token is bound to (`docs/api.md` 3-2, コンパニオンの居場所).
+pub async fn call_companion(
+    State(state): State<Arc<HostState>>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(companion_id): Path<CompanionId>,
+) -> ApiResult<StatusCode> {
+    state
+        .kernel
+        .call_companion(&principal.client_id, &companion_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/companions/{id}/dismiss`: put a companion of this device to rest
+/// until it is called again.
+pub async fn dismiss_companion(
+    State(state): State<Arc<HostState>>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(companion_id): Path<CompanionId>,
+) -> ApiResult<StatusCode> {
+    state
+        .kernel
+        .dismiss_companion(&principal.client_id, &companion_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

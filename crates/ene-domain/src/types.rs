@@ -293,6 +293,9 @@ pub enum ErrorReason {
     Unauthorized,
     Forbidden,
     NotFound,
+    /// The companion is not on this device, or the device is not connected as
+    /// a presence.
+    NotPresent,
     CursorGone,
     InvalidInput,
     ChangedElsewhere,

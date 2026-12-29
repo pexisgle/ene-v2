@@ -326,7 +326,7 @@ async fn a_message_that_was_not_accepted_can_be_sent_again() {
         .submit_stimulus(&client, typed("m-1", "いる？"), Vec::new())
         .await
         .expect_err("nobody is here");
-    assert_eq!(refused.reason, ErrorReason::Conflict);
+    assert_eq!(refused.reason, ErrorReason::NotPresent);
 
     harness
         .kernel
@@ -354,12 +354,63 @@ async fn a_message_sent_twice_at_once_is_saved_once() {
             .kernel
             .submit_stimulus(&client, typed("m-1", "やあ"), Vec::new()),
     );
-    assert_eq!(
-        first.expect("accepted").utterance_id,
-        second.expect("accepted").utterance_id
-    );
+    assert!(first.expect("accepted"), "the sentence was taken up");
+    assert!(second.expect("accepted"), "a resend is accepted too");
     harness.turn_events().await;
     assert_eq!(texts(&timeline(&harness).await), ["やあ", "うん。"]);
+}
+
+#[tokio::test]
+async fn a_resend_of_the_same_utterance_is_stored_once_across_a_restart() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+    let client = ClientId::from(CLIENT);
+    assert!(
+        harness
+            .kernel
+            .submit_stimulus(&client, typed("utterance-1", "やあ"), Vec::new())
+            .await
+            .expect("accepted")
+    );
+    harness.turn_events().await;
+
+    harness.restart(vec![provider.clone()]).await;
+    // A new run remembers nothing in memory, so only the store can recognize
+    // the sentence the device sends again.
+    assert!(
+        harness
+            .kernel
+            .submit_stimulus(&client, typed("utterance-1", "やあ"), Vec::new())
+            .await
+            .expect("accepted"),
+        "a resend is accepted without running again"
+    );
+    assert_eq!(
+        texts(&timeline(&harness).await),
+        ["やあ", "うん。"],
+        "the sentence was stored once"
+    );
+    assert_eq!(provider.requests().len(), 1, "no second model call");
+}
+
+#[tokio::test]
+async fn stopping_an_utterance_answers_404_when_the_store_never_saw_it() {
+    let mut harness = Harness::start(Arc::new(FakePlugin::provider("fake", "fake"))).await;
+
+    let unknown = harness
+        .kernel
+        .stop_utterance(&ene_domain::id::UtteranceId::new_uuid())
+        .await
+        .expect_err("this host never saw that utterance");
+    assert_eq!(unknown.reason, ErrorReason::NotFound);
+
+    let said = harness.send("やあ").await;
+    harness
+        .kernel
+        .stop_utterance(&ene_domain::id::UtteranceId::from(said))
+        .await
+        .expect("the stored utterance is known");
+    harness.turn_events().await;
 }
 
 #[tokio::test]
@@ -1056,7 +1107,6 @@ async fn said(store: &CoreStore, text: &str) -> MessageId {
         text: text.to_owned(),
         attachments_json: "[]".to_owned(),
         interrupted: false,
-        client_message_id: None,
         internal_tool_json: None,
         created_at: LATER.to_owned(),
     };

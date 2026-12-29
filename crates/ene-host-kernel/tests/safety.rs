@@ -837,7 +837,7 @@ async fn a_dropped_user_message_never_becomes_a_turn() {
     let mut harness =
         Harness::start_with(vec![Arc::new(FakePlugin::provider("fake", "fake")), plugin]).await;
 
-    let accepted = harness
+    let taken = harness
         .kernel
         .submit_stimulus(
             &ene_domain::id::ClientId::from(CLIENT),
@@ -847,7 +847,7 @@ async fn a_dropped_user_message_never_becomes_a_turn() {
         .await
         .expect("accepted");
     assert!(
-        !accepted.dropped,
+        taken,
         "the hook answered Drop, but the person's words continue"
     );
     let events = harness.turn_events().await;
@@ -874,7 +874,7 @@ async fn a_drop_stops_the_stimulus_before_the_head_sees_it() {
         Urgency::DropIfBusy,
         "[雑音]",
     );
-    let accepted = harness
+    let dropped = harness
         .kernel
         .submit_stimulus(
             &ene_domain::id::ClientId::from(CLIENT),
@@ -883,7 +883,7 @@ async fn a_drop_stops_the_stimulus_before_the_head_sees_it() {
         )
         .await
         .expect("accepted, then dropped");
-    assert!(accepted.dropped, "the hook dropped it");
+    assert!(!dropped, "the hook dropped it");
     let page = harness
         .kernel
         .list_history(Some(&CompanionId::from(COMPANION)), None, 10)
@@ -919,7 +919,6 @@ async fn said(
         text: text.to_owned(),
         attachments_json: "[]".to_owned(),
         interrupted: false,
-        client_message_id: None,
         internal_tool_json: None,
         created_at: at.to_owned(),
     };

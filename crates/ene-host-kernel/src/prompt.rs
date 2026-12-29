@@ -291,7 +291,6 @@ mod tests {
             text: text.to_owned(),
             attachments_json: "[]".to_owned(),
             interrupted: false,
-            client_message_id: None,
             internal_tool_json: None,
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             witness_companion_ids: Vec::new(),

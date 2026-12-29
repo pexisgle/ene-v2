@@ -21,7 +21,7 @@ use ene_domain::id::{ClientId, PluginId};
 use ene_domain::types::LocalizedText;
 use ene_host::{HostConfig, HostServer, RunningHost};
 use ene_plugin_abi::descriptor::{HookEvent, HookSubscription, PluginDescriptor};
-use ene_plugin_abi::hooks::OnCompanionDeletedInput;
+use ene_plugin_abi::hooks::{OnCompanionDeletedInput, OnStimulusInput, OnStimulusOutput};
 use ene_plugin_abi::host::{BoxFuture, Extension, HostPlugin};
 use ene_protocol::control::{NodeCaps, PresenceAudioCaps, PresenceCaps};
 use ene_store::credentials::SecretStore;
@@ -172,6 +172,82 @@ impl Extension for UnconfirmedDelete {
         _input: OnCompanionDeletedInput,
     ) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async { Err(anyhow::anyhow!("this plugin never confirms")) })
+    }
+}
+
+/// A plugin whose `on_stimulus` hook waits until the test lets it go, so a
+/// client can be made to drop its request while the hook still runs.
+#[derive(Debug)]
+pub struct HeldStimulus {
+    entered: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+}
+
+impl Default for HeldStimulus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HeldStimulus {
+    /// A hook that holds the next stimulus until [`Self::release`].
+    pub fn new() -> Self {
+        Self {
+            entered: Arc::new(Semaphore::new(0)),
+            release: Arc::new(Semaphore::new(0)),
+        }
+    }
+
+    /// Waits until the hook is running.
+    pub async fn wait_entered(&self) -> anyhow::Result<()> {
+        let permit = tokio::time::timeout(FRAME_TIMEOUT, self.entered.acquire())
+            .await
+            .context("the stimulus never reached the hook")?
+            .context("the hook was dropped")?;
+        permit.forget();
+        Ok(())
+    }
+
+    /// Lets the hook answer.
+    pub fn release(&self) {
+        self.release.add_permits(1);
+    }
+}
+
+impl HostPlugin for HeldStimulus {
+    fn descriptor(&self) -> PluginDescriptor {
+        let mut descriptor = PluginDescriptor::new(
+            PluginId::from("test.held"),
+            LocalizedText::Plain("Held".to_owned()),
+            "0.1.0",
+            LocalizedText::Plain("a plugin that holds a stimulus".to_owned()),
+        );
+        descriptor.hooks = vec![HookSubscription {
+            event: HookEvent::OnStimulus,
+            kinds: Vec::new(),
+            critical: false,
+            priority: 0,
+            timeout_ms: 30_000,
+        }];
+        descriptor
+    }
+
+    fn extension(&self) -> Option<&dyn Extension> {
+        Some(self)
+    }
+}
+
+impl Extension for HeldStimulus {
+    fn on_stimulus(
+        &self,
+        _input: OnStimulusInput,
+    ) -> BoxFuture<'_, anyhow::Result<OnStimulusOutput>> {
+        Box::pin(async move {
+            self.entered.add_permits(1);
+            let permit = self.release.acquire().await?;
+            permit.forget();
+            Ok(OnStimulusOutput::Continue)
+        })
     }
 }
 

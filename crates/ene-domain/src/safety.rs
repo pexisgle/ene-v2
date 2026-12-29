@@ -71,14 +71,6 @@ impl StimulusKind {
         }
     }
 
-    /// Whether a paired client may emit this kind of stimulus.
-    pub fn client_emittable(self) -> bool {
-        matches!(
-            self,
-            Self::UserText | Self::PresenceTouch | Self::PresenceObservation | Self::NodeEvent
-        )
-    }
-
     /// Whether a host plugin may emit this kind of stimulus.
     pub fn plugin_emittable(self) -> bool {
         matches!(self, Self::ScheduleDue | Self::PluginEvent)
@@ -463,13 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn stimulus_kind_emittable_by_clients_and_plugins() {
-        let client_kinds = [
-            StimulusKind::UserText,
-            StimulusKind::PresenceTouch,
-            StimulusKind::PresenceObservation,
-            StimulusKind::NodeEvent,
-        ];
+    fn stimulus_kind_emittable_by_plugins() {
         let plugin_kinds = [StimulusKind::ScheduleDue, StimulusKind::PluginEvent];
         let all = [
             StimulusKind::UserText,
@@ -487,11 +473,6 @@ mod tests {
             StimulusKind::PluginEvent,
         ];
         for kind in all {
-            assert_eq!(
-                kind.client_emittable(),
-                client_kinds.contains(&kind),
-                "{kind:?}"
-            );
             assert_eq!(
                 kind.plugin_emittable(),
                 plugin_kinds.contains(&kind),

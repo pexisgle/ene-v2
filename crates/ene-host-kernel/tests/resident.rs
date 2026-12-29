@@ -12,7 +12,7 @@ use ene_domain::{
     safety::{Attachment, Stimulus, StimulusKind, StimulusPatch},
     types::{ErrorReason, Urgency},
 };
-use ene_host_kernel::{Frame, Kernel, StimulusAccepted};
+use ene_host_kernel::{Frame, Kernel};
 use ene_plugin_abi::{descriptor::HookEvent, hooks::OnStimulusOutput, model::ChatRole};
 use ene_protocol::control::{ServerControlMessage, TurnPhase};
 use ene_store::credentials::SecretStore;
@@ -36,8 +36,9 @@ fn stimulus(kind: StimulusKind, urgency: Urgency, id: &str, text: &str) -> Stimu
     }
 }
 
-/// Sends one stimulus as the person's device.
-async fn submit(harness: &Harness, stimulus: Stimulus) -> StimulusAccepted {
+/// Sends one stimulus as the person's device, answering whether a companion
+/// took it up.
+async fn submit(harness: &Harness, stimulus: Stimulus) -> bool {
     harness
         .kernel
         .submit_stimulus(&ClientId::from(CLIENT), stimulus, Vec::new())
@@ -163,7 +164,7 @@ async fn a_touch_is_dropped_while_a_turn_runs_and_taken_when_idle() {
         ),
     )
     .await;
-    assert!(busy.dropped, "a turn is running, so the touch is dropped");
+    assert!(!busy, "a turn is running, so the touch is dropped");
 
     gates.proceed().await;
     let first = harness.turn_events().await;
@@ -179,10 +180,7 @@ async fn a_touch_is_dropped_while_a_turn_runs_and_taken_when_idle() {
         ),
     )
     .await;
-    assert!(
-        !idle.dropped,
-        "nothing holds the companion, so it speaks up"
-    );
+    assert!(idle, "nothing holds the companion, so it speaks up");
 
     gates.wait_started().await;
     gates.proceed().await;
@@ -205,7 +203,7 @@ async fn background_is_kept_for_the_next_turn_and_never_answers() {
         ),
     )
     .await;
-    assert!(!kept.dropped);
+    assert!(kept);
     assert!(
         provider.requests().is_empty(),
         "a background reading never starts a turn"
@@ -310,10 +308,7 @@ async fn queued_news_answers_after_the_running_turn_in_one_go() {
         ),
     )
     .await;
-    assert!(
-        !taken.dropped,
-        "nothing holds the companion once it is idle"
-    );
+    assert!(taken, "nothing holds the companion once it is idle");
     harness.turn_events().await;
 }
 

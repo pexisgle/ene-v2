@@ -9,7 +9,10 @@
 
 use ene_domain::{
     expression::Expression,
-    id::{ClientId, CompanionId, ConnectionId, MessageId, PluginId, TurnId, WorkSessionId},
+    id::{
+        ClientId, CompanionId, ConnectionId, MessageId, PluginId, TurnId, UtteranceId,
+        WorkSessionId,
+    },
     safety::{
         Answerer, CallScope, CallTarget, FrozenCall, InteractionChoice, InteractionRequest,
         Stimulus, StimulusKind, ToolApprovalContext,
@@ -738,7 +741,6 @@ pub struct Harness {
     pub plugins: Arc<PluginRegistry>,
     frames: broadcast::Receiver<Frame>,
     pending: VecDeque<Frame>,
-    sent: usize,
 }
 
 impl Harness {
@@ -785,34 +787,48 @@ impl Harness {
             plugins: registry,
             frames,
             pending: VecDeque::new(),
-            sent: 0,
         }
+    }
+
+    /// Restarts the kernel over the same store, as a new process would: nothing
+    /// the last run held in memory survives, the rows do.
+    pub async fn restart(&mut self, plugins: Vec<Arc<FakePlugin>>) {
+        self.kernel.shutdown().await;
+        let registry = Arc::new(
+            PluginRegistry::load(self.store.clone())
+                .await
+                .expect("plugin registry"),
+        );
+        let kernel = Kernel::new(self.store.clone(), SecretStore::memory(), registry.clone())
+            .await
+            .expect("kernel");
+        for plugin in plugins {
+            kernel
+                .register_plugin(plugin, true)
+                .await
+                .expect("registers the plugin");
+        }
+        kernel.connect_client(hello()).await.expect("connects");
+        self.frames = kernel.subscribe().frames;
+        self.pending.clear();
+        self.plugins = registry;
+        self.kernel = kernel;
     }
 
     /// Sends one typed message as the person and answers its utterance id.
     pub async fn send(&mut self, text: &str) -> String {
-        self.submit(StimulusKind::UserText, Urgency::Interrupt, text)
-            .await
-    }
-
-    /// Sends one stimulus of any kind as the connected presence.
-    pub async fn submit(&mut self, kind: StimulusKind, urgency: Urgency, text: &str) -> String {
-        self.sent += 1;
+        let utterance_id = UtteranceId::new_uuid();
         let stimulus = Stimulus {
-            id: format!("client-{}", self.sent),
+            id: utterance_id.to_string(),
             ..typed("", text)
         };
-        let stimulus = Stimulus {
-            kind,
-            urgency,
-            ..stimulus
-        };
-        let accepted = self
+        let took = self
             .kernel
             .submit_stimulus(&ClientId::from(CLIENT), stimulus, Vec::new())
             .await
             .expect("the stimulus is accepted");
-        accepted.utterance_id.to_string()
+        assert!(took, "the companion took the person's words up");
+        utterance_id.to_string()
     }
 
     /// Every frame of one turn, up to its end.

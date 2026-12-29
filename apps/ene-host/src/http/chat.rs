@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Dialogue and work routes: sending text, stopping a turn, reading history,
-//! answering a card, and listing or stopping work.
+//! Dialogue and work routes: sending text and stimuli, stopping a turn, reading
+//! history, answering a card, and listing or stopping work.
 //!
-//! Sending is the HTTP twin of `stimulus.emit` (`docs/api.md` section 3-4): the
-//! `message_id` is the idempotency key and the answer is the `utterance_id`
-//! every turn of that sentence carries as its `origin_utterance_id`.
+//! Everything the person does on a `presence` device enters here, and the host
+//! stamps the stimulus kind from the route it arrived on (`docs/api.md` 3-4), so
+//! a client cannot name one. The `utterance_id` of `POST /v1/chat/send` is the
+//! id the device made for the sentence: a resend is accepted once, and the turns
+//! that sentence started carry it as their `origin_utterance_id`.
 
 use super::WorkSessionListResponse;
 use crate::auth::AuthPrincipal;
@@ -17,56 +19,124 @@ use axum::{
     http::StatusCode,
 };
 use ene_domain::id::{InteractionId, MessageId, TurnId, UtteranceId, WorkSessionId};
-use ene_domain::safety::{Stimulus, StimulusKind};
+use ene_domain::safety::{Attachment, Stimulus, StimulusKind};
 use ene_domain::types::Urgency;
+use ene_protocol::control::StimulusInput;
 use ene_protocol::http::{
-    ChatSendRequest, ChatSendResponse, HistoryQuery, HistoryResponse, InteractionAnswerRequest,
+    ChatSendRequest, HistoryQuery, HistoryResponse, InteractionAnswerRequest, StimulusRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// `POST /v1/chat/send`: a typed sentence, accepted with its utterance id.
+/// `POST /v1/chat/send`: a typed sentence, accepted as the utterance its device
+/// made. The answer is `202` with no body: the reply arrives over the Control WS.
 pub async fn send_chat(
     State(state): State<Arc<HostState>>,
     Extension(principal): Extension<AuthPrincipal>,
     Json(request): Json<ChatSendRequest>,
-) -> ApiResult<(StatusCode, Json<ChatSendResponse>)> {
+) -> ApiResult<StatusCode> {
     if request.text.trim().is_empty()
         && request.attachments.is_empty()
         && request.blob_ids.is_empty()
     {
         return Err(ApiError::invalid("text", "a message needs some content"));
     }
-    if request.message_id.trim().is_empty() {
+    if uuid::Uuid::parse_str(request.utterance_id.as_str()).is_err() {
         return Err(ApiError::invalid(
-            "message_id",
-            "a message needs its idempotency id",
+            "utterance_id",
+            "the utterance id the device makes is a UUID",
         ));
     }
-    let images = state.blobs.images(&request.blob_ids, &principal)?;
-    let stimulus = Stimulus {
-        id: request.message_id.clone(),
-        kind: StimulusKind::UserText,
+    let input = StimulusInput {
         urgency: Urgency::Interrupt,
-        source_client_id: Some(principal.client_id.clone()),
         target_companion_id: request.companion_id,
         text: Some(request.text),
-        attachments: request.attachments,
         watch_ids: Vec::new(),
         blob_ids: request.blob_ids,
         local_only: false,
+    };
+    submit(
+        &state,
+        &principal,
+        StimulusKind::UserText,
+        input,
+        Some(request.utterance_id),
+        request.attachments,
+    )
+    .await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// `POST /v1/stimuli`: a touch or an observation. The person's own words and a
+/// node's events have entrances of their own, so they are refused here.
+pub async fn send_stimulus(
+    State(state): State<Arc<HostState>>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(request): Json<StimulusRequest>,
+) -> ApiResult<StatusCode> {
+    if !matches!(
+        request.kind,
+        StimulusKind::PresenceTouch | StimulusKind::PresenceObservation
+    ) {
+        return Err(ApiError::invalid(
+            "kind",
+            format!("{:?} is not sent to this route", request.kind),
+        ));
+    }
+    submit(
+        &state,
+        &principal,
+        request.kind,
+        request.input,
+        None,
+        Vec::new(),
+    )
+    .await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Hands one stimulus to the kernel, to the end.
+///
+/// The kind and, but for the person's own words, the id are the host's: the id
+/// of `user.text` stays the one the device made, because a resend of that
+/// sentence is recognized by it. The submission runs in a task of its own and is
+/// awaited here, because axum drops a handler's future when the client
+/// disconnects: a sentence must never be saved without its turn starting.
+pub(crate) async fn submit(
+    state: &Arc<HostState>,
+    principal: &AuthPrincipal,
+    kind: StimulusKind,
+    input: StimulusInput,
+    utterance_id: Option<UtteranceId>,
+    attachments: Vec<Attachment>,
+) -> ApiResult<()> {
+    let stimulus = Stimulus {
+        id: utterance_id.map_or_else(
+            || uuid::Uuid::new_v4().to_string(),
+            |utterance_id| utterance_id.to_string(),
+        ),
+        kind,
+        urgency: input.urgency,
+        source_client_id: Some(principal.client_id.clone()),
+        target_companion_id: input.target_companion_id,
+        text: input.text,
+        attachments,
+        watch_ids: input.watch_ids,
+        blob_ids: input.blob_ids,
+        local_only: input.local_only,
         metadata: BTreeMap::new(),
     };
-    let accepted = state
-        .kernel
-        .submit_stimulus(&principal.client_id, stimulus, images)
-        .await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(ChatSendResponse {
-            utterance_id: accepted.utterance_id,
-        }),
-    ))
+    let images = state.blobs.images(&stimulus.blob_ids, principal)?;
+    let kernel = state.kernel.clone();
+    let client_id = principal.client_id.clone();
+    let submission =
+        tokio::spawn(async move { kernel.submit_stimulus(&client_id, stimulus, images).await })
+            .await
+            .map_err(|error| {
+                ApiError::internal(format!("the stimulus was not accepted: {error}"))
+            })?;
+    submission?;
+    Ok(())
 }
 
 /// `POST /v1/utterances/{id}/stop`: stop every turn one sentence started.
@@ -133,7 +203,7 @@ async fn resolve_cursor(
         })
 }
 
-/// `POST /v1/interactions/{id}/answer`: the HTTP twin of `interaction.answer`.
+/// `POST /v1/interactions/{id}/answer`: answer a confirmation card.
 ///
 /// This host runs no work engine, so no confirmation is ever open here; an
 /// answer to one is a `404` rather than a silent success.

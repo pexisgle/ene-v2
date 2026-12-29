@@ -79,13 +79,13 @@ Control WS は **テキストフレーム（UTF-8 JSON）のみ** を送受信�
 クライアントが `id` を付けて送ったフレームには、ホストが必ず `reply` を 1 つ返します。
 
 ```jsonc
-{ "v": 1, "type": "reply", "id": "<送った ID>", "payload": { "ok": true, "result": {} } }
+{ "v": 1, "type": "reply", "id": "<送った ID>", "payload": { "ok": true } }
 { "v": 1, "type": "reply", "id": "<送った ID>", "payload": { "ok": false, "error": { "reason": "forbidden", "message": "..." } } }
 ```
 
-- `result` の中身は送った種別ごとに決めます。断るときの `error` は [HTTP のエラー](#エラー応答フォーマット)と同じ形です。
+- 断るときの `error` は [HTTP のエラー](#エラー応答フォーマット)と同じ形です。`id` のないフレームを断るときは、`reply` の代わりに `error` を送ります。
 - `reply` が表すのは、受け付けたかどうかです。ターンや作業の結末は、それぞれのイベントで知らせます。
-- 返事が届かなかったら、同じ `id` で送り直します。ホストは二重に実行せず、同じ返事を返します。
+- 返事が届かないのは接続が切れたときだけなので、つなぎ直してから送り直します。`client.update` は全体の置き換え、`node.result` は `call_id` で 1 回にまとまるので、送り直しても二重にはなりません。`node.event` は送り直しません。
 - 生存確認や見守りの観測のように、返事の要らないものは `id` を付けずに送ります。`hello` には `reply` ではなく `welcome` を返します。
 
 #### 上限と切断
@@ -186,7 +186,7 @@ Host → Client: `welcome`
 - 呼び出す `POST /v1/companions/{id}/call`：利用者が「呼び出す」「呼び戻す」を選んだときだけ送ります。後勝ちでこの端末へ移り、元の端末には `state.presences` で知らせます。
   - 話している途中なら、返事は止めません。Host は新しい端末へ、`turn.delta` の `cleared: true` に続けてそこまでの全文を送り、その後の文字も新しい端末へ送ります。声は元の端末へ `voice.stop` を送って止め、次の文から新しい端末で話します。
 - 休ませる `POST /v1/companions/{id}/dismiss`：この端末にいるコンパニオンを休ませます。次に呼び出されるまで、どの端末にも現れません。
-- どちらも、送った端末はトークンの `client_id` で決まります。呼び出しには、その端末が `presence` として Control WS につながっている必要があります。つながっていなければ `409 Conflict`（`not_present`）を返します。
+- どちらも本文はなく、`204 No Content` を返します。送った端末はトークンの `client_id` で決まります。呼び出す端末が `presence` として Control WS につながっていないときと、休ませる相手がこの端末にいないときは、`409 Conflict`（`not_present`）を返します。
 - まだ居場所のないコンパニオンと、居た端末の切断が確定した（[3-3](#3-3-状態同期stateと生存確認)）コンパニオンは、次につながった Presence へ Host が置きます。休ませたコンパニオンは対象にしません。
 - Host は居場所を世代番号付きで保存します。番号は居場所が変わるたびに進み、移る前の端末あてに始まった出力や操作を見分けるのに使います。
 
@@ -216,7 +216,7 @@ Host の中ではどれも同じ `Stimulus` ですが、入口は種類ごとに
 
 ```jsonc
 {
-  "utterance_id": "<uuid>",                     // 端末が作る発言の ID。再送しても 1 回だけ受理する
+  "utterance_id": "<uuid>",                     // 端末が作る発言の ID。UUID でなければ 400。再送しても 1 回だけ受理する
   "companion_id": "ene",                        // 答える相手。省略時はこの端末の active_companion_ids 内で発言権を調停
   "text": "昨日のメモを整理しておいて",
   "attachments": [],                            // UTF-8 テキスト添付（1 件 3 KiB / 最大 3 件）
@@ -224,15 +224,15 @@ Host の中ではどれも同じ `Stimulus` ですが、入口は種類ごとに
 }
 ```
 
-- `202 Accepted` は、発言の保存が済んだことを表します。`utterance_id` は発言と一緒に保存し、再起動の後の再送も 1 回にまとめます。返答は待たず、Control WS の通知で届きます。
+- `202 Accepted`（本文なし）は、発言の保存が済んだことを表します。受け付けた後に端末が切断しても、ターンは始まります。`utterance_id` は発言と一緒に保存し、再起動の後の再送も 1 回にまとめます。返答は待たず、Control WS の通知で届きます。
 - 相手がこの端末にいなければ `409 Conflict`（`not_present`）を返します。トークンの問題ではないので `401` は使いません。切断の猶予中（[3-3](#3-3-状態同期stateと生存確認)）は、まだこの端末にいるものとして受け付けます。
 - 再接続したとき、受理された発言が履歴にも `active_turns` にもなければ、返答の前に失敗して取り消されています。端末は手元の文を入力欄へ戻します。
 
-`POST /v1/stimuli` の本文と `node.event` の `payload` は、同じ形です。
+`POST /v1/stimuli` の本文と `node.event` の `payload` は、`kind` を除いて同じ形です。`POST /v1/stimuli` は、捨てた場合も `202 Accepted`（本文なし）を返します。相手がこの端末にいないときは `POST /v1/chat/send` と同じく `not_present` です。`node.event` の相手は、どの端末にいても構いません。
 
 ```jsonc
 {
-  "kind": "presence.observation",               // POST /v1/stimuli のみ。presence.touch | presence.observation
+  "kind": "presence.observation",               // POST /v1/stimuli のみ。presence.touch | presence.observation。ほかは 400
   "urgency": "drop_if_busy",
   "target_companion_id": "ene",                 // 任意
   "text": "エディターに切り替えた",

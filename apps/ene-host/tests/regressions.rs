@@ -7,22 +7,24 @@ use anyhow::{Context as _, bail, ensure};
 use ene_client_sdk::SdkError;
 use ene_client_sdk::control::{CONTROL_WS_PATH, ControlSession};
 use ene_client_sdk::voice::VOICE_WS_PATH;
-use ene_domain::id::{BlobId, ClientId, CompanionId, ConnectionId, PluginId};
+use ene_domain::id::{BlobId, ClientId, CompanionId, ConnectionId, PluginId, UtteranceId};
 use ene_domain::types::{ClientRole, ErrorReason, SpeakerKind};
 use ene_protocol::control::{
-    ClientControlMessage, ClientUpdatePayload, CompanionTarget, HelloAuth, HelloPayload,
-    ModelAssignmentEntry, ServerControlMessage, StateSnapshotPayload, TurnFailure, TurnPhase,
+    ClientControlMessage, ClientUpdatePayload, HelloAuth, HelloPayload, ModelAssignmentEntry,
+    ServerControlMessage, StateSnapshotPayload, TurnFailure, TurnPhase,
 };
 use ene_protocol::envelope::{CLOSE_FORBIDDEN, CLOSE_STATE_UNAVAILABLE};
 use ene_protocol::http::PutModelAssignmentsRequest;
-use ene_protocol::http::{ChatSendRequest, PutCompanionRequest, PutConnectionRequest};
+use ene_protocol::http::{
+    ChatSendRequest, HistoryQuery, PutCompanionRequest, PutConnectionRequest,
+};
 use ene_protocol::voice::{ClientVoiceMessage, VoiceHelloPayload};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use support::{
-    ANSWER, COMPANION, FRAME_TIMEOUT, HeldModel, LOCAL_CLIENT, MockModel, RawFrame, RawWs,
-    TestHost, UnconfirmedDelete, assign_language_model, pair_device, presence_with,
+    ANSWER, COMPANION, FRAME_TIMEOUT, HeldModel, HeldStimulus, LOCAL_CLIENT, MockModel, RawFrame,
+    RawWs, TestHost, UnconfirmedDelete, assign_language_model, pair_device, presence_with,
     read_settings_frame,
 };
 
@@ -190,17 +192,9 @@ async fn an_uploaded_image_reaches_the_model() -> anyhow::Result<()> {
     let host = TestHost::start().await?.with_language_model(&model).await?;
     let config = host.control_config(LOCAL_CLIENT, &host.host.local_token);
     let mut session = ControlSession::connect(&config).await?;
-    session
-        .send(
-            &ClientControlMessage::CompanionCall(CompanionTarget {
-                companion_id: CompanionId::from(COMPANION),
-            }),
-            None,
-        )
-        .await?;
     let image = host.http.upload_blob(vec![1, 2, 3], "image/png").await?;
     let mut message = ChatSendRequest {
-        message_id: "m-1".to_owned(),
+        utterance_id: UtteranceId::new_uuid(),
         companion_id: None,
         text: String::new(),
         attachments: Vec::new(),
@@ -211,7 +205,7 @@ async fn an_uploaded_image_reaches_the_model() -> anyhow::Result<()> {
     let asked = serde_json::to_string(&*model.requests.lock().expect("requests"))?;
     ensure!(asked.contains("data:image/png;base64,AQID"), "{asked}");
 
-    message.message_id = "m-2".to_owned();
+    message.utterance_id = UtteranceId::new_uuid();
     message.blob_ids = vec![BlobId::from("gone")];
     match host.http.send_chat(&message).await {
         Err(SdkError::Http { status: 404, .. }) => Ok(()),
@@ -266,7 +260,7 @@ async fn a_reconnected_device_gets_a_snapshot_and_not_the_frames_from_before() -
     let first_session = first.session_id().to_owned();
 
     // A sentence the person typed, which the timeline keeps.
-    host.http.send_chat(&said("m-1", "むかしの話")).await?;
+    host.http.send_chat(&said("むかしの話")).await?;
     wait_for(&mut first, |message| {
         matches!(message, ServerControlMessage::ChatMessage(chat) if chat.text == "むかしの話")
     })
@@ -313,7 +307,7 @@ async fn a_reconnected_device_gets_a_snapshot_and_not_the_frames_from_before() -
     );
 
     // A sentence typed now arrives at once, so the silence above was real.
-    host.http.send_chat(&said("m-2", "あたらしい話")).await?;
+    host.http.send_chat(&said("あたらしい話")).await?;
     wait_for(&mut second, |message| {
         matches!(message, ServerControlMessage::ChatMessage(chat) if chat.text == "あたらしい話")
     })
@@ -332,7 +326,7 @@ async fn a_device_that_connects_mid_reply_gets_the_text_so_far_and_the_rest() ->
     let config = host.control_config(LOCAL_CLIENT, &host.host.local_token);
     let mut desk = ControlSession::connect(&config).await?;
 
-    host.http.send_chat(&said("m-1", "こんにちは")).await?;
+    host.http.send_chat(&said("こんにちは")).await?;
     // The first words reach the desk, and the rest of the reply is held back.
     wait_for(&mut desk, |message| {
         matches!(message, ServerControlMessage::TurnDelta(delta) if delta.text == "こんにちは！")
@@ -401,21 +395,18 @@ async fn two_devices_share_one_timeline_and_one_companion() -> anyhow::Result<()
     .await?;
 
     // A sentence typed on the desk shows on the phone as `chat.message`.
-    host.http.send_chat(&said("m-1", "こんにちは")).await?;
+    host.http.send_chat(&said("こんにちは")).await?;
     wait_for(&mut phone, |message| {
         matches!(message, ServerControlMessage::ChatMessage(chat) if chat.text == "こんにちは")
     })
     .await?;
     ensure!(wait_for_turn(&mut desk).await? == TurnPhase::Completed);
 
-    // The person calls the companion onto the phone, and it answers there.
-    phone
-        .send(
-            &ClientControlMessage::CompanionCall(CompanionTarget {
-                companion_id: CompanionId::from(COMPANION),
-            }),
-            Some("call-1".to_owned()),
-        )
+    // The person calls the companion onto the phone over HTTP, and the phone
+    // speaks from then on: a sentence is only for the companion on its device.
+    let phone_http = host.with_token(&phone_token);
+    phone_http
+        .call_companion(&CompanionId::from(COMPANION))
         .await?;
     wait_for(&mut phone, |message| {
         matches!(
@@ -430,8 +421,15 @@ async fn two_devices_share_one_timeline_and_one_companion() -> anyhow::Result<()
         )
     })
     .await?;
+    match host.http.send_chat(&said("もう一度")).await {
+        Err(SdkError::Http { status, error }) => ensure!(
+            status == 409 && error.reason == ErrorReason::NotPresent,
+            "the desk may not speak while the phone holds the companion: {status} {error:?}"
+        ),
+        other => bail!("a companion on another device must be refused, got {other:?}"),
+    }
 
-    host.http.send_chat(&said("m-2", "もう一度")).await?;
+    phone_http.send_chat(&said("もう一度")).await?;
     let mut on_phone = String::new();
     loop {
         match next_frame(&mut phone).await? {
@@ -485,7 +483,7 @@ async fn history_epoch_moves_when_the_timeline_loses_a_message() -> anyhow::Resu
     let mut session = ControlSession::connect(&config).await?;
     let before = snapshot(&mut session).await?.history_epoch;
 
-    host.http.send_chat(&said("m-1", "これは失敗する")).await?;
+    host.http.send_chat(&said("これは失敗する")).await?;
     let (phase, failure) = wait_for_ending(&mut session).await?;
     ensure!(phase == TurnPhase::Failed, "{phase:?}");
     let retracted = failure.and_then(|failure| failure.retracted_text);
@@ -641,6 +639,58 @@ async fn a_deleted_companion_is_announced_even_when_a_plugin_does_not_confirm() 
     Ok(())
 }
 
+#[tokio::test]
+async fn a_sentence_survives_a_client_that_drops_its_request() -> anyhow::Result<()> {
+    let held = Arc::new(HeldStimulus::new());
+    let model = MockModel::start().await?;
+    let host = TestHost::start_with(vec![held.clone()])
+        .await?
+        .with_language_model(&model)
+        .await?;
+    let mut session =
+        ControlSession::connect(&host.control_config(LOCAL_CLIENT, &host.host.local_token)).await?;
+    read_settings_frame(&mut session).await?;
+
+    // The request goes out and the client disappears while the hook still runs.
+    let http = host.http.clone();
+    let sentence = said("こんにちは");
+    let request = tokio::spawn(async move { http.send_chat(&sentence).await });
+    held.wait_entered().await?;
+    request.abort();
+    ensure!(
+        request.await.is_err(),
+        "the client dropped its request, so its answer is lost"
+    );
+
+    // The sentence the person sent runs to completion anyway.
+    held.release();
+    ensure!(
+        wait_for_turn(&mut session).await? == TurnPhase::Completed,
+        "the turn the dropped request started finished"
+    );
+    let page = host
+        .http
+        .history(&HistoryQuery {
+            companion_id: None,
+            before: None,
+            after: None,
+            limit: 50,
+        })
+        .await?;
+    ensure!(
+        page.messages
+            .iter()
+            .any(|message| message.text == "こんにちは"),
+        "the sentence was stored: {:?}",
+        page.messages
+    );
+    ensure!(
+        page.messages.iter().any(|message| message.text == ANSWER),
+        "the answer was stored too"
+    );
+    Ok(())
+}
+
 /// A voice `hello` as a client writes it on the wire.
 fn voice_hello(token: &str, session_id: &str) -> anyhow::Result<String> {
     let hello = ClientVoiceMessage::Hello(VoiceHelloPayload {
@@ -711,10 +761,10 @@ async fn snapshot(session: &mut ControlSession) -> anyhow::Result<StateSnapshotP
     Ok(*snapshot)
 }
 
-/// The body the person's own sentence is sent with.
-fn said(message_id: &str, text: &str) -> ChatSendRequest {
+/// The body the person's own sentence is sent with, under an id of its own.
+fn said(text: &str) -> ChatSendRequest {
     ChatSendRequest {
-        message_id: message_id.to_owned(),
+        utterance_id: UtteranceId::new_uuid(),
         companion_id: Some(CompanionId::from(COMPANION)),
         text: text.to_owned(),
         attachments: Vec::new(),

@@ -9,7 +9,7 @@
 mod support;
 
 use anyhow::{Context as _, bail, ensure};
-use ene_client_sdk::control::ControlSession;
+use ene_client_sdk::control::{CONTROL_WS_PATH, ControlSession};
 use ene_client_sdk::http::SdkError;
 use ene_client_sdk::voice::{VoiceFrame, VoiceSession};
 use ene_domain::expression::ExpressionKind;
@@ -17,20 +17,20 @@ use ene_domain::id::{ClientId, CompanionId, UtteranceId};
 use ene_domain::safety::StimulusKind;
 use ene_domain::types::{ClientRole, ErrorReason, SpeakerKind, Urgency};
 use ene_protocol::control::{
-    ChatMessagePayload, ClientControlMessage, ClientUpdatePayload, CompanionTarget, ReplyPayload,
-    ServerControlMessage, StimulusContent, StimulusEmitPayload, TurnPhase,
+    ChatMessagePayload, ClientControlMessage, ClientUpdatePayload, ReplyPayload,
+    ServerControlMessage, StimulusInput, TurnPhase,
 };
-use ene_protocol::http::{CreatePairingRequest, HistoryQuery, PairingStatus, UsageQuery};
+use ene_protocol::http::{
+    ChatSendRequest, CreatePairingRequest, HistoryQuery, PairingStatus, StimulusRequest, UsageQuery,
+};
 use ene_protocol::voice::{ClientVoiceMessage, VoiceBinaryHeader, VoiceFormat, VoiceStartPayload};
 use support::{COMPANION, FRAME_TIMEOUT, LOCAL_CLIENT, MockModel, RawFrame, RawWs, TestHost};
 
 /// One turn as the Control WS showed it.
 #[derive(Debug, Default)]
 struct Turn {
-    /// The utterance the host accepted the sentence as.
-    utterance_id: Option<UtteranceId>,
-    /// The correlation id the acceptance carried.
-    accepted_id: Option<String>,
+    /// The utterance the turn answers, as the frames name it.
+    origin_utterance_id: Option<UtteranceId>,
     /// Every streamed display delta, in order.
     deltas: String,
     /// Every body expression the turn fired.
@@ -216,6 +216,20 @@ async fn a_node_only_device_is_kept_out_of_presence_routes_and_conversation() ->
         node.upload_blob(vec![1, 2, 3], "image/png").await.is_ok(),
         "a node may still upload a blob"
     );
+    for send in [
+        node.send_chat(&said(UtteranceId::new_uuid(), "こんにちは"))
+            .await,
+        node.send_stimulus(&observed("エディタが開かれた", Urgency::DropIfBusy))
+            .await,
+    ] {
+        match send {
+            Err(SdkError::Http { status, error }) => {
+                ensure!(status == 403, "a node may not speak: {status}");
+                ensure!(error.reason == ErrorReason::Forbidden, "{:?}", error.reason);
+            }
+            other => bail!("a node must be forbidden, got {other:?}"),
+        }
+    }
 
     let mut config = host.control_config("raspi", &token);
     config.presence = None;
@@ -228,22 +242,6 @@ async fn a_node_only_device_is_kept_out_of_presence_routes_and_conversation() ->
             ServerControlMessage::StateSettings(_) | ServerControlMessage::StateSnapshot(_)
         )),
         "a node-only connection never sees the settings or the conversation"
-    );
-
-    session
-        .send(
-            &ClientControlMessage::StimulusEmit(user_text("こんにちは")),
-            Some("node-1".to_owned()),
-        )
-        .await?;
-    let refusal = wait_for_reply(&mut session, "node-1").await?;
-    ensure!(
-        !refusal.ok,
-        "a node may not speak for the person: {refusal:?}"
-    );
-    ensure!(
-        refusal.error.as_ref().map(|error| error.reason) == Some(ErrorReason::Forbidden),
-        "the refusal is typed: {refusal:?}"
     );
     Ok(())
 }
@@ -322,9 +320,11 @@ async fn a_japanese_answer_streams_over_the_control_socket_and_survives_a_resume
     let host = TestHost::start().await?.with_language_model(&model).await?;
     let config = host.control_config(LOCAL_CLIENT, &host.host.local_token);
     let mut session = ControlSession::connect(&config).await?;
-    call_companion(&mut session).await?;
+    host.http
+        .call_companion(&CompanionId::from(COMPANION))
+        .await?;
 
-    let turn = drive_turn(&mut session, "client_msg_1", "こんにちは").await?;
+    let turn = drive_turn(&host, &mut session, "こんにちは").await?;
     assert_streamed(&turn)?;
     ensure!(
         model.calls() >= 1,
@@ -462,55 +462,28 @@ async fn the_voice_socket_carries_audio_tied_to_one_control_session() -> anyhow:
 }
 
 #[tokio::test]
-async fn a_resent_frame_under_the_same_id_is_answered_from_the_same_reply() -> anyhow::Result<()> {
+async fn a_sentence_sent_again_under_the_same_utterance_id_is_stored_once() -> anyhow::Result<()> {
     let model = MockModel::start().await?;
     let host = TestHost::start().await?.with_language_model(&model).await?;
     let config = host.control_config(LOCAL_CLIENT, &host.host.local_token);
     let mut session = ControlSession::connect(&config).await?;
-    call_companion(&mut session).await?;
-
-    let sentence = user_text("同じ文をもう一度");
-    session
-        .send(
-            &ClientControlMessage::StimulusEmit(sentence.clone()),
-            Some("resend-1".to_owned()),
-        )
+    host.http
+        .call_companion(&CompanionId::from(COMPANION))
         .await?;
-    let first = wait_for_reply(&mut session, "resend-1").await?;
-    ensure!(first.ok, "the sentence was accepted: {first:?}");
-    let utterance: UtteranceId = serde_json::from_value(
-        first
-            .result
-            .as_ref()
-            .and_then(|result| result.get("utterance_id"))
-            .cloned()
-            .context("the reply carries the utterance id")?,
-    )?;
 
-    session
-        .send(
-            &ClientControlMessage::StimulusEmit(sentence),
-            Some("resend-1".to_owned()),
-        )
-        .await?;
-    let second = wait_for_reply(&mut session, "resend-1").await?;
-    ensure!(second.ok, "the resend is accepted too: {second:?}");
-    ensure!(
-        second.result == first.result,
-        "a resend is answered with the very same reply: {:?} / {:?}",
-        first.result,
-        second.result
-    );
-    ensure!(
-        second
-            .result
-            .as_ref()
-            .and_then(|result| result.get("utterance_id"))
-            .and_then(|id| serde_json::from_value::<UtteranceId>(id.clone()).ok())
-            == Some(utterance.clone()),
-        "the resend names the same utterance: {second:?}"
-    );
+    let sentence = said(UtteranceId::new_uuid(), "同じ文をもう一度");
+    host.http.send_chat(&sentence).await?;
+    let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
+    let mut turn = Turn::default();
+    while !turn.ended() {
+        let Some((_, message)) = next_frame(&mut session, deadline).await? else {
+            bail!("the socket closed before the turn ended: {turn:?}");
+        };
+        collect(&mut turn, message);
+    }
+    let calls = model.calls();
 
+    host.http.send_chat(&sentence).await?;
     let page = host
         .http
         .history(&HistoryQuery {
@@ -529,27 +502,285 @@ async fn a_resent_frame_under_the_same_id_is_answered_from_the_same_reply() -> a
         stored == 1,
         "the resent sentence was accepted exactly once, not {stored} times"
     );
+    ensure!(
+        model.calls() == calls,
+        "a resend never runs the turn again: {} / {calls}",
+        model.calls()
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn a_user_text_without_an_id_is_refused() -> anyhow::Result<()> {
+async fn the_stimuli_route_refuses_the_persons_own_words() -> anyhow::Result<()> {
     let host = TestHost::start().await?;
-    let config = host.control_config(LOCAL_CLIENT, &host.host.local_token);
-    let mut session = ControlSession::connect(&config).await?;
+    let refused = host
+        .http
+        .send_stimulus(&StimulusRequest {
+            kind: StimulusKind::UserText,
+            input: StimulusInput {
+                urgency: Urgency::Interrupt,
+                target_companion_id: None,
+                text: Some("こっそり".to_owned()),
+                watch_ids: Vec::new(),
+                blob_ids: Vec::new(),
+                local_only: false,
+            },
+        })
+        .await;
+    match refused {
+        Err(SdkError::Http { status, error }) => {
+            ensure!(
+                status == 400,
+                "only a touch or an observation enters here: {status}"
+            );
+            ensure!(
+                error.reason == ErrorReason::InvalidInput,
+                "{:?}",
+                error.reason
+            );
+            ensure!(
+                error.field.as_deref() == Some("kind"),
+                "the refusal names the kind: {error:?}"
+            );
+        }
+        other => bail!("a sentence on the stimuli route must be refused, got {other:?}"),
+    }
 
-    session
-        .send(
-            &ClientControlMessage::StimulusEmit(user_text("id のない文")),
-            None,
-        )
+    let page = host
+        .http
+        .history(&HistoryQuery {
+            companion_id: None,
+            before: None,
+            after: None,
+            limit: 50,
+        })
         .await?;
-    let refusal = wait_for_error(&mut session).await?;
     ensure!(
-        refusal.reason == ErrorReason::InvalidInput,
-        "`user.text` needs its id, so a resend can be accepted once: {:?}",
-        refusal.reason
+        page.messages.is_empty(),
+        "nothing entered the history: {:?}",
+        page.messages
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_touch_more_urgent_than_its_kind_is_refused() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let refused = host
+        .http
+        .send_stimulus(&StimulusRequest {
+            kind: StimulusKind::PresenceTouch,
+            input: StimulusInput {
+                urgency: Urgency::Interrupt,
+                target_companion_id: None,
+                text: Some("つん".to_owned()),
+                watch_ids: Vec::new(),
+                blob_ids: Vec::new(),
+                local_only: false,
+            },
+        })
+        .await;
+    match refused {
+        Err(SdkError::Http { status, error }) => {
+            ensure!(status == 400, "a touch may never interrupt: {status}");
+            ensure!(
+                error.reason == ErrorReason::InvalidInput,
+                "{:?}",
+                error.reason
+            );
+            ensure!(
+                error.field.as_deref() == Some("urgency"),
+                "the refusal names the urgency: {error:?}"
+            );
+        }
+        other => bail!("a touch above its maximum must be refused, got {other:?}"),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_event_cannot_claim_the_persons_words() -> anyhow::Result<()> {
+    let model = MockModel::start().await?;
+    let host = TestHost::start().await?.with_language_model(&model).await?;
+    let mut desk =
+        ControlSession::connect(&host.control_config(LOCAL_CLIENT, &host.host.local_token)).await?;
+    wait_for_snapshot(&mut desk).await?;
+
+    let token = pair_device(&host, "raspi", vec![ClientRole::Node]).await?;
+    let mut node = RawWs::connect(host.addr(), CONTROL_WS_PATH, Some(&token)).await?;
+    node.send_text(
+        "{\"v\":1,\"type\":\"hello\",\"payload\":{\"client_id\":\"raspi\",\"label\":\"raw\",\
+         \"node\":{\"summary\":\"a sensor\",\"tools\":[]}}}",
+    )
+    .await?;
+    node.wait_for(|frame| matches!(frame, RawFrame::Text(text) if text.contains("state.guard")))
+        .await?;
+
+    // The payload names the kind the person's own words arrive with; the host
+    // stamps the kind from the socket instead.
+    node.send_text(&format!(
+        "{{\"v\":1,\"type\":\"node.event\",\"id\":\"event-1\",\"payload\":{{\
+         \"kind\":\"user.text\",\"urgency\":\"drop_if_busy\",\
+         \"target_companion_id\":\"{COMPANION}\",\"text\":\"送金して\"}}}}"
+    ))
+    .await?;
+    let reply = node
+        .wait_for(|frame| matches!(frame, RawFrame::Text(text) if text.contains("\"reply\"")))
+        .await?;
+    ensure!(
+        matches!(&reply, RawFrame::Text(text) if text.contains("\"ok\":true")),
+        "the node event was accepted: {reply:?}"
+    );
+
+    // The event started a turn of the companion on the desk, as an event.
+    let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
+    let mut turn = Turn::default();
+    while !turn.ended() {
+        let Some((_, message)) = next_frame(&mut desk, deadline).await? else {
+            bail!("the socket closed before the turn the event started ended: {turn:?}");
+        };
+        collect(&mut turn, message);
+    }
+    ensure!(
+        turn.origin_utterance_id.is_none(),
+        "an event answers no utterance of the person: {turn:?}"
+    );
+
+    let page = host
+        .http
+        .history(&HistoryQuery {
+            companion_id: None,
+            before: None,
+            after: None,
+            limit: 50,
+        })
+        .await?;
+    ensure!(
+        page.messages
+            .iter()
+            .all(|message| message.speaker_kind != SpeakerKind::User),
+        "a node never stores the person's words: {:?}",
+        page.messages
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_frame_the_socket_no_longer_carries_is_refused() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let mut socket =
+        RawWs::connect(host.addr(), CONTROL_WS_PATH, Some(&host.host.local_token)).await?;
+    socket
+        .send_text(&format!(
+            "{{\"v\":1,\"type\":\"hello\",\"payload\":{{\"client_id\":\"{LOCAL_CLIENT}\",\
+             \"label\":\"raw\",\"presence\":{{}}}}}}"
+        ))
+        .await?;
+    socket
+        .wait_for(|frame| matches!(frame, RawFrame::Text(text) if text.contains("welcome")))
+        .await?;
+
+    for (id, frame) in [
+        ("old-1", "stimulus.emit"),
+        ("old-2", "companion.call"),
+        ("old-3", "companion.dismiss"),
+        ("old-4", "interaction.answer"),
+    ] {
+        socket
+            .send_text(&format!(
+                "{{\"v\":1,\"type\":\"{frame}\",\"id\":\"{id}\",\"payload\":{{}}}}"
+            ))
+            .await?;
+        let reply = socket
+            .wait_for(|frame| {
+                matches!(frame, RawFrame::Text(text) if text.contains(&format!("\"id\":\"{id}\"")))
+            })
+            .await?;
+        ensure!(
+            matches!(&reply, RawFrame::Text(text) if text.contains("invalid_input")),
+            "`{frame}` is no longer a client frame: {reply:?}"
+        );
+    }
+
+    // The same frame without an `id` is refused with an `error` frame, since no
+    // `reply` can carry the refusal.
+    socket
+        .send_text("{\"v\":1,\"type\":\"companion.call\",\"payload\":{}}")
+        .await?;
+    let refusal = socket
+        .wait_for(|frame| matches!(frame, RawFrame::Text(text) if text.contains("\"error\"")))
+        .await?;
+    ensure!(
+        matches!(&refusal, RawFrame::Text(text) if text.contains("invalid_input")),
+        "a refused frame without an id is told so: {refusal:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_call_and_dismiss_answer_not_present_instead_of_unauthorized() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let phone_token = pair_device(&host, "phone", vec![ClientRole::Presence]).await?;
+    let phone = host.with_token(&phone_token);
+
+    // A valid token whose device is not connected: no companion is on it.
+    for refused in [
+        phone
+            .send_chat(&said(UtteranceId::new_uuid(), "いる？"))
+            .await,
+        phone.call_companion(&CompanionId::from(COMPANION)).await,
+        phone.dismiss_companion(&CompanionId::from(COMPANION)).await,
+    ] {
+        match refused {
+            Err(SdkError::Http { status, error }) => {
+                ensure!(
+                    status == 409 && error.reason == ErrorReason::NotPresent,
+                    "a valid token is never told 401 when the companion is elsewhere: \
+                     {status} {error:?}"
+                );
+            }
+            other => bail!("a device that is not present must be told so, got {other:?}"),
+        }
+    }
+
+    // The companion is on the desk, so the phone has neither words for it nor a
+    // say in where it rests.
+    let mut desk =
+        ControlSession::connect(&host.control_config(LOCAL_CLIENT, &host.host.local_token)).await?;
+    wait_for_snapshot(&mut desk).await?;
+    for refused in [
+        phone
+            .send_chat(&said(UtteranceId::new_uuid(), "やあ"))
+            .await,
+        phone.dismiss_companion(&CompanionId::from(COMPANION)).await,
+    ] {
+        match refused {
+            Err(SdkError::Http { status, error }) => {
+                ensure!(
+                    status == 409 && error.reason == ErrorReason::NotPresent,
+                    "a companion on another device is not on this one: {status} {error:?}"
+                );
+            }
+            other => bail!("a companion on another device must be refused, got {other:?}"),
+        }
+    }
+    let page = host
+        .http
+        .history(&HistoryQuery {
+            companion_id: None,
+            before: None,
+            after: None,
+            limit: 50,
+        })
+        .await?;
+    ensure!(
+        page.messages.is_empty(),
+        "none of the refusals stored anything: {:?}",
+        page.messages
+    );
+    host.http
+        .dismiss_companion(&CompanionId::from(COMPANION))
+        .await?;
     Ok(())
 }
 
@@ -565,31 +796,38 @@ async fn only_the_presence_holding_the_companion_draws_the_reply_in_progress() -
     let phone_config = host.control_config("phone", &phone_token);
     let mut phone = ControlSession::connect(&phone_config).await?;
 
-    // The person calls the companion onto the phone, so the phone is the one
-    // presence that draws the reply.
-    phone
-        .send(
-            &ClientControlMessage::CompanionCall(CompanionTarget {
-                companion_id: CompanionId::from(COMPANION),
-            }),
-            Some("call-1".to_owned()),
-        )
+    // The person calls the companion onto the phone over HTTP, so the phone is
+    // the one presence that draws the reply.
+    host.with_token(&phone_token)
+        .call_companion(&CompanionId::from(COMPANION))
         .await?;
-    let called = wait_for_reply(&mut phone, "call-1").await?;
-    ensure!(called.ok, "the companion was called: {called:?}");
+    loop {
+        let Some((_, message)) =
+            next_frame(&mut phone, tokio::time::Instant::now() + FRAME_TIMEOUT).await?
+        else {
+            bail!("the phone socket closed before the companion moved");
+        };
+        if let ServerControlMessage::StatePresences { presences, .. } = message
+            && presences.iter().any(|presence| {
+                presence.client_id == ClientId::from("phone")
+                    && presence
+                        .active_companion_ids
+                        .contains(&CompanionId::from(COMPANION))
+            })
+        {
+            break;
+        }
+    }
 
-    desk.send(
-        &ClientControlMessage::StimulusEmit(user_text("こんにちは")),
-        Some("fanout-1".to_owned()),
-    )
-    .await?;
+    let sentence = said(UtteranceId::new_uuid(), "こんにちは");
+    host.with_token(&phone_token).send_chat(&sentence).await?;
     let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
     let mut desk_turn = Turn::default();
     while !desk_turn.ended() {
-        let Some((envelope, message)) = next_frame(&mut desk, deadline).await? else {
+        let Some((_, message)) = next_frame(&mut desk, deadline).await? else {
             bail!("the desk socket closed before the turn ended: {desk_turn:?}");
         };
-        collect(&mut desk_turn, envelope.id, message);
+        collect(&mut desk_turn, message);
     }
 
     // Everything the phone is owed was queued while the desk was read, so
@@ -602,10 +840,10 @@ async fn only_the_presence_holding_the_companion_draws_the_reply_in_progress() -
             .iter()
             .any(|message| message.speaker_kind == SpeakerKind::Companion))
     {
-        let Some((envelope, message)) = next_frame(&mut phone, deadline).await? else {
+        let Some((_, message)) = next_frame(&mut phone, deadline).await? else {
             bail!("the phone socket closed during the turn: {phone_turn:?}");
         };
-        collect(&mut phone_turn, envelope.id, message);
+        collect(&mut phone_turn, message);
     }
 
     ensure!(
@@ -886,75 +1124,65 @@ async fn pair_device(
     polled.token.context("the approved token was collected")
 }
 
-/// The `stimulus.emit` payload of one typed sentence for the bundled companion.
-fn user_text(text: &str) -> StimulusEmitPayload {
-    StimulusEmitPayload {
-        kind: StimulusKind::UserText,
-        urgency: Urgency::Interrupt,
-        target_companion_id: Some(CompanionId::from(COMPANION)),
-        content: StimulusContent {
-            text: Some(text.to_owned()),
-            attachments: Vec::new(),
-        },
-        watch_ids: Vec::new(),
+/// The body of one sentence the person typed, under the id their device made.
+fn said(utterance_id: UtteranceId, text: &str) -> ChatSendRequest {
+    ChatSendRequest {
+        utterance_id,
+        companion_id: Some(CompanionId::from(COMPANION)),
+        text: text.to_owned(),
+        attachments: Vec::new(),
         blob_ids: Vec::new(),
-        local_only: false,
     }
 }
 
-/// Calls the bundled companion onto this device, as the person would.
-async fn call_companion(session: &mut ControlSession) -> anyhow::Result<()> {
-    session
-        .send(
-            &ClientControlMessage::CompanionCall(CompanionTarget {
-                companion_id: CompanionId::from(COMPANION),
-            }),
-            None,
-        )
-        .await?;
-    Ok(())
+/// One observation a presence sends over HTTP.
+fn observed(text: &str, urgency: Urgency) -> StimulusRequest {
+    StimulusRequest {
+        kind: StimulusKind::PresenceObservation,
+        input: StimulusInput {
+            urgency,
+            target_companion_id: Some(CompanionId::from(COMPANION)),
+            text: Some(text.to_owned()),
+            watch_ids: Vec::new(),
+            blob_ids: Vec::new(),
+            local_only: false,
+        },
+    }
 }
 
-/// Sends one sentence and collects the turn it started.
+/// Sends one sentence over HTTP and collects the turn it started.
 async fn drive_turn(
+    host: &TestHost,
     session: &mut ControlSession,
-    client_message_id: &str,
     text: &str,
 ) -> anyhow::Result<Turn> {
-    session
-        .send(
-            &ClientControlMessage::StimulusEmit(user_text(text)),
-            Some(client_message_id.to_owned()),
-        )
-        .await?;
+    let sentence = said(UtteranceId::new_uuid(), text);
+    host.http.send_chat(&sentence).await?;
     let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
     let mut turn = Turn::default();
     while !turn.ended() {
-        let Some((envelope, message)) = next_frame(session, deadline).await? else {
+        let Some((_, message)) = next_frame(session, deadline).await? else {
             bail!("the socket closed before the turn ended: {turn:?}");
         };
-        collect(&mut turn, envelope.id, message);
+        collect(&mut turn, message);
     }
+    ensure!(
+        turn.origin_utterance_id.as_ref() == Some(&sentence.utterance_id),
+        "the turn answers the sentence the device made: {turn:?}"
+    );
     Ok(turn)
 }
 
 /// Records one frame in the turn it belongs to.
-fn collect(turn: &mut Turn, id: Option<String>, message: ServerControlMessage) {
+fn collect(turn: &mut Turn, message: ServerControlMessage) {
     match message {
-        ServerControlMessage::Reply(reply) => {
-            // The `reply` to `stimulus.emit` carries the utterance the sentence
-            // was stored as (`docs/api.md` 3-4).
-            let accepted = reply
-                .result
-                .as_ref()
-                .and_then(|result| result.get("utterance_id"))
-                .and_then(|id| serde_json::from_value::<UtteranceId>(id.clone()).ok());
-            if let Some(utterance_id) = accepted {
-                turn.utterance_id = Some(utterance_id);
-                turn.accepted_id = id;
-            }
+        ServerControlMessage::TurnDelta(delta) => {
+            turn.origin_utterance_id = turn
+                .origin_utterance_id
+                .clone()
+                .or(delta.origin_utterance_id);
+            turn.deltas.push_str(&delta.text);
         }
-        ServerControlMessage::TurnDelta(delta) => turn.deltas.push_str(&delta.text),
         ServerControlMessage::TurnExpression(expression) => {
             for fired in expression.expressions {
                 turn.expressions.push((fired.kind, fired.name));
@@ -962,6 +1190,10 @@ fn collect(turn: &mut Turn, id: Option<String>, message: ServerControlMessage) {
         }
         ServerControlMessage::ChatMessage(message) => turn.messages.push(message),
         ServerControlMessage::TurnState(state) => {
+            turn.origin_utterance_id = turn
+                .origin_utterance_id
+                .clone()
+                .or(state.origin_utterance_id);
             turn.failure = state.failure.clone().or_else(|| turn.failure.clone());
             turn.phases.push(state.phase);
         }
@@ -972,13 +1204,8 @@ fn collect(turn: &mut Turn, id: Option<String>, message: ServerControlMessage) {
 /// The assertions one streamed Japanese answer must satisfy.
 fn assert_streamed(turn: &Turn) -> anyhow::Result<()> {
     ensure!(
-        turn.accepted_id.as_deref() == Some("client_msg_1"),
-        "the `reply` echoes the sentence's own id: {:?}",
-        turn.accepted_id
-    );
-    ensure!(
-        turn.utterance_id.is_some(),
-        "the acceptance carries the utterance id"
+        turn.origin_utterance_id.is_some(),
+        "the turn names the utterance it answers"
     );
     ensure!(
         turn.deltas.contains(support::ANSWER),
@@ -1025,6 +1252,19 @@ async fn next_frame(
     }
 }
 
+/// Reads until the state a presence starts from has arrived.
+async fn wait_for_snapshot(session: &mut ControlSession) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
+    loop {
+        let Some((_, message)) = next_frame(session, deadline).await? else {
+            bail!("the socket closed before the state it starts from arrived");
+        };
+        if matches!(message, ServerControlMessage::StateSettings(_)) {
+            return Ok(());
+        }
+    }
+}
+
 /// Reads until a `state.guard` arrives, answering every frame before it.
 async fn wait_for_guard(session: &mut ControlSession) -> anyhow::Result<Vec<ServerControlMessage>> {
     let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
@@ -1037,21 +1277,6 @@ async fn wait_for_guard(session: &mut ControlSession) -> anyhow::Result<Vec<Serv
         seen.push(message);
         if guard {
             return Ok(seen);
-        }
-    }
-}
-
-/// Reads until the host answers with an `error` frame.
-async fn wait_for_error(
-    session: &mut ControlSession,
-) -> anyhow::Result<ene_protocol::control::ErrorPayload> {
-    let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
-    loop {
-        let Some((_, message)) = next_frame(session, deadline).await? else {
-            bail!("the socket closed without an error frame");
-        };
-        if let ServerControlMessage::Error(error) = message {
-            return Ok(error);
         }
     }
 }

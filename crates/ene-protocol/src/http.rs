@@ -8,11 +8,11 @@
 //! [`ChatMessagePayload`] — are defined once in [`crate::control`] and reused
 //! here, so both transports name one type.
 
-use crate::control::ChatMessagePayload;
+use crate::control::{ChatMessagePayload, StimulusInput};
 use ene_domain::id::{
     BlobId, ClientId, CompanionId, ConnectionId, MessageId, PluginId, UtteranceId,
 };
-use ene_domain::safety::Attachment;
+use ene_domain::safety::{Attachment, StimulusKind};
 use ene_domain::types::{ClientRole, Modality, Profile};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -118,11 +118,12 @@ pub struct PutCompanionRequest {
     pub revision: u64,
 }
 
-/// `POST /v1/chat/send`: a typed sentence. `message_id` is the client-chosen
-/// idempotency key; a re-send with the same key is accepted once.
+/// `POST /v1/chat/send`: a typed sentence. `utterance_id` is the id the
+/// client made for it; every turn of the sentence carries it as
+/// `origin_utterance_id`, and a resend is accepted once.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ChatSendRequest {
-    pub message_id: String,
+    pub utterance_id: UtteranceId,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_id: Option<CompanionId>,
@@ -132,11 +133,13 @@ pub struct ChatSendRequest {
     pub blob_ids: Vec<BlobId>,
 }
 
-/// The `202 Accepted` answer to [`ChatSendRequest`]: the utterance the turn
-/// will carry as its `origin_utterance_id`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ChatSendResponse {
-    pub utterance_id: UtteranceId,
+/// `POST /v1/stimuli`: a touch or an observation. The body is a `node.event`
+/// payload plus the kind, which the route checks against the entrance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StimulusRequest {
+    pub kind: StimulusKind,
+    #[serde(flatten)]
+    pub input: StimulusInput,
 }
 
 /// The default page size of `GET /v1/history`.
@@ -170,8 +173,7 @@ pub struct HistoryResponse {
     pub next_before: Option<MessageId>,
 }
 
-/// `POST /v1/interactions/{id}/answer`: the HTTP equivalent of the Control
-/// WS `interaction.answer` frame.
+/// `POST /v1/interactions/{id}/answer`: answer a confirmation card.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InteractionAnswerRequest {
     pub choice_id: String,
@@ -340,9 +342,9 @@ mod tests {
     }
 
     #[test]
-    fn chat_send_round_trips_and_answers_with_the_utterance_id() -> anyhow::Result<()> {
+    fn chat_send_carries_the_utterance_id_the_client_made() -> anyhow::Result<()> {
         let request = ChatSendRequest {
-            message_id: "msg_01J".to_owned(),
+            utterance_id: UtteranceId::from("utt_01J"),
             text: "hello".to_owned(),
             companion_id: Some(CompanionId::from("ene")),
             attachments: Vec::new(),
@@ -352,7 +354,7 @@ mod tests {
         assert_eq!(
             value,
             json!({
-                "message_id": "msg_01J",
+                "utterance_id": "utt_01J",
                 "text": "hello",
                 "companion_id": "ene",
                 "attachments": [],
@@ -361,14 +363,37 @@ mod tests {
         );
         let parsed: ChatSendRequest = serde_json::from_value(value)?;
         assert_eq!(parsed, request);
+        Ok(())
+    }
 
-        let response = ChatSendResponse {
-            utterance_id: UtteranceId::from("utt_1"),
+    #[test]
+    fn a_stimulus_request_flattens_the_input_beside_its_kind() -> anyhow::Result<()> {
+        let request = StimulusRequest {
+            kind: StimulusKind::PresenceObservation,
+            input: StimulusInput {
+                urgency: ene_domain::types::Urgency::DropIfBusy,
+                target_companion_id: Some(CompanionId::from("ene")),
+                text: Some("エディターに切り替えた".to_owned()),
+                watch_ids: Vec::new(),
+                blob_ids: Vec::new(),
+                local_only: true,
+            },
         };
+        let value = serde_json::to_value(&request)?;
         assert_eq!(
-            serde_json::to_value(&response)?,
-            json!({ "utterance_id": "utt_1" })
+            value,
+            json!({
+                "kind": "presence.observation",
+                "urgency": "drop_if_busy",
+                "target_companion_id": "ene",
+                "text": "エディターに切り替えた",
+                "watch_ids": [],
+                "blob_ids": [],
+                "local_only": true
+            })
         );
+        let parsed: StimulusRequest = serde_json::from_value(value)?;
+        assert_eq!(parsed, request);
         Ok(())
     }
 

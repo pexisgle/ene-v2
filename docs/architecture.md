@@ -113,7 +113,7 @@ Wire 仕様・内部ドメイン型・永続化スキーマを明確に分離し
 
 | 表 | 列 |
 | --- | --- |
-| `messages` | `seq`（通し番号）、`id`、`speaker_kind`（`user`・`companion`）、`companion_id`、`speaker_name`（記録が消えても出せるように一緒に持つ）、`turn_id`、`origin_utterance_id`、`origin_client_id`、`input`（`typed`・`voice`。利用者の発言だけ）、`text`、`attachments_json`、`interrupted`、`client_message_id`（送り直しを 1 回だけ受け取るため）、`internal_tool_json`、`created_at` |
+| `messages` | `seq`（通し番号）、`id`、`speaker_kind`（`user`・`companion`）、`companion_id`、`speaker_name`（記録が消えても出せるように一緒に持つ）、`turn_id`、`origin_utterance_id`（利用者の発言では重ならず、送り直しを 1 回にまとめる）、`origin_client_id`、`input`（`typed`・`voice`。利用者の発言だけ）、`text`、`attachments_json`、`interrupted`、`internal_tool_json`、`created_at` |
 | `turns` | `id`、`companion_id`、`cause_kind`（発端の `Stimulus` の種類）、`cause_label`（画面の見出し）、`cause_text`（モデルへ見せる文）、`utterance_id`、`client_id`、`state`、`failure_reason`、`started_at`、`ended_at` |
 | `turn_steps` | `turn_id`、`position`、`kind`（`input`・`response`・`tool_result`）、`parts_json`（[共通の型](design/models.md#7-1-呼び出しと応答)の部品）、`connection_id`、`model` |
 

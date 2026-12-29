@@ -11,8 +11,8 @@ use crate::clock::now_millis;
 use crate::error::{KernelError, KernelResult};
 use ene_domain::{
     expression::Expression,
-    id::{ClientId, CompanionId, TurnId, UtteranceId},
-    safety::{Attachment, Stimulus, StimulusKind},
+    id::{ClientId, CompanionId, TurnId},
+    safety::{Attachment, Stimulus},
     types::{BodyCatalog, ClientRole, ToolDef},
 };
 use ene_protocol::control::{
@@ -22,15 +22,12 @@ use ene_protocol::control::{
 };
 use ene_store::timeline::StoredMessage;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use tokio::sync::broadcast;
 
 /// How many frames a connection may fall behind before it is asked to
 /// reconnect.
 pub const FRAME_CAPACITY: usize = 512;
-/// How many client messages are kept for a resend, so a host that runs for weeks
-/// never grows its memory with the messages it has already answered.
-pub const MAX_REMEMBERED_UTTERANCES: usize = 1_024;
 
 /// One frame the kernel sends, and the one connection that may see it.
 #[derive(Clone, Debug, PartialEq)]
@@ -145,9 +142,6 @@ pub struct CoreState {
     residency: BTreeMap<CompanionId, CompanionResidency>,
     voice_floor_client_id: Option<ClientId>,
     active_turns: BTreeMap<TurnId, RunningTurn>,
-    /// The client message each utterance id answers, oldest first, so a resend
-    /// is recognised while the binding stays bounded.
-    utterances: VecDeque<(String, UtteranceId)>,
     /// Moves on whenever messages disappear, so a client that missed one knows
     /// to read its history again.
     history_epoch: u64,
@@ -164,7 +158,6 @@ impl CoreState {
             residency: BTreeMap::new(),
             voice_floor_client_id: None,
             active_turns: BTreeMap::new(),
-            utterances: VecDeque::new(),
             history_epoch: now_millis(),
             frames,
         }
@@ -300,8 +293,8 @@ impl CoreState {
         companion_id: &CompanionId,
     ) -> KernelResult<u64> {
         if !self.presences.contains_key(client_id) {
-            return Err(KernelError::forbidden(format!(
-                "{client_id} holds no presence role"
+            return Err(KernelError::not_present(format!(
+                "{client_id} is not connected as a presence"
             )));
         }
         let residency = self.residency.entry(companion_id.clone()).or_default();
@@ -363,7 +356,7 @@ impl CoreState {
     ) -> KernelResult<u64> {
         let residency = self.residency.entry(companion_id.clone()).or_default();
         if residency.presence_client_id.as_ref() != Some(client_id) {
-            return Err(KernelError::conflict(format!(
+            return Err(KernelError::not_present(format!(
                 "{companion_id} is not on {client_id}"
             )));
         }
@@ -470,91 +463,6 @@ impl CoreState {
             None,
             ServerControlMessage::ChatMessage(chat_payload(message)),
         );
-    }
-
-    /// Enforces the sender rules of `docs/api.md` 3-4: a paired client may only
-    /// emit the kinds it actually speaks for, and no stimulus may ask for more
-    /// urgency than its kind allows.
-    pub fn validate_client_stimulus(
-        &self,
-        client_id: &ClientId,
-        roles: &[ClientRole],
-        stimulus: &Stimulus,
-    ) -> KernelResult<()> {
-        let roles = if roles.is_empty() {
-            self.roles_of(client_id)
-        } else {
-            roles.to_vec()
-        };
-        if roles.is_empty() {
-            return Err(KernelError::unauthorized(format!(
-                "{client_id} is not connected"
-            )));
-        }
-        let presence = roles.contains(&ClientRole::Presence);
-        let node = roles.contains(&ClientRole::Node);
-        if !stimulus.kind.client_emittable() {
-            return Err(KernelError::forbidden(format!(
-                "{client_id} may not send {:?}: only the host emits it",
-                stimulus.kind
-            )));
-        }
-        match stimulus.kind {
-            StimulusKind::UserText
-            | StimulusKind::PresenceTouch
-            | StimulusKind::PresenceObservation
-                if !presence =>
-            {
-                return Err(KernelError::forbidden(format!(
-                    "{client_id} holds no presence role, so it may not send {:?}",
-                    stimulus.kind
-                )));
-            }
-            StimulusKind::NodeEvent if !node => {
-                return Err(KernelError::forbidden(format!(
-                    "{client_id} holds no node role, so it may not send a node event"
-                )));
-            }
-            _ => {}
-        }
-        if stimulus.urgency.rank() > stimulus.kind.max_urgency().rank() {
-            return Err(KernelError::invalid(
-                "urgency",
-                format!(
-                    "{:?} may not be more urgent than {:?}",
-                    stimulus.kind,
-                    stimulus.kind.max_urgency()
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Records which turn answers one client message, so a resend is accepted
-    /// once and the same utterance id comes back. The oldest binding is dropped
-    /// once the queue is full: a resend that arrives after a thousand further
-    /// messages is a new utterance anyway.
-    pub fn remember_utterance(&mut self, client_msg_id: &str, utterance_id: &UtteranceId) {
-        if self.utterances.len() == MAX_REMEMBERED_UTTERANCES {
-            self.utterances.pop_front();
-        }
-        self.utterances
-            .push_back((client_msg_id.to_owned(), utterance_id.clone()));
-    }
-
-    /// The utterance one client message already started.
-    pub fn utterance(&self, client_msg_id: &str) -> Option<&UtteranceId> {
-        self.utterances
-            .iter()
-            .find_map(|(id, utterance_id)| (id == client_msg_id).then_some(utterance_id))
-    }
-
-    /// Whether this host still remembers one utterance, so stopping it can be
-    /// told apart from a request naming something it never saw.
-    pub fn knows_utterance(&self, utterance_id: &UtteranceId) -> bool {
-        self.utterances
-            .iter()
-            .any(|(_, known)| known == utterance_id)
     }
 
     /// Registers a turn that is starting, and tells every connection it began.
@@ -696,6 +604,22 @@ impl CoreState {
     }
 }
 
+/// No stimulus may ask for more urgency than its kind allows (`docs/api.md`
+/// 3-4).
+pub(crate) fn check_urgency(stimulus: &Stimulus) -> KernelResult<()> {
+    if stimulus.urgency.rank() <= stimulus.kind.max_urgency().rank() {
+        return Ok(());
+    }
+    Err(KernelError::invalid(
+        "urgency",
+        format!(
+            "{:?} may not be more urgent than {:?}",
+            stimulus.kind,
+            stimulus.kind.max_urgency()
+        ),
+    ))
+}
+
 /// The `turn.state` frame one running turn is shown as. The utterance and the
 /// device are carried only when the turn answers the person's own words.
 fn turn_state(turn: &RunningTurn, failure: Option<TurnFailure>) -> TurnStatePayload {
@@ -750,7 +674,7 @@ fn attachments_of(attachments_json: &str) -> Vec<Attachment> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ene_domain::types::Urgency;
+    use ene_domain::{id::UtteranceId, safety::StimulusKind, types::Urgency};
 
     /// A state and the frames it sends.
     fn state() -> (CoreState, broadcast::Receiver<Frame>) {
@@ -950,7 +874,7 @@ mod tests {
         let error = state
             .dismiss_companion(&ClientId::from("phone"), &CompanionId::from("ene"))
             .expect_err("nobody holds it");
-        assert_eq!(error.reason, ene_domain::types::ErrorReason::Conflict);
+        assert_eq!(error.reason, ene_domain::types::ErrorReason::NotPresent);
     }
 
     #[test]
@@ -1020,82 +944,24 @@ mod tests {
     }
 
     #[test]
-    fn stimulus_kinds_are_checked_against_the_sender_role() {
-        let (mut state, _frames) = state();
-        state.connect_client(&hello("desk"));
-        let presence = ClientId::from("desk");
+    fn a_stimulus_may_not_be_more_urgent_than_its_kind() {
         assert!(
-            state
-                .validate_client_stimulus(
-                    &presence,
-                    &[],
-                    &stimulus(StimulusKind::UserText, Urgency::Interrupt)
-                )
-                .is_ok()
+            check_urgency(&stimulus(StimulusKind::UserText, Urgency::Interrupt)).is_ok(),
+            "the person's own words always interrupt"
         );
-
-        let node_only = [ClientRole::Node];
         for kind in [
-            StimulusKind::UserText,
-            StimulusKind::PresenceTouch,
-            StimulusKind::PresenceObservation,
-        ] {
-            let error = state
-                .validate_client_stimulus(&presence, &node_only, &stimulus(kind, Urgency::Queue))
-                .expect_err("a node may not speak");
-            assert_eq!(error.reason, ene_domain::types::ErrorReason::Forbidden);
-        }
-
-        let error = state
-            .validate_client_stimulus(
-                &presence,
-                &[ClientRole::Presence],
-                &stimulus(StimulusKind::NodeEvent, Urgency::Queue),
-            )
-            .expect_err("only a node reports node events");
-        assert_eq!(error.reason, ene_domain::types::ErrorReason::Forbidden);
-
-        let unknown = state
-            .validate_client_stimulus(
-                &ClientId::from("ghost"),
-                &[],
-                &stimulus(StimulusKind::UserText, Urgency::Queue),
-            )
-            .expect_err("nobody is connected");
-        assert_eq!(unknown.reason, ene_domain::types::ErrorReason::Unauthorized);
-    }
-
-    #[test]
-    fn only_the_host_may_send_the_kinds_a_client_does_not_speak() {
-        let (mut state, _frames) = state();
-        state.connect_client(&hello("desk"));
-        let client = ClientId::from("desk");
-        let roles = [ClientRole::Presence, ClientRole::Node];
-
-        for kind in [
-            StimulusKind::PresenceReturned,
-            StimulusKind::TimeIdle,
-            StimulusKind::ScheduleDue,
-            StimulusKind::WorkFinished,
-            StimulusKind::WorkProgress,
-            StimulusKind::WorkAsked,
-            StimulusKind::InteractionOpened,
-            StimulusKind::CompanionRelay,
-            StimulusKind::PluginEvent,
-        ] {
-            assert!(!kind.client_emittable(), "{kind:?}");
-            let error = state
-                .validate_client_stimulus(&client, &roles, &stimulus(kind, Urgency::Queue))
-                .expect_err("only the host emits this kind");
-            assert_eq!(error.reason, ene_domain::types::ErrorReason::Forbidden);
-        }
-        for kind in [
-            StimulusKind::UserText,
             StimulusKind::PresenceTouch,
             StimulusKind::PresenceObservation,
             StimulusKind::NodeEvent,
         ] {
-            assert!(kind.client_emittable(), "{kind:?}");
+            assert!(
+                check_urgency(&stimulus(kind, kind.max_urgency())).is_ok(),
+                "{kind:?} at its own maximum"
+            );
+            let error = check_urgency(&stimulus(kind, Urgency::Interrupt))
+                .expect_err("that kind may not interrupt");
+            assert_eq!(error.reason, ene_domain::types::ErrorReason::InvalidInput);
+            assert_eq!(error.field.as_deref(), Some("urgency"));
         }
     }
 
@@ -1181,39 +1047,6 @@ mod tests {
                 .iter()
                 .all(|frame| !matches!(frame.message, ServerControlMessage::TurnDelta(_))),
             "nothing of a reply is drawn when none is running"
-        );
-    }
-
-    #[test]
-    fn the_client_message_index_is_idempotent() {
-        let (mut state, _frames) = state();
-        let utterance = UtteranceId::new_uuid();
-        state.remember_utterance("client-1", &utterance);
-        assert_eq!(state.utterance("client-1"), Some(&utterance));
-        assert_eq!(state.utterance("client-2"), None);
-    }
-
-    #[test]
-    fn the_client_message_index_stays_bounded() {
-        let (mut state, _frames) = state();
-        for index in 0..MAX_REMEMBERED_UTTERANCES + 10 {
-            state.remember_utterance(&format!("client-{index}"), &UtteranceId::new_uuid());
-        }
-        assert_eq!(
-            state.utterances.len(),
-            MAX_REMEMBERED_UTTERANCES,
-            "a host that runs for weeks never grows this map without end"
-        );
-        assert_eq!(
-            state.utterance("client-0"),
-            None,
-            "the oldest binding is evicted first"
-        );
-        assert!(
-            state
-                .utterance(&format!("client-{}", MAX_REMEMBERED_UTTERANCES + 9))
-                .is_some(),
-            "the newest binding is always remembered"
         );
     }
 }
