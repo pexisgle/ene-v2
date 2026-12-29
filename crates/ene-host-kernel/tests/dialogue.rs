@@ -12,8 +12,8 @@ use ene_domain::{
     types::SpeakerKind,
 };
 use ene_host_kernel::plugins::PluginRegistry;
-use ene_host_kernel::{DeltaPhase, TurnPhase};
 use ene_plugin_abi::model::{ChatMessage, ChatRole, MessagePart, ToolChoice};
+use ene_protocol::control::{ServerControlMessage, TurnPhase, TurnStreamPhase};
 use ene_store::{CoreStore, timeline::NewMessage, turns::TurnStepKind};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
@@ -30,7 +30,7 @@ async fn a_tagged_reply_is_split_and_stored() {
     let events = harness.exchange("やあ").await;
 
     assert_eq!(
-        delta_text(&events, DeltaPhase::Main),
+        delta_text(&events, TurnStreamPhase::Main),
         "こんにちは！",
         "the tag never reaches what the person reads"
     );
@@ -43,7 +43,7 @@ async fn a_tagged_reply_is_split_and_stored() {
     let stored = messages(&events);
     assert_eq!(stored.len(), 1, "the reply is saved once");
     assert_eq!(stored[0].text, "こんにちは！");
-    assert_eq!(stored[0].speaker_name, "エネ");
+    assert_eq!(stored[0].speaker_name.as_deref(), Some("エネ"));
     assert_eq!(
         stored[0].witness_companion_ids,
         vec![CompanionId::from(COMPANION)]
@@ -116,7 +116,7 @@ async fn the_head_searches_its_own_timeline() {
         "the search found the stored reply: {tool_text}"
     );
     assert_eq!(
-        delta_text(&events, DeltaPhase::Main),
+        delta_text(&events, TurnStreamPhase::Main),
         "さっき「こんにちは！」って言ったよ"
     );
 }
@@ -197,11 +197,27 @@ async fn a_turn_that_fails_before_it_speaks_retracts_the_message() {
     let (phase, failure) = ending(&events);
     assert_eq!(phase, TurnPhase::Failed);
     let failure = failure.expect("a failure says why");
-    assert!(
-        failure.reason.contains("the model fell over"),
+    assert_eq!(
+        failure.reason,
+        ene_domain::types::ErrorReason::Unavailable,
         "{failure:?}"
     );
     assert_eq!(failure.retracted_text.as_deref(), Some("これを調べて"));
+
+    // The sentence for the person is kept in the turn record, where a failure
+    // stays readable without putting text on the wire.
+    let turns = harness
+        .store
+        .list_turns_with_steps(&CompanionId::from(COMPANION), None)
+        .await
+        .expect("the turn records");
+    assert!(
+        turns.iter().any(|(turn, _)| turn
+            .failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("the model fell over"))),
+        "the turn record keeps why it failed: {turns:?}"
+    );
 
     let page = harness
         .kernel
@@ -269,10 +285,10 @@ async fn the_quick_reply_runs_only_once_its_slot_is_assigned() {
     let events = harness.exchange("調べて").await;
     assert!(phases(&events).contains(&TurnPhase::QuickReply));
     assert_eq!(
-        delta_text(&events, DeltaPhase::QuickReply),
+        delta_text(&events, TurnStreamPhase::QuickReply),
         "ちょっと見てみるね"
     );
-    assert_eq!(delta_text(&events, DeltaPhase::Main), "本題です");
+    assert_eq!(delta_text(&events, TurnStreamPhase::Main), "本題です");
     let stored = messages(&events);
     assert_eq!(stored[0].text, "ちょっと見てみるね本題です");
     let handoff = provider
@@ -332,34 +348,6 @@ async fn erasing_the_history_discards_the_compaction_that_was_running() {
         .await
         .expect("history");
     assert_eq!(page.messages.len(), 0, "the conversation is gone");
-}
-
-#[tokio::test]
-async fn a_reconnecting_client_resumes_from_its_sequence() {
-    let provider =
-        Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["はい"])]));
-    let mut harness = Harness::start(provider).await;
-    let events = harness.exchange("やあ").await;
-    assert!(!events.is_empty());
-    assert_eq!(
-        harness
-            .kernel
-            .connect_client(node_hello("sensor"))
-            .await
-            .expect("a node connects")
-            .len(),
-        0
-    );
-
-    let resumed = harness.kernel.resume_or_snapshot("test-session", 0);
-    assert!(
-        matches!(
-            resumed,
-            ene_host_kernel::EventResume::Snapshot { ref session_id }
-                if session_id != "test-session"
-        ) || matches!(resumed, ene_host_kernel::EventResume::Resumed(_)),
-        "a resume either replays or asks for a snapshot: {resumed:?}"
-    );
 }
 
 #[tokio::test]
@@ -645,22 +633,12 @@ async fn calling_a_mid_reply_companion_hands_the_turn_over_without_stopping_it()
         .await
         .expect("the phone connects");
 
-    let call = harness
+    let epoch = harness
         .kernel
-        .call_companion_with_handoff(&ClientId::from("phone"), &CompanionId::from(COMPANION))
+        .call_companion(&ClientId::from("phone"), &CompanionId::from(COMPANION))
         .await
         .expect("the phone calls the companion");
-    assert_eq!(call.presence_epoch, 2);
-    let handoff = call.handoff.expect("the running turn handed over");
-    assert_eq!(
-        handoff.buffered_text, "",
-        "nothing had been shown before the move"
-    );
-    assert_eq!(
-        handoff.origin_utterance_id,
-        Some(ene_domain::id::UtteranceId::from(utterance_id.clone())),
-        "the new presence is told which utterance the reply answers"
-    );
+    assert_eq!(epoch, 2);
 
     gates.proceed().await;
     let events = harness.turn_events().await;
@@ -670,9 +648,34 @@ async fn calling_a_mid_reply_companion_hands_the_turn_over_without_stopping_it()
         "the reply finishes on the new presence instead of being stopped"
     );
     assert_eq!(
-        delta_text(&events, DeltaPhase::Main),
+        delta_text(&events, TurnStreamPhase::Main),
         "途中です",
         "the reply reaches the person once"
+    );
+
+    // The handover is the frames: the new presence is told to clear the display
+    // of the turn that followed it, and that turn names the utterance.
+    let cleared = events
+        .iter()
+        .find(|frame| {
+            matches!(&frame.message, ServerControlMessage::TurnDelta(delta) if delta.cleared)
+        })
+        .expect("the new presence is told to clear its display");
+    assert_eq!(cleared.to, Some(ClientId::from("phone")));
+    let ServerControlMessage::TurnDelta(delta) = &cleared.message else {
+        unreachable!("the frame was a delta")
+    };
+    assert_eq!(
+        delta.origin_utterance_id,
+        Some(ene_domain::id::UtteranceId::from(utterance_id.clone())),
+        "the new presence is told which utterance the reply answers"
+    );
+    assert!(
+        events
+            .iter()
+            .filter(|frame| matches!(&frame.message, ServerControlMessage::TurnDelta(_)))
+            .all(|frame| frame.to == Some(ClientId::from("phone"))),
+        "the rest of the reply is drawn on the new presence alone"
     );
 }
 
@@ -823,23 +826,29 @@ async fn a_finished_turn_is_never_handed_over_again() {
         .await
         .expect("the phone connects");
 
-    // The turn closes its row just after it broadcasts its last event, so the
-    // handoff is checked until the finished turn has left the core state too.
-    let mut handoff = None;
+    // The turn closes its row just after it broadcasts its last frame, so the
+    // call is retried until the finished turn has left the core state too.
+    let mut deltas_when_idle = None;
     for _ in 0..100 {
-        let call = harness
+        harness
             .kernel
-            .call_companion_with_handoff(&ClientId::from("phone"), &CompanionId::from(COMPANION))
+            .call_companion(&ClientId::from("phone"), &CompanionId::from(COMPANION))
             .await
             .expect("the phone calls the companion");
-        handoff = call.handoff;
-        if handoff.is_none() {
+        let deltas = harness
+            .waiting()
+            .iter()
+            .filter(|frame| matches!(&frame.message, ServerControlMessage::TurnDelta(_)))
+            .count();
+        if harness.kernel.subscribe().active_turns.is_empty() {
+            deltas_when_idle = Some(deltas);
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(
-        handoff.is_none(),
+    assert_eq!(
+        deltas_when_idle,
+        Some(0),
         "a turn that already finished is never handed over, so no old text is redrawn"
     );
 }

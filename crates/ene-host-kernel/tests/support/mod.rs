@@ -14,14 +14,14 @@ use ene_domain::{
         Answerer, CallScope, CallTarget, FrozenCall, InteractionChoice, InteractionRequest,
         Stimulus, StimulusKind, ToolApprovalContext,
     },
-    types::{BodyCatalog, ClientRole, LocalizedText, Modality, Profile, Risk, Urgency, WorkOrigin},
+    types::{
+        BodyCatalog, ClientRole, LocalizedText, Modality, Profile, Risk, SpeakerKind, Urgency,
+        WorkOrigin,
+    },
 };
 use ene_host_kernel::models::{StoredConnection, StoredModelAssignment};
 use ene_host_kernel::plugins::PluginRegistry;
-use ene_host_kernel::{
-    ClientHello, DeltaPhase, Kernel, KernelEvent, NodeDeclaration, PresenceDeclaration,
-    SequencedEvent, TurnFailure, TurnPhase,
-};
+use ene_host_kernel::{ClientHello, Frame, Kernel, NodeDeclaration, PresenceDeclaration};
 use ene_plugin_abi::{
     descriptor::{HookEvent, HookSubscription, ModelSlotDecl, PluginDescriptor, ProviderDecl},
     hooks::{
@@ -34,9 +34,11 @@ use ene_plugin_abi::{
         MessagePart, ProviderConnectionConfig, ProviderModelInfo, StopReason, TokenUsage,
     },
 };
-use ene_store::{
-    CoreStore, companions::NewCompanion, credentials::SecretStore, timeline::StoredMessage,
+use ene_protocol::control::{
+    ChatMessagePayload, ServerControlMessage, TurnFailure, TurnPhase, TurnStatePayload,
+    TurnStreamPhase,
 };
+use ene_store::{CoreStore, companions::NewCompanion, credentials::SecretStore};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -666,8 +668,8 @@ pub struct Harness {
     pub store: CoreStore,
     pub kernel: Kernel,
     pub plugins: Arc<PluginRegistry>,
-    events: broadcast::Receiver<SequencedEvent>,
-    pending: VecDeque<KernelEvent>,
+    frames: broadcast::Receiver<Frame>,
+    pending: VecDeque<Frame>,
     sent: usize,
 }
 
@@ -708,12 +710,12 @@ impl Harness {
             .await
             .expect("assigns the model");
         kernel.connect_client(hello()).await.expect("connects");
-        let events = kernel.subscribe_events();
+        let frames = kernel.subscribe().frames;
         Self {
             store,
             kernel,
             plugins: registry,
-            events,
+            frames,
             pending: VecDeque::new(),
             sent: 0,
         }
@@ -745,37 +747,34 @@ impl Harness {
         accepted.utterance_id.to_string()
     }
 
-    /// Every event of one turn, up to its end.
-    pub async fn turn_events(&mut self) -> Vec<KernelEvent> {
-        self.events_until(|event| {
+    /// Every frame of one turn, up to its end.
+    pub async fn turn_events(&mut self) -> Vec<Frame> {
+        self.events_until(|frame| {
             matches!(
-                event,
-                KernelEvent::TurnState {
+                frame.message,
+                ServerControlMessage::TurnState(TurnStatePayload {
                     phase: TurnPhase::Completed | TurnPhase::Failed | TurnPhase::Stopped,
                     ..
-                }
+                })
             )
         })
         .await
     }
 
-    /// Every event up to the first one `finished` accepts.
-    pub async fn events_until(
-        &mut self,
-        finished: impl Fn(&KernelEvent) -> bool,
-    ) -> Vec<KernelEvent> {
-        let mut events = Vec::new();
+    /// Every frame up to the first one `finished` accepts.
+    pub async fn events_until(&mut self, finished: impl Fn(&Frame) -> bool) -> Vec<Frame> {
+        let mut frames = Vec::new();
         loop {
-            let event = self.next_event().await;
-            let done = finished(&event);
-            events.push(event);
+            let frame = self.next_event().await;
+            let done = finished(&frame);
+            frames.push(frame);
             if done {
-                return events;
+                return frames;
             }
         }
     }
 
-    /// The id of the turn that started, keeping its events for `turn_events`.
+    /// The id of the turn that started, keeping its frames for `turn_events`.
     pub async fn turn_id(&mut self) -> TurnId {
         let mut scanned = 0;
         loop {
@@ -783,41 +782,50 @@ impl Harness {
                 .pending
                 .iter()
                 .skip(scanned)
-                .find_map(|event| match event {
-                    KernelEvent::TurnState { turn_id, .. } => Some(turn_id.clone()),
+                .find_map(|frame| match &frame.message {
+                    ServerControlMessage::TurnState(state) => Some(state.turn_id.clone()),
                     _ => None,
                 })
             {
                 return turn_id;
             }
             scanned = self.pending.len();
-            let event = self.recv_event().await;
-            self.pending.push_back(event);
+            let frame = self.recv_event().await;
+            self.pending.push_back(frame);
         }
     }
 
-    /// One kernel event, the ones already read first.
-    async fn next_event(&mut self) -> KernelEvent {
+    /// One kernel frame, the ones already read first.
+    async fn next_event(&mut self) -> Frame {
         match self.pending.pop_front() {
-            Some(event) => event,
+            Some(frame) => frame,
             None => self.recv_event().await,
         }
     }
 
-    /// One new kernel event from the channel.
-    async fn recv_event(&mut self) -> KernelEvent {
-        let received = tokio::time::timeout(Duration::from_secs(10), self.events.recv()).await;
+    /// One new kernel frame from the channel.
+    async fn recv_event(&mut self) -> Frame {
+        let received = tokio::time::timeout(Duration::from_secs(10), self.frames.recv()).await;
         match received {
-            Ok(Ok(sequenced)) => sequenced.event,
-            Ok(Err(error)) => panic!("the event channel closed: {error}"),
-            Err(_) => panic!("no event arrived"),
+            Ok(Ok(frame)) => frame,
+            Ok(Err(error)) => panic!("the frame channel closed: {error}"),
+            Err(_) => panic!("no frame arrived"),
         }
     }
 
-    /// One message exchange, answering its events.
-    pub async fn exchange(&mut self, text: &str) -> Vec<KernelEvent> {
+    /// One message exchange, answering its frames.
+    pub async fn exchange(&mut self, text: &str) -> Vec<Frame> {
         self.send(text).await;
         self.turn_events().await
+    }
+
+    /// Every frame already waiting, without waiting for a new one.
+    pub fn waiting(&mut self) -> Vec<Frame> {
+        let mut frames: Vec<Frame> = self.pending.drain(..).collect();
+        while let Ok(frame) = self.frames.try_recv() {
+            frames.push(frame);
+        }
+        frames
     }
 }
 
@@ -920,7 +928,6 @@ pub fn presence() -> PresenceDeclaration {
 pub fn hello() -> ClientHello {
     ClientHello {
         client_id: ClientId::from(CLIENT),
-        session_id: "test-session".to_owned(),
         label: "ユーザー".to_owned(),
         roles: vec![ClientRole::Presence],
         presence: Some(presence()),
@@ -932,7 +939,6 @@ pub fn hello() -> ClientHello {
 pub fn phone_hello() -> ClientHello {
     ClientHello {
         client_id: ClientId::from("phone"),
-        session_id: "test-session".to_owned(),
         label: "ユーザー".to_owned(),
         roles: vec![ClientRole::Presence],
         presence: Some(presence()),
@@ -944,7 +950,6 @@ pub fn phone_hello() -> ClientHello {
 pub fn node_hello(client_id: &str) -> ClientHello {
     ClientHello {
         client_id: ClientId::from(client_id),
-        session_id: "test-session".to_owned(),
         label: client_id.to_owned(),
         roles: vec![ClientRole::Node],
         presence: None,
@@ -1035,71 +1040,81 @@ pub fn head_tool(
 }
 
 /// The text of every streamed delta of one phase.
-pub fn delta_text(events: &[KernelEvent], phase: DeltaPhase) -> String {
-    events
+pub fn delta_text(frames: &[Frame], phase: TurnStreamPhase) -> String {
+    frames
         .iter()
-        .filter_map(|event| match event {
-            KernelEvent::TurnDelta {
-                phase: seen, text, ..
-            } if *seen == phase => Some(text.as_str()),
+        .filter_map(|frame| match &frame.message {
+            ServerControlMessage::TurnDelta(delta) if delta.phase == phase => {
+                Some(delta.text.as_str())
+            }
             _ => None,
         })
         .collect()
 }
 
 /// Every expression broadcast in one turn.
-pub fn expressions(events: &[KernelEvent]) -> Vec<Expression> {
-    events
+pub fn expressions(frames: &[Frame]) -> Vec<Expression> {
+    frames
         .iter()
-        .filter_map(|event| match event {
-            KernelEvent::TurnExpression { expressions, .. } => Some(expressions.clone()),
+        .filter_map(|frame| match &frame.message {
+            ServerControlMessage::TurnExpression(expression) => {
+                Some(expression.expressions.clone())
+            }
             _ => None,
         })
         .flatten()
         .collect()
 }
 
-/// Every confirmed message of one turn.
-pub fn messages(events: &[KernelEvent]) -> Vec<StoredMessage> {
-    events
+/// Every message the companion saved in one turn. The person's own sentence is
+/// broadcast as `chat.message` too, right after it is saved.
+pub fn messages(frames: &[Frame]) -> Vec<ChatMessagePayload> {
+    frames
         .iter()
-        .filter_map(|event| match event {
-            KernelEvent::ChatMessage { message } => Some(message.clone()),
+        .filter_map(|frame| match &frame.message {
+            ServerControlMessage::ChatMessage(message)
+                if message.speaker_kind == SpeakerKind::Companion =>
+            {
+                Some(message.clone())
+            }
             _ => None,
         })
         .collect()
 }
 
 /// Where one turn ended, and why.
-pub fn ending(events: &[KernelEvent]) -> (TurnPhase, Option<TurnFailure>) {
-    events
+pub fn ending(frames: &[Frame]) -> (TurnPhase, Option<TurnFailure>) {
+    frames
         .iter()
         .rev()
-        .find_map(|event| match event {
-            KernelEvent::TurnState {
-                phase: phase @ (TurnPhase::Completed | TurnPhase::Failed | TurnPhase::Stopped),
-                failure,
-                ..
-            } => Some((*phase, failure.clone())),
+        .find_map(|frame| match &frame.message {
+            ServerControlMessage::TurnState(state)
+                if matches!(
+                    state.phase,
+                    TurnPhase::Completed | TurnPhase::Failed | TurnPhase::Stopped
+                ) =>
+            {
+                Some((state.phase, state.failure.clone()))
+            }
             _ => None,
         })
         .expect("the turn ended")
 }
 
 /// The phases one turn went through, in order.
-pub fn phases(events: &[KernelEvent]) -> Vec<TurnPhase> {
-    events
+pub fn phases(frames: &[Frame]) -> Vec<TurnPhase> {
+    frames
         .iter()
-        .filter_map(|event| match event {
-            KernelEvent::TurnState { phase, .. } => Some(*phase),
+        .filter_map(|frame| match &frame.message {
+            ServerControlMessage::TurnState(state) => Some(state.phase),
             _ => None,
         })
         .collect()
 }
 
-/// The message id one event names, for an evidence check.
-pub fn message_id(events: &[KernelEvent], text: &str) -> MessageId {
-    messages(events)
+/// The message id one frame names, for an evidence check.
+pub fn message_id(frames: &[Frame], text: &str) -> MessageId {
+    messages(frames)
         .into_iter()
         .find(|message| message.text == text)
         .map(|message| message.id)

@@ -12,8 +12,9 @@ use ene_domain::{
     safety::{Attachment, Stimulus, StimulusKind, StimulusPatch},
     types::{ErrorReason, Urgency},
 };
-use ene_host_kernel::{Kernel, KernelEvent, StimulusAccepted, TurnPhase};
+use ene_host_kernel::{Frame, Kernel, StimulusAccepted};
 use ene_plugin_abi::{descriptor::HookEvent, hooks::OnStimulusOutput, model::ChatRole};
+use ene_protocol::control::{ServerControlMessage, TurnPhase};
 use ene_store::credentials::SecretStore;
 use std::{collections::BTreeMap, sync::Arc};
 use support::*;
@@ -49,49 +50,45 @@ fn companion_id() -> CompanionId {
     CompanionId::from(COMPANION)
 }
 
-/// Where one event of a turn sits in the stream, whatever its phase.
-fn mentions(event: &KernelEvent, turn_id: &TurnId) -> bool {
-    match event {
-        KernelEvent::TurnState { turn_id: seen, .. }
-        | KernelEvent::TurnDelta { turn_id: seen, .. }
-        | KernelEvent::TurnExpression { turn_id: seen, .. } => seen == turn_id,
+/// Where one frame of a turn sits in the stream, whatever its phase.
+fn mentions(frame: &Frame, turn_id: &TurnId) -> bool {
+    match &frame.message {
+        ServerControlMessage::TurnState(state) => &state.turn_id == turn_id,
+        ServerControlMessage::TurnDelta(delta) => &delta.turn_id == turn_id,
+        ServerControlMessage::TurnExpression(expression) => &expression.turn_id == turn_id,
         _ => false,
     }
 }
 
-/// The first event of one turn.
-fn first_of(events: &[KernelEvent], turn_id: &TurnId) -> usize {
-    events
+/// The first frame of one turn.
+fn first_of(frames: &[Frame], turn_id: &TurnId) -> usize {
+    frames
         .iter()
-        .position(|event| mentions(event, turn_id))
+        .position(|frame| mentions(frame, turn_id))
         .expect("the turn is in the stream")
 }
 
 /// Where one turn reached a phase.
-fn phase_at(events: &[KernelEvent], turn_id: &TurnId, phase: TurnPhase) -> usize {
-    events
+fn phase_at(frames: &[Frame], turn_id: &TurnId, phase: TurnPhase) -> usize {
+    frames
         .iter()
-        .position(|event| match event {
-            KernelEvent::TurnState {
-                turn_id: seen,
-                phase: seen_phase,
-                ..
-            } => seen == turn_id && *seen_phase == phase,
+        .position(|frame| match &frame.message {
+            ServerControlMessage::TurnState(state) => {
+                &state.turn_id == turn_id && state.phase == phase
+            }
             _ => false,
         })
         .unwrap_or_else(|| panic!("{turn_id} never reached {phase:?}"))
 }
 
 /// The turn the stream shows reaching one phase.
-fn turn_ending(events: &[KernelEvent], phase: TurnPhase) -> TurnId {
-    events
+fn turn_ending(frames: &[Frame], phase: TurnPhase) -> TurnId {
+    frames
         .iter()
-        .find_map(|event| match event {
-            KernelEvent::TurnState {
-                turn_id,
-                phase: seen,
-                ..
-            } if *seen == phase => Some(turn_id.clone()),
+        .find_map(|frame| match &frame.message {
+            ServerControlMessage::TurnState(state) if state.phase == phase => {
+                Some(state.turn_id.clone())
+            }
             _ => None,
         })
         .expect("a turn ended")
@@ -139,7 +136,7 @@ async fn a_second_message_ends_the_first_turn_before_the_second_starts() {
     assert!(
         first_events
             .iter()
-            .rposition(|event| mentions(event, &first))
+            .rposition(|frame| mentions(frame, &first))
             == Some(phase_at(&first_events, &first, TurnPhase::Stopped)),
         "nothing of the first turn arrives after it stopped"
     );
@@ -543,21 +540,33 @@ async fn calling_a_companion_mid_reply_keeps_the_turn_and_saves_its_reply() {
     let running = harness.turn_id().await;
     gates.wait_started().await;
 
-    let call = harness
+    let epoch = harness
         .kernel
-        .call_companion_with_handoff(&ClientId::from("phone"), &companion_id())
+        .call_companion(&ClientId::from("phone"), &companion_id())
         .await
         .expect("the phone calls the companion");
-    assert_eq!(call.presence_epoch, 2, "the companion moved");
-    let handoff = call.handoff.expect("the running turn follows it");
-    assert_eq!(handoff.turn_id, running, "the same turn moved");
+    assert_eq!(epoch, 2, "the companion moved");
 
     gates.proceed().await;
-    let events = harness.turn_events().await;
+    let frames = harness.turn_events().await;
     assert_eq!(
-        turn_ending(&events, TurnPhase::Completed),
+        turn_ending(&frames, TurnPhase::Completed),
         running,
         "the called companion finished its reply instead of stopping"
+    );
+    let phone = Some(ClientId::from("phone"));
+    assert!(
+        frames.iter().any(|frame| matches!(&frame.message,
+            ServerControlMessage::TurnDelta(delta) if delta.turn_id == running && delta.cleared)
+            && frame.to == phone),
+        "the new presence is told to clear the display of the turn that moved: {frames:#?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .filter(|frame| matches!(&frame.message, ServerControlMessage::TurnDelta(_)))
+            .all(|frame| frame.to == phone),
+        "the reply is now drawn on the phone alone: {frames:#?}"
     );
 
     let page = harness

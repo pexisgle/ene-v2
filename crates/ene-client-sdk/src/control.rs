@@ -6,9 +6,10 @@
 //! declares the token, the `client_id` and the roles, and waits for the
 //! host's `welcome` (a typed [`SdkError`] on an `error` frame). From then on
 //! [`ControlSession::recv`] hands over each JSON frame together with its raw
-//! envelope, tracks the host's `seq` numbers for the next resume, answers
-//! `ping` with `pong`, and rejects binary frames — the Control WS is pure
-//! JSON text (`docs/api.md` section 3).
+//! envelope, answers `ping` with `pong`, and rejects binary frames — the
+//! Control WS is pure JSON text (`docs/api.md` section 3). A reconnect is a
+//! fresh `connect`: the host answers with a new session id, a snapshot and
+//! only what happens after it.
 
 use ene_domain::id::ClientId;
 use ene_protocol::control::{
@@ -49,30 +50,12 @@ pub struct ControlConfig {
 pub struct ControlSession {
     socket: WebSocket,
     welcome: WelcomePayload,
-    last_seq: Option<u64>,
 }
 
 impl ControlSession {
-    /// Connects and declares the config's roles, starting a fresh session.
+    /// Connects and declares the config's roles. Every connection is a fresh
+    /// session, so a reconnect uses this too.
     pub async fn connect(config: &ControlConfig) -> Result<Self, SdkError> {
-        Self::handshake(config, None).await
-    }
-
-    /// Reconnects onto the previous session, asking the host to replay the
-    /// frames after `last_seq` (`welcome.mode` answers `resumed` when the
-    /// host still holds them).
-    pub async fn resume(
-        config: &ControlConfig,
-        session_id: &str,
-        last_seq: u64,
-    ) -> Result<Self, SdkError> {
-        Self::handshake(config, Some((session_id, last_seq))).await
-    }
-
-    async fn handshake(
-        config: &ControlConfig,
-        resume: Option<(&str, u64)>,
-    ) -> Result<Self, SdkError> {
         let mut socket = ws::connect(&config.base_url, CONTROL_WS_PATH, &config.token).await?;
         let hello = ClientControlMessage::Hello(HelloPayload {
             auth: Some(HelloAuth {
@@ -80,22 +63,16 @@ impl ControlSession {
             }),
             client_id: config.client_id.clone(),
             label: config.label.clone(),
-            session_id: resume.map(|(id, _)| id.to_owned()),
-            last_seq: resume.map(|(_, seq)| seq),
             watch_kinds: config.watch_kinds.clone(),
             presence: config.presence.clone(),
             node: config.node.clone(),
         });
         send_message(&mut socket, &hello, None).await?;
         let welcome = wait_welcome(&mut socket).await?;
-        Ok(Self {
-            socket,
-            welcome,
-            last_seq: resume.map(|(_, seq)| seq),
-        })
+        Ok(Self { socket, welcome })
     }
 
-    /// The session id the host assigned; pass it to [`ControlSession::resume`].
+    /// The session id the host assigned; a Voice WS names it.
     pub fn session_id(&self) -> &str {
         &self.welcome.session_id
     }
@@ -103,11 +80,6 @@ impl ControlSession {
     /// The host's `welcome` answer.
     pub fn welcome(&self) -> &WelcomePayload {
         &self.welcome
-    }
-
-    /// The newest host `seq` seen so far; the resume watermark.
-    pub fn last_seq(&self) -> Option<u64> {
-        self.last_seq
     }
 
     /// Sends one client frame; `id` is the optional correlation id the host
@@ -126,9 +98,8 @@ impl ControlSession {
 
     /// Receives the next host frame with its raw envelope.
     ///
-    /// Returns `Ok(None)` once the socket closed. Every `seq` on a received
-    /// envelope advances [`ControlSession::last_seq`]; a `ping` is answered
-    /// with `pong` before it is handed over; a binary frame is a protocol
+    /// Returns `Ok(None)` once the socket closed. A `ping` is answered with
+    /// `pong` before it is handed over; a binary frame is a protocol
     /// violation and comes back as [`SdkError::Protocol`]. A `reply` frame
     /// correlates to the sent frame through the envelope's `id`, and its
     /// [`ReplyPayload`](ene_protocol::control::ReplyPayload) carries `ok`
@@ -144,7 +115,6 @@ impl ControlSession {
                     serde_json::from_str(&text).map_err(SdkError::protocol)?;
                 let message = ServerControlMessage::from_envelope(envelope.clone())
                     .map_err(SdkError::Protocol)?;
-                self.track_seq(&envelope);
                 if matches!(message, ServerControlMessage::Ping) {
                     self.send(&ClientControlMessage::Pong, None).await?;
                 }
@@ -157,12 +127,6 @@ impl ControlSession {
     pub async fn close(self) -> Result<(), SdkError> {
         ws::close(self.socket).await
     }
-
-    fn track_seq(&mut self, envelope: &RawEnvelope) {
-        if let Some(seq) = envelope.seq {
-            self.last_seq = Some(self.last_seq.map_or(seq, |previous| previous.max(seq)));
-        }
-    }
 }
 
 /// Serializes one client message into its envelope and sends it as text.
@@ -171,7 +135,7 @@ async fn send_message(
     message: &ClientControlMessage,
     id: Option<String>,
 ) -> Result<(), SdkError> {
-    let envelope = message.to_envelope(id, None).map_err(SdkError::Protocol)?;
+    let envelope = message.to_envelope(id).map_err(SdkError::Protocol)?;
     let text = serde_json::to_string(&envelope).map_err(SdkError::protocol)?;
     ws::send_text(socket, text).await
 }

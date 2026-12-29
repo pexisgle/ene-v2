@@ -10,7 +10,7 @@
 use super::WorkSessionListResponse;
 use crate::auth::AuthPrincipal;
 use crate::error::{ApiError, ApiResult};
-use crate::state::HostState;
+use crate::state::{Area, HostState};
 use axum::{
     Json,
     extract::{Extension, Path, Query, State},
@@ -156,7 +156,7 @@ pub async fn list_work_sessions(
     State(state): State<Arc<HostState>>,
 ) -> ApiResult<Json<WorkSessionListResponse>> {
     Ok(Json(WorkSessionListResponse {
-        work_sessions: state.work_sessions().await,
+        work_sessions: state.work_sessions().await?,
     }))
 }
 
@@ -174,6 +174,6 @@ pub async fn stop_work_session(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("work session {session_id}")))?;
     state.store.delete_work_session(&known.id).await?;
-    state.bump_host_version();
+    state.announce(Area::WorkSessions).await;
     Ok(StatusCode::NO_CONTENT)
 }

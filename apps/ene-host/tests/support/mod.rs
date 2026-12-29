@@ -29,6 +29,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 
 /// How long one test waits for a frame that should already be on its way.
 pub const FRAME_TIMEOUT: Duration = Duration::from_secs(20);
@@ -65,6 +66,12 @@ impl TestHost {
     /// The same host with the mock model saved as the language slot.
     pub async fn with_language_model(self, model: &MockModel) -> anyhow::Result<Self> {
         assign_language_model(&self.http, &model.base_url).await?;
+        Ok(self)
+    }
+
+    /// The same host with `endpoint` saved as the language slot.
+    pub async fn with_language_endpoint(self, endpoint: &str) -> anyhow::Result<Self> {
+        assign_language_model(&self.http, endpoint).await?;
         Ok(self)
     }
 
@@ -291,6 +298,141 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
         .ok()?
         .strip_prefix("Bearer ")
         .map(str::to_owned)
+}
+
+/// A mock model that streams the opening of its answer and then holds the rest
+/// until the test lets it go, so a client can connect while the reply is still
+/// being written. It speaks plain HTTP/1.1 on a socket, because the body is
+/// written piece by piece as the test allows it.
+pub struct HeldModel {
+    /// The base URL a connection points at.
+    pub base_url: String,
+    /// Signalled once the opening of the answer has gone out.
+    opened: Arc<Semaphore>,
+    /// Lets the rest of the answer go.
+    rest: Arc<Semaphore>,
+}
+
+impl HeldModel {
+    /// Starts the held model on a free loopback port.
+    pub async fn start() -> anyhow::Result<Self> {
+        let opened = Arc::new(Semaphore::new(0));
+        let rest = Arc::new(Semaphore::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let held = (opened.clone(), rest.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let held = held.clone();
+                tokio::spawn(async move { answer_held(stream, held.0, held.1).await });
+            }
+        });
+        Ok(Self {
+            base_url: format!("http://{addr}"),
+            opened,
+            rest,
+        })
+    }
+
+    /// Waits until the opening of the answer has gone out.
+    pub async fn wait_opened(&self) -> anyhow::Result<()> {
+        let permit = tokio::time::timeout(FRAME_TIMEOUT, self.opened.acquire())
+            .await
+            .context("the held model never started its answer")?
+            .context("the held model was dropped")?;
+        permit.forget();
+        Ok(())
+    }
+
+    /// Lets the rest of the answer go.
+    pub fn release(&self) {
+        self.rest.add_permits(1);
+    }
+}
+
+/// Answers one request of the [`HeldModel`].
+async fn answer_held(mut stream: TcpStream, opened: Arc<Semaphore>, rest: Arc<Semaphore>) {
+    let Some(head) = read_request_head(&mut stream).await else {
+        return;
+    };
+    if !head.to_lowercase().contains("/chat/completions") {
+        answer_models(&mut stream).await;
+        return;
+    }
+    // The answer goes out in two writes, with the test's decision in between.
+    let pieces = STREAM.split_inclusive("\n\n").collect::<Vec<_>>();
+    if stream
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+              Cache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .await
+        .is_err()
+        || write_chunk(&mut stream, pieces[..2].concat().as_str())
+            .await
+            .is_err()
+    {
+        return;
+    }
+    opened.add_permits(1);
+    let Ok(permit) = rest.acquire().await else {
+        return;
+    };
+    permit.forget();
+    // The rest of the answer, then the zero chunk that ends the body.
+    let rest_of_it = pieces[2..].concat();
+    let ending = format!("{:x}\r\n{rest_of_it}\r\n0\r\n\r\n", rest_of_it.len());
+    if stream.write_all(ending.as_bytes()).await.is_err() {
+        eprintln!("the held model lost its client");
+    }
+}
+
+/// Answers a request for the model list with the catalogue the mock offers.
+async fn answer_models(stream: &mut TcpStream) {
+    let models = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{MODELS}",
+        MODELS.len()
+    );
+    if stream.write_all(models.as_bytes()).await.is_err() {
+        eprintln!("the held model lost its client");
+    }
+}
+
+/// Reads a request head and the body it announces, answering the head.
+async fn read_request_head(stream: &mut TcpStream) -> Option<String> {
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    loop {
+        match stream.read_exact(&mut byte).await {
+            Ok(_) => {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let length = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = vec![0_u8; length];
+    if stream.read_exact(&mut body).await.is_err() {
+        return None;
+    }
+    Some(head)
+}
+
+/// Writes one chunk of a chunked response.
+async fn write_chunk(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
+    stream
+        .write_all(format!("{:x}\r\n{text}\r\n", text.len()).as_bytes())
+        .await
 }
 
 /// One frame a raw WebSocket client read.

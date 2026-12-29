@@ -18,7 +18,7 @@ use ene_domain::safety::StimulusKind;
 use ene_domain::types::{ClientRole, ErrorReason, SpeakerKind, Urgency};
 use ene_protocol::control::{
     ChatMessagePayload, ClientControlMessage, ClientUpdatePayload, CompanionTarget, ReplyPayload,
-    ServerControlMessage, StimulusContent, StimulusEmitPayload, TurnPhase, WelcomeMode,
+    ServerControlMessage, StimulusContent, StimulusEmitPayload, TurnPhase,
 };
 use ene_protocol::http::{CreatePairingRequest, HistoryQuery, PairingStatus, UsageQuery};
 use ene_protocol::voice::{ClientVoiceMessage, VoiceBinaryHeader, VoiceFormat, VoiceStartPayload};
@@ -140,10 +140,6 @@ async fn a_pairing_hands_its_token_out_once_and_the_device_then_connects() -> an
 
     let config = host.control_config("phone", &token);
     let session = ControlSession::connect(&config).await?;
-    ensure!(
-        session.welcome().mode == WelcomeMode::Snapshot,
-        "a first connection takes a snapshot"
-    );
     ensure!(
         session
             .welcome()
@@ -335,13 +331,14 @@ async fn a_japanese_answer_streams_over_the_control_socket_and_survives_a_resume
         "the provider plugin really spoke to the mock model over HTTP"
     );
 
-    let session_id = session.session_id().to_owned();
-    let last_seq = session.last_seq().context("the host numbered its frames")?;
+    let first_session = session.session_id().to_owned();
     session.close().await?;
-    let mut resumed = ControlSession::resume(&config, &session_id, last_seq).await?;
+    // A reconnect is a fresh connection: a new session id, one snapshot, and
+    // nothing from before it.
+    let mut resumed = ControlSession::connect(&config).await?;
     ensure!(
-        resumed.welcome().mode == WelcomeMode::Resumed,
-        "a reconnect inside the ring resumes instead of snapshotting"
+        resumed.session_id() != first_session,
+        "every connection gets its own session id"
     );
 
     let page = host
@@ -675,10 +672,6 @@ async fn reconnecting_the_same_device_closes_the_older_socket_with_4004() -> any
         ),
         other => bail!("expected a close frame, got {other:?}"),
     }
-    ensure!(
-        newer.welcome().mode == WelcomeMode::Snapshot,
-        "the newer connection carries on with its own state"
-    );
     newer.close().await?;
     Ok(())
 }

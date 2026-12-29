@@ -10,8 +10,7 @@
 //!   client, and [`SdkError`](http::SdkError), the error every transport
 //!   shares.
 //! - [`control`]: [`ControlSession`](control::ControlSession), the Control WS
-//!   client with `hello`/`welcome` auth, `last_seq` tracking for resume, and
-//!   `ping`/`pong` keepalive.
+//!   client with `hello`/`welcome` auth and `ping`/`pong` keepalive.
 //! - [`voice`]: [`VoiceSession`](voice::VoiceSession), the Voice WS client
 //!   for JSON control frames and `"EV"`-headed binary audio frames.
 //! - [`node`]: [`CallTracker`](node::CallTracker), the pure `call_id`

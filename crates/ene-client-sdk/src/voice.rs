@@ -130,9 +130,7 @@ async fn send_message(
     socket: &mut WebSocket,
     message: &ClientVoiceMessage,
 ) -> Result<(), SdkError> {
-    let envelope = message
-        .to_envelope(None, None)
-        .map_err(SdkError::Protocol)?;
+    let envelope = message.to_envelope(None).map_err(SdkError::Protocol)?;
     let text = serde_json::to_string(&envelope).map_err(SdkError::protocol)?;
     ws::send_text(socket, text).await
 }

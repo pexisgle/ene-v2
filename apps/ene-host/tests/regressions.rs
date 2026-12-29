@@ -6,18 +6,22 @@ mod support;
 use anyhow::{Context as _, bail, ensure};
 use ene_client_sdk::SdkError;
 use ene_client_sdk::control::ControlSession;
-use ene_domain::id::{BlobId, CompanionId, ConnectionId, PluginId};
-use ene_domain::types::{ClientRole, ErrorReason};
+use ene_client_sdk::voice::VOICE_WS_PATH;
+use ene_domain::id::{BlobId, ClientId, CompanionId, ConnectionId, PluginId};
+use ene_domain::types::{ClientRole, ErrorReason, SpeakerKind};
 use ene_protocol::control::{
-    ClientControlMessage, ClientUpdatePayload, CompanionTarget, ModelAssignmentEntry,
-    ServerControlMessage, TurnPhase,
+    ClientControlMessage, ClientUpdatePayload, CompanionTarget, HelloAuth, ModelAssignmentEntry,
+    ServerControlMessage, StateSnapshotPayload, TurnFailure, TurnPhase,
 };
+use ene_protocol::envelope::CLOSE_FORBIDDEN;
 use ene_protocol::http::PutModelAssignmentsRequest;
 use ene_protocol::http::{ChatSendRequest, PutCompanionRequest, PutConnectionRequest};
+use ene_protocol::voice::{ClientVoiceMessage, VoiceHelloPayload};
 use serde_json::json;
 use std::collections::BTreeMap;
 use support::{
-    COMPANION, FRAME_TIMEOUT, LOCAL_CLIENT, MockModel, TestHost, pair_device, read_settings_frame,
+    ANSWER, COMPANION, FRAME_TIMEOUT, HeldModel, LOCAL_CLIENT, MockModel, RawFrame, RawWs,
+    TestHost, assign_language_model, pair_device, read_settings_frame,
 };
 
 #[tokio::test]
@@ -247,5 +251,402 @@ async fn editing_a_companion_keeps_its_voices() -> anyhow::Result<()> {
     let edited = store.get_companion(&id).await?.context("the companion")?;
     ensure!(edited.profile.persona == "少し落ち着いた");
     ensure!(edited.voices_json == voices, "{}", edited.voices_json);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reconnected_device_gets_a_snapshot_and_not_the_frames_from_before() -> anyhow::Result<()>
+{
+    let model = MockModel::start().await?;
+    let host = TestHost::start().await?.with_language_model(&model).await?;
+    let config = host.control_config(LOCAL_CLIENT, &host.host.local_token);
+    let mut first = ControlSession::connect(&config).await?;
+    let first_session = first.session_id().to_owned();
+
+    // A sentence the person typed, which the timeline keeps.
+    host.http.send_chat(&said("m-1", "むかしの話")).await?;
+    wait_for(&mut first, |message| {
+        matches!(message, ServerControlMessage::ChatMessage(chat) if chat.text == "むかしの話")
+    })
+    .await?;
+    ensure!(wait_for_turn(&mut first).await? == TurnPhase::Completed);
+    drop(first);
+
+    // The same device comes back as a new session, and the old frames are old
+    // news: the snapshot already carries where they left off.
+    let mut second = ControlSession::connect(&config).await?;
+    ensure!(
+        second.session_id() != first_session,
+        "a reconnect is a new session"
+    );
+    let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
+    let mut started = Vec::new();
+    loop {
+        let Some((_, message)) = tokio::time::timeout_at(deadline, second.recv()).await?? else {
+            bail!("the socket closed before the state it starts from arrived");
+        };
+        let ended = matches!(message, ServerControlMessage::StateSettings(_));
+        started.push(message);
+        if ended {
+            break;
+        }
+    }
+    let snapshot = started
+        .iter()
+        .find_map(|message| match message {
+            ServerControlMessage::StateSnapshot(snapshot) => Some(snapshot.as_ref()),
+            _ => None,
+        })
+        .context("the connection starts from a snapshot")?;
+    ensure!(
+        snapshot.latest_message_id.is_some(),
+        "the snapshot knows where the timeline stands"
+    );
+    ensure!(
+        !started.iter().any(|message| matches!(
+            message,
+            ServerControlMessage::ChatMessage(_) | ServerControlMessage::TurnDelta(_)
+        )),
+        "nothing from before the reconnect is sent twice: {started:?}"
+    );
+
+    // A sentence typed now arrives at once, so the silence above was real.
+    host.http.send_chat(&said("m-2", "あたらしい話")).await?;
+    wait_for(&mut second, |message| {
+        matches!(message, ServerControlMessage::ChatMessage(chat) if chat.text == "あたらしい話")
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_device_that_connects_mid_reply_gets_the_text_so_far_and_the_rest() -> anyhow::Result<()>
+{
+    let model = HeldModel::start().await?;
+    let host = TestHost::start()
+        .await?
+        .with_language_endpoint(&model.base_url)
+        .await?;
+    let config = host.control_config(LOCAL_CLIENT, &host.host.local_token);
+    let mut desk = ControlSession::connect(&config).await?;
+
+    host.http.send_chat(&said("m-1", "こんにちは")).await?;
+    // The first words reach the desk, and the rest of the reply is held back.
+    wait_for(&mut desk, |message| {
+        matches!(message, ServerControlMessage::TurnDelta(delta) if delta.text == "こんにちは！")
+    })
+    .await?;
+    model.wait_opened().await?;
+    drop(desk);
+
+    let mut again = ControlSession::connect(&config).await?;
+    let state = snapshot(&mut again).await?;
+    let turn = state
+        .active_turns
+        .first()
+        .context("the running turn is in the snapshot")?;
+    ensure!(
+        turn.buffered_text == "こんにちは！",
+        "{:?}",
+        turn.buffered_text
+    );
+
+    model.release();
+    let mut streamed = turn.buffered_text.clone();
+    let saved = loop {
+        match next_frame(&mut again).await? {
+            ServerControlMessage::TurnDelta(delta) => streamed.push_str(&delta.text),
+            ServerControlMessage::ChatMessage(chat)
+                if chat.speaker_kind == SpeakerKind::Companion =>
+            {
+                break chat;
+            }
+            _ => {}
+        }
+    };
+    ensure!(saved.text == ANSWER, "{:?}", saved.text);
+    ensure!(
+        streamed == ANSWER,
+        "the text in the snapshot plus the deltas after it is the whole reply: {streamed:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_devices_share_one_timeline_and_one_companion() -> anyhow::Result<()> {
+    let model = MockModel::start().await?;
+    let host = TestHost::start().await?.with_language_model(&model).await?;
+    let phone_token = pair_device(&host, "phone", vec![ClientRole::Presence]).await?;
+    let mut desk =
+        ControlSession::connect(&host.control_config(LOCAL_CLIENT, &host.host.local_token)).await?;
+    let mut phone = ControlSession::connect(&host.control_config("phone", &phone_token)).await?;
+    // Both devices have synced, so what follows is what the test caused.
+    read_settings_frame(&mut desk).await?;
+    read_settings_frame(&mut phone).await?;
+
+    // A connection saved on the desk reaches the phone as `state.settings`.
+    save_connection(&host, "書斎の接続").await?;
+    wait_for(&mut phone, |message| {
+        matches!(
+            message,
+            ServerControlMessage::StateSettings(settings)
+                if settings
+                    .connections
+                    .iter()
+                    .any(|saved| saved.display_name == "書斎の接続")
+        )
+    })
+    .await?;
+
+    // A sentence typed on the desk shows on the phone as `chat.message`.
+    host.http.send_chat(&said("m-1", "こんにちは")).await?;
+    wait_for(&mut phone, |message| {
+        matches!(message, ServerControlMessage::ChatMessage(chat) if chat.text == "こんにちは")
+    })
+    .await?;
+    ensure!(wait_for_turn(&mut desk).await? == TurnPhase::Completed);
+
+    // The person calls the companion onto the phone, and it answers there.
+    phone
+        .send(
+            &ClientControlMessage::CompanionCall(CompanionTarget {
+                companion_id: CompanionId::from(COMPANION),
+            }),
+            Some("call-1".to_owned()),
+        )
+        .await?;
+    wait_for(&mut phone, |message| {
+        matches!(
+            message,
+            ServerControlMessage::StatePresences { presences, .. }
+                if presences.iter().any(|presence| {
+                    presence.client_id == ClientId::from("phone")
+                        && presence
+                            .active_companion_ids
+                            .contains(&CompanionId::from(COMPANION))
+                })
+        )
+    })
+    .await?;
+
+    host.http.send_chat(&said("m-2", "もう一度")).await?;
+    let mut on_phone = String::new();
+    loop {
+        match next_frame(&mut phone).await? {
+            ServerControlMessage::TurnDelta(delta) => on_phone.push_str(&delta.text),
+            ServerControlMessage::TurnState(state)
+                if matches!(
+                    state.phase,
+                    TurnPhase::Completed | TurnPhase::Failed | TurnPhase::Stopped
+                ) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    ensure!(
+        on_phone == ANSWER,
+        "the phone draws the reply: {on_phone:?}"
+    );
+
+    // The desk sees the turn's state and draws no part of the reply.
+    let mut drawn = 0;
+    loop {
+        match next_frame(&mut desk).await? {
+            ServerControlMessage::TurnDelta(_) => drawn += 1,
+            ServerControlMessage::TurnState(state)
+                if matches!(
+                    state.phase,
+                    TurnPhase::Completed | TurnPhase::Failed | TurnPhase::Stopped
+                ) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    ensure!(
+        drawn == 0,
+        "the desk draws nothing while the phone holds it"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_epoch_moves_when_the_timeline_loses_a_message() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    // A connection that never answers, so every turn fails before it speaks and
+    // the sentence the person typed is taken back.
+    assign_language_model(&host.http, "http://127.0.0.1:9").await?;
+    let config = host.control_config(LOCAL_CLIENT, &host.host.local_token);
+    let mut session = ControlSession::connect(&config).await?;
+    let before = snapshot(&mut session).await?.history_epoch;
+
+    host.http.send_chat(&said("m-1", "これは失敗する")).await?;
+    let (phase, failure) = wait_for_ending(&mut session).await?;
+    ensure!(phase == TurnPhase::Failed, "{phase:?}");
+    let retracted = failure.and_then(|failure| failure.retracted_text);
+    ensure!(
+        retracted.as_deref() == Some("これは失敗する"),
+        "the unanswered sentence goes back to the input box: {retracted:?}"
+    );
+
+    let mut after_retraction = ControlSession::connect(&config).await?;
+    let retraction = snapshot(&mut after_retraction).await?.history_epoch;
+    ensure!(
+        retraction > before,
+        "a retracted message moves the epoch on: {before} -> {retraction}"
+    );
+
+    host.http.erase_history(None).await?;
+    wait_for(&mut after_retraction, |message| {
+        matches!(message, ServerControlMessage::HistoryErased { .. })
+    })
+    .await?;
+    let mut after_erase = ControlSession::connect(&config).await?;
+    let erased = snapshot(&mut after_erase).await?.history_epoch;
+    ensure!(
+        erased > retraction,
+        "erasing the history moves the epoch on: {retraction} -> {erased}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_voice_socket_naming_a_previous_session_is_refused() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let token = host.host.local_token.clone();
+    let config = host.control_config(LOCAL_CLIENT, &token);
+    let first = ControlSession::connect(&config).await?;
+    let stale = first.session_id().to_owned();
+    drop(first);
+
+    // The device reconnects, so the session the old socket named is gone.
+    let second = ControlSession::connect(&config).await?;
+    ensure!(second.session_id() != stale, "a reconnect is a new session");
+
+    let mut voice = RawWs::connect(host.addr(), VOICE_WS_PATH, Some(&token)).await?;
+    voice.send_text(&voice_hello(&token, &stale)?).await?;
+    let refused = voice
+        .wait_for(|frame| matches!(frame, RawFrame::Close(_)))
+        .await?;
+    ensure!(
+        refused == RawFrame::Close(CLOSE_FORBIDDEN),
+        "the voice socket refuses a session the device no longer holds: {refused:?}"
+    );
+
+    // The session the device does hold is still welcome.
+    let mut live = RawWs::connect(host.addr(), VOICE_WS_PATH, Some(&token)).await?;
+    live.send_text(&voice_hello(&token, second.session_id())?)
+        .await?;
+    let welcome = live
+        .wait_for(|frame| matches!(frame, RawFrame::Text(_)))
+        .await?;
+    ensure!(
+        matches!(&welcome, RawFrame::Text(text) if text.contains(second.session_id())),
+        "the voice socket names the current session: {welcome:?}"
+    );
+    Ok(())
+}
+
+/// A voice `hello` as a client writes it on the wire.
+fn voice_hello(token: &str, session_id: &str) -> anyhow::Result<String> {
+    let hello = ClientVoiceMessage::Hello(VoiceHelloPayload {
+        auth: Some(HelloAuth {
+            token: token.to_owned(),
+        }),
+        client_id: ClientId::from(LOCAL_CLIENT),
+        session_id: session_id.to_owned(),
+    });
+    Ok(serde_json::to_string(&hello.to_envelope(None)?)?)
+}
+
+/// The next frame, failing when the socket closed or nothing came.
+async fn next_frame(session: &mut ControlSession) -> anyhow::Result<ServerControlMessage> {
+    let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
+    match tokio::time::timeout_at(deadline, session.recv()).await? {
+        Ok(Some((_, message))) => Ok(message),
+        Ok(None) => bail!("the socket closed"),
+        Err(_) => bail!("no frame arrived in {FRAME_TIMEOUT:?}"),
+    }
+}
+
+/// Reads frames until one matches `wanted`, answering it.
+async fn wait_for(
+    session: &mut ControlSession,
+    wanted: impl Fn(&ServerControlMessage) -> bool,
+) -> anyhow::Result<ServerControlMessage> {
+    loop {
+        let message = next_frame(session).await?;
+        if let ServerControlMessage::Error(error) = &message {
+            bail!("the host refused: {error:?}");
+        }
+        if wanted(&message) {
+            return Ok(message);
+        }
+    }
+}
+
+/// Reads until a turn ends, answering its phase and why it failed.
+async fn wait_for_ending(
+    session: &mut ControlSession,
+) -> anyhow::Result<(TurnPhase, Option<TurnFailure>)> {
+    loop {
+        match next_frame(session).await? {
+            ServerControlMessage::TurnState(state)
+                if matches!(
+                    state.phase,
+                    TurnPhase::Completed | TurnPhase::Failed | TurnPhase::Stopped
+                ) =>
+            {
+                return Ok((state.phase, state.failure));
+            }
+            ServerControlMessage::Error(error) => bail!("the host refused: {error:?}"),
+            _ => {}
+        }
+    }
+}
+
+/// The `state.snapshot` a fresh connection starts from.
+async fn snapshot(session: &mut ControlSession) -> anyhow::Result<StateSnapshotPayload> {
+    let message = wait_for(session, |message| {
+        matches!(message, ServerControlMessage::StateSnapshot(_))
+    })
+    .await?;
+    let ServerControlMessage::StateSnapshot(snapshot) = message else {
+        bail!("the frame was not a `state.snapshot`");
+    };
+    Ok(*snapshot)
+}
+
+/// The body the person's own sentence is sent with.
+fn said(message_id: &str, text: &str) -> ChatSendRequest {
+    ChatSendRequest {
+        message_id: message_id.to_owned(),
+        companion_id: Some(CompanionId::from(COMPANION)),
+        text: text.to_owned(),
+        attachments: Vec::new(),
+        blob_ids: Vec::new(),
+    }
+}
+
+/// Saves one provider connection, as a settings screen does.
+async fn save_connection(host: &TestHost, name: &str) -> anyhow::Result<()> {
+    let settings = BTreeMap::from([
+        ("adapter".to_owned(), json!("openai_compatible")),
+        ("endpoint".to_owned(), json!("http://127.0.0.1:9/v1")),
+    ]);
+    host.http
+        .put_connection(
+            &ConnectionId::from("second"),
+            &PutConnectionRequest {
+                display_name: name.to_owned(),
+                provider: PluginId::from("ene.providers"),
+                settings,
+                revision: 0,
+            },
+        )
+        .await?;
     Ok(())
 }

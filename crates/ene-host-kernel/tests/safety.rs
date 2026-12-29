@@ -13,7 +13,7 @@ use ene_domain::{
     types::{Risk, SpeakerKind, ToolExposure, Urgency},
 };
 use ene_host_kernel::{
-    BeforeToolDecision, InteractionAnswer, KernelEvent, TurnPhase,
+    BeforeToolDecision, InteractionAnswer,
     plugins::{OnStimulusOutcome, PluginRegistry},
 };
 use ene_plugin_abi::{
@@ -21,6 +21,7 @@ use ene_plugin_abi::{
     hooks::{BeforeToolOutput, EraseScope, OnStimulusOutput},
     model::MessagePart,
 };
+use ene_protocol::control::{ServerControlMessage, TurnPhase};
 use ene_store::{CoreStore, plugin_kv::DATA_CLASS_CONVERSATION, timeline::NewMessage};
 use serde_json::{Map, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -750,7 +751,7 @@ async fn stopping_a_turn_reports_itself_and_keeps_the_history() {
     assert!(
         events
             .iter()
-            .any(|event| matches!(event, KernelEvent::TurnState { .. })),
+            .any(|frame| matches!(&frame.message, ServerControlMessage::TurnState(_))),
         "the turn reported its phases"
     );
 }

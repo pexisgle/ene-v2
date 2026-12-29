@@ -2,7 +2,7 @@
 //! the protocol versions this crate speaks, and the typed decode error both
 //! transports share.
 //!
-//! A frame is `{ "v", "type", "id"?, "seq"?, "payload" }`. The message enums
+//! A frame is `{ "v", "type", "id"?, "payload" }`. The message enums
 //! in [`crate::control`] and [`crate::voice`] derive serde with
 //! `#[serde(tag = "type", content = "payload")]`, so their serialized form is
 //! exactly the `type`/`payload` pair inside the envelope; [`envelope_of`] and
@@ -32,6 +32,9 @@ pub const CLOSE_UNSUPPORTED_DATA: u16 = 1003;
 /// Close code: the frame exceeded [`MAX_CONTROL_FRAME_BYTES`]. Reconnect,
 /// but do not resend the same frame.
 pub const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
+/// Close code: the host could not read the state this connection starts from.
+/// Reconnect automatically.
+pub const CLOSE_STATE_UNAVAILABLE: u16 = 1011;
 /// Close code: the host is restarting. Reconnect automatically.
 pub const CLOSE_SERVICE_RESTART: u16 = 1012;
 /// Close code: authentication failed. Do not reconnect; guide the person
@@ -53,8 +56,10 @@ pub const CLOSE_TIMEOUT: u16 = 4008;
 pub const CLOSE_LAGGED: u16 = 4009;
 
 /// One wire frame as it travels: the version, the dot-separated message type,
-/// an optional correlation id, an optional host-assigned sequence number and
-/// the type-specific payload.
+/// an optional correlation id and the type-specific payload.
+///
+/// There is no host sequence number: a connection starts from the snapshot it
+/// is sent, and nothing before it is replayed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RawEnvelope {
     pub v: u32,
@@ -62,8 +67,6 @@ pub struct RawEnvelope {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seq: Option<u64>,
     #[serde(default)]
     pub payload: serde_json::Value,
 }
@@ -76,19 +79,16 @@ pub struct Envelope<T> {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seq: Option<u64>,
     pub payload: T,
 }
 
 impl<T> Envelope<T> {
-    /// An envelope at [`PROTOCOL_VERSION`] with no correlation id or sequence.
+    /// An envelope at [`PROTOCOL_VERSION`] with no correlation id.
     pub fn new(kind: &str, payload: T) -> Self {
         Self {
             v: PROTOCOL_VERSION,
             kind: kind.to_owned(),
             id: None,
-            seq: None,
             payload,
         }
     }
@@ -99,7 +99,6 @@ impl<T> Envelope<T> {
             v: self.v,
             kind: self.kind,
             id: self.id,
-            seq: self.seq,
             payload: transform(self.payload),
         }
     }
@@ -154,7 +153,6 @@ impl std::error::Error for EnvelopeError {}
 pub(crate) fn envelope_of<T: Serialize>(
     message: &T,
     id: Option<String>,
-    seq: Option<u64>,
 ) -> anyhow::Result<RawEnvelope> {
     let value = serde_json::to_value(message)?;
     let kind = value
@@ -169,7 +167,6 @@ pub(crate) fn envelope_of<T: Serialize>(
         v: PROTOCOL_VERSION,
         kind,
         id,
-        seq,
         payload,
     })
 }
@@ -204,7 +201,6 @@ mod tests {
             v: PROTOCOL_VERSION,
             kind: "turn.delta".to_owned(),
             id: None,
-            seq: Some(42),
             payload: json!({ "text": "hi" }),
         };
         assert_eq!(
@@ -212,7 +208,6 @@ mod tests {
             json!({
                 "v": 1,
                 "type": "turn.delta",
-                "seq": 42,
                 "payload": { "text": "hi" }
             })
         );
@@ -221,7 +216,6 @@ mod tests {
             "type": "ping"
         }))?;
         assert_eq!(parsed.id, None);
-        assert_eq!(parsed.seq, None);
         assert_eq!(parsed.payload, serde_json::Value::Null);
         Ok(())
     }
@@ -232,7 +226,6 @@ mod tests {
             v,
             kind: "ping".to_owned(),
             id: None,
-            seq: None,
             payload: serde_json::Value::Null,
         };
         assert_eq!(frame(1).check_version(), Ok(()));
@@ -250,6 +243,7 @@ mod tests {
         // docs/api.md section 3-1 (上限と切断).
         assert_eq!(CLOSE_UNSUPPORTED_DATA, 1003);
         assert_eq!(CLOSE_MESSAGE_TOO_BIG, 1009);
+        assert_eq!(CLOSE_STATE_UNAVAILABLE, 1011);
         assert_eq!(CLOSE_SERVICE_RESTART, 1012);
         assert_eq!(CLOSE_UNAUTHORIZED, 4001);
         assert_eq!(CLOSE_FORBIDDEN, 4003);
@@ -289,9 +283,9 @@ mod tests {
                 "sample.text",
             ),
         ] {
-            let envelope = envelope_of(&message, Some("m".to_owned()), Some(7))?;
+            let envelope = envelope_of(&message, Some("m".to_owned()))?;
             assert_eq!(envelope.kind, kind);
-            assert_eq!(envelope.seq, Some(7));
+            assert_eq!(envelope.id.as_deref(), Some("m"));
             let decoded: Sample = message_from_envelope(envelope)?;
             assert_eq!(decoded, message);
         }
@@ -304,7 +298,6 @@ mod tests {
             v: 1,
             kind: "sample.nope".to_owned(),
             id: None,
-            seq: None,
             payload: serde_json::Value::Null,
         };
         let error = message_from_envelope::<Sample>(unknown).unwrap_err();
@@ -314,7 +307,6 @@ mod tests {
             v: 1,
             kind: "sample.text".to_owned(),
             id: None,
-            seq: None,
             payload: json!({ "text": 3 }),
         };
         assert!(message_from_envelope::<Sample>(bad_payload).is_err());
@@ -323,7 +315,6 @@ mod tests {
             v: 99,
             kind: "sample.ping".to_owned(),
             id: None,
-            seq: None,
             payload: serde_json::Value::Null,
         };
         let error = message_from_envelope::<Sample>(bad_version).unwrap_err();

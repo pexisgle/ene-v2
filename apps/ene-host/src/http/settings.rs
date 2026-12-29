@@ -8,7 +8,7 @@
 
 use super::{CompanionQuery, HistoryEraseRequest, PluginListResponse, ProviderModelsResponse};
 use crate::error::{ApiError, ApiResult};
-use crate::state::HostState;
+use crate::state::{Area, HostState};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -70,7 +70,7 @@ pub async fn put_connection(
         .kernel
         .put_connection(connection, secret.as_deref(), request.revision)
         .await?;
-    state.bump_host_version();
+    state.announce(Area::Settings).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -89,7 +89,7 @@ pub async fn delete_connection(
         .store
         .delete_record(KIND_CONNECTION_CHECK, connection_id.as_str())
         .await?;
-    state.bump_host_version();
+    state.announce(Area::Settings).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -106,7 +106,8 @@ pub async fn probe_connection(
         detail: probed.detail,
         checked_at: Timestamp::now().to_string(),
     };
-    state.save_check(&check).await;
+    state.save_check(&check).await?;
+    state.announce(Area::Settings).await;
     Ok(Json(check))
 }
 
@@ -140,7 +141,7 @@ pub async fn put_model_assignments(
         assignments.push(assignment);
     }
     state.kernel.put_model_assignments(assignments).await?;
-    state.bump_host_version();
+    state.announce(Area::Settings).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -173,7 +174,7 @@ pub async fn list_plugins(
     State(state): State<Arc<HostState>>,
 ) -> ApiResult<Json<PluginListResponse>> {
     Ok(Json(PluginListResponse {
-        plugins: state.settings().await.plugins,
+        plugins: state.settings().await?.plugins,
     }))
 }
 
@@ -210,7 +211,7 @@ pub async fn put_plugin(
         approved_tools,
     };
     state.kernel.configure_plugin(&plugin_id, config).await?;
-    state.bump_host_version();
+    state.announce(Area::Settings).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -240,7 +241,6 @@ pub async fn erase_plugin_data(
         .kernel
         .erase_plugin_data(&plugin_id, query.companion_id.as_ref())
         .await?;
-    state.bump_host_version();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -254,7 +254,6 @@ pub async fn erase_history(
         .kernel
         .erase_history(request.companion_id.as_ref())
         .await?;
-    state.bump_host_version();
     Ok(Json(HistoryEraseResponse {
         erased: true,
         failed_plugins: Vec::new(),

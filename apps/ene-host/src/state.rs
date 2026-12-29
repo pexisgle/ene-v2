@@ -1,36 +1,33 @@
 #![forbid(unsafe_code)]
 
 //! What the host remembers besides the kernel: who is connected on which
-//! socket, the turns in flight, and the message ids a page can be asked about.
+//! socket, and the message ids a page can be asked about.
 //!
 //! The kernel owns the dialogue state. This module keeps the transport-level
-//! view the HTTP and WebSocket layers share — the open Control WS sessions
-//! (so a Voice WS can be tied to one and closed with it), the newest sequence
-//! of every message the host broadcast (so `before` / `after` can be resolved
-//! to a page), and a counter the settings screen uses as `host_version`.
+//! view the HTTP and WebSocket layers share — the open Control WS sessions (so a
+//! Voice WS can be tied to one and closed with it), the newest sequence of every
+//! message the host broadcast (so `before` / `after` can be resolved to a page),
+//! and a counter the settings screen uses as `host_version`.
 
 use crate::auth::{AuthStore, HostGuard};
 use crate::blobs::{AvatarStore, BlobStore};
-use ene_domain::id::{ClientId, CompanionId, TurnId, UtteranceId};
-use ene_domain::safety::Attachment;
+use crate::error::ApiResult;
+use ene_domain::id::{ClientId, CompanionId, UtteranceId};
 use ene_domain::settings::redact_secrets;
 use ene_domain::types::ClientRole;
 use ene_host_kernel::{
-    Kernel, KernelEvent, PluginView, TurnPhase, models::StoredConnection,
+    Kernel, PluginView, Subscription, chat_payload, models::StoredConnection,
     models::StoredModelAssignment,
 };
 use ene_protocol::control::{
-    ActiveTurnState, ChatMessagePayload, CompanionState, ConnectionCheckView, ConnectionRecordView,
-    MessageInput, ModelAssignmentEntry, NodeState, PluginSettingsView, PresenceState,
-    StateSettingsPayload, StateSnapshotPayload, TurnPhase as WireTurnPhase, UnreadNotice,
-    WorkSessionSummary,
+    CompanionState, ConnectionCheckView, ConnectionRecordView, ModelAssignmentEntry, NodeState,
+    PluginSettingsView, ServerControlMessage, StateSettingsPayload, StateSnapshotPayload,
+    UnreadNotice, WorkSessionSummary,
 };
-use ene_store::timeline::StoredMessage;
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 /// The `records` kind one connection check is kept under.
@@ -52,10 +49,8 @@ pub struct Connection {
     pub label: String,
     /// The roles the token granted.
     pub roles: Vec<ClientRole>,
-    /// The session id the client resumes with.
+    /// The session id this connection was given, which a Voice WS names.
     pub session_id: String,
-    /// Whether this presence declared audio output, so it may hold the floor.
-    pub audio_output: bool,
     /// Cancelled when the Control WS ends, which closes its Voice WS too.
     pub closed: CancellationToken,
 }
@@ -116,14 +111,10 @@ impl Connections {
         true
     }
 
-    /// Every open session that holds the `presence` role, in device order.
-    pub fn presences(&self) -> Vec<Connection> {
-        self.open
-            .read()
-            .values()
-            .filter(|connection| connection.roles.contains(&ClientRole::Presence))
-            .cloned()
-            .collect()
+    /// Whether one session still holds the `node` role.
+    pub fn is_node(&self, client_id: &ClientId) -> bool {
+        self.get(client_id)
+            .is_some_and(|connection| connection.roles.contains(&ClientRole::Node))
     }
 
     /// Every open session that holds the `node` role, in device order.
@@ -147,25 +138,6 @@ impl Connections {
         self.get(client_id)
             .filter(|connection| connection.session_id == session_id)
     }
-
-    /// The presence whose audio output holds the floor: the first audible one.
-    pub fn voice_floor(&self) -> Option<ClientId> {
-        self.presences()
-            .into_iter()
-            .find(|connection| connection.audio_output)
-            .map(|connection| connection.client_id)
-    }
-}
-
-/// One turn the host is streaming to its clients.
-#[derive(Clone, Debug)]
-pub struct TurnView {
-    /// The companion answering.
-    pub companion_id: CompanionId,
-    /// Where the turn has got to.
-    pub phase: TurnPhase,
-    /// The text confirmed so far.
-    pub buffered_text: String,
 }
 
 /// The bounded memory of which client message started which utterance.
@@ -201,6 +173,19 @@ impl Utterances {
     }
 }
 
+/// Which area of the saved state one change touched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Area {
+    /// Connections, assignments, plugins and connection checks.
+    Settings,
+    /// The companion list.
+    Companions,
+    /// The paired nodes.
+    Nodes,
+    /// The running work sessions.
+    WorkSessions,
+}
+
 /// Everything the transport layer shares.
 #[derive(Debug)]
 pub struct HostState {
@@ -221,13 +206,17 @@ pub struct HostState {
     /// Bounds how many sockets may wait for their `hello` at once, so an
     /// unauthenticated flood cannot hold one task and one socket each.
     pub handshakes: Arc<tokio::sync::Semaphore>,
+    /// Held while a session is opened or closed together with the kernel, so
+    /// the clean-up of an old socket never unregisters a newer one.
+    pub sessions: tokio::sync::Mutex<()>,
     /// Cancelled when the host stops serving, so every open socket closes with
     /// `1012` (`docs/api.md` 3-1, `CLOSE_SERVICE_RESTART`).
     pub shutdown: CancellationToken,
     version: AtomicU64,
     utterances: RwLock<Utterances>,
-    turns: RwLock<BTreeMap<TurnId, TurnView>>,
-    residency: RwLock<BTreeMap<CompanionId, ClientId>>,
+    /// Held while one area is announced, so an older frame never follows a
+    /// newer one.
+    announcing: tokio::sync::Mutex<()>,
 }
 
 impl HostState {
@@ -249,22 +238,17 @@ impl HostState {
             guard,
             connections: Connections::default(),
             handshakes: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES)),
+            sessions: tokio::sync::Mutex::new(()),
             shutdown,
             version: AtomicU64::new(1),
             utterances: RwLock::new(Utterances::default()),
-            turns: RwLock::new(BTreeMap::new()),
-            residency: RwLock::new(BTreeMap::new()),
+            announcing: tokio::sync::Mutex::new(()),
         }
     }
 
     /// The generation of the saved settings, sent as `host_version`.
     pub fn host_version(&self) -> u64 {
         self.version.load(Ordering::Relaxed)
-    }
-
-    /// Marks the saved settings as one generation newer.
-    pub fn bump_host_version(&self) {
-        self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Remembers which turn one client message started, so
@@ -280,95 +264,35 @@ impl HostState {
         self.utterances.read().get(utterance_id)
     }
 
-    /// The presence one companion is currently on, if any.
+    /// Marks the saved state one generation newer and tells every connection
+    /// that `area` changed as a whole frame.
     ///
-    /// This mirror is what the `docs/api.md` 3-9 fan-out asks before it sends a
-    /// `turn.delta` or a `turn.expression`: only the presence holding the
-    /// companion draws a reply in progress.
-    pub fn resident_of(&self, companion_id: &CompanionId) -> Option<ClientId> {
-        self.residency.read().get(companion_id).cloned()
-    }
-
-    /// Records that a companion now lives on `client_id`.
-    pub fn place_companion(&self, companion_id: &CompanionId, client_id: &ClientId) {
-        self.residency
-            .write()
-            .insert(companion_id.clone(), client_id.clone());
-    }
-
-    /// Records that a companion lives nowhere any more.
-    pub fn release_companion(&self, companion_id: &CompanionId) {
-        self.residency.write().remove(companion_id);
-    }
-
-    /// Every turn in flight, in turn id order.
-    pub fn active_turns(&self) -> Vec<ActiveTurnState> {
-        self.turns
-            .read()
-            .iter()
-            .map(|(turn_id, turn)| ActiveTurnState {
-                companion_id: turn.companion_id.clone(),
-                turn_id: turn_id.clone(),
-                origin_utterance_id: None,
-                phase: wire_phase(turn.phase),
-                buffered_text: turn.buffered_text.clone(),
-            })
-            .collect()
-    }
-
-    /// Takes one kernel event into the transport view.
-    pub fn absorb(&self, event: &KernelEvent) {
-        match event {
-            KernelEvent::TurnState {
-                companion_id,
-                turn_id,
-                phase,
-                ..
-            } => {
-                let mut turns = self.turns.write();
-                match phase {
-                    // A yielded turn stood aside for another companion: nothing
-                    // of it is kept, so it is no longer in flight either.
-                    TurnPhase::Completed
-                    | TurnPhase::Stopped
-                    | TurnPhase::Failed
-                    | TurnPhase::Yielded => {
-                        turns.remove(turn_id);
-                    }
-                    _ => {
-                        let buffered = turns
-                            .get(turn_id)
-                            .map_or_else(String::new, |turn| turn.buffered_text.clone());
-                        turns.insert(
-                            turn_id.clone(),
-                            TurnView {
-                                companion_id: companion_id.clone(),
-                                phase: *phase,
-                                buffered_text: buffered,
-                            },
-                        );
-                    }
-                }
-            }
-            KernelEvent::TurnDelta { turn_id, text, .. } => {
-                if let Some(turn) = self.turns.write().get_mut(turn_id) {
-                    turn.buffered_text.push_str(text);
-                }
-            }
-            KernelEvent::CompanionPlaced {
-                companion_id,
-                presence_client_id,
-                ..
-            } => self.place_companion(companion_id, presence_client_id),
-            KernelEvent::CompanionDismissed { companion_id, .. } => {
-                self.release_companion(companion_id);
-            }
-            KernelEvent::ClientDisconnected { client_id } => {
-                self.residency
-                    .write()
-                    .retain(|_, holder| holder != client_id);
-            }
-            _ => {}
+    /// Both happen under one lock, so a frame built from older rows can never
+    /// arrive after a newer one.
+    pub async fn announce(&self, area: Area) {
+        let _ordered = self.announcing.lock().await;
+        self.version.fetch_add(1, Ordering::Relaxed);
+        let message = match area {
+            Area::Settings => self
+                .settings()
+                .await
+                .map(|settings| ServerControlMessage::StateSettings(Box::new(settings))),
+            Area::Companions => self
+                .companions()
+                .await
+                .map(|companions| ServerControlMessage::StateCompanions { companions }),
+            Area::Nodes => self
+                .nodes()
+                .await
+                .map(|nodes| ServerControlMessage::StateNodes { nodes }),
+            Area::WorkSessions => self
+                .work_sessions()
+                .await
+                .map(|work_sessions| ServerControlMessage::StateWorkSessions { work_sessions }),
+        };
+        match message {
+            Ok(message) => self.kernel.notify(message),
+            Err(error) => tracing::warn!(%error, "the changed area could not be announced"),
         }
     }
 
@@ -380,7 +304,7 @@ impl HostState {
         before_seq: Option<i64>,
         after_seq: Option<i64>,
         limit: u32,
-    ) -> crate::error::ApiResult<ene_protocol::http::HistoryResponse> {
+    ) -> ApiResult<ene_protocol::http::HistoryResponse> {
         let page = self
             .store
             .list_history(companion_id, before_seq, after_seq, limit)
@@ -397,100 +321,48 @@ impl HostState {
     }
 
     /// Every companion as the settings and state frames show it.
-    pub async fn companions(&self) -> Vec<CompanionState> {
-        match self.kernel.list_companions().await {
-            Ok(companions) => companions
-                .into_iter()
-                .map(|companion| CompanionState {
-                    companion_id: companion.id,
-                    name: companion.profile.name,
-                    revision: companion.revision,
-                })
-                .collect(),
-            Err(error) => {
-                tracing::warn!(%error, "the companion list was not read");
-                Vec::new()
-            }
-        }
-    }
-
-    /// Every connected presence, with the companions it currently holds.
-    pub async fn presences(&self) -> Vec<PresenceState> {
-        let stored = self.store.list_companions().await.unwrap_or_default();
-        self.connections
-            .presences()
+    pub async fn companions(&self) -> ApiResult<Vec<CompanionState>> {
+        Ok(self
+            .kernel
+            .list_companions()
+            .await?
             .into_iter()
-            .map(|connection| {
-                let active_companion_ids = stored
-                    .iter()
-                    .filter(|companion| {
-                        !companion.dismissed
-                            && companion.presence_client_id.as_ref() == Some(&connection.client_id)
-                    })
-                    .map(|companion| companion.id.clone())
-                    .collect();
-                PresenceState {
-                    client_id: connection.client_id,
-                    label: connection.label,
-                    roles: connection.roles,
-                    active_companion_ids,
-                    connected: true,
-                }
+            .map(|companion| CompanionState {
+                companion_id: companion.id,
+                name: companion.profile.name,
+                revision: companion.revision,
             })
-            .collect()
+            .collect())
     }
 
     /// Every paired node, connected or not, with its enabled switch.
-    pub async fn nodes(&self) -> Vec<NodeState> {
-        let clients = match self.auth.list_clients().await {
-            Ok(clients) => clients,
-            Err(error) => {
-                tracing::warn!(%error, "the client list was not read");
-                return Vec::new();
-            }
-        };
+    pub async fn nodes(&self) -> ApiResult<Vec<NodeState>> {
         let mut nodes = Vec::new();
-        for client in clients {
+        for client in self.auth.list_clients().await? {
             if !client.roles.contains(&ClientRole::Node) {
                 continue;
             }
-            let (enabled, revision) = self
-                .auth
-                .node_enabled(&client.client_id)
-                .await
-                .unwrap_or((true, 0));
-            let open = self
-                .connections
-                .nodes()
-                .into_iter()
-                .find(|connection| connection.client_id == client.client_id);
+            let (enabled, revision) = self.auth.node_enabled(&client.client_id).await?;
+            let connected = self.connections.is_node(&client.client_id);
             nodes.push(NodeState {
                 client_id: client.client_id,
                 label: client.label,
                 summary: String::new(),
                 enabled,
-                connected: open.is_some(),
+                connected,
                 revision,
             });
         }
-        nodes
+        Ok(nodes)
     }
 
     /// The running work sessions, oldest first.
-    pub async fn work_sessions(&self) -> Vec<WorkSessionSummary> {
-        let sessions = match self.store.list_work_sessions(None).await {
-            Ok(sessions) => sessions,
-            Err(error) => {
-                tracing::warn!(%error, "the work sessions were not read");
-                return Vec::new();
-            }
-        };
-        let pending = self
+    pub async fn work_sessions(&self) -> ApiResult<Vec<WorkSessionSummary>> {
+        let pending = self.store.list_pending_interactions().await?;
+        Ok(self
             .store
-            .list_pending_interactions()
-            .await
-            .unwrap_or_default();
-        sessions
+            .list_work_sessions(None)
+            .await?
             .into_iter()
             .map(|session| WorkSessionSummary {
                 title: session.goal.clone(),
@@ -500,48 +372,62 @@ impl HostState {
                     .any(|interaction| interaction.session_id.as_ref() == Some(&session.id)),
                 session_id: session.id,
             })
-            .collect()
+            .collect())
     }
 
-    /// The full state a freshly connected presence receives.
-    pub async fn snapshot(&self) -> StateSnapshotPayload {
-        let latest_message_id = self
-            .store
-            .list_history(None, None, None, 1)
-            .await
-            .ok()
-            .and_then(|page| page.latest_message_id);
-        StateSnapshotPayload {
+    /// The full state a freshly connected presence receives: what the
+    /// subscription fixed, plus every row read after it. The newest sequence of
+    /// the log comes with it, so a `chat.message` frame already covered by this
+    /// snapshot is not delivered twice.
+    pub async fn snapshot(
+        &self,
+        subscription: &Subscription,
+    ) -> ApiResult<(StateSnapshotPayload, u64)> {
+        let page = self.store.list_history(None, None, None, 1).await?;
+        let latest_message_id = page.latest_message_id.clone();
+        let newest_seq = match &latest_message_id {
+            Some(message_id) => {
+                let seq = self
+                    .store
+                    .message_seq(message_id)
+                    .await?
+                    .unwrap_or_default();
+                u64::try_from(seq).unwrap_or_default()
+            }
+            None => 0,
+        };
+        let snapshot = StateSnapshotPayload {
             host_version: self.host_version(),
             latest_message_id,
-            companions: self.companions().await,
-            presences: self.presences().await,
-            nodes: self.nodes().await,
-            work_sessions: self.work_sessions().await,
+            history_epoch: subscription.history_epoch,
+            companions: self.companions().await?,
+            presences: subscription.presences.clone(),
+            voice_floor_client_id: subscription.voice_floor_client_id.clone(),
+            nodes: self.nodes().await?,
+            work_sessions: self.work_sessions().await?,
             unread_notices: Vec::<UnreadNotice>::new(),
             interactions: Vec::new(),
-            active_turns: self.active_turns(),
-        }
+            active_turns: subscription.active_turns.clone(),
+        };
+        Ok((snapshot, newest_seq))
     }
 
     /// The saved settings a presence receives after a snapshot.
-    pub async fn settings(&self) -> StateSettingsPayload {
-        StateSettingsPayload {
-            connections: self.connection_views().await,
-            model_assignments: self.assignment_views().await,
-            plugins: self.plugin_views().await,
-            last_checks: self.last_checks().await,
+    pub async fn settings(&self) -> ApiResult<StateSettingsPayload> {
+        Ok(StateSettingsPayload {
+            connections: self.connection_views().await?,
+            model_assignments: self.assignment_views().await?,
+            plugins: self.plugin_views().await?,
+            last_checks: self.last_checks().await?,
             presets: Vec::new(),
-        }
+        })
     }
 
-    async fn connection_views(&self) -> Vec<ConnectionRecordView> {
-        let records = self
+    async fn connection_views(&self) -> ApiResult<Vec<ConnectionRecordView>> {
+        Ok(self
             .store
             .list_records::<StoredConnection>(ene_host_kernel::models::KIND_CONNECTION)
-            .await
-            .unwrap_or_default();
-        records
+            .await?
             .into_iter()
             .map(|record| ConnectionRecordView {
                 connection_id: record.value.id,
@@ -553,16 +439,14 @@ impl HostState {
                 ),
                 revision: record.revision,
             })
-            .collect()
+            .collect())
     }
 
-    async fn assignment_views(&self) -> Vec<ModelAssignmentEntry> {
-        let records = self
+    async fn assignment_views(&self) -> ApiResult<Vec<ModelAssignmentEntry>> {
+        Ok(self
             .store
             .list_records::<StoredModelAssignment>(ene_host_kernel::models::KIND_MODEL_ASSIGNMENT)
-            .await
-            .unwrap_or_default();
-        records
+            .await?
             .into_iter()
             .map(|record| ModelAssignmentEntry {
                 slot: record.value.slot,
@@ -571,46 +455,43 @@ impl HostState {
                 settings: record.value.settings.into_iter().collect(),
                 revision: record.revision,
             })
-            .collect()
+            .collect())
     }
 
-    async fn plugin_views(&self) -> Vec<PluginSettingsView> {
+    async fn plugin_views(&self) -> ApiResult<Vec<PluginSettingsView>> {
         let revisions: BTreeMap<String, u64> = self
             .store
             .list_records::<serde_json::Value>(ene_host_kernel::plugins::KIND_PLUGIN_STATE)
-            .await
-            .unwrap_or_default()
+            .await?
             .into_iter()
             .map(|record| (record.id, record.revision))
             .collect();
-        self.kernel
+        Ok(self
+            .kernel
             .list_plugins()
             .into_iter()
             .map(|plugin| plugin_view(&plugin, &revisions))
-            .collect()
+            .collect())
     }
 
-    async fn last_checks(&self) -> Vec<ConnectionCheckView> {
-        self.store
+    async fn last_checks(&self) -> ApiResult<Vec<ConnectionCheckView>> {
+        Ok(self
+            .store
             .list_records::<ConnectionCheckView>(KIND_CONNECTION_CHECK)
-            .await
-            .unwrap_or_default()
+            .await?
             .into_iter()
             .map(|record| record.value)
-            .collect()
+            .collect())
     }
 
     /// Keeps one connection check, replacing the one before it.
-    pub async fn save_check(&self, check: &ConnectionCheckView) {
+    pub async fn save_check(&self, check: &ConnectionCheckView) -> ApiResult<()> {
         let revision = self
             .store
             .get_record::<ConnectionCheckView>(KIND_CONNECTION_CHECK, check.connection_id.as_str())
-            .await
-            .ok()
-            .flatten()
+            .await?
             .map_or(0, |record| record.revision);
-        let written = self
-            .store
+        self.store
             .put_record(
                 KIND_CONNECTION_CHECK,
                 check.connection_id.as_str(),
@@ -618,49 +499,9 @@ impl HostState {
                 check,
                 &jiff::Timestamp::now().to_string(),
             )
-            .await;
-        if let Err(error) = written {
-            tracing::warn!(%error, "the connection check was not saved");
-        }
+            .await?;
+        Ok(())
     }
-}
-
-/// One message as both the live stream and `/v1/history` name it.
-pub fn chat_payload(message: &StoredMessage) -> ChatMessagePayload {
-    ChatMessagePayload {
-        id: message.id.clone(),
-        seq: u64::try_from(message.seq).unwrap_or_default(),
-        speaker_kind: message.speaker_kind,
-        companion_id: message.companion_id.clone(),
-        speaker_name: Some(message.speaker_name.clone()).filter(|name| !name.is_empty()),
-        turn_id: message.turn_id.clone(),
-        // The stored message keeps the full cause in its turn record; the
-        // heading it shows above the text is not one of the columns here.
-        cause: None,
-        origin_utterance_id: message.origin_utterance_id.clone(),
-        origin_client_id: message.origin_client_id.clone(),
-        witness_companion_ids: message.witness_companion_ids.clone(),
-        input: message.input.as_deref().and_then(message_input),
-        text: message.text.clone(),
-        attachments: attachments_of(&message.attachments_json),
-        interrupted: message.interrupted,
-        created_at: message.created_at.clone(),
-    }
-}
-
-/// How the person's message reached the host, when the column says it.
-fn message_input(input: &str) -> Option<MessageInput> {
-    match input {
-        "typed" => Some(MessageInput::Typed),
-        "voice" => Some(MessageInput::Voice),
-        _ => None,
-    }
-}
-
-/// The attachments one stored row carries, or none when the column is not a
-/// list this host understands.
-fn attachments_of(attachments_json: &str) -> Vec<Attachment> {
-    serde_json::from_str(attachments_json).unwrap_or_default()
 }
 
 /// One plugin as the settings frame names it, without its secrets. Only the
@@ -698,36 +539,6 @@ fn connection_settings(
     view
 }
 
-/// The wire phase of a kernel phase.
-fn wire_phase(phase: TurnPhase) -> WireTurnPhase {
-    match phase {
-        TurnPhase::QuickReply => WireTurnPhase::QuickReply,
-        TurnPhase::Thinking => WireTurnPhase::Thinking,
-        TurnPhase::Speaking => WireTurnPhase::Speaking,
-        TurnPhase::Completed => WireTurnPhase::Completed,
-        TurnPhase::Stopped => WireTurnPhase::Stopped,
-        TurnPhase::Failed => WireTurnPhase::Failed,
-        TurnPhase::Yielded => WireTurnPhase::Yielded,
-    }
-}
-
-/// Keeps the transport view up to date from the kernel's broadcast, so an
-/// HTTP page can resolve a message id and a snapshot can draw a live turn.
-pub fn spawn_event_mirror(state: Arc<HostState>) {
-    let mut events = state.kernel.subscribe_events();
-    tokio::spawn(async move {
-        loop {
-            match events.recv().await {
-                Ok(sequenced) => state.absorb(&sequenced.event),
-                Err(broadcast::error::RecvError::Lagged(missed)) => {
-                    tracing::warn!(missed, "the transport view missed some events");
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,10 +566,8 @@ mod tests {
             label: "Desk".to_owned(),
             roles: vec![ClientRole::Presence],
             session_id: "sess_1".to_owned(),
-            audio_output: true,
             closed: CancellationToken::new(),
         });
-        assert_eq!(connections.voice_floor(), Some(ClientId::from("desk")));
         assert!(
             connections
                 .linked(&ClientId::from("desk"), "sess_1")
@@ -771,8 +580,7 @@ mod tests {
         );
         connections.close(&ClientId::from("desk"));
         assert!(closed.is_cancelled());
-        assert!(connections.presences().is_empty());
-        assert_eq!(connections.voice_floor(), None);
+        assert!(connections.nodes().is_empty());
     }
 
     #[test]
@@ -784,7 +592,6 @@ mod tests {
             label: "Desk".to_owned(),
             roles: vec![ClientRole::Presence],
             session_id: "sess_1".to_owned(),
-            audio_output: true,
             closed: CancellationToken::new(),
         });
         let newer = connections.open(Connection {
@@ -792,7 +599,6 @@ mod tests {
             label: "Desk".to_owned(),
             roles: vec![ClientRole::Presence],
             session_id: "sess_2".to_owned(),
-            audio_output: true,
             closed: CancellationToken::new(),
         });
 

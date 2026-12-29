@@ -26,7 +26,7 @@ use ene_domain::types::{ErrorReason, SpeakerKind, Urgency};
 use ene_protocol::control::{
     ChatMessagePayload, ClientControlMessage, CompanionTarget, ErrorPayload, HelloPayload,
     MessageCause, ReplyPayload, ServerControlMessage, StimulusAcceptedResult, StimulusContent,
-    StimulusEmitPayload, WelcomeMode, WelcomePayload,
+    StimulusEmitPayload, WelcomePayload,
 };
 use ene_protocol::envelope::RawEnvelope;
 use ene_protocol::http::{
@@ -353,13 +353,34 @@ async fn http_history_decodes_the_current_message_shape_and_410_cursor_gone() {
 
 // --- Control WS ------------------------------------------------------------
 
-/// The hellos the test host received, so tests can assert on them.
+/// The hellos the test host received, so tests can assert on them, and how
+/// many sessions it has handed out.
 struct ControlState {
     hellos: mpsc::Sender<HelloPayload>,
+    sessions: std::sync::atomic::AtomicU32,
 }
 
-async fn send_control(socket: &mut WebSocket, message: &ServerControlMessage, seq: Option<u64>) {
-    let envelope = message.to_envelope(None, seq).expect("envelope");
+impl ControlState {
+    /// A state that answers each connection with the next session id.
+    fn new(hellos: mpsc::Sender<HelloPayload>) -> Self {
+        Self {
+            hellos,
+            sessions: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// The id this connection is given; every connection gets its own.
+    fn next_session(&self) -> String {
+        let count = self
+            .sessions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        format!("sess_{count}")
+    }
+}
+
+async fn send_control(socket: &mut WebSocket, message: &ServerControlMessage) {
+    let envelope = message.to_envelope(None).expect("envelope");
     let text = serde_json::to_string(&envelope).expect("json");
     socket.send(Message::Text(text.into())).await.expect("send");
 }
@@ -376,57 +397,41 @@ async fn read_hello(socket: &mut WebSocket) -> Option<HelloPayload> {
     }
 }
 
-/// The full-featured test session: welcome, two sequenced frames on a fresh
-/// connect, then `ping` answered with a sequenced `pong`.
+/// The full-featured test session: a fresh welcome, two frames, then `ping`
+/// answered with `pong`.
 async fn control_session(mut socket: WebSocket, state: Arc<ControlState>) {
     let Some(hello) = read_hello(&mut socket).await else {
         return;
     };
-    let resumed = hello.session_id.is_some();
     state.hellos.send(hello.clone()).await.expect("hello");
     send_control(
         &mut socket,
         &ServerControlMessage::Welcome(WelcomePayload {
-            session_id: hello
-                .session_id
-                .clone()
-                .unwrap_or_else(|| "sess_1".to_owned()),
-            mode: if resumed {
-                WelcomeMode::Resumed
-            } else {
-                WelcomeMode::Snapshot
-            },
+            session_id: state.next_session(),
             supported_versions: vec![1],
         }),
-        None,
     )
     .await;
-    if !resumed {
-        send_control(
-            &mut socket,
-            &ServerControlMessage::StateGuard {
-                interaction_pending: false,
-            },
-            Some(1),
-        )
-        .await;
-        send_control(
-            &mut socket,
-            &ServerControlMessage::StateGuard {
-                interaction_pending: true,
-            },
-            Some(2),
-        )
-        .await;
-    }
-    let mut seq = 3_u64;
+    send_control(
+        &mut socket,
+        &ServerControlMessage::StateGuard {
+            interaction_pending: false,
+        },
+    )
+    .await;
+    send_control(
+        &mut socket,
+        &ServerControlMessage::StateGuard {
+            interaction_pending: true,
+        },
+    )
+    .await;
     while let Some(Ok(message)) = socket.recv().await {
         match message {
             Message::Text(text) => {
                 let envelope: RawEnvelope = serde_json::from_str(&text).expect("envelope");
                 if envelope.kind == "ping" {
-                    send_control(&mut socket, &ServerControlMessage::Pong, Some(seq)).await;
-                    seq += 1;
+                    send_control(&mut socket, &ServerControlMessage::Pong).await;
                 }
             }
             Message::Close(_) => break,
@@ -455,63 +460,56 @@ fn control_config(base_url: &Url) -> ControlConfig {
 }
 
 #[tokio::test]
-async fn control_hello_welcome_seq_tracking_and_resume() {
+async fn control_hello_welcome_and_ping() {
     let (tx, mut rx) = mpsc::channel(8);
     let router = Router::new()
         .route("/v1/ws/control", get(control_handler))
-        .with_state(Arc::new(ControlState { hellos: tx }));
+        .with_state(Arc::new(ControlState::new(tx)));
     let host = TestHost::spawn(router).await;
     let config = control_config(&host.base_url);
 
     let mut session = ControlSession::connect(&config).await.expect("connect");
     assert_eq!(session.session_id(), "sess_1");
-    assert_eq!(session.welcome().mode, WelcomeMode::Snapshot);
-    assert_eq!(session.last_seq(), None);
+    assert_eq!(session.welcome().supported_versions, vec![1]);
 
     let hello = rx.recv().await.expect("the host saw the hello");
     assert_eq!(hello.auth.expect("auth").token, TOKEN);
     assert_eq!(hello.client_id, ClientId::from("desk-01"));
     assert_eq!(hello.watch_kinds, vec!["window.focus".to_owned()]);
 
-    // The two sequenced frames advance `last_seq`.
-    let (envelope, message) = session.recv().await.expect("recv").expect("frame");
-    assert_eq!(envelope.seq, Some(1));
+    let (_, message) = session.recv().await.expect("recv").expect("frame");
     assert_eq!(
         message,
         ServerControlMessage::StateGuard {
             interaction_pending: false
         }
     );
-    assert_eq!(session.last_seq(), Some(1));
-    let (envelope, _) = session.recv().await.expect("recv").expect("frame");
-    assert_eq!(envelope.seq, Some(2));
-    assert_eq!(session.last_seq(), Some(2));
+    let (_, message) = session.recv().await.expect("recv").expect("frame");
+    assert_eq!(
+        message,
+        ServerControlMessage::StateGuard {
+            interaction_pending: true
+        }
+    );
 
-    // ping -> pong, still tracked.
+    // ping -> pong.
     session
         .send(&ClientControlMessage::Ping, None)
         .await
         .expect("send ping");
     let (envelope, message) = session.recv().await.expect("recv").expect("frame");
     assert_eq!(message, ServerControlMessage::Pong);
-    assert_eq!(envelope.seq, Some(3));
-    assert_eq!(session.last_seq(), Some(3));
-
-    let session_id = session.session_id().to_owned();
+    assert_eq!(envelope.kind, "pong");
     session.close().await.expect("close");
 
-    // Resume: the hello carries session_id + last_seq, the host answers
-    // `resumed`, and the watermark survives.
-    let resumed = ControlSession::resume(&config, &session_id, 3)
+    // A reconnect is a plain `connect`, and the host hands out a new session
+    // id for it: nothing is resumed by name.
+    let again = ControlSession::connect(&config)
         .await
-        .expect("resume");
-    assert_eq!(resumed.welcome().mode, WelcomeMode::Resumed);
-    assert_eq!(resumed.session_id(), "sess_1");
-    assert_eq!(resumed.last_seq(), Some(3));
-    let hello = rx.recv().await.expect("the host saw the resume hello");
-    assert_eq!(hello.session_id.as_deref(), Some("sess_1"));
-    assert_eq!(hello.last_seq, Some(3));
-    resumed.close().await.expect("close");
+        .expect("a reconnect is a fresh connect");
+    assert_eq!(again.session_id(), "sess_2");
+    rx.recv().await.expect("the host saw the second hello");
+    again.close().await.expect("close");
 }
 
 /// A session that answers `hello` with an `error` frame.
@@ -527,7 +525,6 @@ async fn control_rejecting_session(mut socket: WebSocket) {
             field: None,
             supported_versions: None,
         }),
-        None,
     )
     .await;
 }
@@ -557,10 +554,8 @@ async fn control_binary_session(mut socket: WebSocket) {
         &mut socket,
         &ServerControlMessage::Welcome(WelcomePayload {
             session_id: "sess_1".to_owned(),
-            mode: WelcomeMode::Snapshot,
             supported_versions: vec![1],
         }),
-        None,
     )
     .await;
     socket
@@ -603,10 +598,8 @@ async fn control_reply_session(mut socket: WebSocket) {
         &mut socket,
         &ServerControlMessage::Welcome(WelcomePayload {
             session_id: "sess_1".to_owned(),
-            mode: WelcomeMode::Snapshot,
             supported_versions: vec![1],
         }),
-        None,
     )
     .await;
     while let Some(Ok(Message::Text(text))) = socket.recv().await {
@@ -632,7 +625,7 @@ async fn control_reply_session(mut socket: WebSocket) {
             }
             _ => continue,
         };
-        let envelope = reply.to_envelope(Some(id), None).expect("envelope");
+        let envelope = reply.to_envelope(Some(id)).expect("envelope");
         let text = serde_json::to_string(&envelope).expect("json");
         socket.send(Message::Text(text.into())).await.expect("send");
     }
@@ -710,7 +703,7 @@ struct VoiceState {
 }
 
 async fn send_voice(socket: &mut WebSocket, message: &ServerVoiceMessage) {
-    let envelope = message.to_envelope(None, None).expect("envelope");
+    let envelope = message.to_envelope(None).expect("envelope");
     let text = serde_json::to_string(&envelope).expect("json");
     socket.send(Message::Text(text.into())).await.expect("send");
 }

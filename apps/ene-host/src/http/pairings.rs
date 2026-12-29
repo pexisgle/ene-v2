@@ -9,7 +9,7 @@
 
 use super::{ClientListResponse, NodeListResponse, pairing_secret};
 use crate::error::ApiResult;
-use crate::state::HostState;
+use crate::state::{Area, HostState};
 use axum::{
     Json,
     extract::{Path, State},
@@ -98,7 +98,7 @@ pub async fn revoke_client(
 /// `GET /v1/nodes`: every paired node and whether it may take calls.
 pub async fn list_nodes(State(state): State<Arc<HostState>>) -> ApiResult<Json<NodeListResponse>> {
     Ok(Json(NodeListResponse {
-        nodes: state.nodes().await,
+        nodes: state.nodes().await?,
     }))
 }
 
@@ -112,6 +112,6 @@ pub async fn set_node_enabled(
         .auth
         .set_node_enabled(&client_id, request.enabled, request.revision)
         .await?;
-    state.bump_host_version();
+    state.announce(Area::Nodes).await;
     Ok(StatusCode::NO_CONTENT)
 }

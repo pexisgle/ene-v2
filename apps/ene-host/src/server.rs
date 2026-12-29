@@ -10,7 +10,7 @@
 //! `base_url` and `local_token` a client can talk to at once.
 
 use crate::auth::HostGuard;
-use crate::state::{HostState, spawn_event_mirror};
+use crate::state::HostState;
 use ene_domain::character::{BundledCharacter, MANIFEST};
 use ene_domain::id::ClientId;
 use ene_domain::types::ClientRole;
@@ -198,7 +198,6 @@ impl HostServer {
             roles = ?issued.roles,
             "ene-host is listening"
         );
-        spawn_event_mirror(state.clone());
         let join_handle = serve_listener(listener, crate::http::router(state), &shutdown);
         Ok(RunningHost {
             addr,

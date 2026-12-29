@@ -15,7 +15,6 @@ use crate::{
     models::{LanguageCall, ResolvedModel, SLOT_LANGUAGE, SLOT_QUICK_REPLY},
     plugins::BeforeToolDecision,
     prompt::{DialoguePrompt, PresenceView, PromptContext, USER_NAME, build_dialogue_messages},
-    state::{DeltaPhase, KernelEvent, TurnFailure, TurnPhase},
 };
 use ene_domain::{
     expression::{ExpressionParser, ParsedChunk},
@@ -35,6 +34,7 @@ use ene_plugin_abi::{
         ModelToolCall, ReasoningDepth, ToolChoice,
     },
 };
+use ene_protocol::control::{TurnFailure, TurnPhase, TurnStreamPhase};
 use ene_store::{
     timeline::{NewMessage, StoredMessage},
     turns::{NewTurn, NewTurnStep, TurnRecord, TurnStepKind, TurnStepRecord},
@@ -78,7 +78,6 @@ const KERNEL_NOTES: &str = "ene.kernel";
 pub(crate) struct TurnPlan {
     pub companion_id: CompanionId,
     pub client_id: ClientId,
-    pub presence_epoch: u64,
     pub utterance_id: UtteranceId,
     /// The person's own message, or nothing when something else woke the
     /// companion.
@@ -223,8 +222,7 @@ pub(crate) async fn run_turn(
         Ok(note) => note,
         Err(error) => return ended(&inner, &context, said, error).await,
     };
-    let speaking = inner.with_state(|state| state.set_turn_phase(&turn_id, TurnPhase::Speaking));
-    inner.emit_all(speaking);
+    inner.with_state(|state| state.set_turn_phase(&turn_id, TurnPhase::Speaking));
 
     match stream_reply(&inner, &context, quick_note, &cancel).await {
         Ok(runs) => complete(inner, &context, runs).await,
@@ -568,8 +566,7 @@ struct TurnSink {
     inner: Arc<KernelInner>,
     state: Arc<Mutex<StreamState>>,
     turn_id: TurnId,
-    companion_id: CompanionId,
-    phase: DeltaPhase,
+    phase: TurnStreamPhase,
     audio_output: bool,
     first_text: Option<Arc<Semaphore>>,
     seen_text: AtomicBool,
@@ -600,22 +597,16 @@ impl TurnSink {
                 state.emitted = true;
             }
             let turn_id = self.turn_id.clone();
+            let phase = self.phase;
             let text = chunk.display.clone();
             self.inner
-                .with_state(|state| state.buffer_turn_text(&turn_id, &text));
-            self.inner.emit(KernelEvent::TurnDelta {
-                companion_id: self.companion_id.clone(),
-                turn_id: self.turn_id.clone(),
-                phase: self.phase,
-                text: chunk.display,
-            });
+                .with_state(|state| state.turn_text(&turn_id, phase, &text));
         }
         if !chunk.expressions.is_empty() && !self.audio_output {
-            self.inner.emit(KernelEvent::TurnExpression {
-                companion_id: self.companion_id.clone(),
-                turn_id: self.turn_id.clone(),
-                expressions: chunk.expressions,
-            });
+            let turn_id = self.turn_id.clone();
+            let expressions = chunk.expressions;
+            self.inner
+                .with_state(|state| state.turn_expressions(&turn_id, expressions));
         }
     }
 
@@ -645,9 +636,7 @@ async fn quick_reply(
     {
         return Ok(None);
     }
-    let phase =
-        inner.with_state(|state| state.set_turn_phase(context.turn_id, TurnPhase::QuickReply));
-    inner.emit_all(phase);
+    inner.with_state(|state| state.set_turn_phase(context.turn_id, TurnPhase::QuickReply));
 
     let first_text = Arc::new(Semaphore::new(0));
     let (mut request, quick_cancel) = spawn_quick_reply(inner, context, first_text.clone());
@@ -744,8 +733,7 @@ fn spawn_quick_reply(
         inner: inner.clone(),
         state: context.state.clone(),
         turn_id: context.turn_id.clone(),
-        companion_id: plan.companion_id.clone(),
-        phase: DeltaPhase::QuickReply,
+        phase: TurnStreamPhase::QuickReply,
         audio_output: context.prepared.audio_output,
         first_text: Some(first_text),
         seen_text: AtomicBool::new(false),
@@ -809,8 +797,7 @@ async fn stream_reply(
         inner: inner.clone(),
         state: context.state.clone(),
         turn_id: context.turn_id.clone(),
-        companion_id: plan.companion_id.clone(),
-        phase: DeltaPhase::Main,
+        phase: TurnStreamPhase::Main,
         audio_output: prepared.audio_output,
         first_text: None,
         seen_text: AtomicBool::new(false),
@@ -1108,7 +1095,7 @@ async fn keep_reply(inner: &Arc<KernelInner>, context: &TurnContext<'_>, runs: V
     };
     if !silent && !text.trim().is_empty() {
         match save_reply(inner, context, &text, &runs).await {
-            Ok(message) => inner.emit(KernelEvent::ChatMessage { message }),
+            Ok(message) => inner.with_state(|state| state.message_saved(&message)),
             Err(error) => tracing::warn!(%error, "the reply was not saved"),
         }
     }
@@ -1207,13 +1194,16 @@ async fn fail(
         Some(said) => retract(inner, &said).await,
         None => None,
     };
+    if retracted_text.is_some() {
+        // A message that was on the timeline is gone, so the epoch moved on.
+        inner.with_state(super::state::CoreState::message_retracted);
+    }
     tracing::warn!(reason = %error, companion = %plan.companion_id, "the turn failed");
     close_record(inner, turn_id, TurnPhase::Failed, Some(&error.message)).await;
     TurnEnd {
         phase: TurnPhase::Failed,
         failure: Some(TurnFailure {
-            kind: error.reason,
-            reason: error.message,
+            reason: error.reason,
             retracted_text,
         }),
         spoke,

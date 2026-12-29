@@ -2663,6 +2663,7 @@ dependencies = [
  "anyhow",
  "ene-domain",
  "ene-plugin-abi",
+ "ene-protocol",
  "ene-store",
  "jiff 1.1.0",
  "parking_lot 0.13.0",

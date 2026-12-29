@@ -5,12 +5,14 @@
 //!
 //! Both sockets authenticate the same way: the `Authorization: Bearer` header
 //! of the upgrade, or `hello.auth.token` inside three seconds. A Control WS
-//! then declares its roles, receives `welcome` (resumed or snapshot) and from
-//! then on carries JSON only — a binary frame is a protocol violation. A Voice
-//! WS is tied to one Control WS session id and closes when that session does.
+//! then declares its roles, receives `welcome` with a session id of its own,
+//! and from then on carries JSON only — a binary frame is a protocol violation.
+//! Every connection starts from one snapshot and is told only what happens
+//! after it. A Voice WS is tied to one Control WS session id and closes when
+//! that session does.
 
 use crate::auth::AuthPrincipal;
-use crate::state::{Connection, HostState, chat_payload};
+use crate::state::{Area, Connection, HostState};
 use axum::{
     extract::{
         State,
@@ -19,23 +21,19 @@ use axum::{
     http::HeaderMap,
     response::Response,
 };
-use ene_domain::id::{ClientId, CompanionId};
+use ene_domain::id::ClientId;
 use ene_domain::safety::{Stimulus, StimulusKind};
 use ene_domain::types::{ClientRole, ErrorReason};
-use ene_host_kernel::{
-    ClientHello, DeltaPhase, EventResume, KernelEvent, NodeDeclaration, PresenceDeclaration,
-    SequencedEvent, TurnFailure, TurnHandoff, TurnPhase,
-};
+use ene_host_kernel::{ClientHello, Frame, NodeDeclaration, PresenceDeclaration, Subscription};
 use ene_protocol::control::{
     ClientControlMessage, ClientUpdatePayload, CompanionTarget, ErrorPayload, HelloPayload,
     NodeCaps, PresenceCaps, ReplyPayload, ServerControlMessage, StimulusAcceptedResult,
-    StimulusEmitPayload, TurnDeltaPayload, TurnExpressionPayload, TurnFailure as WireFailure,
-    TurnPhase as WirePhase, TurnStatePayload, TurnStreamPhase, WelcomeMode, WelcomePayload,
+    StimulusEmitPayload, WelcomePayload,
 };
 use ene_protocol::envelope::{
     CLOSE_FORBIDDEN, CLOSE_LAGGED, CLOSE_MESSAGE_TOO_BIG, CLOSE_REPLACED, CLOSE_SERVICE_RESTART,
-    CLOSE_TIMEOUT, CLOSE_UNAUTHORIZED, CLOSE_UNSUPPORTED_DATA, CLOSE_UNSUPPORTED_VERSION,
-    MAX_CONTROL_FRAME_BYTES, RawEnvelope, SUPPORTED_VERSIONS,
+    CLOSE_STATE_UNAVAILABLE, CLOSE_TIMEOUT, CLOSE_UNAUTHORIZED, CLOSE_UNSUPPORTED_DATA,
+    CLOSE_UNSUPPORTED_VERSION, MAX_CONTROL_FRAME_BYTES, RawEnvelope, SUPPORTED_VERSIONS,
 };
 use ene_protocol::voice::{
     ClientVoiceMessage, ServerVoiceMessage, VoiceBinaryHeader, VoiceWelcomePayload,
@@ -106,8 +104,8 @@ impl Refusal {
 /// Everything a checked `hello` declared.
 struct Declaration {
     principal: AuthPrincipal,
+    /// The session id this connection is given, fresh every time.
     session_id: String,
-    last_seq: Option<u64>,
     label: String,
     watch_kinds: Vec<String>,
     roles: Vec<ClientRole>,
@@ -121,14 +119,16 @@ struct Session {
     socket: WebSocket,
     principal: AuthPrincipal,
     session_id: String,
-    /// The newest sequence the client had when it reconnected, if any.
-    last_seq: Option<u64>,
     label: String,
     watch_kinds: Vec<String>,
     roles: Vec<ClientRole>,
     presence: Option<PresenceCaps>,
     node: Option<NodeCaps>,
-    events: broadcast::Receiver<SequencedEvent>,
+    /// The frames sent after the snapshot this connection started from.
+    frames: Option<broadcast::Receiver<Frame>>,
+    /// The newest message sequence the snapshot already carried, so a
+    /// `chat.message` frame it covers is not delivered twice.
+    newest_seq: u64,
     /// Cancelled when a newer connection of the same device replaces this one,
     /// or when this session is closed for good.
     closed: CancellationToken,
@@ -174,17 +174,17 @@ async fn serve_control(state: Arc<HostState>, mut socket: WebSocket, bearer: Opt
         }
     };
     let mut session = Session {
-        events: state.kernel.subscribe_events(),
+        frames: None,
         state: state.clone(),
         socket,
         principal: declaration.principal,
         session_id: declaration.session_id,
-        last_seq: declaration.last_seq,
         label: declaration.label,
         watch_kinds: declaration.watch_kinds,
         roles: declaration.roles,
         presence: declaration.presence,
         node: declaration.node,
+        newest_seq: 0,
         closed: CancellationToken::new(),
         replies: Replies::default(),
     };
@@ -267,8 +267,7 @@ async fn read_hello(
     let roles = declared_roles(&hello, &principal)?;
     Ok(Declaration {
         principal,
-        session_id: hello.session_id.unwrap_or_default(),
-        last_seq: hello.last_seq,
+        session_id: uuid::Uuid::new_v4().to_string(),
         label: hello.label,
         watch_kinds: hello.watch_kinds,
         roles,
@@ -340,76 +339,74 @@ fn error_payload(reason: ErrorReason, message: impl Into<String>) -> ErrorPayloa
 }
 
 impl Session {
-    /// Answers `welcome` and the first synchronisation frames.
+    /// Answers `welcome`, subscribes, and sends the state this connection
+    /// starts from.
     async fn start(&mut self) -> Result<(), Refusal> {
-        let resume = self.resume();
-        let mode = self.welcome_mode(&resume);
         // The declaration is registered before `welcome` goes out, so a client
         // that acts on `welcome` never races the kernel's own writes.
         self.join_kernel().await?;
         self.send(&ServerControlMessage::Welcome(WelcomePayload {
             session_id: self.session_id.clone(),
-            mode,
             supported_versions: SUPPORTED_VERSIONS.to_vec(),
         }))
         .await;
-        self.publish_resume(resume).await;
+        // Subscribed after `welcome` and before the rows are read, so the state
+        // below is complete and the frames after it are exactly the rest.
+        let subscription = self.state.kernel.subscribe();
+        self.sync(&subscription).await?;
+        self.frames = Some(subscription.frames);
         Ok(())
-    }
-
-    /// How this connection resumes: the events it missed, or a snapshot.
-    fn resume(&mut self) -> EventResume {
-        match (&self.session_id, self.last_seq) {
-            (session_id, Some(last_seq)) if !session_id.is_empty() => self
-                .state
-                .kernel
-                .resume_or_snapshot(&session_id.clone(), last_seq),
-            _ => self.state.kernel.resume_or_snapshot("", 0),
-        }
-    }
-
-    /// The mode `welcome` announces, taking the host's session id on a snapshot.
-    fn welcome_mode(&mut self, resume: &EventResume) -> WelcomeMode {
-        match resume {
-            EventResume::Resumed(_) => WelcomeMode::Resumed,
-            EventResume::Snapshot { session_id } => {
-                self.session_id.clone_from(session_id);
-                WelcomeMode::Snapshot
-            }
-        }
     }
 
     /// Registers the declaration with the kernel and this process's registry.
+    ///
+    /// The registry and the kernel move together under one lock, so the
+    /// clean-up of a socket that reconnects never unregisters its successor.
     async fn join_kernel(&mut self) -> Result<(), Refusal> {
-        self.state
-            .kernel
-            .connect_client(self.hello())
-            .await
-            .map_err(|error| Refusal::of(CLOSE_FORBIDDEN, error.reason, error.message))?;
-        self.closed = self.state.connections.open(Connection {
-            client_id: self.principal.client_id.clone(),
-            label: self.label.clone(),
-            roles: self.roles.clone(),
-            session_id: self.session_id.clone(),
-            audio_output: self
-                .presence
-                .as_ref()
-                .is_some_and(|presence| presence.audio.output),
-            closed: CancellationToken::new(),
-        });
+        let opened = {
+            let _ordered = self.state.sessions.lock().await;
+            self.state
+                .kernel
+                .connect_client(self.hello())
+                .await
+                .map_err(|error| Refusal::of(CLOSE_FORBIDDEN, error.reason, error.message))?;
+            self.state.connections.open(Connection {
+                client_id: self.principal.client_id.clone(),
+                label: self.label.clone(),
+                roles: self.roles.clone(),
+                session_id: self.session_id.clone(),
+                closed: CancellationToken::new(),
+            })
+        };
+        self.closed = opened;
+        if self.roles.contains(&ClientRole::Node) {
+            self.state.announce(Area::Nodes).await;
+        }
         Ok(())
     }
 
-    /// Replays the missed events, or sends the full state instead.
-    async fn publish_resume(&mut self, resume: EventResume) {
-        match resume {
-            EventResume::Resumed(events) => {
-                for event in events {
-                    self.forward(&event).await;
-                }
-            }
-            EventResume::Snapshot { .. } => self.send_snapshot().await,
+    /// Sends the full state this connection starts from, and never the settings
+    /// of a node-only connection (`docs/api.md` 3-2, least privilege).
+    async fn sync(&mut self, subscription: &Subscription) -> Result<(), Refusal> {
+        if !self.is_presence() {
+            self.send(&ServerControlMessage::StateGuard {
+                interaction_pending: false,
+            })
+            .await;
+            return Ok(());
         }
+        let (snapshot, newest_seq) = self
+            .state
+            .snapshot(subscription)
+            .await
+            .map_err(unreadable)?;
+        self.newest_seq = newest_seq;
+        self.send(&ServerControlMessage::StateSnapshot(Box::new(snapshot)))
+            .await;
+        let settings = self.state.settings().await.map_err(unreadable)?;
+        self.send(&ServerControlMessage::StateSettings(Box::new(settings)))
+            .await;
+        Ok(())
     }
 
     /// Lets the kernel and the registry know this device is gone.
@@ -418,45 +415,34 @@ impl Session {
     /// device: a stale session that closes after a newer connection of the same
     /// device reconnected must neither unregister nor disconnect that newer one.
     async fn depart(&mut self) {
-        if !self
-            .state
-            .connections
-            .close_session(&self.principal.client_id, &self.session_id)
-        {
-            return;
+        let departed = {
+            let _ordered = self.state.sessions.lock().await;
+            if !self
+                .state
+                .connections
+                .close_session(&self.principal.client_id, &self.session_id)
+            {
+                return;
+            }
+            if let Err(error) = self
+                .state
+                .kernel
+                .disconnect_client(&self.principal.client_id)
+                .await
+            {
+                tracing::debug!(%error, "the client was already gone from the kernel");
+            }
+            self.roles.contains(&ClientRole::Node)
+        };
+        if departed {
+            self.state.announce(Area::Nodes).await;
         }
-        if let Err(error) = self
-            .state
-            .kernel
-            .disconnect_client(&self.principal.client_id)
-            .await
-        {
-            tracing::debug!(%error, "the client was already gone from the kernel");
-        }
-    }
-    /// Sends the full state a snapshot resume needs, and never the settings of
-    /// a node-only connection (`docs/api.md` 3-2, least privilege).
-    async fn send_snapshot(&mut self) {
-        if !self.is_presence() {
-            self.send(&ServerControlMessage::StateGuard {
-                interaction_pending: false,
-            })
-            .await;
-            return;
-        }
-        let snapshot = self.state.snapshot().await;
-        self.send(&ServerControlMessage::StateSnapshot(Box::new(snapshot)))
-            .await;
-        let settings = self.state.settings().await;
-        self.send(&ServerControlMessage::StateSettings(Box::new(settings)))
-            .await;
     }
 
     /// The declaration this session currently holds, as the kernel wants it.
     fn hello(&self) -> ClientHello {
         ClientHello {
             client_id: self.principal.client_id.clone(),
-            session_id: self.session_id.clone(),
             label: self.label.clone(),
             roles: self.roles.clone(),
             presence: self
@@ -477,7 +463,7 @@ impl Session {
         self.roles.contains(&ClientRole::Presence)
     }
 
-    /// The main loop: client frames, kernel events, replacement, shutdown and
+    /// The main loop: client frames, kernel frames, replacement, shutdown and
     /// the keepalive.
     async fn run(&mut self) -> Departure {
         let mut ticker = tokio::time::interval(PING_INTERVAL);
@@ -501,7 +487,7 @@ impl Session {
                 *last_seen = tokio::time::Instant::now();
                 self.client_step(incoming).await
             }
-            event = self.events.recv() => self.event_step(event).await,
+            frame = next_frame(&mut self.frames) => self.frame_step(frame).await,
             () = self.closed.cancelled() => return Some(self.replaced().await),
             () = self.state.shutdown.cancelled() => return Some(self.restarting().await),
             _ = ticker.tick() => self.keepalive_step(*last_seen).await,
@@ -541,26 +527,23 @@ impl Session {
         }
     }
 
-    /// One broadcast kernel event.
-    async fn event_step(
-        &mut self,
-        event: Result<SequencedEvent, broadcast::error::RecvError>,
-    ) -> Step {
-        match event {
-            Ok(sequenced) => {
-                self.forward(&sequenced).await;
+    /// One broadcast kernel frame.
+    async fn frame_step(&mut self, frame: Result<Frame, broadcast::error::RecvError>) -> Step {
+        match frame {
+            Ok(frame) => {
+                self.forward(&frame).await;
                 Step::Continue
             }
-            // The resend buffer is gone, so the frames after this point cannot
-            // be reconstructed: close with `4009` and let the client reconnect
+            // The buffer is gone, so the frames after this point cannot be
+            // reconstructed: close with `4009` and let the client reconnect
             // and take a fresh snapshot (`docs/api.md` 3-1).
             Err(broadcast::error::RecvError::Lagged(missed)) => {
                 tracing::warn!(
                     missed,
                     client = %self.principal.client_id,
-                    "a client fell behind the resend buffer; asking it to reconnect"
+                    "a client fell behind the frame buffer; asking it to reconnect"
                 );
-                self.close_with(CLOSE_LAGGED, "the client fell behind the resend buffer")
+                self.close_with(CLOSE_LAGGED, "the client fell behind the frame buffer")
                     .await;
                 Step::Stop
             }
@@ -767,62 +750,31 @@ impl Session {
         }
         let label = self.label.clone();
         let roles = self.roles.clone();
-        let audio_output = self
-            .presence
-            .as_ref()
-            .is_some_and(|presence| presence.audio.output);
+        let is_node = roles.contains(&ClientRole::Node);
         self.state.connections.update(&client_id, |connection| {
             connection.label = label;
             connection.roles = roles;
-            connection.audio_output = audio_output;
         });
+        if is_node {
+            self.state.announce(Area::Nodes).await;
+        }
         Ok(serde_json::json!({}))
     }
 
-    /// Moves a companion onto this presence, drawing the part of a reply that
-    /// was already in flight (`docs/api.md` 3-2, コンパニオンの居場所).
+    /// Moves a companion onto this presence; the kernel redraws the part of a
+    /// reply that was already in flight (`docs/api.md` 3-2,
+    /// コンパニオンの居場所).
     async fn on_call(&mut self, target: CompanionTarget, id: Option<&str>) -> Outcome {
         let client_id = self.principal.client_id.clone();
-        let call = match self
+        match self
             .state
             .kernel
-            .call_companion_with_handoff(&client_id, &target.companion_id)
+            .call_companion(&client_id, &target.companion_id)
             .await
         {
-            Ok(call) => call,
-            Err(error) => return self.reject(id, error.reason, error.message).await,
-        };
-        self.state.place_companion(&target.companion_id, &client_id);
-        if let Some(handoff) = call.handoff {
-            self.send_handoff(&target.companion_id, handoff).await;
+            Ok(_) => Ok(serde_json::json!({})),
+            Err(error) => self.reject(id, error.reason, error.message).await,
         }
-        Ok(serde_json::json!({}))
-    }
-
-    /// Draws on this presence what a turn had already shown before it moved
-    /// here: the display is cleared first, then the text produced so far.
-    async fn send_handoff(&mut self, companion_id: &CompanionId, handoff: TurnHandoff) {
-        let cleared = TurnDeltaPayload {
-            companion_id: companion_id.clone(),
-            turn_id: handoff.turn_id.clone(),
-            origin_utterance_id: handoff.origin_utterance_id.clone(),
-            phase: TurnStreamPhase::Main,
-            text: String::new(),
-            cleared: true,
-        };
-        self.send(&ServerControlMessage::TurnDelta(cleared)).await;
-        if handoff.buffered_text.is_empty() {
-            return;
-        }
-        let buffered = TurnDeltaPayload {
-            companion_id: companion_id.clone(),
-            turn_id: handoff.turn_id,
-            origin_utterance_id: handoff.origin_utterance_id,
-            phase: TurnStreamPhase::Main,
-            text: handoff.buffered_text,
-            cleared: false,
-        };
-        self.send(&ServerControlMessage::TurnDelta(buffered)).await;
     }
 
     /// Puts a companion to rest until the person calls it again.
@@ -834,10 +786,7 @@ impl Session {
             .dismiss_companion(&client_id, &target.companion_id)
             .await
         {
-            Ok(_) => {
-                self.state.release_companion(&target.companion_id);
-                Ok(serde_json::json!({}))
-            }
+            Ok(_) => Ok(serde_json::json!({})),
             Err(error) => self.reject(id, error.reason, error.message).await,
         }
     }
@@ -911,110 +860,32 @@ impl Session {
         .await
     }
 
-    /// Passes one kernel event on, unless this connection may not see it.
-    async fn forward(&mut self, sequenced: &SequencedEvent) {
-        if !self.may_see(&sequenced.event) {
+    /// Passes one kernel frame on, unless this connection may not see it.
+    ///
+    /// Only three things decide that: who the frame is addressed to, whether a
+    /// node-only connection may see it, and whether the snapshot already
+    /// carried the message it names.
+    async fn forward(&mut self, frame: &Frame) {
+        if let Some(to) = &frame.to
+            && to != &self.principal.client_id
+        {
             return;
         }
-        let Some(message) = self.convert(&sequenced.event).await else {
+        if !self.is_presence() && !visible_to_node(&frame.message) {
             return;
-        };
-        let Ok(envelope) = message.to_envelope(None, Some(sequenced.seq)) else {
-            tracing::warn!("an event frame was not built");
+        }
+        if let ServerControlMessage::ChatMessage(message) = &frame.message
+            && message.seq <= self.newest_seq
+        {
+            return;
+        }
+        let Ok(envelope) = frame.message.to_envelope(None) else {
+            tracing::warn!("a frame was not built");
             return;
         };
         match serde_json::to_string(&envelope) {
             Ok(text) => send_frame(&mut self.socket, Message::Text(text.into())).await,
-            Err(error) => tracing::warn!(%error, "an event frame was not serialized"),
-        }
-    }
-
-    /// Whether this connection is one `docs/api.md` 3-9 delivers this event to.
-    ///
-    /// A reply in progress is drawn by the presence holding that companion
-    /// alone; the confirmed message, the turn's state, the whole areas and an
-    /// erasure go to every presence.
-    fn may_see(&self, event: &KernelEvent) -> bool {
-        match event {
-            KernelEvent::TurnDelta { companion_id, .. }
-            | KernelEvent::TurnExpression { companion_id, .. } => self
-                .state
-                .resident_of(companion_id)
-                .is_some_and(|holder| holder == self.principal.client_id),
-            _ => true,
-        }
-    }
-
-    /// The wire message one kernel event becomes, or `None` when a node-only
-    /// connection may not see it (`docs/api.md` 3-2, least privilege).
-    async fn convert(&mut self, event: &KernelEvent) -> Option<ServerControlMessage> {
-        let message = match event {
-            KernelEvent::TurnState {
-                companion_id,
-                turn_id,
-                phase,
-                failure,
-            } => ServerControlMessage::TurnState(TurnStatePayload {
-                companion_id: companion_id.clone(),
-                turn_id: turn_id.clone(),
-                phase: wire_phase(*phase),
-                failure: failure.as_ref().map(wire_failure),
-                origin_utterance_id: None,
-                origin_client_id: None,
-            }),
-            KernelEvent::TurnDelta {
-                companion_id,
-                turn_id,
-                phase,
-                text,
-            } => ServerControlMessage::TurnDelta(TurnDeltaPayload {
-                companion_id: companion_id.clone(),
-                turn_id: turn_id.clone(),
-                origin_utterance_id: None,
-                phase: match phase {
-                    DeltaPhase::QuickReply => TurnStreamPhase::QuickReply,
-                    DeltaPhase::Main => TurnStreamPhase::Main,
-                },
-                text: text.clone(),
-                cleared: false,
-            }),
-            KernelEvent::TurnExpression {
-                companion_id,
-                turn_id,
-                expressions,
-            } => ServerControlMessage::TurnExpression(TurnExpressionPayload {
-                companion_id: companion_id.clone(),
-                turn_id: turn_id.clone(),
-                origin_utterance_id: None,
-                expressions: expressions.clone(),
-            }),
-            KernelEvent::ChatMessage { message } => {
-                ServerControlMessage::ChatMessage(chat_payload(message))
-            }
-            KernelEvent::HistoryErased { companion_id } => ServerControlMessage::HistoryErased {
-                companion_id: companion_id.clone(),
-            },
-            _ => self.area(event).await,
-        };
-        if !self.is_presence() && !visible_to_node(&message) {
-            return None;
-        }
-        Some(message)
-    }
-
-    /// The whole-area resend one connection or residency change asks for
-    /// (`docs/api.md` 3-3).
-    async fn area(&mut self, event: &KernelEvent) -> ServerControlMessage {
-        match event {
-            KernelEvent::CompanionPlaced { .. } | KernelEvent::CompanionDismissed { .. } => {
-                ServerControlMessage::StateCompanions {
-                    companions: self.state.companions().await,
-                }
-            }
-            _ => ServerControlMessage::StatePresences {
-                presences: self.state.presences().await,
-                voice_floor_client_id: self.state.connections.voice_floor(),
-            },
+            Err(error) => tracing::warn!(%error, "a frame was not serialized"),
         }
     }
 
@@ -1023,7 +894,7 @@ impl Session {
     }
 
     async fn send_with(&mut self, message: &ServerControlMessage, id: Option<String>) -> bool {
-        let Ok(envelope) = message.to_envelope(id, None) else {
+        let Ok(envelope) = message.to_envelope(id) else {
             return true;
         };
         let Ok(text) = serde_json::to_string(&envelope) else {
@@ -1090,6 +961,17 @@ async fn send_frame(socket: &mut WebSocket, message: Message) {
     }
 }
 
+/// The next kernel frame, waiting while the connection has none to read yet.
+async fn next_frame(
+    frames: &mut Option<broadcast::Receiver<Frame>>,
+) -> Result<Frame, broadcast::error::RecvError> {
+    match frames {
+        Some(frames) => frames.recv().await,
+        // Only before `start` has subscribed, which is before this loop.
+        None => std::future::pending::<Result<Frame, broadcast::error::RecvError>>().await,
+    }
+}
+
 /// Whether a node-only connection may see one message: its own tools and the
 /// minimum safety flag, never dialogue, settings or confirmations.
 fn visible_to_node(message: &ServerControlMessage) -> bool {
@@ -1105,25 +987,14 @@ fn visible_to_node(message: &ServerControlMessage) -> bool {
     )
 }
 
-/// The wire phase of a kernel phase.
-fn wire_phase(phase: TurnPhase) -> WirePhase {
-    match phase {
-        TurnPhase::QuickReply => WirePhase::QuickReply,
-        TurnPhase::Thinking => WirePhase::Thinking,
-        TurnPhase::Speaking => WirePhase::Speaking,
-        TurnPhase::Completed => WirePhase::Completed,
-        TurnPhase::Stopped => WirePhase::Stopped,
-        TurnPhase::Failed => WirePhase::Failed,
-        TurnPhase::Yielded => WirePhase::Yielded,
-    }
-}
-
-/// The wire failure of a kernel failure.
-fn wire_failure(failure: &TurnFailure) -> WireFailure {
-    WireFailure {
-        reason: failure.kind,
-        retracted_text: failure.retracted_text.clone(),
-    }
+/// The refusal of a state this host could not read: the client is told, and the
+/// socket closes with `1011` so it reconnects instead of showing an empty world.
+fn unreadable(error: impl std::fmt::Display) -> Refusal {
+    Refusal::of(
+        CLOSE_STATE_UNAVAILABLE,
+        ErrorReason::Internal,
+        error.to_string(),
+    )
 }
 
 /// The kernel declaration of one presence, carrying the kinds it watches as
@@ -1218,7 +1089,7 @@ async fn refuse(mut socket: WebSocket, refusal: Refusal) {
         field: None,
         supported_versions: Some(SUPPORTED_VERSIONS.to_vec()),
     });
-    if let Ok(envelope) = error.to_envelope(None, None)
+    if let Ok(envelope) = error.to_envelope(None)
         && let Ok(text) = serde_json::to_string(&envelope)
     {
         send_frame(&mut socket, Message::Text(text.into())).await;
@@ -1340,7 +1211,7 @@ async fn on_voice_audio(socket: &mut WebSocket, bytes: &[u8]) -> bool {
 
 /// Sends one voice control frame.
 async fn send_voice(socket: &mut WebSocket, message: &ServerVoiceMessage) -> bool {
-    let Ok(envelope) = message.to_envelope(None, None) else {
+    let Ok(envelope) = message.to_envelope(None) else {
         return true;
     };
     let Ok(text) = serde_json::to_string(&envelope) else {
@@ -1429,7 +1300,7 @@ async fn read_voice_hello(
 mod tests {
     use super::*;
     use ene_domain::id::CompanionId;
-    use ene_protocol::control::ServerControlMessage;
+    use ene_protocol::control::{StateSettingsPayload, TurnPhase, TurnStatePayload};
 
     #[test]
     fn a_node_only_connection_sees_only_its_own_area() {
@@ -1438,7 +1309,7 @@ mod tests {
         }));
         assert!(visible_to_node(&ServerControlMessage::Ping));
         assert!(!visible_to_node(&ServerControlMessage::StateSettings(
-            Box::new(ene_protocol::control::StateSettingsPayload {
+            Box::new(StateSettingsPayload {
                 connections: Vec::new(),
                 model_assignments: Vec::new(),
                 plugins: Vec::new(),
@@ -1452,7 +1323,7 @@ mod tests {
                 turn_id: ene_domain::id::TurnId::new_uuid(),
                 origin_utterance_id: None,
                 origin_client_id: None,
-                phase: WirePhase::Speaking,
+                phase: TurnPhase::Speaking,
                 failure: None,
             }
         )));
@@ -1468,6 +1339,7 @@ mod tests {
         assert_eq!(CLOSE_LAGGED, 4009);
         assert_eq!(CLOSE_UNSUPPORTED_DATA, 1003);
         assert_eq!(CLOSE_MESSAGE_TOO_BIG, 1009);
+        assert_eq!(CLOSE_STATE_UNAVAILABLE, 1011);
         assert_eq!(CLOSE_SERVICE_RESTART, 1012);
         assert_eq!(MAX_CONTROL_FRAME_BYTES, 1024 * 1024);
     }

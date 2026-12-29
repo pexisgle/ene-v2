@@ -11,7 +11,7 @@ use super::{AvatarResponse, SharedMessagesQuery};
 use crate::auth::AuthPrincipal;
 use crate::blobs::OCTET_STREAM;
 use crate::error::ApiResult;
-use crate::state::HostState;
+use crate::state::{Area, HostState};
 use axum::{
     Json,
     body::Bytes,
@@ -108,7 +108,7 @@ pub async fn put_companion(
         .kernel
         .put_companion(companion, request.revision)
         .await?;
-    state.bump_host_version();
+    state.announce(Area::Companions).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -124,7 +124,7 @@ pub async fn delete_companion(
         .kernel
         .delete_companion(&companion_id, query.deletes_shared())
         .await?;
-    state.bump_host_version();
+    state.announce(Area::Companions).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -8,17 +8,15 @@ use ene_domain::{
     id::{BlobId, ClientId, CompanionId, MessageId, PluginId},
     safety::{Attachment, Stimulus, StimulusKind, StimulusPatch},
     settings::{SettingField, SettingType},
-    types::{EmbeddingPurpose, ErrorReason, ModelPriority, SpeakerKind, Urgency},
+    types::{EmbeddingPurpose, ErrorReason, ModelPriority, Risk, SpeakerKind, Urgency},
 };
-use ene_host_kernel::{
-    DeltaPhase, Kernel, KernelEvent, PluginConfig, TurnPhase, models::StoredConnection,
-    plugins::PluginHealth,
-};
+use ene_host_kernel::{Kernel, PluginConfig, models::StoredConnection, plugins::PluginHealth};
 use ene_plugin_abi::{
     descriptor::{DataClass, HookEvent},
     hooks::{HookInput, OnStimulusOutput},
     model::{ChatImage, ChatRole, EmbeddingRequest, MessagePart},
 };
+use ene_protocol::control::{ServerControlMessage, TurnPhase, TurnStatePayload, TurnStreamPhase};
 use ene_store::{
     CoreStore,
     credentials::SecretStore,
@@ -30,8 +28,8 @@ use std::{
     time::Duration,
 };
 use support::{
-    CLIENT, COMPANION, FakePlugin, Harness, PluginRegistryExt as _, Step, assignment, connection,
-    delta_text, ending, field, messages, phases, settings, typed,
+    CLIENT, COMPANION, FakePlugin, Gates, Harness, PluginRegistryExt as _, Step, assignment,
+    connection, delta_text, ending, field, head_tool, messages, phases, settings, typed,
 };
 
 const LATER: &str = "2026-01-02T00:00:00Z";
@@ -476,7 +474,7 @@ async fn a_failed_turn_names_its_reason_and_takes_the_message_back() {
     let (phase, failure) = ending(&harness.exchange("やあ").await);
     let failure = failure.expect("why it failed");
     assert_eq!(phase, TurnPhase::Failed);
-    assert_eq!(failure.kind, ErrorReason::Unavailable);
+    assert_eq!(failure.reason, ErrorReason::Unavailable);
     assert_eq!(failure.retracted_text.as_deref(), Some("やあ"));
     let log = harness
         .kernel
@@ -559,8 +557,9 @@ async fn a_message_someone_answered_is_not_taken_back() {
     let mut events = harness.turn_events().await;
     events.extend(harness.turn_events().await);
 
-    let retracted = events.iter().any(|event| {
-        matches!(event, KernelEvent::TurnState { failure: Some(failure), .. }
+    let retracted = events.iter().any(|frame| {
+        matches!(&frame.message,
+            ServerControlMessage::TurnState(TurnStatePayload { failure: Some(failure), .. })
             if failure.retracted_text.is_some())
     });
     assert!(!retracted, "the other companion answered it");
@@ -580,8 +579,9 @@ async fn a_message_nobody_answered_is_taken_back_once() {
     events.extend(harness.turn_events().await);
     let retracted = events
         .iter()
-        .filter(|event| {
-            matches!(event, KernelEvent::TurnState { failure: Some(failure), .. }
+        .filter(|frame| {
+            matches!(&frame.message,
+                ServerControlMessage::TurnState(TurnStatePayload { failure: Some(failure), .. })
                 if failure.retracted_text.is_some())
         })
         .count();
@@ -605,7 +605,7 @@ async fn a_quick_reply_that_breaks_off_leaves_the_main_reply_to_answer() {
         .await
         .expect("assigned");
     let events = harness.exchange("調べて").await;
-    assert_eq!(delta_text(&events, DeltaPhase::Main), "本題です");
+    assert_eq!(delta_text(&events, TurnStreamPhase::Main), "本題です");
     assert_eq!(
         phases(&events),
         [
@@ -632,7 +632,10 @@ async fn a_turn_that_used_up_its_tool_rounds_still_answers() {
     let mut harness = Harness::start(provider.clone()).await;
     let events = harness.exchange("探して").await;
     assert_eq!(ending(&events).0, TurnPhase::Completed);
-    assert_eq!(delta_text(&events, DeltaPhase::Main), "見つからなかったよ");
+    assert_eq!(
+        delta_text(&events, TurnStreamPhase::Main),
+        "見つからなかったよ"
+    );
     assert_eq!(
         provider.requests().len(),
         9,
@@ -827,6 +830,67 @@ async fn a_failed_turn_costs_the_companion_no_summary() {
     harness.exchange("これは失敗する").await;
     let summary = harness.store.get_summary(&companion).await.expect("read");
     assert!(summary.is_some(), "the summary said nothing about it");
+}
+
+#[tokio::test]
+async fn a_client_that_subscribes_mid_reply_gets_the_text_so_far_and_the_rest() {
+    let gates = Gates::new();
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake")
+            .with_tools(vec![head_tool(
+                "session_search",
+                false,
+                Risk::ReadOnly,
+                false,
+            )])
+            .with_script(vec![
+                Step::SayAndTool {
+                    text: "途中まで",
+                    name: "session_search",
+                    arguments: json!({}),
+                },
+                Step::Text(vec!["のこり"]),
+            ]),
+    );
+    let mut harness = Harness::start(provider.clone()).await;
+    provider.hold_dialogue(gates.clone());
+    harness.send("やあ").await;
+    tokio::time::timeout(Duration::from_secs(10), gates.wait_started())
+        .await
+        .expect("the reply started");
+    gates.proceed().await;
+    tokio::time::timeout(Duration::from_secs(10), gates.wait_started())
+        .await
+        .expect("the model is asked again after the tool");
+
+    let subscription = harness.kernel.subscribe();
+    assert_eq!(subscription.active_turns.len(), 1, "the turn is running");
+    let so_far = subscription.active_turns[0].buffered_text.clone();
+    assert_eq!(so_far, "途中まで", "the snapshot carries what was said");
+
+    let mut frames = subscription.frames;
+    gates.proceed().await;
+    let mut events = Vec::new();
+    loop {
+        let frame = frames.recv().await.expect("the kernel is up");
+        let done = matches!(
+            &frame.message,
+            ServerControlMessage::TurnState(TurnStatePayload {
+                phase: TurnPhase::Completed | TurnPhase::Failed | TurnPhase::Stopped,
+                ..
+            })
+        );
+        events.push(frame);
+        if done {
+            break;
+        }
+    }
+    let reply = messages(&events).pop().expect("the reply was saved");
+    assert_eq!(
+        so_far + &delta_text(&events, TurnStreamPhase::Main),
+        reply.text,
+        "the text in the snapshot plus the deltas after it is the whole reply"
+    );
 }
 
 /// One message of the person, straight in the log.

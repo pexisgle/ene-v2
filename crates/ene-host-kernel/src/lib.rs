@@ -10,9 +10,11 @@
 //! providers are plugins, reachable only through `ene-plugin-abi`.
 //!
 //! [`CoreState`] is pure and synchronous: every rule about who is connected,
-//! where a companion lives and which turn is running is decided in one place
-//! and driven through typed [`CoreCommand`]s. [`Kernel`] is the thin async
-//! shell around it: it runs jobs, stores rows and broadcasts events.
+//! where a companion lives and which turn is running is decided in one place,
+//! and each transition sends the frames it implies while the state lock is
+//! held. [`Kernel`] is the thin async shell around it: it runs jobs and stores
+//! rows. A connection starts from a snapshot and then receives those frames;
+//! nothing is replayed from before it.
 
 pub mod clock;
 mod compact;
@@ -47,6 +49,7 @@ use ene_plugin_abi::{
     host::{HostContext, HostPlugin, ProviderProbeResult},
     model::{ChatImage, ProviderModelInfo},
 };
+use ene_protocol::control::{ActiveTurnState, PresenceState, ServerControlMessage};
 use ene_store::{
     CoreStore,
     companions::{NewCompanion, StoredCompanion},
@@ -74,13 +77,9 @@ pub use models::{
 pub use plugins::{BeforeToolDecision, PluginHealth, PluginView};
 pub use prompt::{DialoguePrompt, PresenceView, PromptContext, build_dialogue_messages};
 pub use state::{
-    ActiveTurn, ClientHello, CompanionCall, CompanionResidency, CoreCommand, DeltaPhase,
-    KernelEvent, NodeDeclaration, PresenceDeclaration, SequencedEvent, TurnFailure, TurnHandoff,
-    TurnPhase,
+    ClientHello, CompanionResidency, Frame, NodeDeclaration, PresenceDeclaration, chat_payload,
 };
 
-/// How many events the broadcast channel keeps for slow subscribers.
-const BROADCAST_CAPACITY: usize = 512;
 /// How much history the interaction-answer check reads when looking for the
 /// person's own words.
 const EVIDENCE_PAGE: u32 = 200;
@@ -94,7 +93,6 @@ pub(crate) struct KernelInner {
     pub(crate) router: Arc<ModelRouter>,
     /// The mailbox of each companion's resident loop.
     pub(crate) loops: Mutex<BTreeMap<CompanionId, mpsc::UnboundedSender<Order>>>,
-    pub(crate) events: broadcast::Sender<SequencedEvent>,
     compacting: Mutex<BTreeSet<CompanionId>>,
     /// Counts every erase of conversation data, so a summary computed before one
     /// is thrown away instead of describing a history that no longer exists.
@@ -110,25 +108,6 @@ impl KernelInner {
     pub(crate) fn with_state<T>(&self, run: impl FnOnce(&mut CoreState) -> T) -> T {
         let mut state = self.state.lock();
         run(&mut state)
-    }
-
-    /// Appends one event to the ring and passes it on.
-    pub(crate) fn emit(&self, event: KernelEvent) {
-        let sequenced = self.with_state(|state| state.push_event(event));
-        self.publish(sequenced);
-    }
-
-    /// Passes on events a transition already appended.
-    pub(crate) fn emit_all(&self, events: Vec<SequencedEvent>) {
-        for event in events {
-            self.publish(event);
-        }
-    }
-
-    fn publish(&self, event: SequencedEvent) {
-        if self.events.send(event).is_err() {
-            tracing::debug!("no client is listening for kernel events");
-        }
     }
 
     fn claim_compaction(&self, companion_id: &CompanionId) -> bool {
@@ -161,21 +140,27 @@ impl std::fmt::Debug for Kernel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Kernel")
             .field(
-                "session_id",
-                &self.inner.with_state(|state| state.session_id().to_owned()),
+                "presences",
+                &self.inner.with_state(|state| state.presences().count()),
             )
-            .field("last_seq", &self.inner.with_state(|state| state.last_seq()))
+            .field(
+                "active_turns",
+                &self.inner.with_state(|state| state.active_turns().len()),
+            )
             .finish()
     }
 }
 
-/// Where a reconnecting client is told to start.
-#[derive(Clone, Debug, PartialEq)]
-pub enum EventResume {
-    /// The ring still covers `last_seq`.
-    Resumed(Vec<SequencedEvent>),
-    /// The client must take a fresh snapshot of this session.
-    Snapshot { session_id: String },
+/// What a connection starts from: the state it needs, plus the frames sent
+/// after it. Taken under one state lock, so nothing is missing and nothing
+/// arrives twice.
+#[derive(Debug)]
+pub struct Subscription {
+    pub presences: Vec<PresenceState>,
+    pub voice_floor_client_id: Option<ClientId>,
+    pub active_turns: Vec<ActiveTurnState>,
+    pub history_epoch: u64,
+    pub frames: broadcast::Receiver<Frame>,
 }
 
 /// What a stimulus became.
@@ -221,7 +206,8 @@ impl Kernel {
             store: store.clone(),
             router: router.clone(),
         }));
-        let mut state = CoreState::new(uuid::Uuid::new_v4().to_string());
+        let (frames, _) = broadcast::channel(state::FRAME_CAPACITY);
+        let mut state = CoreState::new(frames);
         let companions = store.list_companions().await?;
         for companion in &companions {
             // Nobody is connected yet, so a companion left on a device that
@@ -241,7 +227,6 @@ impl Kernel {
             Ok(marked) => tracing::info!(marked, "turns of the previous run were closed"),
             Err(error) => tracing::warn!(%error, "the turns of the previous run stay open"),
         }
-        let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
         let inner = Arc::new(KernelInner {
             store,
             secrets,
@@ -249,7 +234,6 @@ impl Kernel {
             plugins,
             router,
             loops: Mutex::new(BTreeMap::new()),
-            events,
             compacting: Mutex::new(BTreeSet::new()),
             erase_generation: AtomicU64::new(0),
             accepting: tokio::sync::Mutex::new(()),
@@ -314,8 +298,7 @@ impl Kernel {
     /// Registers what a client declares and answers the companions it received.
     pub async fn connect_client(&self, hello: ClientHello) -> KernelResult<Vec<CompanionId>> {
         let client_id = hello.client_id.clone();
-        let events = self.inner.with_state(|state| state.connect_client(&hello));
-        self.inner.emit_all(events);
+        self.inner.with_state(|state| state.connect_client(&hello));
         self.move_every_companion(&Move::PlaceIfUnheld {
             client_id: client_id.clone(),
         })
@@ -337,8 +320,7 @@ impl Kernel {
                 hello.client_id
             )));
         }
-        let events = self.inner.with_state(|state| state.update_client(&hello));
-        self.inner.emit_all(events);
+        self.inner.with_state(|state| state.update_client(&hello));
         Ok(())
     }
 
@@ -348,39 +330,19 @@ impl Kernel {
             client_id: client_id.clone(),
         })
         .await;
-        let events = self
-            .inner
+        self.inner
             .with_state(|state| state.disconnect_client(client_id));
-        self.inner.emit_all(events);
         Ok(())
     }
 
     /// Moves a companion to the presence the person just called it to, and
-    /// answers the new presence generation.
-    ///
-    /// A reply already in flight is not cut short: use
-    /// [`Kernel::call_companion_with_handoff`] to also learn how much of it the
-    /// new presence must draw.
+    /// answers the new presence generation. A reply already in flight keeps
+    /// running and is redrawn on the new presence.
     pub async fn call_companion(
         &self,
         client_id: &ClientId,
         companion_id: &CompanionId,
     ) -> KernelResult<u64> {
-        Ok(self
-            .call_companion_with_handoff(client_id, companion_id)
-            .await?
-            .presence_epoch)
-    }
-
-    /// Moves a companion and answers the events it emitted, the new presence
-    /// generation, and the turn that moved with it when the companion was
-    /// mid-reply. The turn keeps running; the new presence clears what it shows
-    /// and redraws the buffered text.
-    pub async fn call_companion_with_handoff(
-        &self,
-        client_id: &ClientId,
-        companion_id: &CompanionId,
-    ) -> KernelResult<CompanionCall> {
         self.move_companion(
             companion_id,
             Move::Call {
@@ -396,34 +358,29 @@ impl Kernel {
         client_id: &ClientId,
         companion_id: &CompanionId,
     ) -> KernelResult<u64> {
-        Ok(self
-            .move_companion(
-                companion_id,
-                Move::Dismiss {
-                    client_id: client_id.clone(),
-                },
-            )
-            .await?
-            .presence_epoch)
-    }
-
-    /// The kernel's events, for the host app to fan out to its clients.
-    pub fn subscribe_events(&self) -> broadcast::Receiver<SequencedEvent> {
-        self.inner.events.subscribe()
-    }
-
-    /// The events a reconnecting client still needs, or the snapshot it must
-    /// take instead.
-    pub fn resume_or_snapshot(&self, session_id: &str, last_seq: u64) -> EventResume {
-        match self
-            .inner
-            .with_state(|state| state.events_since(session_id, last_seq))
-        {
-            Some(events) => EventResume::Resumed(events),
-            None => EventResume::Snapshot {
-                session_id: self.inner.with_state(|state| state.session_id().to_owned()),
+        self.move_companion(
+            companion_id,
+            Move::Dismiss {
+                client_id: client_id.clone(),
             },
-        }
+        )
+        .await
+    }
+
+    /// What a connection starts from, and the frames after it.
+    pub fn subscribe(&self) -> Subscription {
+        self.inner.with_state(|state| Subscription {
+            presences: state.presence_states(),
+            voice_floor_client_id: state.voice_floor_client_id().cloned(),
+            active_turns: state.active_turns(),
+            history_epoch: state.history_epoch(),
+            frames: state.frames(),
+        })
+    }
+
+    /// Sends one frame only the host can build.
+    pub fn notify(&self, message: ServerControlMessage) {
+        self.inner.with_state(|state| state.announce(message));
     }
 
     /// Every companion that has a loop, in id order.
@@ -441,11 +398,7 @@ impl Kernel {
     }
 
     /// Asks one loop to move its companion, and waits for the answer.
-    async fn move_companion(
-        &self,
-        companion_id: &CompanionId,
-        change: Move,
-    ) -> KernelResult<CompanionCall> {
+    async fn move_companion(&self, companion_id: &CompanionId, change: Move) -> KernelResult<u64> {
         let (done, answer) = oneshot::channel();
         if !self.send_order(companion_id, Order::Move { change, done }) {
             return Err(KernelError::not_found(format!("companion {companion_id}")));
@@ -531,7 +484,7 @@ impl Kernel {
             .delete_companion(companion_id, delete_shared_messages, &now_iso8601())
             .await?;
         self.inner
-            .with_state(|state| state.forget_companion(companion_id));
+            .with_state(|state| state.delete_companion(companion_id));
         // The sender goes too, and its loop ends with the channel.
         self.inner.loops.lock().remove(companion_id);
         Ok(self
@@ -762,7 +715,7 @@ impl Kernel {
         };
         let plans: Vec<TurnPlan> = targets
             .into_iter()
-            .map(|companion_id| record.plan(&self.inner, companion_id, &images))
+            .map(|companion_id| record.plan(companion_id, &images))
             .collect();
         // Only the plans a loop accepted may still answer, so this one lets go
         // before any of them is handed over.
@@ -826,7 +779,8 @@ impl Kernel {
             .await?)
     }
 
-    /// Writes what the person said into the timeline of everyone present.
+    /// Writes what the person said into the timeline of everyone present, and
+    /// tells every connection about it.
     async fn save_user_words(
         &self,
         client_id: &ClientId,
@@ -852,11 +806,13 @@ impl Kernel {
             created_at: now_iso8601(),
         };
         let witnesses = self.witnesses(client_id, targets);
-        Ok(self
+        let saved = self
             .inner
             .store
             .append_message(&message, &witnesses)
-            .await?)
+            .await?;
+        self.inner.with_state(|state| state.message_saved(&saved));
+        Ok(saved)
     }
 
     /// Stops one turn. A turn that is no longer running cannot be named here, so
@@ -867,8 +823,9 @@ impl Kernel {
             .with_state(|state| {
                 state
                     .active_turns()
+                    .into_iter()
                     .find(|turn| &turn.turn_id == turn_id)
-                    .map(|turn| turn.companion_id.clone())
+                    .map(|turn| turn.companion_id)
             })
             .ok_or_else(|| KernelError::not_found(format!("turn {turn_id}")))?;
         if self.send_order(
@@ -950,9 +907,8 @@ impl Kernel {
                 &CancellationToken::new(),
             )
             .await;
-        self.inner.emit(KernelEvent::HistoryErased {
-            companion_id: companion_id.cloned(),
-        });
+        self.inner
+            .with_state(|state| state.history_erased(companion_id));
         Ok(unfinished)
     }
 
@@ -1100,21 +1056,10 @@ struct StimulusRecord<'a> {
 }
 
 impl StimulusRecord<'_> {
-    fn plan(
-        &self,
-        inner: &Arc<KernelInner>,
-        companion_id: CompanionId,
-        images: &[ChatImage],
-    ) -> TurnPlan {
-        let presence_epoch = inner.with_state(|state| {
-            state
-                .residency_of(&companion_id)
-                .map_or(0, |residency| residency.presence_epoch)
-        });
+    fn plan(&self, companion_id: CompanionId, images: &[ChatImage]) -> TurnPlan {
         TurnPlan {
             companion_id,
             client_id: self.client_id.clone(),
-            presence_epoch,
             utterance_id: self.utterance_id.clone(),
             said: self.said.clone(),
             text: stimulus_text(self.stimulus, None),

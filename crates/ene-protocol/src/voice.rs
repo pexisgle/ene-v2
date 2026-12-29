@@ -233,8 +233,8 @@ pub enum ClientVoiceMessage {
 
 impl ClientVoiceMessage {
     /// The full wire frame for this message.
-    pub fn to_envelope(&self, id: Option<String>, seq: Option<u64>) -> anyhow::Result<RawEnvelope> {
-        envelope_of(self, id, seq)
+    pub fn to_envelope(&self, id: Option<String>) -> anyhow::Result<RawEnvelope> {
+        envelope_of(self, id)
     }
 
     /// Decodes a wire frame, rejecting unsupported versions with a typed
@@ -270,8 +270,8 @@ pub enum ServerVoiceMessage {
 
 impl ServerVoiceMessage {
     /// The full wire frame for this message.
-    pub fn to_envelope(&self, id: Option<String>, seq: Option<u64>) -> anyhow::Result<RawEnvelope> {
-        envelope_of(self, id, seq)
+    pub fn to_envelope(&self, id: Option<String>) -> anyhow::Result<RawEnvelope> {
+        envelope_of(self, id)
     }
 
     /// Decodes a wire frame, rejecting unsupported versions with a typed
@@ -335,7 +335,7 @@ mod tests {
     }
 
     fn round_trip_client(message: &ClientVoiceMessage, kind: &str) -> anyhow::Result<()> {
-        let envelope = message.to_envelope(Some("m".to_owned()), None)?;
+        let envelope = message.to_envelope(Some("m".to_owned()))?;
         assert_eq!(envelope.kind, kind);
         let text = serde_json::to_string(&envelope)?;
         let parsed: RawEnvelope = serde_json::from_str(&text)?;
@@ -344,7 +344,7 @@ mod tests {
     }
 
     fn round_trip_server(message: &ServerVoiceMessage, kind: &str) -> anyhow::Result<()> {
-        let envelope = message.to_envelope(None, Some(3))?;
+        let envelope = message.to_envelope(None)?;
         assert_eq!(envelope.kind, kind);
         let text = serde_json::to_string(&envelope)?;
         let parsed: RawEnvelope = serde_json::from_str(&text)?;
@@ -465,13 +465,12 @@ mod tests {
     #[test]
     fn segment_start_matches_the_doc_shape() -> anyhow::Result<()> {
         let message = ServerVoiceMessage::VoiceSegmentStart(segment_start_payload());
-        let envelope = message.to_envelope(None, Some(5))?;
+        let envelope = message.to_envelope(None)?;
         assert_eq!(
             serde_json::to_value(&envelope)?,
             json!({
                 "v": 1,
                 "type": "voice.segment_start",
-                "seq": 5,
                 "payload": {
                     "utterance_id": "utt_9",
                     "segment_id": 1,
@@ -499,7 +498,7 @@ mod tests {
             format: VoiceFormat::Opus,
             push_to_talk: true,
         });
-        let envelope = start.to_envelope(None, None)?;
+        let envelope = start.to_envelope(None)?;
         let payload = envelope.payload;
         assert_eq!(payload["format"], json!("opus"));
         let id = payload["utterance_id"]

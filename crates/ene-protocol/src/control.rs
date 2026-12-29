@@ -88,10 +88,6 @@ pub struct HelloPayload {
     pub auth: Option<HelloAuth>,
     pub client_id: ClientId,
     pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_seq: Option<u64>,
     #[serde(default)]
     pub watch_kinds: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,10 +198,9 @@ pub enum ClientControlMessage {
 }
 
 impl ClientControlMessage {
-    /// The full wire frame for this message, with an optional correlation id
-    /// and sequence number.
-    pub fn to_envelope(&self, id: Option<String>, seq: Option<u64>) -> anyhow::Result<RawEnvelope> {
-        envelope_of(self, id, seq)
+    /// The full wire frame for this message, with an optional correlation id.
+    pub fn to_envelope(&self, id: Option<String>) -> anyhow::Result<RawEnvelope> {
+        envelope_of(self, id)
     }
 
     /// Decodes a wire frame, rejecting unsupported versions with a typed
@@ -215,19 +210,11 @@ impl ClientControlMessage {
     }
 }
 
-/// How a connection was re-established.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WelcomeMode {
-    Resumed,
-    Snapshot,
-}
-
-/// The host's answer to `hello`.
+/// The host's answer to `hello`: a fresh session id, which a Voice WS names,
+/// and the protocol versions this host speaks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WelcomePayload {
     pub session_id: String,
-    pub mode: WelcomeMode,
     pub supported_versions: Vec<u32>,
 }
 
@@ -423,10 +410,15 @@ pub struct StateSnapshotPayload {
     pub host_version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_message_id: Option<MessageId>,
+    /// Moves on whenever messages disappear, so a client that missed one
+    /// knows to read its history again.
+    pub history_epoch: u64,
     #[serde(default)]
     pub companions: Vec<CompanionState>,
     #[serde(default)]
     pub presences: Vec<PresenceState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_floor_client_id: Option<ClientId>,
     #[serde(default)]
     pub nodes: Vec<NodeState>,
     #[serde(default)]
@@ -710,10 +702,9 @@ pub enum ServerControlMessage {
 }
 
 impl ServerControlMessage {
-    /// The full wire frame for this message, with an optional correlation id
-    /// and sequence number.
-    pub fn to_envelope(&self, id: Option<String>, seq: Option<u64>) -> anyhow::Result<RawEnvelope> {
-        envelope_of(self, id, seq)
+    /// The full wire frame for this message, with an optional correlation id.
+    pub fn to_envelope(&self, id: Option<String>) -> anyhow::Result<RawEnvelope> {
+        envelope_of(self, id)
     }
 
     /// Decodes a wire frame, rejecting unsupported versions with a typed
@@ -733,7 +724,7 @@ mod tests {
     use serde_json::json;
 
     fn round_trip_client(message: &ClientControlMessage, kind: &str) -> anyhow::Result<()> {
-        let envelope = message.to_envelope(Some("msg_1".to_owned()), None)?;
+        let envelope = message.to_envelope(Some("msg_1".to_owned()))?;
         assert_eq!(envelope.v, 1);
         assert_eq!(envelope.kind, kind);
         assert_eq!(envelope.id.as_deref(), Some("msg_1"));
@@ -745,10 +736,10 @@ mod tests {
     }
 
     fn round_trip_server(message: &ServerControlMessage, kind: &str) -> anyhow::Result<()> {
-        let envelope = message.to_envelope(None, Some(7))?;
+        let envelope = message.to_envelope(None)?;
         assert_eq!(envelope.v, 1);
         assert_eq!(envelope.kind, kind);
-        assert_eq!(envelope.seq, Some(7));
+        assert_eq!(envelope.id, None);
         let text = serde_json::to_string(&envelope)?;
         let parsed: RawEnvelope = serde_json::from_str(&text)?;
         let decoded = ServerControlMessage::from_envelope(parsed)?;
@@ -763,8 +754,6 @@ mod tests {
             }),
             client_id: ClientId::from("desk-main-01"),
             label: "My Windows PC".to_owned(),
-            session_id: Some("sess_1".to_owned()),
-            last_seq: Some(41),
             watch_kinds: vec!["window.focus".to_owned()],
             presence: Some(PresenceCaps {
                 audio: PresenceAudioCaps {
@@ -819,8 +808,6 @@ mod tests {
                 "auth": { "token": "secret" },
                 "client_id": "desk-main-01",
                 "label": "My Windows PC",
-                "session_id": "sess_1",
-                "last_seq": 41,
                 "watch_kinds": ["window.focus"],
                 "presence": {
                     "audio": { "input": true, "output": true, "interruptible": true },
@@ -941,7 +928,7 @@ mod tests {
             blob_ids: Vec::new(),
             local_only: true,
         });
-        let envelope = message.to_envelope(Some("client_msg_01J".to_owned()), None)?;
+        let envelope = message.to_envelope(Some("client_msg_01J".to_owned()))?;
         assert_eq!(
             serde_json::to_value(&envelope)?,
             json!({
@@ -969,6 +956,7 @@ mod tests {
         StateSnapshotPayload {
             host_version: 12,
             latest_message_id: Some(MessageId::from("msg_01J")),
+            history_epoch: 1_700_000_000_000,
             companions: vec![CompanionState {
                 companion_id: CompanionId::from("ene"),
                 name: "エネ".to_owned(),
@@ -981,6 +969,7 @@ mod tests {
                 active_companion_ids: vec![CompanionId::from("ene")],
                 connected: true,
             }],
+            voice_floor_client_id: Some(ClientId::from("desk-main-01")),
             nodes: vec![NodeState {
                 client_id: ClientId::from("desk-main-01"),
                 label: "My Windows PC".to_owned(),
@@ -1102,7 +1091,6 @@ mod tests {
         round_trip_server(
             &ServerControlMessage::Welcome(WelcomePayload {
                 session_id: "sess_1".to_owned(),
-                mode: WelcomeMode::Snapshot,
                 supported_versions: vec![1],
             }),
             "welcome",
@@ -1325,7 +1313,7 @@ mod tests {
         let accepted = ServerControlMessage::Reply(ReplyPayload::ok(StimulusAcceptedResult {
             utterance_id: UtteranceId::from("utt_01J"),
         })?);
-        let envelope = accepted.to_envelope(Some("client_msg_01J".to_owned()), None)?;
+        let envelope = accepted.to_envelope(Some("client_msg_01J".to_owned()))?;
         assert_eq!(
             serde_json::to_value(&envelope)?,
             json!({
@@ -1342,7 +1330,7 @@ mod tests {
             field: None,
             supported_versions: None,
         }));
-        let envelope = refused.to_envelope(Some("client_msg_01J".to_owned()), None)?;
+        let envelope = refused.to_envelope(Some("client_msg_01J".to_owned()))?;
         assert_eq!(
             serde_json::to_value(&envelope)?,
             json!({
@@ -1400,14 +1388,12 @@ mod tests {
             interrupted: false,
             created_at: "2026-01-01T00:00:00Z".to_owned(),
         };
-        let envelope =
-            ServerControlMessage::ChatMessage(user_message.clone()).to_envelope(None, Some(42))?;
+        let envelope = ServerControlMessage::ChatMessage(user_message.clone()).to_envelope(None)?;
         assert_eq!(
             serde_json::to_value(&envelope)?,
             json!({
                 "v": 1,
                 "type": "chat.message",
-                "seq": 42,
                 "payload": {
                     "id": "msg_01J",
                     "seq": 42,
@@ -1464,13 +1450,12 @@ mod tests {
                 }),
             }],
         };
-        let envelope = message.to_envelope(None, Some(9))?;
+        let envelope = message.to_envelope(None)?;
         assert_eq!(
             serde_json::to_value(&envelope)?,
             json!({
                 "v": 1,
                 "type": "watch.set",
-                "seq": 9,
                 "payload": {
                     "rules": [{
                         "watch_id": "w_01J",
@@ -1489,7 +1474,6 @@ mod tests {
             v: 2,
             kind: "ping".to_owned(),
             id: None,
-            seq: None,
             payload: serde_json::Value::Null,
         };
         let error = ClientControlMessage::from_envelope(bad_version).unwrap_err();
@@ -1505,7 +1489,6 @@ mod tests {
             v: 1,
             kind: "nope".to_owned(),
             id: None,
-            seq: None,
             payload: serde_json::Value::Null,
         };
         assert!(ServerControlMessage::from_envelope(unknown).is_err());

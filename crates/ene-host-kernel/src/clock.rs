@@ -14,6 +14,12 @@ pub fn today() -> String {
     now.get(..10).unwrap_or(now.as_str()).to_owned()
 }
 
+/// Now, as unix milliseconds: what the history epoch starts from, so a restart
+/// moves it on without a migration.
+pub fn now_millis() -> u64 {
+    u64::try_from(Timestamp::now().as_millisecond()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

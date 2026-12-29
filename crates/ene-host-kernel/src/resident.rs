@@ -11,7 +11,7 @@ use crate::{
     KernelInner, KernelResult,
     clock::now_iso8601,
     dialogue::{TurnEnd, TurnPlan, close_record, run_turn},
-    state::{ActiveTurn, CompanionCall, KernelEvent, TurnFailure, TurnPhase},
+    state::RunningTurn,
     stimulus_kind_name, stimulus_label, stimulus_text,
 };
 use ene_domain::{
@@ -20,6 +20,7 @@ use ene_domain::{
     types::{ErrorReason, Urgency},
 };
 use ene_plugin_abi::model::ChatImage;
+use ene_protocol::control::{ActiveTurnState, TurnFailure, TurnPhase};
 use ene_store::work::InboxRecord;
 use jiff::{SignedDuration, Timestamp};
 use std::{
@@ -55,10 +56,10 @@ pub(crate) enum Order {
     Inbox,
     /// Stops the running turn, or the one waiting to answer an utterance.
     Stop(StopTarget),
-    /// Moves the companion and answers what the move changed.
+    /// Moves the companion and answers the presence generation it left it at.
     Move {
         change: Move,
-        done: oneshot::Sender<KernelResult<CompanionCall>>,
+        done: oneshot::Sender<KernelResult<u64>>,
     },
     /// Stops for an erasure, answers when stopped, and waits to be let go.
     Pause {
@@ -255,35 +256,28 @@ impl Resident {
         resume.await.ok();
     }
 
-    /// Moves the companion, then writes the row, then tells the clients, so
-    /// memory and database move in one order.
-    async fn apply_move(
-        &mut self,
-        inner: &Arc<KernelInner>,
-        change: Move,
-    ) -> KernelResult<CompanionCall> {
+    /// Moves the companion, then writes the row, so memory and database move in
+    /// one order. The state sends the frames the move implies itself.
+    async fn apply_move(&mut self, inner: &Arc<KernelInner>, change: Move) -> KernelResult<u64> {
         let companion_id = &self.companion_id;
-        let (events, handoff, write) = match change {
+        let write = match change {
             Move::Call { client_id } => {
-                let call =
-                    inner.with_state(|state| state.call_companion(&client_id, companion_id))?;
-                (call.events, call.handoff, Some((Some(client_id), false)))
+                inner.with_state(|state| state.call_companion(&client_id, companion_id))?;
+                Some((Some(client_id), false))
             }
-            Move::Dismiss { client_id } => (
-                inner.with_state(|state| state.dismiss_companion(&client_id, companion_id))?,
-                None,
-                Some((None, true)),
-            ),
+            Move::Dismiss { client_id } => {
+                inner.with_state(|state| state.dismiss_companion(&client_id, companion_id))?;
+                Some((None, true))
+            }
             Move::PlaceIfUnheld { client_id } => {
-                let events = inner
+                let placed = inner
                     .with_state(|state| state.place_companion_if_unheld(&client_id, companion_id));
-                let write = (!events.is_empty()).then_some((Some(client_id), false));
-                (events, None, write)
+                placed.then_some((Some(client_id), false))
             }
             Move::Vacate { client_id } => {
                 let freed =
                     inner.with_state(|state| state.vacate_companion(&client_id, companion_id));
-                (Vec::new(), None, freed.then_some((None, false)))
+                freed.then_some((None, false))
             }
         };
         if let Some((client_id, dismissed)) = write
@@ -294,17 +288,11 @@ impl Resident {
         {
             tracing::warn!(%error, companion = %self.companion_id, "the companion presence was not saved");
         }
-        inner.emit_all(events.clone());
-        let presence_epoch = inner.with_state(|state| {
+        Ok(inner.with_state(|state| {
             state
                 .residency_of(companion_id)
                 .map_or(0, |residency| residency.presence_epoch)
-        });
-        Ok(CompanionCall {
-            presence_epoch,
-            events,
-            handoff,
-        })
+        }))
     }
 
     /// Applies the end of the turn this loop was running: what it left behind
@@ -322,8 +310,7 @@ impl Resident {
                 TurnEnd {
                     phase: TurnPhase::Failed,
                     failure: Some(TurnFailure {
-                        kind: ErrorReason::Internal,
-                        reason: BROKE_OFF.to_owned(),
+                        reason: ErrorReason::Internal,
                         retracted_text: None,
                     }),
                     spoke: false,
@@ -333,16 +320,7 @@ impl Resident {
         if !running.rows.is_empty() {
             self.settle_rows(&inner, &running, &end).await;
         }
-        let ended = inner.with_state(|state| {
-            state.end_turn(&running.turn_id);
-            state.push_event(KernelEvent::TurnState {
-                companion_id: self.companion_id.clone(),
-                turn_id: running.turn_id.clone(),
-                phase: end.phase,
-                failure: end.failure,
-            })
-        });
-        inner.emit_all(vec![ended]);
+        inner.with_state(|state| state.end_turn(&running.turn_id, end.phase, end.failure));
     }
 
     /// Clears the rows the turn delivered, or holds them for another try.
@@ -394,18 +372,25 @@ impl Resident {
         let input = plan.text.clone();
         let local_only = plan.local_only;
         let utterance_id = plan.utterance_id.clone();
-        let started = inner.with_state(|state| {
-            state.begin_turn(ActiveTurn {
-                turn_id: turn_id.clone(),
-                companion_id: self.companion_id.clone(),
-                origin_utterance_id: Some(utterance_id.clone()),
-                origin_client_id: Some(plan.client_id.clone()),
-                presence_epoch: plan.presence_epoch,
-                phase: TurnPhase::Thinking,
-                buffered_text: String::new(),
+        // Only a turn that answers the person's own words names their utterance
+        // and their device; a turn something else woke carries neither.
+        let said = plan.said.clone();
+        let (origin_utterance_id, origin_client_id) = match &said {
+            Some(_) => (Some(utterance_id.clone()), Some(plan.client_id.clone())),
+            None => (None, None),
+        };
+        inner.with_state(|state| {
+            state.begin_turn(RunningTurn {
+                state: ActiveTurnState {
+                    companion_id: self.companion_id.clone(),
+                    turn_id: turn_id.clone(),
+                    origin_utterance_id,
+                    phase: TurnPhase::Thinking,
+                    buffered_text: String::new(),
+                },
+                origin_client_id,
             })
         });
-        inner.emit_all(started);
         self.running = Some(Running {
             turn_id: turn_id.clone(),
             utterance_id,
@@ -436,11 +421,6 @@ impl Resident {
             .source_client_id
             .clone()
             .or_else(|| self.on_presence(inner))?;
-        let presence_epoch = inner.with_state(|state| {
-            state
-                .residency_of(&self.companion_id)
-                .map_or(0, |residency| residency.presence_epoch)
-        });
         let mut input = String::new();
         let mut images = Vec::new();
         let mut carried = Vec::new();
@@ -473,7 +453,6 @@ impl Resident {
             TurnPlan {
                 companion_id: self.companion_id.clone(),
                 client_id,
-                presence_epoch,
                 utterance_id: UtteranceId::new_uuid(),
                 said: None,
                 text: input,

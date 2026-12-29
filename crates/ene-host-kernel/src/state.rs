@@ -1,28 +1,44 @@
 //! The pure core state machine: clients, exclusive companion residency, active
-//! turns and the resumable event ring.
+//! turns and the frames every connection is told about.
 //!
-//! Every method here is synchronous, deterministic and does no IO, so the whole
-//! attention layer is testable in milliseconds. A transition returns the events
-//! it appended, and the same events stay in the ring so a reconnecting client
-//! can resume from `last_seq`. There is no arbitrary closure actor: callers
-//! drive [`CoreState`] through typed [`CoreCommand`]s or the named transitions.
+//! Every method here is synchronous and does no IO, so the whole attention
+//! layer is testable in milliseconds. A transition sends its own frames while
+//! the state lock is held, so the order a connection sees always equals the
+//! order the state went through. A connection that joins gets a snapshot, never
+//! the frames from before it.
 
+use crate::clock::now_millis;
 use crate::error::{KernelError, KernelResult};
 use ene_domain::{
     expression::Expression,
     id::{ClientId, CompanionId, TurnId, UtteranceId},
-    safety::{Stimulus, StimulusKind},
+    safety::{Attachment, Stimulus, StimulusKind},
     types::{BodyCatalog, ClientRole, ToolDef},
+};
+use ene_protocol::control::{
+    ActiveTurnState, ChatMessagePayload, MessageInput, PresenceState, ServerControlMessage,
+    TurnDeltaPayload, TurnExpressionPayload, TurnFailure, TurnPhase, TurnStatePayload,
+    TurnStreamPhase,
 };
 use ene_store::timeline::StoredMessage;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use tokio::sync::broadcast;
 
-/// How many resumed events the ring keeps before it asks for a snapshot.
-pub const EVENT_RING_CAPACITY: usize = 512;
+/// How many frames a connection may fall behind before it is asked to
+/// reconnect.
+pub const FRAME_CAPACITY: usize = 512;
 /// How many client messages are kept for a resend, so a host that runs for weeks
 /// never grows its memory with the messages it has already answered.
 pub const MAX_REMEMBERED_UTTERANCES: usize = 1_024;
+
+/// One frame the kernel sends, and the one connection that may see it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    /// The connection it is for; `None` means every connection.
+    pub to: Option<ClientId>,
+    pub message: ServerControlMessage,
+}
 
 /// What one connected client declares about its `presence` role.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -74,7 +90,6 @@ impl Default for NodeDeclaration {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClientHello {
     pub client_id: ClientId,
-    pub session_id: String,
     pub label: String,
     pub roles: Vec<ClientRole>,
     pub presence: Option<PresenceDeclaration>,
@@ -85,7 +100,6 @@ pub struct ClientHello {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConnectedPresence {
     pub client_id: ClientId,
-    pub session_id: String,
     pub label: String,
     pub audio_input: bool,
     pub audio_output: bool,
@@ -114,301 +128,150 @@ pub struct CompanionResidency {
     pub dismissed: bool,
 }
 
-/// The phase of a turn, as the person experiences it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnPhase {
-    QuickReply,
-    Thinking,
-    Speaking,
-    Completed,
-    Stopped,
-    Failed,
-    /// The turn stood aside for another companion. Nothing of it is recorded
-    /// in the timeline.
-    Yielded,
-}
-
-/// Which half of a reply a streamed delta belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeltaPhase {
-    QuickReply,
-    Main,
-}
-
-/// Why a turn ended without an answer.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnFailure {
-    /// The stable reason a client translates.
-    pub kind: ene_domain::types::ErrorReason,
-    /// One sentence for the log.
-    pub reason: String,
-    /// What to put back in the input box, when the message was taken back.
-    pub retracted_text: Option<String>,
-}
-
-/// One turn in flight.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ActiveTurn {
-    pub turn_id: TurnId,
-    pub companion_id: CompanionId,
-    pub origin_utterance_id: Option<UtteranceId>,
+/// One turn in flight: what the snapshot draws, plus the device the person
+/// spoke from, which only `turn.state` carries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunningTurn {
+    pub state: ActiveTurnState,
     pub origin_client_id: Option<ClientId>,
-    pub presence_epoch: u64,
-    pub phase: TurnPhase,
-    pub buffered_text: String,
-}
-
-/// A reply that was in flight when the person called its companion to another
-/// presence. The turn keeps running; this is what the new presence needs to
-/// draw the part already produced.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnHandoff {
-    pub turn_id: TurnId,
-    pub origin_utterance_id: Option<UtteranceId>,
-    /// The text the turn had already shown before it moved.
-    pub buffered_text: String,
-}
-
-/// What one `companion.call` changed: where the companion lives now and, when
-/// it was mid-reply, the turn that moved with it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CompanionCall {
-    pub presence_epoch: u64,
-    pub events: Vec<SequencedEvent>,
-    /// The turn that followed the companion, when one was running.
-    pub handoff: Option<TurnHandoff>,
-}
-
-/// One thing the host tells every connected client.
-///
-/// `ChatMessage` carries a whole stored message so a client can draw it without
-/// a second read; boxing it would allocate on every message and change the wire
-/// shape for no gain, since every event already travels through the ring and the
-/// broadcast channel by value.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq)]
-pub enum KernelEvent {
-    ClientConnected {
-        client_id: ClientId,
-        roles: Vec<ClientRole>,
-    },
-    ClientUpdated {
-        client_id: ClientId,
-        roles: Vec<ClientRole>,
-    },
-    ClientDisconnected {
-        client_id: ClientId,
-    },
-    CompanionPlaced {
-        companion_id: CompanionId,
-        presence_client_id: ClientId,
-        presence_epoch: u64,
-    },
-    CompanionDismissed {
-        companion_id: CompanionId,
-        presence_epoch: u64,
-    },
-    VoiceFloor {
-        client_id: Option<ClientId>,
-    },
-    TurnState {
-        companion_id: CompanionId,
-        turn_id: TurnId,
-        phase: TurnPhase,
-        failure: Option<TurnFailure>,
-    },
-    TurnDelta {
-        companion_id: CompanionId,
-        turn_id: TurnId,
-        phase: DeltaPhase,
-        text: String,
-    },
-    TurnExpression {
-        companion_id: CompanionId,
-        turn_id: TurnId,
-        expressions: Vec<Expression>,
-    },
-    ChatMessage {
-        message: StoredMessage,
-    },
-    HistoryErased {
-        companion_id: Option<CompanionId>,
-    },
-}
-
-/// One event with the delivery sequence a reconnecting client resumes from.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SequencedEvent {
-    pub seq: u64,
-    pub event: KernelEvent,
-}
-
-/// One typed transition of [`CoreState`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum CoreCommand {
-    ConnectClient(ClientHello),
-    UpdateClient(ClientHello),
-    DisconnectClient(ClientId),
-    CallCompanion {
-        client_id: ClientId,
-        companion_id: CompanionId,
-    },
-    DismissCompanion {
-        client_id: ClientId,
-        companion_id: CompanionId,
-    },
-    BeginTurn(ActiveTurn),
-    SetTurnPhase {
-        turn_id: TurnId,
-        phase: TurnPhase,
-    },
-    EndTurn(TurnId),
 }
 
 /// The pure core state: who is connected, where each companion lives, and which
 /// turns are in flight.
 #[derive(Debug)]
 pub struct CoreState {
-    session_id: String,
     presences: BTreeMap<ClientId, ConnectedPresence>,
     nodes: BTreeMap<ClientId, ConnectedNode>,
     residency: BTreeMap<CompanionId, CompanionResidency>,
     voice_floor_client_id: Option<ClientId>,
-    active_turns: BTreeMap<TurnId, ActiveTurn>,
+    active_turns: BTreeMap<TurnId, RunningTurn>,
     /// The client message each utterance id answers, oldest first, so a resend
     /// is recognised while the binding stays bounded.
     utterances: VecDeque<(String, UtteranceId)>,
-    event_seq: u64,
-    event_ring: VecDeque<SequencedEvent>,
+    /// Moves on whenever messages disappear, so a client that missed one knows
+    /// to read its history again.
+    history_epoch: u64,
+    frames: broadcast::Sender<Frame>,
 }
 
 impl CoreState {
-    /// An empty state for one host session.
-    pub fn new(session_id: impl Into<String>) -> Self {
+    /// An empty state, sending its frames on `frames`. The epoch starts from
+    /// the clock, so a restart moves it on without a migration.
+    pub fn new(frames: broadcast::Sender<Frame>) -> Self {
         Self {
-            session_id: session_id.into(),
             presences: BTreeMap::new(),
             nodes: BTreeMap::new(),
             residency: BTreeMap::new(),
             voice_floor_client_id: None,
             active_turns: BTreeMap::new(),
             utterances: VecDeque::new(),
-            event_seq: 0,
-            event_ring: VecDeque::new(),
+            history_epoch: now_millis(),
+            frames,
         }
     }
 
-    /// The host session a resumable `last_seq` belongs to.
-    pub fn session_id(&self) -> &str {
-        &self.session_id
+    /// The epoch of the history: it moves on whenever messages disappear.
+    pub fn history_epoch(&self) -> u64 {
+        self.history_epoch
     }
 
-    /// The newest delivered sequence.
-    pub fn last_seq(&self) -> u64 {
-        self.event_seq
+    /// A receiver for the frames from now on.
+    pub fn frames(&self) -> broadcast::Receiver<Frame> {
+        self.frames.subscribe()
     }
 
-    /// Applies one typed command and answers the events it appended.
-    pub fn apply(&mut self, command: CoreCommand) -> KernelResult<Vec<SequencedEvent>> {
-        match command {
-            CoreCommand::ConnectClient(hello) => Ok(self.connect_client(&hello)),
-            CoreCommand::UpdateClient(hello) => Ok(self.update_client(&hello)),
-            CoreCommand::DisconnectClient(client_id) => Ok(self.disconnect_client(&client_id)),
-            CoreCommand::CallCompanion {
-                client_id,
-                companion_id,
-            } => self
-                .call_companion(&client_id, &companion_id)
-                .map(|call| call.events),
-            CoreCommand::DismissCompanion {
-                client_id,
-                companion_id,
-            } => self.dismiss_companion(&client_id, &companion_id),
-            CoreCommand::BeginTurn(turn) => Ok(self.begin_turn(turn)),
-            CoreCommand::SetTurnPhase { turn_id, phase } => {
-                Ok(self.set_turn_phase(&turn_id, phase))
-            }
-            CoreCommand::EndTurn(turn_id) => {
-                self.end_turn(&turn_id);
-                Ok(Vec::new())
-            }
+    /// Sends one frame to the connection it is for.
+    fn send(&self, to: Option<ClientId>, message: ServerControlMessage) {
+        if self.frames.send(Frame { to, message }).is_err() {
+            tracing::debug!("no connection is listening for kernel frames");
         }
+    }
+
+    /// Sends one frame to every connection.
+    pub fn announce(&self, message: ServerControlMessage) {
+        self.send(None, message);
+    }
+
+    /// Every connected presence with the companions it currently holds.
+    pub fn presence_states(&self) -> Vec<PresenceState> {
+        self.presences
+            .values()
+            .map(|presence| PresenceState {
+                client_id: presence.client_id.clone(),
+                label: presence.label.clone(),
+                roles: self.roles_of(&presence.client_id),
+                active_companion_ids: self.companions_on(&presence.client_id),
+                connected: true,
+            })
+            .collect()
+    }
+
+    /// Tells every connection where the companions and the voice floor are.
+    pub fn send_presences(&self) {
+        self.send(
+            None,
+            ServerControlMessage::StatePresences {
+                presences: self.presence_states(),
+                voice_floor_client_id: self.voice_floor_client_id.clone(),
+            },
+        );
     }
 
     /// Registers what a client declares. A reconnect never takes a companion
     /// away from the presence the person last called it to.
-    pub fn connect_client(&mut self, hello: &ClientHello) -> Vec<SequencedEvent> {
-        let client_id = hello.client_id.clone();
-        let mut events = Vec::new();
+    pub fn connect_client(&mut self, hello: &ClientHello) {
         self.store_presence(hello);
         self.store_node(hello);
-        events.push(self.push_event(KernelEvent::ClientConnected {
-            client_id: client_id.clone(),
-            roles: hello.roles.clone(),
-        }));
         if hello.presence.is_some() {
-            events.extend(self.refresh_voice_floor());
+            self.refresh_voice_floor();
         }
-        events
+        self.send_presences();
     }
 
     /// Replaces what a connected client declares. The companion stays where it
     /// is: only `companion.call` moves it.
-    pub fn update_client(&mut self, hello: &ClientHello) -> Vec<SequencedEvent> {
-        let client_id = hello.client_id.clone();
+    pub fn update_client(&mut self, hello: &ClientHello) {
         self.store_presence(hello);
         self.store_node(hello);
-        let mut events = vec![self.push_event(KernelEvent::ClientUpdated {
-            client_id: client_id.clone(),
-            roles: hello.roles.clone(),
-        })];
         if hello
             .presence
             .as_ref()
             .is_none_or(|body| !body.audio_output)
         {
-            events.extend(self.refresh_voice_floor());
+            self.refresh_voice_floor();
         }
-        events
+        self.send_presences();
     }
 
     /// Forgets a client. The companions that were on it keep their timeline and
     /// become placeable again, without being dismissed.
-    pub fn disconnect_client(&mut self, client_id: &ClientId) -> Vec<SequencedEvent> {
+    pub fn disconnect_client(&mut self, client_id: &ClientId) {
         self.presences.remove(client_id);
         self.nodes.remove(client_id);
-        let mut events = vec![self.push_event(KernelEvent::ClientDisconnected {
-            client_id: client_id.clone(),
-        })];
-        events.extend(self.refresh_voice_floor());
-        events
+        self.refresh_voice_floor();
+        self.send_presences();
     }
 
-    /// Gives one companion that no presence holds to this presence.
+    /// Gives one companion that no presence holds to this presence, answering
+    /// whether it moved.
     pub fn place_companion_if_unheld(
         &mut self,
         client_id: &ClientId,
         companion_id: &CompanionId,
-    ) -> Vec<SequencedEvent> {
+    ) -> bool {
         if !self.presences.contains_key(client_id) {
-            return Vec::new();
+            return false;
         }
         let Some(residency) = self.residency.get_mut(companion_id) else {
-            return Vec::new();
+            return false;
         };
         if residency.presence_client_id.is_some() || residency.dismissed {
-            return Vec::new();
+            return false;
         }
         residency.presence_client_id = Some(client_id.clone());
         residency.presence_epoch = residency.presence_epoch.saturating_add(1);
-        let presence_epoch = residency.presence_epoch;
-        vec![self.push_event(KernelEvent::CompanionPlaced {
-            companion_id: companion_id.clone(),
-            presence_client_id: client_id.clone(),
-            presence_epoch,
-        })]
+        self.send_presences();
+        true
     }
 
     /// Frees one companion from a presence that went away, answering whether it
@@ -421,19 +284,21 @@ impl CoreState {
             return false;
         }
         residency.presence_client_id = None;
+        self.send_presences();
         true
     }
 
-    /// Moves a companion to the presence the person just called it to.
+    /// Moves a companion to the presence the person just called it to, and
+    /// answers the new presence generation.
     ///
     /// A reply already in flight is never cut short: the turn continues on the
-    /// new presence, with its epoch moved over, and the part it had already
-    /// shown is handed back so the new presence can draw it.
+    /// new presence, which is told to clear its display and draw the part
+    /// already produced.
     pub fn call_companion(
         &mut self,
         client_id: &ClientId,
         companion_id: &CompanionId,
-    ) -> KernelResult<CompanionCall> {
+    ) -> KernelResult<u64> {
         if !self.presences.contains_key(client_id) {
             return Err(KernelError::forbidden(format!(
                 "{client_id} holds no presence role"
@@ -444,35 +309,50 @@ impl CoreState {
         residency.dismissed = false;
         residency.presence_epoch = residency.presence_epoch.saturating_add(1);
         let epoch = residency.presence_epoch;
-        let handoff = self.move_active_turn(companion_id, epoch);
-        Ok(CompanionCall {
-            presence_epoch: epoch,
-            events: vec![self.push_event(KernelEvent::CompanionPlaced {
-                companion_id: companion_id.clone(),
-                presence_client_id: client_id.clone(),
-                presence_epoch: epoch,
-            })],
-            handoff,
-        })
+        self.send_presences();
+        self.draw_running_turn(client_id, companion_id);
+        Ok(epoch)
     }
 
-    /// Points a running turn at the presence its companion just moved to and
-    /// answers what the new presence must be told, when a turn was running.
-    fn move_active_turn(
-        &mut self,
-        companion_id: &CompanionId,
-        presence_epoch: u64,
-    ) -> Option<TurnHandoff> {
-        let turn = self
+    /// Draws on the presence that just received a companion what its running
+    /// turn had already shown: the display is cleared first, then the text so
+    /// far, so the new device ends up with exactly the reply being written.
+    fn draw_running_turn(&self, client_id: &ClientId, companion_id: &CompanionId) {
+        let Some(turn) = self
             .active_turns
-            .values_mut()
-            .find(|turn| &turn.companion_id == companion_id)?;
-        turn.presence_epoch = presence_epoch;
-        Some(TurnHandoff {
-            turn_id: turn.turn_id.clone(),
-            origin_utterance_id: turn.origin_utterance_id.clone(),
-            buffered_text: turn.buffered_text.clone(),
-        })
+            .values()
+            .find(|turn| &turn.state.companion_id == companion_id)
+        else {
+            return;
+        };
+        let turn_id = turn.state.turn_id.clone();
+        let origin_utterance_id = turn.state.origin_utterance_id.clone();
+        let buffered_text = turn.state.buffered_text.clone();
+        self.send(
+            Some(client_id.clone()),
+            ServerControlMessage::TurnDelta(TurnDeltaPayload {
+                companion_id: companion_id.clone(),
+                turn_id: turn_id.clone(),
+                origin_utterance_id: origin_utterance_id.clone(),
+                phase: TurnStreamPhase::Main,
+                text: String::new(),
+                cleared: true,
+            }),
+        );
+        if buffered_text.is_empty() {
+            return;
+        }
+        self.send(
+            Some(client_id.clone()),
+            ServerControlMessage::TurnDelta(TurnDeltaPayload {
+                companion_id: companion_id.clone(),
+                turn_id,
+                origin_utterance_id,
+                phase: TurnStreamPhase::Main,
+                text: buffered_text,
+                cleared: false,
+            }),
+        );
     }
 
     /// Puts a companion to rest: it appears on no presence until called again.
@@ -480,7 +360,7 @@ impl CoreState {
         &mut self,
         client_id: &ClientId,
         companion_id: &CompanionId,
-    ) -> KernelResult<Vec<SequencedEvent>> {
+    ) -> KernelResult<u64> {
         let residency = self.residency.entry(companion_id.clone()).or_default();
         if residency.presence_client_id.as_ref() != Some(client_id) {
             return Err(KernelError::conflict(format!(
@@ -491,13 +371,11 @@ impl CoreState {
         residency.dismissed = true;
         residency.presence_epoch = residency.presence_epoch.saturating_add(1);
         let epoch = residency.presence_epoch;
-        Ok(vec![self.push_event(KernelEvent::CompanionDismissed {
-            companion_id: companion_id.clone(),
-            presence_epoch: epoch,
-        })])
+        self.send_presences();
+        Ok(epoch)
     }
 
-    /// Sets where a companion lives without emitting an event, for loading the
+    /// Sets where a companion lives without sending anything, for loading the
     /// stored state at startup.
     pub fn set_residency(
         &mut self,
@@ -519,11 +397,6 @@ impl CoreState {
     /// Where one companion lives now.
     pub fn residency_of(&self, companion_id: &CompanionId) -> Option<&CompanionResidency> {
         self.residency.get(companion_id)
-    }
-
-    /// Forgets a companion that was deleted.
-    pub fn forget_companion(&mut self, companion_id: &CompanionId) {
-        self.residency.remove(companion_id);
     }
 
     /// The companions currently shown on one presence, in id order.
@@ -579,6 +452,39 @@ impl CoreState {
     /// The presence whose voice output currently has the floor.
     pub fn voice_floor_client_id(&self) -> Option<&ClientId> {
         self.voice_floor_client_id.as_ref()
+    }
+
+    /// Forgets a companion that was deleted, and tells every connection that
+    /// its history is gone.
+    pub fn delete_companion(&mut self, companion_id: &CompanionId) {
+        self.residency.remove(companion_id);
+        self.history_erased(Some(companion_id));
+        self.send_presences();
+    }
+
+    /// Moves the history epoch on and tells every connection what was erased.
+    pub fn history_erased(&mut self, companion_id: Option<&CompanionId>) {
+        self.history_epoch = self.history_epoch.saturating_add(1);
+        self.send(
+            None,
+            ServerControlMessage::HistoryErased {
+                companion_id: companion_id.cloned(),
+            },
+        );
+    }
+
+    /// Moves the history epoch on for a retraction; the failed turn already
+    /// carries the text it took back.
+    pub fn message_retracted(&mut self) {
+        self.history_epoch = self.history_epoch.saturating_add(1);
+    }
+
+    /// Tells every connection about one confirmed message.
+    pub fn message_saved(&self, message: &StoredMessage) {
+        self.send(
+            None,
+            ServerControlMessage::ChatMessage(chat_payload(message)),
+        );
     }
 
     /// Enforces the sender rules of `docs/api.md` 3-4: a paired client may only
@@ -639,42 +545,6 @@ impl CoreState {
         Ok(())
     }
 
-    /// The events a reconnecting client still needs, or `None` when the ring no
-    /// longer covers `last_seq` and a snapshot is the honest answer.
-    pub fn events_since(&self, session_id: &str, last_seq: u64) -> Option<Vec<SequencedEvent>> {
-        if session_id != self.session_id {
-            return None;
-        }
-        if last_seq >= self.event_seq {
-            return Some(Vec::new());
-        }
-        let oldest = self.event_ring.front()?.seq;
-        if last_seq.saturating_add(1) < oldest {
-            return None;
-        }
-        Some(
-            self.event_ring
-                .iter()
-                .filter(|event| event.seq > last_seq)
-                .cloned()
-                .collect(),
-        )
-    }
-
-    /// Appends one event to the ring and answers it with its sequence.
-    pub fn push_event(&mut self, event: KernelEvent) -> SequencedEvent {
-        self.event_seq = self.event_seq.saturating_add(1);
-        let sequenced = SequencedEvent {
-            seq: self.event_seq,
-            event,
-        };
-        if self.event_ring.len() == EVENT_RING_CAPACITY {
-            self.event_ring.pop_front();
-        }
-        self.event_ring.push_back(sequenced.clone());
-        sequenced
-    }
-
     /// Records which turn answers one client message, so a resend is accepted
     /// once and the same utterance id comes back. The oldest binding is dropped
     /// once the queue is full: a resend that arrives after a thousand further
@@ -694,57 +564,91 @@ impl CoreState {
             .find_map(|(id, utterance_id)| (id == client_msg_id).then_some(utterance_id))
     }
 
-    /// Registers a turn that is starting.
-    pub fn begin_turn(&mut self, turn: ActiveTurn) -> Vec<SequencedEvent> {
-        let (companion_id, turn_id, phase) =
-            (turn.companion_id.clone(), turn.turn_id.clone(), turn.phase);
-        self.active_turns.insert(turn_id.clone(), turn);
-        vec![self.push_event(KernelEvent::TurnState {
-            companion_id,
-            turn_id,
-            phase,
-            failure: None,
-        })]
+    /// Registers a turn that is starting, and tells every connection it began.
+    pub fn begin_turn(&mut self, turn: RunningTurn) {
+        let message = ServerControlMessage::TurnState(turn_state(&turn, None));
+        self.active_turns.insert(turn.state.turn_id.clone(), turn);
+        self.send(None, message);
     }
 
     /// Moves a running turn to its next phase.
-    pub fn set_turn_phase(&mut self, turn_id: &TurnId, phase: TurnPhase) -> Vec<SequencedEvent> {
+    pub fn set_turn_phase(&mut self, turn_id: &TurnId, phase: TurnPhase) {
         let Some(turn) = self.active_turns.get_mut(turn_id) else {
-            return Vec::new();
+            return;
         };
-        turn.phase = phase;
-        let companion_id = turn.companion_id.clone();
-        vec![self.push_event(KernelEvent::TurnState {
-            companion_id,
+        turn.state.phase = phase;
+        let message = ServerControlMessage::TurnState(turn_state(turn, None));
+        self.send(None, message);
+    }
+
+    /// Appends what a turn just wrote and sends it to the presence its companion
+    /// is on, if any.
+    pub fn turn_text(&mut self, turn_id: &TurnId, phase: TurnStreamPhase, text: &str) {
+        let Some(turn) = self.active_turns.get_mut(turn_id) else {
+            return;
+        };
+        turn.state.buffered_text.push_str(text);
+        let message = TurnDeltaPayload {
+            companion_id: turn.state.companion_id.clone(),
             turn_id: turn_id.clone(),
+            origin_utterance_id: turn.state.origin_utterance_id.clone(),
             phase,
-            failure: None,
-        })]
+            text: text.to_owned(),
+            cleared: false,
+        };
+        self.send(self.holder(&message.companion_id), {
+            ServerControlMessage::TurnDelta(message)
+        });
     }
 
-    /// Records already-shown text of a running turn, so a client resuming a
-    /// snapshot can draw it.
-    pub fn buffer_turn_text(&mut self, turn_id: &TurnId, text: &str) {
-        if let Some(turn) = self.active_turns.get_mut(turn_id) {
-            turn.buffered_text.push_str(text);
-        }
+    /// Sends the expressions a turn just played to the presence its companion
+    /// is on, if any.
+    pub fn turn_expressions(&mut self, turn_id: &TurnId, expressions: Vec<Expression>) {
+        let Some(turn) = self.active_turns.get(turn_id) else {
+            return;
+        };
+        let message = TurnExpressionPayload {
+            companion_id: turn.state.companion_id.clone(),
+            turn_id: turn_id.clone(),
+            origin_utterance_id: turn.state.origin_utterance_id.clone(),
+            expressions,
+        };
+        self.send(self.holder(&message.companion_id), {
+            ServerControlMessage::TurnExpression(message)
+        });
     }
 
-    /// Removes a finished turn.
-    pub fn end_turn(&mut self, turn_id: &TurnId) -> Option<ActiveTurn> {
-        self.active_turns.remove(turn_id)
+    /// Ends a running turn and sends its last state in the same transition.
+    pub fn end_turn(&mut self, turn_id: &TurnId, phase: TurnPhase, failure: Option<TurnFailure>) {
+        let Some(mut turn) = self.active_turns.remove(turn_id) else {
+            return;
+        };
+        turn.state.phase = phase;
+        self.send(
+            None,
+            ServerControlMessage::TurnState(turn_state(&turn, failure)),
+        );
     }
 
     /// The turn one companion is answering right now.
-    pub fn active_turn_for(&self, companion_id: &CompanionId) -> Option<&ActiveTurn> {
+    pub fn active_turn_for(&self, companion_id: &CompanionId) -> Option<&ActiveTurnState> {
         self.active_turns
             .values()
-            .find(|turn| &turn.companion_id == companion_id)
+            .find(|turn| &turn.state.companion_id == companion_id)
+            .map(|turn| &turn.state)
     }
 
     /// Every turn in flight, in turn id order.
-    pub fn active_turns(&self) -> impl Iterator<Item = &ActiveTurn> {
-        self.active_turns.values()
+    pub fn active_turns(&self) -> Vec<ActiveTurnState> {
+        self.active_turns
+            .values()
+            .map(|turn| turn.state.clone())
+            .collect()
+    }
+
+    /// The presence one companion is drawn on right now.
+    fn holder(&self, companion_id: &CompanionId) -> Option<ClientId> {
+        self.residency.get(companion_id)?.presence_client_id.clone()
     }
 
     fn store_presence(&mut self, hello: &ClientHello) {
@@ -756,7 +660,6 @@ impl CoreState {
             hello.client_id.clone(),
             ConnectedPresence {
                 client_id: hello.client_id.clone(),
-                session_id: hello.session_id.clone(),
                 label: hello.label.clone(),
                 audio_input: declaration.audio_input,
                 audio_output: declaration.audio_output,
@@ -786,26 +689,72 @@ impl CoreState {
         );
     }
 
-    fn refresh_voice_floor(&mut self) -> Vec<SequencedEvent> {
+    fn refresh_voice_floor(&mut self) {
         let current_is_audible = self
             .voice_floor_client_id
             .as_ref()
             .and_then(|client_id| self.presences.get(client_id))
             .is_some_and(|presence| presence.audio_output);
         if current_is_audible {
-            return Vec::new();
+            return;
         }
-        let next = self
+        self.voice_floor_client_id = self
             .presences
             .values()
             .find(|presence| presence.audio_output)
             .map(|presence| presence.client_id.clone());
-        if next == self.voice_floor_client_id {
-            return Vec::new();
-        }
-        self.voice_floor_client_id = next.clone();
-        vec![self.push_event(KernelEvent::VoiceFloor { client_id: next })]
     }
+}
+
+/// The `turn.state` frame one running turn is shown as. The utterance and the
+/// device are carried only when the turn answers the person's own words.
+fn turn_state(turn: &RunningTurn, failure: Option<TurnFailure>) -> TurnStatePayload {
+    TurnStatePayload {
+        companion_id: turn.state.companion_id.clone(),
+        turn_id: turn.state.turn_id.clone(),
+        origin_utterance_id: turn.state.origin_utterance_id.clone(),
+        origin_client_id: turn.origin_client_id.clone(),
+        phase: turn.state.phase,
+        failure,
+    }
+}
+
+/// One message as both the live stream and `/v1/history` name it.
+pub fn chat_payload(message: &StoredMessage) -> ChatMessagePayload {
+    ChatMessagePayload {
+        id: message.id.clone(),
+        seq: u64::try_from(message.seq).unwrap_or_default(),
+        speaker_kind: message.speaker_kind,
+        companion_id: message.companion_id.clone(),
+        speaker_name: Some(message.speaker_name.clone()).filter(|name| !name.is_empty()),
+        turn_id: message.turn_id.clone(),
+        // The stored message keeps the full cause in its turn record; the
+        // heading it shows above the text is not one of the columns here.
+        cause: None,
+        origin_utterance_id: message.origin_utterance_id.clone(),
+        origin_client_id: message.origin_client_id.clone(),
+        witness_companion_ids: message.witness_companion_ids.clone(),
+        input: message.input.as_deref().and_then(message_input),
+        text: message.text.clone(),
+        attachments: attachments_of(&message.attachments_json),
+        interrupted: message.interrupted,
+        created_at: message.created_at.clone(),
+    }
+}
+
+/// How the person's message reached the host, when the column says it.
+fn message_input(input: &str) -> Option<MessageInput> {
+    match input {
+        "typed" => Some(MessageInput::Typed),
+        "voice" => Some(MessageInput::Voice),
+        _ => None,
+    }
+}
+
+/// The attachments one stored row carries, or none when the column is not a
+/// list this host understands.
+fn attachments_of(attachments_json: &str) -> Vec<Attachment> {
+    serde_json::from_str(attachments_json).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -813,10 +762,15 @@ mod tests {
     use super::*;
     use ene_domain::types::Urgency;
 
+    /// A state and the frames it sends.
+    fn state() -> (CoreState, broadcast::Receiver<Frame>) {
+        let (frames, receiver) = broadcast::channel(64);
+        (CoreState::new(frames), receiver)
+    }
+
     fn hello(client_id: &str) -> ClientHello {
         ClientHello {
             client_id: ClientId::from(client_id),
-            session_id: "session-1".to_owned(),
             label: client_id.to_owned(),
             roles: vec![ClientRole::Presence],
             presence: Some(PresenceDeclaration::default()),
@@ -847,9 +801,18 @@ mod tests {
         (residency.presence_client_id.clone(), residency.dismissed)
     }
 
+    /// Every frame waiting on the channel, in the order they were sent.
+    fn drained(receiver: &mut broadcast::Receiver<Frame>) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        while let Ok(frame) = receiver.try_recv() {
+            frames.push(frame);
+        }
+        frames
+    }
+
     #[test]
     fn a_called_companion_moves_and_never_splits() {
-        let mut state = CoreState::new("s");
+        let (mut state, mut frames) = state();
         state.set_residency(
             CompanionId::from("ene"),
             Some(ClientId::from("desk")),
@@ -858,29 +821,34 @@ mod tests {
         );
         state.connect_client(&hello("desk"));
         state.connect_client(&hello("phone"));
+        drained(&mut frames);
 
         assert_eq!(state.companions_on(&ClientId::from("phone")), Vec::new());
-        let events = state
+        let epoch = state
             .call_companion(&ClientId::from("phone"), &CompanionId::from("ene"))
-            .expect("presence may call")
-            .events;
-        assert!(matches!(
-            events[0].event,
-            KernelEvent::CompanionPlaced {
-                presence_epoch: 2,
-                ..
-            }
-        ));
+            .expect("presence may call");
+        assert_eq!(epoch, 2);
         assert_eq!(state.companions_on(&ClientId::from("desk")), Vec::new());
         assert_eq!(
             state.companions_on(&ClientId::from("phone")),
             vec![CompanionId::from("ene")]
         );
+
+        let sent = drained(&mut frames);
+        assert!(
+            sent.iter().any(|frame| matches!(
+                &frame.message,
+                ServerControlMessage::StatePresences { presences, .. }
+                    if presences.iter().any(|presence| presence.client_id == ClientId::from("phone")
+                        && presence.active_companion_ids == vec![CompanionId::from("ene")])
+            )),
+            "the move is told to every connection: {sent:#?}"
+        );
     }
 
     #[test]
     fn reconnecting_never_steals_a_companion() {
-        let mut state = CoreState::new("s");
+        let (mut state, _frames) = state();
         state.set_residency(
             CompanionId::from("ene"),
             Some(ClientId::from("phone")),
@@ -888,7 +856,9 @@ mod tests {
             false,
         );
         state.connect_client(&hello("desk"));
-        state.place_companion_if_unheld(&ClientId::from("desk"), &CompanionId::from("ene"));
+        assert!(
+            !state.place_companion_if_unheld(&ClientId::from("desk"), &CompanionId::from("ene"))
+        );
 
         assert_eq!(state.companions_on(&ClientId::from("desk")), Vec::new());
         assert_eq!(holds(&state, "ene"), (Some(ClientId::from("phone")), false));
@@ -896,7 +866,7 @@ mod tests {
 
     #[test]
     fn an_unheld_companion_lands_on_the_next_presence() {
-        let mut state = CoreState::new("s");
+        let (mut state, _frames) = state();
         state.set_residency(CompanionId::from("ene"), None, 2, false);
         state.set_residency(
             CompanionId::from("shizuku"),
@@ -905,12 +875,13 @@ mod tests {
             false,
         );
         state.connect_client(&hello("desk"));
-        for companion_id in ["ene", "shizuku"] {
-            state.place_companion_if_unheld(
-                &ClientId::from("desk"),
-                &CompanionId::from(companion_id),
-            );
-        }
+        assert!(
+            state.place_companion_if_unheld(&ClientId::from("desk"), &CompanionId::from("ene"))
+        );
+        assert!(
+            !state
+                .place_companion_if_unheld(&ClientId::from("desk"), &CompanionId::from("shizuku"))
+        );
 
         assert_eq!(
             state.companions_on(&ClientId::from("desk")),
@@ -926,14 +897,16 @@ mod tests {
 
     #[test]
     fn a_node_only_client_holds_no_companion() {
-        let mut state = CoreState::new("s");
+        let (mut state, _frames) = state();
         state.set_residency(CompanionId::from("ene"), None, 0, false);
         let mut node = hello("raspi");
         node.presence = None;
         node.node = Some(NodeDeclaration::default());
         node.roles = vec![ClientRole::Node];
         state.connect_client(&node);
-        state.place_companion_if_unheld(&ClientId::from("raspi"), &CompanionId::from("ene"));
+        assert!(
+            !state.place_companion_if_unheld(&ClientId::from("raspi"), &CompanionId::from("ene"))
+        );
 
         assert_eq!(state.presences().count(), 0);
         assert_eq!(
@@ -946,7 +919,7 @@ mod tests {
 
     #[test]
     fn dismissing_keeps_a_companion_off_every_presence_until_called() {
-        let mut state = CoreState::new("s");
+        let (mut state, _frames) = state();
         state.set_residency(
             CompanionId::from("ene"),
             Some(ClientId::from("desk")),
@@ -955,16 +928,10 @@ mod tests {
         );
         state.connect_client(&hello("desk"));
 
-        let events = state
+        let epoch = state
             .dismiss_companion(&ClientId::from("desk"), &CompanionId::from("ene"))
             .expect("the holder may dismiss");
-        assert!(matches!(
-            events[0].event,
-            KernelEvent::CompanionDismissed {
-                presence_epoch: 2,
-                ..
-            }
-        ));
+        assert_eq!(epoch, 2);
         assert_eq!(holds(&state, "ene"), (None, true));
 
         state.connect_client(&hello("phone"));
@@ -987,7 +954,7 @@ mod tests {
 
     #[test]
     fn a_dismissed_companion_cannot_be_dismissed_by_a_stranger() {
-        let mut state = CoreState::new("s");
+        let (mut state, _frames) = state();
         state.connect_client(&hello("desk"));
         state.connect_client(&hello("phone"));
         let error = state
@@ -998,7 +965,7 @@ mod tests {
 
     #[test]
     fn disconnecting_frees_the_companion_without_dismissing_it() {
-        let mut state = CoreState::new("s");
+        let (mut state, _frames) = state();
         state.set_residency(
             CompanionId::from("ene"),
             Some(ClientId::from("desk")),
@@ -1021,7 +988,7 @@ mod tests {
 
     #[test]
     fn the_voice_floor_falls_to_another_audible_presence() {
-        let mut state = CoreState::new("s");
+        let (mut state, _frames) = state();
         let mut desk = hello("desk");
         desk.presence = Some(PresenceDeclaration {
             audio_output: true,
@@ -1042,29 +1009,29 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_resumes_inside_its_window_and_asks_for_a_snapshot_outside() {
-        let mut state = CoreState::new("s1");
-        for index in 0..(EVENT_RING_CAPACITY + 4) {
-            state.push_event(KernelEvent::ClientDisconnected {
-                client_id: ClientId::from(format!("c{index}")),
-            });
-        }
-        assert_eq!(state.last_seq(), 516);
+    fn the_erasure_moves_the_history_epoch_and_names_what_went() {
+        let (mut state, mut frames) = state();
+        let start = state.history_epoch();
+        assert!(start > 1_600_000_000_000, "the epoch starts from the clock");
 
-        let oldest = 516 - EVENT_RING_CAPACITY as u64;
-        assert!(state.events_since("s1", oldest).is_some());
-        assert!(state.events_since("s1", oldest - 1).is_none());
-        assert!(state.events_since("another-session", 516).is_none());
+        state.history_erased(Some(&CompanionId::from("ene")));
+        assert_eq!(state.history_epoch(), start + 1);
+        state.message_retracted();
+        assert_eq!(state.history_epoch(), start + 2);
 
-        let resumed = state.events_since("s1", 515).expect("still covered");
-        assert_eq!(resumed.len(), 1);
-        assert_eq!(resumed[0].seq, 516);
-        assert_eq!(state.events_since("s1", 516), Some(Vec::new()));
+        let sent = drained(&mut frames);
+        assert_eq!(sent.len(), 1, "a retraction only moves the epoch");
+        assert!(matches!(
+            &sent[0].message,
+            ServerControlMessage::HistoryErased {
+                companion_id: Some(companion_id)
+            } if companion_id.as_str() == "ene"
+        ));
     }
 
     #[test]
     fn stimulus_kinds_are_checked_against_the_sender_role() {
-        let mut state = CoreState::new("s");
+        let (mut state, _frames) = state();
         state.connect_client(&hello("desk"));
         let presence = ClientId::from("desk");
         assert!(
@@ -1110,7 +1077,7 @@ mod tests {
 
     #[test]
     fn only_the_host_may_send_the_kinds_a_client_does_not_speak() {
-        let mut state = CoreState::new("s");
+        let (mut state, _frames) = state();
         state.connect_client(&hello("desk"));
         let client = ClientId::from("desk");
         let roles = [ClientRole::Presence, ClientRole::Node];
@@ -1143,84 +1110,8 @@ mod tests {
     }
 
     #[test]
-    fn a_stimulus_may_not_be_more_urgent_than_its_kind_allows() {
-        let mut state = CoreState::new("s");
-        state.connect_client(&hello("desk"));
-        let client = ClientId::from("desk");
-        let roles = [ClientRole::Presence, ClientRole::Node];
-
-        for (kind, too_urgent, allowed) in [
-            (
-                StimulusKind::PresenceObservation,
-                Urgency::Interrupt,
-                Urgency::Queue,
-            ),
-            (
-                StimulusKind::PresenceTouch,
-                Urgency::Queue,
-                Urgency::DropIfBusy,
-            ),
-            (StimulusKind::NodeEvent, Urgency::Interrupt, Urgency::Queue),
-        ] {
-            let error = state
-                .validate_client_stimulus(&client, &roles, &stimulus(kind, too_urgent))
-                .expect_err("nothing below the person may ask for more");
-            assert_eq!(
-                error.reason,
-                ene_domain::types::ErrorReason::InvalidInput,
-                "{kind:?}"
-            );
-            assert_eq!(error.field.as_deref(), Some("urgency"));
-            assert!(
-                state
-                    .validate_client_stimulus(&client, &roles, &stimulus(kind, allowed))
-                    .is_ok(),
-                "{kind:?} may ask for {allowed:?}"
-            );
-            assert_eq!(kind.max_urgency(), allowed, "{kind:?}");
-        }
-    }
-
-    #[test]
-    fn a_turn_moves_through_its_phases() {
-        let mut state = CoreState::new("s");
-        let turn = ActiveTurn {
-            turn_id: TurnId::new_uuid(),
-            companion_id: CompanionId::from("ene"),
-            origin_utterance_id: Some(UtteranceId::new_uuid()),
-            origin_client_id: Some(ClientId::from("desk")),
-            presence_epoch: 1,
-            phase: TurnPhase::Thinking,
-            buffered_text: String::new(),
-        };
-        let turn_id = turn.turn_id.clone();
-        assert_eq!(state.begin_turn(turn).len(), 1);
-        state.set_turn_phase(&turn_id, TurnPhase::Speaking);
-        state.buffer_turn_text(&turn_id, "こんにちは");
-        let active = state
-            .active_turn_for(&CompanionId::from("ene"))
-            .expect("running");
-        assert_eq!(active.phase, TurnPhase::Speaking);
-        assert_eq!(active.buffered_text, "こんにちは");
-        assert_eq!(
-            state.set_turn_phase(&turn_id, TurnPhase::Yielded).len(),
-            1,
-            "a turn may stand aside for another companion"
-        );
-        assert_eq!(
-            state
-                .active_turn_for(&CompanionId::from("ene"))
-                .expect("running")
-                .phase,
-            TurnPhase::Yielded
-        );
-        assert!(state.end_turn(&turn_id).is_some());
-        assert!(state.active_turn_for(&CompanionId::from("ene")).is_none());
-    }
-
-    #[test]
     fn calling_a_mid_reply_companion_hands_the_turn_over_instead_of_stopping_it() {
-        let mut state = CoreState::new("s");
+        let (mut state, mut frames) = state();
         state.set_residency(
             CompanionId::from("ene"),
             Some(ClientId::from("desk")),
@@ -1230,53 +1121,80 @@ mod tests {
         state.connect_client(&hello("desk"));
         state.connect_client(&hello("phone"));
         let utterance_id = UtteranceId::new_uuid();
-        let turn = ActiveTurn {
-            turn_id: TurnId::new_uuid(),
-            companion_id: CompanionId::from("ene"),
-            origin_utterance_id: Some(utterance_id.clone()),
+        let turn = RunningTurn {
+            state: ActiveTurnState {
+                companion_id: CompanionId::from("ene"),
+                turn_id: TurnId::new_uuid(),
+                origin_utterance_id: Some(utterance_id.clone()),
+                phase: TurnPhase::Speaking,
+                buffered_text: String::new(),
+            },
             origin_client_id: Some(ClientId::from("desk")),
-            presence_epoch: 1,
-            phase: TurnPhase::Speaking,
-            buffered_text: String::new(),
         };
-        let turn_id = turn.turn_id.clone();
+        let turn_id = turn.state.turn_id.clone();
         state.begin_turn(turn);
-        state.buffer_turn_text(&turn_id, "途中まで話した");
+        state.turn_text(&turn_id, TurnStreamPhase::Main, "途中まで話した");
+        drained(&mut frames);
 
-        let call = state
+        let epoch = state
             .call_companion(&ClientId::from("phone"), &CompanionId::from("ene"))
             .expect("the phone calls the companion");
-        assert_eq!(call.presence_epoch, 2);
-        let handoff = call.handoff.expect("the running turn hands over");
-        assert_eq!(handoff.turn_id, turn_id);
-        assert_eq!(handoff.origin_utterance_id, Some(utterance_id));
-        assert_eq!(handoff.buffered_text, "途中まで話した");
+        assert_eq!(epoch, 2);
 
         let running = state
             .active_turn_for(&CompanionId::from("ene"))
             .expect("the turn keeps running");
         assert_eq!(running.phase, TurnPhase::Speaking, "no phase was forced");
-        assert_eq!(running.presence_epoch, 2, "the turn follows its companion");
         assert_eq!(
             state.companions_on(&ClientId::from("phone")),
             vec![CompanionId::from("ene")]
+        );
+
+        // The new presence redraws the reply: first a cleared display, then the
+        // text the turn had already shown, and both only to that presence.
+        let sent = drained(&mut frames);
+        let deltas: Vec<&TurnDeltaPayload> = sent
+            .iter()
+            .filter_map(|frame| match &frame.message {
+                ServerControlMessage::TurnDelta(delta) => Some(delta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas.len(), 2, "{sent:#?}");
+        assert!(deltas[0].cleared, "the display is cleared first");
+        assert_eq!(deltas[1].text, "途中まで話した");
+        assert_eq!(deltas[1].origin_utterance_id, Some(utterance_id));
+        assert!(
+            sent.iter().all(|frame| match &frame.message {
+                ServerControlMessage::TurnDelta(_) => {
+                    frame.to == Some(ClientId::from("phone"))
+                }
+                _ => frame.to.is_none(),
+            }),
+            "the redraw goes to the new presence alone: {sent:#?}"
         );
     }
 
     #[test]
     fn calling_a_companion_that_is_not_replying_hands_nothing_over() {
-        let mut state = CoreState::new("s");
+        let (mut state, mut frames) = state();
         state.connect_client(&hello("desk"));
-        let call = state
+        drained(&mut frames);
+        let epoch = state
             .call_companion(&ClientId::from("desk"), &CompanionId::from("ene"))
             .expect("the desk calls its companion");
-        assert_eq!(call.handoff, None);
-        assert_eq!(call.presence_epoch, 1);
+        assert_eq!(epoch, 1);
+        assert!(
+            drained(&mut frames)
+                .iter()
+                .all(|frame| !matches!(frame.message, ServerControlMessage::TurnDelta(_))),
+            "nothing of a reply is drawn when none is running"
+        );
     }
 
     #[test]
     fn the_client_message_index_is_idempotent() {
-        let mut state = CoreState::new("s");
+        let (mut state, _frames) = state();
         let utterance = UtteranceId::new_uuid();
         state.remember_utterance("client-1", &utterance);
         assert_eq!(state.utterance("client-1"), Some(&utterance));
@@ -1285,7 +1203,7 @@ mod tests {
 
     #[test]
     fn the_client_message_index_stays_bounded() {
-        let mut state = CoreState::new("s");
+        let (mut state, _frames) = state();
         for index in 0..MAX_REMEMBERED_UTTERANCES + 10 {
             state.remember_utterance(&format!("client-{index}"), &UtteranceId::new_uuid());
         }
