@@ -16,7 +16,7 @@ use ene_domain::id::PluginId;
 use ene_domain::types::LocalizedText;
 use ene_plugin_abi::descriptor::PluginDescriptor;
 use ene_plugin_abi::host::{
-    BoxFuture, HostPlugin, LanguageDeltaSink, ModelProvider, ProviderProbeResult,
+    BlobReader, BoxFuture, HostPlugin, LanguageDeltaSink, ModelProvider, ProviderProbeResult,
 };
 use ene_plugin_abi::model::{
     EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse,
@@ -66,11 +66,12 @@ impl ModelProvider for CloudProvidersPlugin {
         connection: &ProviderConnectionConfig,
         request: LanguageRequest,
         sink: Option<Arc<dyn LanguageDeltaSink>>,
+        blobs: Option<Arc<dyn BlobReader>>,
     ) -> BoxFuture<'_, Result<LanguageResponse, ProviderError>> {
         let conn = client::Connection::new(connection);
         Box::pin(async move {
             let conn = conn?;
-            client::language(&conn, request, sink).await
+            client::language(&conn, request, sink, blobs).await
         })
     }
 

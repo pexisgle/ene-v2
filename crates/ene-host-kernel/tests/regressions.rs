@@ -6,30 +6,37 @@ mod support;
 
 use ene_domain::{
     id::{BlobId, ClientId, CompanionId, MessageId, PluginId},
-    safety::{Attachment, Stimulus, StimulusKind, StimulusPatch},
+    safety::{Answerer, Attachment, InteractionRequest, Stimulus, StimulusKind, StimulusPatch},
     settings::{SettingField, SettingType},
     types::{EmbeddingPurpose, ErrorReason, ModelPriority, Risk, SpeakerKind, Urgency},
 };
 use ene_host_kernel::{Kernel, PluginConfig, models::StoredConnection, plugins::PluginHealth};
 use ene_plugin_abi::{
     descriptor::{DataClass, HookEvent},
-    hooks::OnStimulusOutput,
-    model::{ChatImage, ChatRole, EmbeddingRequest, MessagePart, ProviderErrorKind},
+    hooks::{OnStimulusOutput, PromptContribution},
+    host::{IndexDocument, IndexQuery},
+    model::{
+        AssistantMessage, ChatImage, EmbeddingRequest, Message, ProviderErrorKind, UserContent,
+    },
 };
-use ene_protocol::control::{ServerControlMessage, TurnPhase, TurnStatePayload, TurnStreamPhase};
+use ene_protocol::control::{ServerControlMessage, TurnPhase, TurnStatePayload};
+use ene_protocol::http::PutHostSettingsRequest;
 use ene_store::{
     CoreStore,
     credentials::SecretStore,
     timeline::{NewMessage, StoredMessage, SummaryUpdate},
+    turns::TurnStepKind,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use support::{
     CLIENT, COMPANION, FakePlugin, Gates, Harness, PluginRegistryExt as _, Step, assignment,
-    connection, delta_text, ending, field, head_tool, messages, phases, settings, typed,
+    connection, delta_text, ending, field, head_tool, message_role, message_text, messages,
+    settings, typed,
 };
 
 const LATER: &str = "2026-01-02T00:00:00Z";
@@ -210,6 +217,70 @@ async fn a_stopped_plugins_data_can_be_erased() {
         .await
         .expect_err("an unknown plugin");
     assert_eq!(missing.reason, ErrorReason::NotFound);
+}
+
+#[tokio::test]
+async fn erasing_a_plugins_data_takes_its_index_rows_with_it() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let harness = Harness::start(provider.clone()).await;
+    let host = provider.host();
+    for (id, class, text) in [
+        ("talk", DataClass::Conversation, "会話の記録"),
+        ("pref", DataClass::Settings, "設定の記録"),
+    ] {
+        host.index_put(IndexDocument {
+            id: id.to_owned(),
+            companion_id: Some(CompanionId::from(COMPANION)),
+            data_class: class,
+            text: text.to_owned(),
+            metadata: json!({}),
+            embedding: None,
+            embedding_space_id: None,
+        })
+        .await
+        .expect("indexed");
+    }
+
+    harness
+        .kernel
+        .erase_plugin_data(&provider.id(), None)
+        .await
+        .expect("the plugin's data is erased");
+
+    for id in ["talk", "pref"] {
+        assert!(
+            host.index_get(id).await.expect("read").is_none(),
+            "`{id}` is gone: DELETE /v1/plugins/{{id}}/data promises both halves"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_backup_writes_a_copy_the_host_keeps_serving_through() {
+    let provider =
+        Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["はい"])]));
+    let mut harness = Harness::start(provider).await;
+    harness.exchange("やあ").await;
+
+    let folder = tempfile::tempdir().expect("a folder");
+    let dest = folder.path().join("backup.db");
+    let written = harness
+        .kernel
+        .backup_database(&dest)
+        .await
+        .expect("the backup is written");
+    assert!(written > 0, "the copy has bytes: {written}");
+    assert_eq!(
+        std::fs::metadata(&dest).expect("the file is there").len(),
+        written
+    );
+    // The host kept serving: the history is still readable after the copy.
+    let page = harness
+        .kernel
+        .list_history(Some(&CompanionId::from(COMPANION)), None, 10)
+        .await
+        .expect("history");
+    assert_eq!(page.messages.len(), 2);
 }
 
 #[tokio::test]
@@ -440,11 +511,16 @@ async fn what_a_device_notices_is_never_the_persons_words() {
             .all(|message| message.speaker_kind != SpeakerKind::User),
         "nothing here may answer a confirmation for the person"
     );
-    let read = provider.requests()[0]
-        .messages
-        .last()
-        .expect("input")
-        .text_content();
+    let read = message_text(
+        provider
+            .requests()
+            .into_iter()
+            .next()
+            .expect("the turn was sent")
+            .messages
+            .last()
+            .expect("input"),
+    );
     assert!(read.contains("ユーザーの発言ではありません"), "{read}");
     assert!(read.contains("うん、送って"), "{read}");
 }
@@ -468,11 +544,7 @@ async fn the_persons_words_are_kept_as_typed_whatever_a_hook_does() {
     let mut harness = Harness::start_with(vec![provider.clone(), hook]).await;
 
     harness.exchange("番号は123").await;
-    let read = provider.requests()[0]
-        .messages
-        .last()
-        .expect("input")
-        .text_content();
+    let read = message_text(provider.requests()[0].messages.last().expect("input"));
     assert_eq!(read, "番号は***", "the model reads what the hook left");
     harness.send("ひとりごと").await;
     assert_eq!(
@@ -509,7 +581,7 @@ async fn the_persons_name_in_the_history_is_not_their_devices_name() {
         .requests()
         .into_iter()
         .flat_map(|request| request.messages)
-        .map(|message| message.text_content())
+        .map(|message| message_text(&message))
         .collect();
     assert!(
         !asked.iter().any(|text| text.contains("書斎の PC")),
@@ -613,16 +685,26 @@ async fn a_message_reaches_the_model_with_its_files_and_images() {
     harness.turn_events().await;
     let requests = provider.requests();
     let read = requests[0].messages.last().expect("input");
-    assert!(
-        read.parts.contains(&MessagePart::Image {
-            media_type: "image/png".to_owned(),
-            data: vec![1, 2, 3],
-            provider_data: None,
-        }),
-        "{:?}",
-        read.parts
+    let images: Vec<&UserContent> = match read {
+        Message::User { content } => content
+            .iter()
+            .filter(|part| matches!(part, UserContent::Image(_)))
+            .collect(),
+        _ => Vec::new(),
+    };
+    assert_eq!(
+        images.len(),
+        1,
+        "the image travels with the input: {read:?}"
     );
-    let text = read.text_content();
+    let block = serde_json::to_value(images[0]).expect("the image prints");
+    assert_eq!(block["data"]["value"], json!([1, 2, 3]));
+    assert_eq!(
+        block["media_type"],
+        json!("png"),
+        "the media type the host declared survives"
+    );
+    let text = message_text(read);
     for part in ["これ見て", "memo.txt", "牛乳"] {
         assert!(text.contains(part), "{text}");
     }
@@ -695,30 +777,49 @@ async fn a_message_nobody_answered_is_taken_back_once() {
 }
 
 #[tokio::test]
-async fn a_quick_reply_that_breaks_off_leaves_the_main_reply_to_answer() {
-    let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
-        Step::BreakOff("えっと、"),
-        Step::Text(vec!["本題です"]),
-    ]));
-    let mut harness = Harness::start(provider).await;
-    harness
-        .kernel
-        .put_model_assignments(vec![
-            assignment("language", "test-model"),
-            assignment("dialogue.quick_reply", "small-model"),
-        ])
+async fn a_plugins_dynamic_tail_is_never_baked_into_the_recorded_turn() {
+    let memory = Arc::new(
+        FakePlugin::hook("a.memory")
+            .registering_on(&[HookEvent::BeforeTurn], false, 100)
+            .contributing(vec![PromptContribution {
+                static_prefix: None,
+                dynamic_tail: Some("いまは機嫌がいい".to_owned()),
+            }]),
+    );
+    let provider =
+        Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["はい"])]));
+    let mut harness = Harness::start_with(vec![provider.clone(), memory]).await;
+    harness.exchange("やあ").await;
+    harness.exchange("それで？").await;
+
+    let turns = harness
+        .store
+        .list_turns_with_steps(&CompanionId::from(COMPANION), None)
         .await
-        .expect("assigned");
-    let events = harness.exchange("調べて").await;
-    assert_eq!(delta_text(&events, TurnStreamPhase::Main), "本題です");
+        .expect("the recorded turns");
+    assert!(
+        turns
+            .iter()
+            .flat_map(|(_, steps)| steps.iter())
+            .all(|step| !step.parts_json.contains("いまは機嫌がいい")),
+        "a per-turn dynamic tail stays out of the stored steps, so the past turn is replayed unchanged"
+    );
+    let mut requests = provider.requests();
+    let last = requests.pop().expect("the second turn was sent");
     assert_eq!(
-        phases(&events),
-        [
-            TurnPhase::Thinking,
-            TurnPhase::QuickReply,
-            TurnPhase::Speaking,
-            TurnPhase::Completed
-        ]
+        message_text(last.messages.last().expect("input")),
+        "それで？",
+        "the latest input is still last"
+    );
+    let first = requests.pop().expect("the first turn was sent");
+    assert!(
+        first
+            .messages
+            .iter()
+            .any(|message| message_role(message) == "system"
+                && message_text(message).contains("いまは機嫌がいい")),
+        "the live turn reads it: {:?}",
+        first.messages
     );
 }
 
@@ -737,10 +838,7 @@ async fn a_turn_that_used_up_its_tool_rounds_still_answers() {
     let mut harness = Harness::start(provider.clone()).await;
     let events = harness.exchange("探して").await;
     assert_eq!(ending(&events).0, TurnPhase::Completed);
-    assert_eq!(
-        delta_text(&events, TurnStreamPhase::Main),
-        "見つからなかったよ"
-    );
+    assert_eq!(delta_text(&events), "見つからなかったよ");
     assert_eq!(
         provider.requests().len(),
         9,
@@ -781,8 +879,8 @@ async fn each_tool_round_repeats_only_its_own_words() {
     let said: Vec<String> = last
         .messages
         .iter()
-        .filter(|message| message.role == ChatRole::Assistant)
-        .map(ene_plugin_abi::model::ChatMessage::text_content)
+        .filter(|message| message_role(message) == "assistant")
+        .map(message_text)
         .collect();
     assert_eq!(said, ["見てみるね。", "もう少し。"]);
     assert_eq!(
@@ -836,14 +934,14 @@ async fn every_message_is_folded_once_or_still_read_raw() {
             request
                 .messages
                 .last()
-                .is_some_and(|message| message.text_content() == "最後")
+                .is_some_and(|message| message_text(message) == "最後")
         })
         .expect("the last dialogue call");
     assert!(
         request
             .messages
             .last()
-            .is_some_and(|message| message.text_content() == "最後"),
+            .is_some_and(|message| message_text(message) == "最後"),
         "the turn answers what the person just said"
     );
 }
@@ -880,8 +978,8 @@ async fn what_the_summary_covers_is_not_read_raw_again() {
     let asked: Vec<String> = request
         .messages
         .iter()
-        .filter(|message| message.role != ChatRole::System)
-        .map(ene_plugin_abi::model::ChatMessage::text_content)
+        .filter(|message| message_role(message) != "system")
+        .map(message_text)
         .collect();
     assert_eq!(
         asked.first().map(String::as_str),
@@ -988,7 +1086,7 @@ async fn a_client_that_subscribes_mid_reply_gets_the_text_so_far_and_the_rest() 
     }
     let reply = messages(&events).pop().expect("the reply was saved");
     assert_eq!(
-        so_far + &delta_text(&events, TurnStreamPhase::Main),
+        so_far + &delta_text(&events),
         reply.text,
         "the text in the snapshot plus the deltas after it is the whole reply"
     );
@@ -1042,7 +1140,7 @@ async fn a_dismissed_companion_draws_nothing_while_its_reply_keeps_being_written
     gates.proceed().await;
     let events = harness.turn_events().await;
     assert!(
-        delta_text(&events, TurnStreamPhase::Main).is_empty(),
+        delta_text(&events).is_empty(),
         "a companion nobody holds draws nothing on every device: {:?}",
         drawn_before.iter().chain(events.iter()).collect::<Vec<_>>()
     );
@@ -1115,4 +1213,308 @@ async fn said(store: &CoreStore, text: &str) -> MessageId {
         .await
         .expect("appended")
         .id
+}
+
+#[tokio::test]
+async fn a_recorded_answer_is_replayed_with_its_origin_and_signature() {
+    // The turn a provider returns, with the origin it names and the signature
+    // its reasoning carries.
+    let answer: AssistantMessage = serde_json::from_value(json!({
+        "role": "assistant",
+        "content": [
+            {
+                "type": "reasoning",
+                "text": "まず落ち着こう",
+                "native": {
+                    "item": { "type": "reasoning", "signature": "sig-9" },
+                    "fingerprint": "f-1",
+                    "edited": false
+                }
+            },
+            { "type": "text", "text": "おはよう！" }
+        ],
+        "origin": { "api": "openai.chat", "provider": "fake", "model": "test-model" }
+    }))
+    .expect("the fixture reads as an answer");
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake")
+            .with_script(vec![Step::Answer(answer.clone()), Step::Text(vec!["うん"])]),
+    );
+    let mut harness = Harness::start(provider.clone()).await;
+    harness.exchange("おはよう").await;
+    harness.exchange("それで？").await;
+
+    let second = provider.requests().pop().expect("the second turn was sent");
+    let replayed = second
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Assistant(assistant) => Some(assistant.clone()),
+            _ => None,
+        })
+        .expect("the answer of the earlier turn is replayed");
+    assert_eq!(
+        replayed, answer,
+        "the stored turn comes back exactly as the provider produced it, origin and signature included"
+    );
+    assert!(replayed.origin.is_some(), "the origin is kept");
+
+    // The stored step holds the same answer, so a restart replays it too.
+    let turns = harness
+        .store
+        .list_turns_with_steps(&CompanionId::from(COMPANION), None)
+        .await
+        .expect("the recorded turns");
+    let stored = turns
+        .iter()
+        .flat_map(|(_, steps)| steps.iter())
+        .filter(|step| step.kind == TurnStepKind::Response)
+        .find_map(|step| {
+            serde_json::from_str::<AssistantMessage>(&step.parts_json)
+                .ok()
+                .filter(|assistant| !assistant.tool_calls().next().is_some())
+        })
+        .expect("the answer was recorded");
+    assert_eq!(stored, answer, "the record keeps the provider's own turn");
+}
+
+#[tokio::test]
+async fn the_host_settings_timezone_reaches_the_prompt() {
+    let provider =
+        Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["はい"])]));
+    let mut harness = Harness::start(provider.clone()).await;
+
+    let refused = harness
+        .kernel
+        .put_host_settings(PutHostSettingsRequest {
+            timezone: "Mars/Olympus".to_owned(),
+            lan_direct_enabled: false,
+            revision: 0,
+        })
+        .await
+        .expect_err("an unknown timezone is refused");
+    assert_eq!(refused.reason, ErrorReason::InvalidInput);
+    assert_eq!(refused.field.as_deref(), Some("timezone"));
+
+    let saved = harness
+        .kernel
+        .put_host_settings(PutHostSettingsRequest {
+            timezone: "Asia/Tokyo".to_owned(),
+            lan_direct_enabled: true,
+            revision: 0,
+        })
+        .await
+        .expect("Tokyo is an IANA timezone");
+    assert_eq!(saved.timezone, "Asia/Tokyo");
+    assert!(saved.lan_direct_enabled);
+    assert_eq!(saved.revision, 1);
+
+    let moved = harness
+        .kernel
+        .put_host_settings(PutHostSettingsRequest {
+            timezone: "Europe/Berlin".to_owned(),
+            lan_direct_enabled: false,
+            revision: 0,
+        })
+        .await
+        .expect_err("the revision has moved since");
+    assert_eq!(moved.reason, ErrorReason::ChangedElsewhere);
+
+    harness.exchange("やあ").await;
+    let sent = provider.requests().pop().expect("the turn was sent");
+    let dynamic = sent
+        .messages
+        .iter()
+        .find(|message| {
+            message_role(message) == "system" && message_text(message).contains("現在の日時")
+        })
+        .expect("the dynamic tail carries the clock");
+    let text = message_text(dynamic);
+    assert!(
+        text.contains("+09:00") && text.contains("Asia/Tokyo"),
+        "the prompt shows the person's own clock: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_plugins_index_answers_short_japanese_and_is_erased_with_the_history() {
+    let provider =
+        Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["はい"])]));
+    let mut harness = Harness::start(provider.clone()).await;
+    harness.exchange("やあ").await;
+
+    let host = provider.host();
+    let companion = CompanionId::from(COMPANION);
+    host.index_put(IndexDocument {
+        id: "episode-1".to_owned(),
+        companion_id: Some(companion.clone()),
+        data_class: DataClass::Conversation,
+        text: "明日の会議は10時から".to_owned(),
+        metadata: json!({ "kind": "episode" }),
+        embedding: Some(vec![1.0, 0.0]),
+        embedding_space_id: Some("test-space".to_owned()),
+    })
+    .await
+    .expect("the episode is indexed");
+    host.index_put(IndexDocument {
+        id: "setting-1".to_owned(),
+        companion_id: None,
+        data_class: DataClass::Settings,
+        text: "会議の通知は静かにする".to_owned(),
+        metadata: json!({ "kind": "preference" }),
+        embedding: None,
+        embedding_space_id: None,
+    })
+    .await
+    .expect("the preference is indexed");
+
+    for query in ["会", "会議"] {
+        let hits = host
+            .index_search(IndexQuery {
+                text: Some(query.to_owned()),
+                limit: 5,
+                ..IndexQuery::default()
+            })
+            .await
+            .expect("the index answers");
+        assert!(
+            hits.iter().any(|hit| hit.id == "episode-1"),
+            "`{query}` finds the episode: {hits:?}"
+        );
+    }
+
+    let hybrid = host
+        .index_search(IndexQuery {
+            text: Some("会議".to_owned()),
+            embedding: Some(vec![0.9, 0.1]),
+            embedding_space_id: Some("test-space".to_owned()),
+            limit: 5,
+            ..IndexQuery::default()
+        })
+        .await
+        .expect("the hybrid search answers");
+    assert_eq!(
+        hybrid.first().map(|hit| hit.id.as_str()),
+        Some("episode-1"),
+        "both sides of the hybrid search rank the episode: {hybrid:?}"
+    );
+
+    let read = host
+        .index_get("episode-1")
+        .await
+        .expect("the document is readable")
+        .expect("the document is there");
+    assert_eq!(read.metadata["kind"], json!("episode"));
+
+    // The conversation goes with the history; a setting stays.
+    harness
+        .kernel
+        .erase_history(Some(&companion))
+        .await
+        .expect("the history is erased");
+    let episode = host
+        .index_search(IndexQuery {
+            text: Some("会議".to_owned()),
+            limit: 5,
+            ..IndexQuery::default()
+        })
+        .await
+        .expect("the index answers");
+    assert!(
+        episode.iter().all(|hit| hit.id != "episode-1"),
+        "a conversation-class document is erased with the history: {episode:?}"
+    );
+    assert!(
+        episode.iter().any(|hit| hit.id == "setting-1"),
+        "a setting-class document is kept: {episode:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_companion_confirmation_is_escalated_to_the_person_once() {
+    let provider =
+        Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["はい"])]));
+    let harness = Harness::start(provider).await;
+    let mut request = InteractionRequest {
+        answerer: Answerer::Companion,
+        ..support::user_interaction()
+    };
+
+    assert!(
+        harness.kernel.escalate_interaction_to_user(&mut request),
+        "the companion hands the doubtful call to the person"
+    );
+    assert_eq!(request.answerer, Answerer::User);
+    assert!(
+        !harness.kernel.escalate_interaction_to_user(&mut request),
+        "an answer the person already owns is never escalated twice"
+    );
+}
+
+#[tokio::test]
+async fn the_recent_turns_of_a_conversation_are_what_a_hook_reads() {
+    let provider =
+        Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["はい"])]));
+    let mut harness = Harness::start(provider).await;
+    harness.exchange("やあ").await;
+
+    let turns = harness
+        .kernel
+        .recent_conversation_turns(&CompanionId::from(COMPANION), 10)
+        .await
+        .expect("the recent turns are readable");
+    assert_eq!(turns.len(), 2, "the person's words and the answer");
+    assert_eq!(turns[0].speaker_kind, SpeakerKind::User);
+    assert_eq!(turns[0].text, "やあ");
+    assert_eq!(turns[1].speaker_kind, SpeakerKind::Companion);
+    assert_eq!(turns[1].text, "はい");
+    assert_eq!(turns[1].speaker_name, "エネ");
+}
+
+#[tokio::test]
+async fn a_resource_page_without_an_enabled_plugin_answers_plugin_disabled() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let harness = Harness::start(provider).await;
+    let refused = harness
+        .kernel
+        .dispatch_action_set("memory.v1", "memory.list", json!({}))
+        .await
+        .expect_err("nothing provides memory.v1");
+    assert_eq!(refused.reason, ErrorReason::PluginDisabled);
+    assert!(refused.message.contains("memory.v1"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_resource_page_reaches_the_plugin_that_declares_it() {
+    let mut sets = BTreeMap::new();
+    sets.insert("memory.v1".to_owned(), vec!["memory.list".to_owned()]);
+    let memory = Arc::new(FakePlugin::hook("ene.memory").with_action_sets(sets));
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let harness = Harness::start_with(vec![provider, memory]).await;
+
+    let answer = harness
+        .kernel
+        .dispatch_action_set("memory.v1", "memory.list", json!({ "limit": 10 }))
+        .await
+        .expect("the declaring plugin answers");
+    assert_eq!(answer, json!({ "ok": true }));
+
+    let missing = harness
+        .kernel
+        .dispatch_action_set("memory.v1", "memory.delete", json!({}))
+        .await
+        .expect_err("the plugin does not declare that action");
+    assert_eq!(missing.reason, ErrorReason::PluginDisabled);
+
+    harness
+        .kernel
+        .configure_plugin(&PluginId::from("ene.memory"), config(json!({}), false))
+        .await
+        .expect("the person turns it off");
+    let off = harness
+        .kernel
+        .dispatch_action_set("memory.v1", "memory.list", json!({}))
+        .await
+        .expect_err("a plugin the person turned off answers nothing");
+    assert_eq!(off.reason, ErrorReason::PluginDisabled);
 }

@@ -23,7 +23,6 @@ use ene_plugin_abi::{
     descriptor::{HookEvent, HookSubscription, PluginDescriptor},
     hooks::{AskRequest, BeforeToolVerdict, EraseScope, OnStimulusOutput, ToolOutcome},
     host::{Extension, HostPlugin},
-    model::MessagePart,
 };
 use ene_protocol::control::{ServerControlMessage, TurnPhase};
 use ene_store::{CoreStore, plugin_kv::DATA_CLASS_CONVERSATION, timeline::NewMessage};
@@ -1131,16 +1130,13 @@ async fn stopping_a_turn_reports_itself_and_keeps_the_history() {
 }
 
 /// Every tool result text the model was handed back.
-fn tool_results(provider: &FakePlugin) -> String {
+fn tool_result_text(provider: &FakePlugin) -> String {
     provider
         .requests()
         .iter()
-        .flat_map(|request| request.messages.iter())
-        .flat_map(|message| message.parts.iter())
-        .filter_map(|part| match part {
-            MessagePart::ToolResult { text, .. } => Some(text.clone()),
-            _ => None,
-        })
+        .flat_map(|request| tool_results(&request.messages))
+        .flat_map(|result| result.content)
+        .map(|content| content.to_text("[image]"))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1168,7 +1164,7 @@ async fn a_pinned_tool_runs_and_is_audited_while_a_critical_hook_is_down() {
 
     let events = harness.exchange("これを覚えて").await;
 
-    let results = tool_results(&provider);
+    let results = tool_result_text(&provider);
     assert!(
         results.contains("の結果"),
         "an approved pinned tool needs no confirmation, so it runs: {results}"
@@ -1210,7 +1206,7 @@ async fn the_head_is_refused_a_tool_it_was_not_given() {
 
     harness.exchange("これとこれをやって").await;
 
-    let results = tool_results(&provider);
+    let results = tool_result_text(&provider);
     for name in ["memory", "publish"] {
         assert!(
             results.contains(&format!("`{name}` is not a tool the head may call")),

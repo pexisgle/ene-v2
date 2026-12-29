@@ -2,18 +2,23 @@
 //!
 //! A turn is a plan fixed before any IO, a prompt assembled from the four
 //! layers, a streamed reply split by [`ExpressionParser`], a bounded internal
-//! tool loop, and one stored message. Everything sent to the model and
-//! everything it answered is recorded as `turn_steps`, so the next turn sends
-//! the same prefix back with its reasoning intact instead of rebuilding it. A
-//! failure before anything was heard retracts the person's trailing message so
-//! they can try again.
+//! tool loop, and one stored message.
+//!
+//! `turn_steps` keeps only the stable part of a turn: the person's own input
+//! message, the model's `AssistantMessage` exactly as the provider produced it
+//! (reasoning, signatures, `native` items and `origin` included), and the tool
+//! results. This turn's `dynamic_tail` is never written back, so a past turn
+//! replays unchanged and a corrected old memory cannot linger inside it
+//! ([models](docs/design/models.md) 7-2). A failure before anything was heard
+//! retracts the person's trailing message so they can try again.
 
 use crate::{
     KernelInner,
-    clock::now_iso8601,
+    clock::{now_in_timezone, now_iso8601},
     error::{KernelError, KernelResult},
-    models::{LanguageCall, ResolvedModel, SLOT_LANGUAGE, SLOT_QUICK_REPLY},
+    models::{LanguageCall, ResolvedModel, SLOT_LANGUAGE},
     prompt::{DialoguePrompt, PresenceView, PromptContext, USER_NAME, build_dialogue_messages},
+    settings,
 };
 use ene_domain::{
     expression::{ExpressionParser, ParsedChunk},
@@ -21,19 +26,19 @@ use ene_domain::{
     safety::{CallScope, CallTarget, FrozenCall},
     speech::SpeechGuide,
     types::{
-        BodyCatalog, LocalizedText, Modality, ModelPriority, Risk, SpeakerKind, ToolDef,
-        ToolExposure,
+        BodyCatalog, ErrorReason, LocalizedText, Modality, ModelPriority, Risk, SpeakerKind,
+        ToolDef, ToolExposure,
     },
 };
 use ene_plugin_abi::{
     hooks::{AfterToolInput, ToolCallOutput, ToolOutcome},
     host::LanguageDeltaSink,
     model::{
-        ChatImage, ChatMessage, ChatRole, LanguageDelta, LanguageResponse, MessagePart,
-        ModelToolCall, ReasoningDepth, ToolChoice,
+        AssistantContent, AssistantMessage, CallId, ChatImage, LanguageDelta, Message, ToolCall,
+        ToolChoice, ToolResult, ToolResultContent, UserContent,
     },
 };
-use ene_protocol::control::{TurnFailure, TurnPhase, TurnStreamPhase};
+use ene_protocol::control::{TurnFailure, TurnPhase};
 use ene_store::{
     timeline::{NewMessage, StoredMessage},
     turns::{NewTurn, NewTurnStep, TurnRecord, TurnStepKind, TurnStepRecord},
@@ -48,10 +53,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::{
-    sync::Semaphore,
-    task::{JoinError, JoinHandle},
-};
 use tokio_util::sync::CancellationToken;
 
 /// How much raw history one turn is shown when no turn was recorded yet.
@@ -60,13 +61,6 @@ const HISTORY_MESSAGES: u32 = 40;
 const MAX_TOOL_ROUNDS: u32 = 8;
 /// The output ceiling of one reply.
 const MAX_TOKENS: u32 = 1024;
-/// How long a QuickReply may take to its first token before it is skipped.
-const QUICK_REPLY_TTFT_MS: u64 = 1_500;
-/// The output ceiling of a QuickReply.
-const QUICK_REPLY_TOKENS: u32 = 96;
-/// The handoff note the main reply gets after a QuickReply spoke.
-const QUICK_REPLY_HANDOFF: &str = "直前に短く即応しました。同じ相槌は繰り返さず、続きの本回答だけを\
-                                   返してください。追記が要らないときは <silent/> だけで終えてかまいません。";
 /// The built-in past-conversation search the head always keeps.
 const SESSION_SEARCH: &str = "session_search";
 /// The plugin id the loop's own notes are labelled with.
@@ -124,11 +118,14 @@ struct PreparedTurn {
     companion: ene_store::companions::StoredCompanion,
     summary: Option<String>,
     timeline: Vec<StoredMessage>,
-    /// The turns recorded since the last compaction, replayed verbatim.
-    replay: Vec<ChatMessage>,
+    /// The recorded turns since the last compaction, replayed as they were
+    /// sent: their input, the model's own answers and the tool results.
+    replay: Vec<Message>,
     /// The model this turn will speak with, so a recorded reply from another
-    /// one is replayed without its foreign provider data.
+    /// one is replayed without its foreign provider items.
     model: ResolvedModel,
+    /// The IANA timezone the prompt shows "now" in.
+    timezone: String,
     body: BodyCatalog,
     speech: SpeechGuide,
     audio_output: bool,
@@ -172,10 +169,6 @@ impl TurnContext<'_> {
         self.state.lock().emitted
     }
 
-    fn spoken(&self) -> String {
-        self.state.lock().display.clone()
-    }
-
     /// Whether this turn was stopped, so its reply must not be kept.
     fn stopped(&self) -> bool {
         self.cancel.is_cancelled()
@@ -216,14 +209,9 @@ pub(crate) async fn run_turn(
         turn_id: &turn_id,
         cancel: &cancel,
     };
-
-    let quick_note = match quick_reply(&inner, &context, &cancel).await {
-        Ok(note) => note,
-        Err(error) => return ended(&inner, &context, said, error).await,
-    };
     inner.with_state(|state| state.set_turn_phase(&turn_id, TurnPhase::Speaking));
 
-    match stream_reply(&inner, &context, quick_note, &cancel).await {
+    match stream_reply(&inner, &context, &cancel).await {
         Ok(runs) => complete(inner, &context, runs).await,
         Err(error) => ended(&inner, &context, said, error).await,
     }
@@ -264,15 +252,13 @@ pub(crate) async fn close_record(
     }
 }
 
-/// The word the store keeps for one phase. `yielded` is written when a turn
-/// stands aside for another companion instead of answering.
+/// The word the store keeps for one phase.
 fn phase_word(phase: TurnPhase) -> &'static str {
     match phase {
-        TurnPhase::QuickReply | TurnPhase::Thinking | TurnPhase::Speaking => "thinking",
+        TurnPhase::Thinking | TurnPhase::Speaking => "thinking",
         TurnPhase::Completed => "completed",
         TurnPhase::Stopped => "stopped",
         TurnPhase::Failed => "failed",
-        TurnPhase::Yielded => "yielded",
     }
 }
 
@@ -381,12 +367,14 @@ async fn prepare(
         dynamic_tails.push((PluginId::from(KERNEL_NOTES), plan.notes.join("\n\n")));
     }
     let (tools, pinned_owners) = head_tools(inner);
+    let timezone = settings::load(&inner.store).await?.timezone;
     Ok(Some(PreparedTurn {
         companion,
         summary,
         timeline,
         replay,
         model,
+        timezone,
         body,
         speech: SpeechGuide::default(),
         audio_output,
@@ -398,60 +386,64 @@ async fn prepare(
     }))
 }
 
-/// The messages of one recorded turn as they were sent, so the provider sees
-/// the same prefix and its own reasoning again.
+/// The stable history of every turn since the last compaction, in the order it
+/// was sent: the person's input, the model's own answer, the tool results it
+/// asked for, and so on.
 ///
-/// Only the newest turn that answered is replayed: its input already holds every
-/// earlier turn. A failed turn is skipped, because the message it was answering
-/// was taken back out of the timeline and replaying its input would bring it
-/// back. Parts written by another connection or model keep their readable text
-/// but lose their `provider_data`, which only the provider that produced it may
-/// read.
+/// A failed turn is skipped: the message it was answering may have been taken
+/// back out of the timeline, so replaying its input would bring it back. Steps
+/// written by another connection or model keep their readable text but lose
+/// their `native` items, which only the provider that produced them may read.
 fn replay_messages(
     turns: &[(TurnRecord, Vec<TurnStepRecord>)],
     current: &ResolvedModel,
-) -> Vec<ChatMessage> {
-    let Some((_, steps)) = turns.iter().rev().find(|(turn, steps)| {
-        turn.state != "failed"
-            && steps.iter().any(|step| step.kind == TurnStepKind::Input)
-            && steps.iter().any(|step| step.kind == TurnStepKind::Response)
-    }) else {
-        return Vec::new();
-    };
+) -> Vec<Message> {
     let mut messages = Vec::new();
-    for step in steps {
-        let foreign = step.connection_id.as_ref() != Some(&current.connection.id)
-            || step.model.as_deref() != Some(current.model_id.as_str());
-        match step.kind {
-            TurnStepKind::Input | TurnStepKind::ToolResult => {
-                let Ok(mut decoded) = serde_json::from_str::<Vec<ChatMessage>>(&step.parts_json)
-                else {
-                    continue;
-                };
-                if foreign {
-                    for message in &mut decoded {
-                        message.strip_provider_data();
+    for (_, steps) in turns.iter().filter(|(turn, _)| turn.state != "failed") {
+        for step in steps {
+            let foreign = step.connection_id.as_ref() != Some(&current.connection.id)
+                || step.model.as_deref() != Some(current.model_id.as_str());
+            match step.kind {
+                TurnStepKind::Input | TurnStepKind::ToolResult => {
+                    let Ok(message) = serde_json::from_str::<Message>(&step.parts_json) else {
+                        continue;
+                    };
+                    messages.push(message);
+                }
+                TurnStepKind::Response => {
+                    let Ok(assistant) = serde_json::from_str::<AssistantMessage>(&step.parts_json)
+                    else {
+                        continue;
+                    };
+                    let assistant = if foreign {
+                        without_native(assistant)
+                    } else {
+                        assistant
+                    };
+                    if assistant.content.is_empty() {
+                        continue;
                     }
+                    messages.push(Message::Assistant(assistant));
                 }
-                messages.extend(decoded);
-            }
-            TurnStepKind::Response => {
-                let Ok(parts) = serde_json::from_str::<Vec<MessagePart>>(&step.parts_json) else {
-                    continue;
-                };
-                let mut message = ChatMessage {
-                    role: ChatRole::Assistant,
-                    parts,
-                };
-                if foreign {
-                    message.strip_provider_data();
-                }
-                messages.push(message);
             }
         }
     }
     drop_dangling_tool_calls(&mut messages);
     messages
+}
+
+/// The same answer without the provider items it was decoded from: what a
+/// different wire, provider or model may still read.
+fn without_native(assistant: AssistantMessage) -> AssistantMessage {
+    AssistantMessage::new(
+        assistant
+            .content
+            .into_iter()
+            .map(AssistantContent::into_canonical)
+            .collect(),
+    )
+    .with_origin(assistant.origin)
+    .with_stop(assistant.stop)
 }
 
 /// Removes tool calls that never got a result, and the messages left empty by
@@ -460,22 +452,61 @@ fn replay_messages(
 /// A round that hit the tool limit, or a turn the person stopped, may have
 /// recorded a call the head never ran. Sending it back would hand the provider a
 /// call with no answer, which several of them refuse outright.
-fn drop_dangling_tool_calls(messages: &mut Vec<ChatMessage>) {
-    let answered: BTreeSet<String> = messages
+fn drop_dangling_tool_calls(messages: &mut Vec<Message>) {
+    let answered: BTreeSet<CallId> = messages
         .iter()
-        .flat_map(|message| message.parts.iter())
-        .filter_map(|part| match part {
-            MessagePart::ToolResult { tool_call_id, .. } => Some(tool_call_id.clone()),
+        .filter_map(tool_results)
+        .flatten()
+        .filter_map(UserContent::as_tool_result)
+        .map(|result| result.call.clone())
+        .collect();
+    for message in messages.iter_mut() {
+        let Message::Assistant(assistant) = message else {
+            continue;
+        };
+        let kept: Vec<AssistantContent> = assistant
+            .content
+            .iter()
+            .filter(|content| match content {
+                AssistantContent::ToolCall(call) => answered.contains(&call.id),
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        *assistant = AssistantMessage::new(kept)
+            .with_origin(assistant.origin.clone())
+            .with_stop(assistant.stop.clone());
+    }
+    let asked: BTreeSet<CallId> = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant(assistant) => Some(assistant),
             _ => None,
         })
+        .flat_map(AssistantMessage::tool_calls)
+        .map(|call| call.id.clone())
         .collect();
-    for message in &mut *messages {
-        message.parts.retain(|part| match part {
-            MessagePart::ToolCall { id, .. } => answered.contains(id),
-            _ => true,
-        });
+    for message in messages.iter_mut() {
+        if let Message::User { content } = message {
+            content.retain(|part| match part {
+                UserContent::ToolResult(result) => asked.contains(&result.call),
+                _ => true,
+            });
+        }
     }
-    messages.retain(|message| !message.parts.is_empty());
+    messages.retain(|message| match message {
+        Message::System { .. } => true,
+        Message::User { content } => !content.is_empty(),
+        Message::Assistant(assistant) => !assistant.content.is_empty(),
+    });
+}
+
+/// Every tool result one message hands back, if it hands back any.
+fn tool_results(message: &Message) -> Option<&[UserContent]> {
+    match message {
+        Message::User { content } => Some(content),
+        _ => None,
+    }
 }
 
 /// The tools the head keeps: the built-in search and the approved pinned ones,
@@ -506,6 +537,7 @@ fn session_search_tool() -> ToolDef {
         }),
         exposure: ToolExposure::HeadPinned,
         risk: Risk::ReadOnly,
+        annotations: Some(Risk::ReadOnly.default_annotations()),
         command: false,
         external_io: false,
         timeout_ms: Some(3_000),
@@ -549,14 +581,10 @@ fn dialogue_prompt<'a>(
     }
 }
 
-fn prompt_context<'a>(
-    prepared: &'a PreparedTurn,
-    quick_reply_note: Option<&'a str>,
-) -> PromptContext<'a> {
+fn prompt_context(prepared: &PreparedTurn) -> PromptContext<'_> {
     PromptContext {
         static_prefixes: &prepared.static_prefixes,
         dynamic_tails: &prepared.dynamic_tails,
-        quick_reply_note,
     }
 }
 
@@ -565,22 +593,17 @@ struct TurnSink {
     inner: Arc<KernelInner>,
     state: Arc<Mutex<StreamState>>,
     turn_id: TurnId,
-    phase: TurnStreamPhase,
     audio_output: bool,
-    first_text: Option<Arc<Semaphore>>,
     seen_text: AtomicBool,
 }
 
 impl LanguageDeltaSink for TurnSink {
     fn on_delta(&self, delta: LanguageDelta) {
-        let LanguageDelta::Text { text, .. } = delta else {
+        let LanguageDelta::Text { text } = delta else {
             return;
         };
-        if !text.is_empty()
-            && !self.seen_text.swap(true, Ordering::SeqCst)
-            && let Some(first) = &self.first_text
-        {
-            first.add_permits(1);
+        if !text.is_empty() {
+            self.seen_text.store(true, Ordering::SeqCst);
         }
         let chunk = self.state.lock().parser.push(&text);
         self.publish(chunk);
@@ -596,10 +619,9 @@ impl TurnSink {
                 state.emitted = true;
             }
             let turn_id = self.turn_id.clone();
-            let phase = self.phase;
             let text = chunk.display.clone();
             self.inner
-                .with_state(|state| state.turn_text(&turn_id, phase, &text));
+                .with_state(|state| state.turn_text(&turn_id, &text));
         }
         if !chunk.expressions.is_empty() && !self.audio_output {
             let turn_id = self.turn_id.clone();
@@ -621,203 +643,64 @@ impl TurnSink {
     }
 }
 
-/// Runs the optional QuickReply and answers the handoff note when it spoke.
-async fn quick_reply(
+/// Builds this turn's prompt, records the person's own message as the turn's
+/// input, and opens the sink its answer is streamed into.
+///
+/// Only the input message is recorded: this turn's `dynamic_tail` is for this
+/// turn alone and is never written back, so the past stays replayable
+/// unchanged ([models](docs/design/models.md) 7-2).
+async fn open_stream(
     inner: &Arc<KernelInner>,
     context: &TurnContext<'_>,
-    cancel: &CancellationToken,
-) -> KernelResult<Option<String>> {
+) -> (Vec<Message>, Arc<TurnSink>) {
     let plan = context.plan;
-    if !inner
-        .router
-        .is_slot_configured(SLOT_QUICK_REPLY, Some(&plan.companion_id))
-        .await?
-    {
-        return Ok(None);
+    let prepared = context.prepared;
+    let now = now_in_timezone(&prepared.timezone);
+    let mut messages = build_dialogue_messages(
+        &dialogue_prompt(plan, prepared, &now),
+        &prompt_context(prepared),
+        &plan.text,
+    );
+    append_images(&mut messages, &plan.images);
+    if let Some(latest) = messages.last() {
+        record_step(
+            inner,
+            context.turn_id,
+            0,
+            TurnStepKind::Input,
+            step_json(latest),
+            Some(&prepared.model),
+        )
+        .await;
     }
-    inner.with_state(|state| state.set_turn_phase(context.turn_id, TurnPhase::QuickReply));
-
-    let first_text = Arc::new(Semaphore::new(0));
-    let (mut request, quick_cancel) = spawn_quick_reply(inner, context, first_text.clone());
-    // A call that settles on its own is never waited on: the person either heard
-    // it, or the main reply starts at once instead of holding the turn for the
-    // whole budget.
-    let start = quick_start(&first_text, &mut request, QUICK_REPLY_TTFT_MS).await;
-    let early = matches!(start, QuickStart::Settled(_)) && context.spoken().trim().is_empty();
-    let outcome = match start {
-        QuickStart::Settled(result) => result,
-        QuickStart::Spoke => request.await,
-        QuickStart::Expired => {
-            // The first token came too late: the QuickReply is skipped entirely.
-            quick_cancel.cancel();
-            request.abort();
-            if cancel.is_cancelled() {
-                return Err(KernelError::timeout(
-                    "the turn was stopped before the quick reply spoke",
-                ));
-            }
-            return Ok(None);
-        }
-    };
-    match outcome {
-        Ok(Ok(_)) => {}
-        // A QuickReply that failed before it spoke costs the person nothing but
-        // the silence it was meant to fill, so the main reply goes ahead. After
-        // it spoke, the main reply is what continues it.
-        Ok(Err(error))
-            if early
-                || context.emitted()
-                || error.reason == ene_domain::types::ErrorReason::Timeout =>
-        {
-            return Ok(None);
-        }
-        Ok(Err(error)) => return Err(error),
-        Err(_) if early => return Ok(None),
-        Err(error) => {
-            return Err(KernelError::internal(format!(
-                "the quick reply was lost: {error}"
-            )));
-        }
-    }
-    if context.spoken().trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(QUICK_REPLY_HANDOFF.to_owned()))
-}
-
-/// Where a QuickReply got to before the main reply had to start.
-enum QuickStart {
-    /// Its first token reached the person.
-    Spoke,
-    /// The call ended by itself, before or after its first token.
-    Settled(QuickSettlement),
-    /// The budget ran out with nothing heard.
-    Expired,
-}
-
-/// The result of a QuickReply call that ended by itself.
-type QuickSettlement = Result<KernelResult<LanguageResponse>, JoinError>;
-
-/// Waits for the first token, the call settling, or the budget, whichever comes
-/// first: a call that answers with nothing must not hold the turn.
-async fn quick_start(
-    first_text: &Semaphore,
-    request: &mut JoinHandle<KernelResult<LanguageResponse>>,
-    budget_ms: u64,
-) -> QuickStart {
-    let budget = tokio::time::sleep(std::time::Duration::from_millis(budget_ms));
-    tokio::pin!(budget);
-    tokio::select! {
-        permit = first_text.acquire() => match permit {
-            Ok(_) => QuickStart::Spoke,
-            Err(_) => QuickStart::Expired,
-        },
-        result = request => QuickStart::Settled(result),
-        () = &mut budget => QuickStart::Expired,
-    }
-}
-
-/// Starts one QuickReply call, and answers the handle and the token that stops
-/// it.
-fn spawn_quick_reply(
-    inner: &Arc<KernelInner>,
-    context: &TurnContext<'_>,
-    first_text: Arc<Semaphore>,
-) -> (
-    JoinHandle<KernelResult<LanguageResponse>>,
-    CancellationToken,
-) {
-    let plan = context.plan;
     let sink = Arc::new(TurnSink {
         inner: inner.clone(),
         state: context.state.clone(),
         turn_id: context.turn_id.clone(),
-        phase: TurnStreamPhase::QuickReply,
-        audio_output: context.prepared.audio_output,
-        first_text: Some(first_text),
+        audio_output: prepared.audio_output,
         seen_text: AtomicBool::new(false),
     });
-    let now = now_iso8601();
-    let messages = build_dialogue_messages(
-        &dialogue_prompt(plan, context.prepared, &now),
-        &prompt_context(context.prepared, None),
-        &plan.text,
-    );
-    let quick_cancel = context.cancel.child_token();
-    let task_cancel = quick_cancel.clone();
-    let router = inner.router.clone();
-    let companion_id = plan.companion_id.clone();
-    let local_only = plan.local_only;
-    let request = tokio::spawn(async move {
-        router
-            .language(
-                LanguageCall {
-                    slot: SLOT_QUICK_REPLY,
-                    companion_id: Some(&companion_id),
-                    messages,
-                    tools: Vec::new(),
-                    tool_choice: ToolChoice::None,
-                    reasoning: ReasoningDepth::Minimal,
-                    max_tokens: Some(QUICK_REPLY_TOKENS),
-                    priority: ModelPriority::Interactive,
-                    local_only,
-                    sink: Some(sink),
-                },
-                &task_cancel,
-            )
-            .await
-    });
-    (request, quick_cancel)
+    (messages, sink)
 }
 
 /// Streams the reply, running internal tools until the model answers in words.
 async fn stream_reply(
     inner: &Arc<KernelInner>,
     context: &TurnContext<'_>,
-    quick_note: Option<String>,
     cancel: &CancellationToken,
 ) -> KernelResult<Vec<ToolRun>> {
     let plan = context.plan;
     let prepared = context.prepared;
-    let now = now_iso8601();
-    let prompt = dialogue_prompt(plan, prepared, &now);
-    let context_layers = prompt_context(prepared, quick_note.as_deref());
-    let mut messages = build_dialogue_messages(&prompt, &context_layers, &plan.text);
-    if let Some(latest) = messages.last_mut() {
-        latest
-            .parts
-            .extend(plan.images.iter().map(|image| MessagePart::Image {
-                media_type: image.media_type.clone(),
-                data: image.data.clone(),
-                provider_data: None,
-            }));
-    }
-    let sink = Arc::new(TurnSink {
-        inner: inner.clone(),
-        state: context.state.clone(),
-        turn_id: context.turn_id.clone(),
-        phase: TurnStreamPhase::Main,
-        audio_output: prepared.audio_output,
-        first_text: None,
-        seen_text: AtomicBool::new(false),
-    });
-    let mut position = 0;
-    record_step(
-        inner,
-        context.turn_id,
-        position,
-        TurnStepKind::Input,
-        step_json(&messages),
-        Some(&prepared.model),
-    )
-    .await;
+    let (mut messages, sink) = open_stream(inner, context).await;
     let mut runs = Vec::new();
+    let mut retried = false;
+    let mut position = 0;
     for round in 0..=MAX_TOOL_ROUNDS {
         // The tool list stays in place and only the choice changes, so the
         // prefix cache survives the last round.
         let final_round = round == MAX_TOOL_ROUNDS;
         position += 1;
-        let (model, response) = inner
+        let recalled = inner
             .router
             .language_with(
                 LanguageCall {
@@ -830,7 +713,7 @@ async fn stream_reply(
                     } else {
                         ToolChoice::Auto
                     },
-                    reasoning: ReasoningDepth::Default,
+                    reasoning: None,
                     max_tokens: Some(MAX_TOKENS),
                     priority: ModelPriority::Interactive,
                     local_only: plan.local_only,
@@ -838,11 +721,29 @@ async fn stream_reply(
                 },
                 cancel,
             )
-            .await?;
+            .await;
+        let (model, response) = match recalled {
+            Ok(answer) => answer,
+            // A provider refused the history it was handed, which is what an
+            // expired reasoning signature looks like: the signatures go, and
+            // the same call is sent once more ([models](docs/design/models.md)
+            // 7-2).
+            Err(error) if !retried && error.reason == ErrorReason::UnsupportedInput => {
+                if !strip_native_history(&mut messages) {
+                    return Err(error);
+                }
+                retried = true;
+                tracing::info!(
+                    companion = %plan.companion_id,
+                    "the provider refused a replayed signature, so the history is sent without one"
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if !sink.take_streamed() && !response.text().is_empty() {
             sink.on_delta(LanguageDelta::Text {
                 text: response.text(),
-                provider_data: None,
             });
         }
         record_step(
@@ -850,7 +751,7 @@ async fn stream_reply(
             context.turn_id,
             position,
             TurnStepKind::Response,
-            step_json(&response.parts),
+            step_json(&response.message),
             Some(&model),
         )
         .await;
@@ -868,26 +769,22 @@ async fn stream_reply(
             }
             break;
         }
-        messages.push(ChatMessage {
-            role: ChatRole::Assistant,
-            parts: response.parts.clone(),
-        });
+        messages.push(Message::Assistant(response.message.clone()));
         for call in &calls {
             position += 1;
             let output = run_tool(inner, context, call, cancel).await;
             runs.push(ToolRun {
-                name: call.name.clone(),
-                arguments: call.arguments.clone(),
+                name: call.function.name.as_str().to_owned(),
+                arguments: call.function.arguments_value(),
                 output: output.text.clone(),
             });
-            let tool_message =
-                ChatMessage::tool_result(call.id.clone(), output.text, output.is_error);
+            let tool_message = tool_result_message(call, output);
             record_step(
                 inner,
                 context.turn_id,
                 position,
                 TurnStepKind::ToolResult,
-                step_json(std::slice::from_ref(&tool_message)),
+                step_json(&tool_message),
                 Some(&model),
             )
             .await;
@@ -898,37 +795,121 @@ async fn stream_reply(
     Ok(runs)
 }
 
+/// Attaches the images of this stimulus to the latest input, which is the one
+/// message they belong to.
+fn append_images(messages: &mut [Message], images: &[ChatImage]) {
+    if images.is_empty() {
+        return;
+    }
+    let Some(Message::User { content }) = messages.last_mut() else {
+        return;
+    };
+    content.extend(images.iter().map(image_block));
+}
+
+/// One image as the model reads it.
+///
+/// `ene-plugin-abi` re-exports `rig-core`'s message types but not its media
+/// type vocabulary, so the declared type travels through the block's own JSON
+/// shape; a type this build cannot name leaves the bytes for the provider to
+/// sniff.
+fn image_block(image: &ChatImage) -> UserContent {
+    let media_type = match image.media_type.as_str() {
+        "image/jpeg" => Some("jpeg"),
+        "image/png" => Some("png"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "image/heic" => Some("heic"),
+        "image/heif" => Some("heif"),
+        "image/svg+xml" => Some("svg"),
+        _ => None,
+    };
+    let block = json!({
+        "type": "image",
+        "data": { "type": "raw", "value": image.data },
+        "media_type": media_type,
+    });
+    serde_json::from_value(block)
+        .unwrap_or_else(|_| UserContent::image_raw(image.data.clone(), None, None))
+}
+
+/// Removes the provider items from every replayed answer, and answers whether
+/// there was any to remove.
+fn strip_native_history(messages: &mut [Message]) -> bool {
+    let mut stripped = false;
+    for message in messages.iter_mut() {
+        let Message::Assistant(assistant) = message else {
+            continue;
+        };
+        if assistant
+            .content
+            .iter()
+            .any(|content| content.native_item().is_some())
+        {
+            stripped = true;
+        }
+        let content = assistant
+            .content
+            .drain(..)
+            .map(AssistantContent::into_canonical)
+            .collect();
+        *assistant = AssistantMessage::new(content)
+            .with_origin(assistant.origin.clone())
+            .with_stop(assistant.stop.clone());
+    }
+    stripped
+}
+
+/// The user message that hands one tool result back to the model.
+fn tool_result_message(call: &ToolCall, output: ToolCallOutput) -> Message {
+    Message::User {
+        content: vec![UserContent::ToolResult(ToolResult {
+            call: call.id.clone(),
+            name: call.function.name.clone(),
+            content: vec![ToolResultContent::text(output.text)],
+            is_error: output.is_error,
+        })],
+    }
+}
+
 /// Runs one internal tool call and audits it.
 ///
 /// The call is frozen before anything runs, so what the audit records is the
 /// call that ran. A `head_pinned` tool runs straight away: it never leaves the
 /// machine, has no command and the person approved it by name, which is what
-/// keeps the dialogue unblocked. Any other name is refused here.
+/// keeps the dialogue unblocked and means no `before_tool` hook is asked. It is
+/// still audited by `after_tool`. Any other name is refused here.
 async fn run_tool(
     inner: &Arc<KernelInner>,
     context: &TurnContext<'_>,
-    call: &ModelToolCall,
+    call: &ToolCall,
     cancel: &CancellationToken,
 ) -> ToolCallOutput {
     let started = std::time::Instant::now();
+    let name = call.function.name.as_str();
     let scope = CallScope::DialogueTurn {
         turn_id: context.turn_id.clone(),
     };
-    let owner = context.prepared.pinned_owners.get(&call.name).cloned();
+    let owner = context.prepared.pinned_owners.get(name).cloned();
     let target = match &owner {
         Some(plugin_id) => CallTarget::Plugin {
             plugin_id: plugin_id.clone(),
         },
         None => CallTarget::Core,
     };
-    let frozen = FrozenCall::new(target, call.name.clone(), call.arguments.clone(), scope);
-    let refused = owner.is_none() && call.name != SESSION_SEARCH;
+    let frozen = FrozenCall::new(
+        target,
+        name.to_owned(),
+        call.function.arguments_value(),
+        scope,
+    );
+    let refused = owner.is_none() && name != SESSION_SEARCH;
     let outcome = match &owner {
         Some(_) => match inner
             .plugins
             .call_tool(
-                &call.name,
-                call.arguments.clone(),
+                name,
+                call.function.arguments_value(),
                 Some(frozen.scope().clone()),
                 cancel,
             )
@@ -937,10 +918,9 @@ async fn run_tool(
             Ok((_, output)) => output,
             Err(error) => failed(&error),
         },
-        None if call.name == SESSION_SEARCH => core_call(inner, context, call).await,
+        None if name == SESSION_SEARCH => core_call(inner, context, call).await,
         None => failed(&KernelError::not_found(format!(
-            "`{}` is not a tool the head may call",
-            call.name
+            "`{name}` is not a tool the head may call"
         ))),
     };
     inner
@@ -968,9 +948,9 @@ async fn run_tool(
 async fn core_call(
     inner: &Arc<KernelInner>,
     context: &TurnContext<'_>,
-    call: &ModelToolCall,
+    call: &ToolCall,
 ) -> ToolCallOutput {
-    let output = session_search(inner, context.plan, &call.arguments).await;
+    let output = session_search(inner, context.plan, &call.function.arguments_value()).await;
     match output {
         Ok(text) => ToolCallOutput {
             text,
@@ -1156,7 +1136,7 @@ async fn fail(
         inner.with_state(super::state::CoreState::message_retracted);
     }
     tracing::warn!(reason = %error, companion = %plan.companion_id, "the turn failed");
-    if error.reason == ene_domain::types::ErrorReason::ContextOverflow {
+    if error.reason == ErrorReason::ContextOverflow {
         // The answer did not fit the model, so the older history is folded
         // now rather than waiting for the soft thresholds.
         crate::compact::spawn_forced(inner.clone(), plan.companion_id.clone());

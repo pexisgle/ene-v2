@@ -17,7 +17,7 @@ use crate::{
 use ene_domain::{id::CompanionId, types::ModelPriority};
 use ene_plugin_abi::{
     hooks::{CompactMessage, OnCompactInput},
-    model::{ChatMessage, ReasoningDepth, ToolChoice},
+    model::{Message, ToolChoice, UserContent},
 };
 use ene_store::{
     StoreError,
@@ -203,15 +203,15 @@ async fn summarise(
     input: &OnCompactInput,
     previous: Option<&str>,
 ) -> KernelResult<String> {
-    let mut messages = vec![ChatMessage::system(
+    let mut messages = vec![Message::system(
         "これまでの会話の古い部分を、あとで読み返すための要約にしてください。\
          人物・約束・好み・決めたこと・未解決のことを残し、雑談の細部は落とします。\
          推測は書かず、要約本文だけを返します。",
     )];
     if let Some(previous) = previous.filter(|text| !text.trim().is_empty()) {
-        messages.push(ChatMessage::user(format!("これまでの要約:\n{previous}")));
+        messages.push(user_text(format!("これまでの要約:\n{previous}")));
     }
-    messages.push(ChatMessage::user(format!(
+    messages.push(user_text(format!(
         "続きの会話:\n{}",
         transcript(&input.messages)
     )));
@@ -224,7 +224,7 @@ async fn summarise(
                 messages,
                 tools: Vec::new(),
                 tool_choice: ToolChoice::None,
-                reasoning: ReasoningDepth::Default,
+                reasoning: None,
                 max_tokens: Some(SUMMARY_TOKENS),
                 priority: ModelPriority::Background,
                 local_only: false,
@@ -234,6 +234,13 @@ async fn summarise(
         )
         .await?;
     Ok(response.text().trim().to_owned())
+}
+
+/// One sentence the summary model reads as the person's side.
+fn user_text(text: impl Into<String>) -> Message {
+    Message::User {
+        content: vec![UserContent::text(text)],
+    }
 }
 
 /// The raw range as the summary model reads it.

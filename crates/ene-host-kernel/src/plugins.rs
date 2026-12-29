@@ -25,7 +25,7 @@ use crate::{
     models::{LanguageCall, ModelRouter, SLOT_DECISION},
 };
 use ene_domain::{
-    id::{CompanionId, PluginId},
+    id::{BlobId, CompanionId, PluginId},
     safety::{
         Answerer, ApprovalAnswer, CallScope, FrozenCall, InteractionChoice, Stimulus,
         ToolApprovalContext,
@@ -40,11 +40,15 @@ use ene_plugin_abi::{
         OnCompactInput, OnCompanionDeletedInput, OnHistoryErasedInput, OnStimulusInput,
         OnStimulusOutput, PromptContribution, ToolCallOutput,
     },
-    host::{BoxFuture, Extension, HistorySearchHit, HostContext, HostPlugin},
+    host::{
+        BlobData, BlobReader, BoxFuture, Extension, HistorySearchHit, HostContext, HostPlugin,
+        IndexDocument, IndexHit, IndexQuery,
+    },
     model::{EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse},
 };
 use ene_store::{
     CoreStore,
+    plugin_index::{PluginIndexDoc, PluginIndexQuery},
     plugin_kv::{DATA_CLASS_CONVERSATION, DATA_CLASS_SETTINGS},
 };
 use parking_lot::RwLock;
@@ -800,9 +804,50 @@ impl PluginRegistry {
             })
     }
 
+    /// Runs one typed standard resource route against the plugin that declares
+    /// its `action_sets`.
+    ///
+    /// The first enabled, healthy plugin (by id) declaring `set` answers, and
+    /// no plugin at all is `plugin_disabled`: a page whose capability the person
+    /// turned off says so instead of showing an empty list
+    /// ([plugins](docs/design/plugins.md) 3-6).
+    pub async fn invoke_action_set(
+        &self,
+        set: &str,
+        action: &str,
+        params: Value,
+    ) -> KernelResult<Value> {
+        let plugin_id = self.action_set_provider(set, action).ok_or_else(|| {
+            KernelError::plugin_disabled(format!("no enabled plugin provides `{set}`"))
+        })?;
+        self.invoke_action(&plugin_id, action, params).await
+    }
+
+    /// The first enabled, healthy plugin declaring `set`, when it also offers
+    /// `action` (or declares no action list for it).
+    fn action_set_provider(&self, set: &str, action: &str) -> Option<PluginId> {
+        self.running()
+            .into_iter()
+            .find(|loaded| {
+                loaded
+                    .descriptor
+                    .action_sets
+                    .get(set)
+                    .is_some_and(|actions| {
+                        actions.is_empty() || actions.iter().any(|it| it == action)
+                    })
+            })
+            .map(|loaded| loaded.descriptor.id)
+    }
+
     /// Erases one plugin's data and tells the plugin about it.
+    ///
+    /// `DELETE /v1/plugins/{id}/data` promises both halves of what a plugin
+    /// kept: its conversation-derived and its setting-derived rows, plus its own
+    /// directory, in the KV and in the search index ([api](docs/api.md) 5).
     pub async fn erase_data(&self, plugin_id: &PluginId) -> KernelResult<()> {
         self.store.erase_plugin_kv(plugin_id, false).await?;
+        self.store.erase_plugin_index(plugin_id, true).await?;
         if let Some(directory) = self.store.plugin_data_dir(plugin_id) {
             match std::fs::remove_dir_all(&directory) {
                 Ok(()) => {}
@@ -1062,11 +1107,14 @@ fn failed_hook(stimulus: &Stimulus, run: &HookRun, error: &anyhow::Error) -> OnS
     );
     OnStimulusOutcome::Continue
 }
-/// The callback surface one plugin gets: its own KV area, its companion's
-/// history, and the model router.
+/// The callback surface one plugin gets: its own KV area, its own half of the
+/// hybrid search index, its companion's history, the host's blobs and the model
+/// router.
 pub struct KernelHostContext {
     store: CoreStore,
     router: Arc<ModelRouter>,
+    /// The host's blobs, when it keeps any.
+    blobs: Option<Arc<dyn BlobReader>>,
     plugin_id: PluginId,
     data_dir: Option<PathBuf>,
 }
@@ -1076,17 +1124,23 @@ impl std::fmt::Debug for KernelHostContext {
         f.debug_struct("KernelHostContext")
             .field("plugin_id", &self.plugin_id)
             .field("data_dir", &self.data_dir)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl KernelHostContext {
     /// The context of one plugin.
-    pub fn new(store: CoreStore, router: Arc<ModelRouter>, plugin_id: PluginId) -> Self {
+    pub fn new(
+        store: CoreStore,
+        router: Arc<ModelRouter>,
+        blobs: Option<Arc<dyn BlobReader>>,
+        plugin_id: PluginId,
+    ) -> Self {
         let data_dir = store.plugin_data_dir(&plugin_id);
         Self {
             store,
             router,
+            blobs,
             plugin_id,
             data_dir,
         }
@@ -1102,6 +1156,15 @@ fn data_class_name(data_class: DataClass) -> &'static str {
     match data_class {
         DataClass::Conversation => DATA_CLASS_CONVERSATION,
         DataClass::Settings => DATA_CLASS_SETTINGS,
+    }
+}
+
+/// The data class one stored name means; anything unknown is treated as
+/// conversation, so an erasure forgets rather than keeps it.
+fn data_class_of(name: &str) -> DataClass {
+    match name {
+        DATA_CLASS_SETTINGS => DataClass::Settings,
+        _ => DataClass::Conversation,
     }
 }
 
@@ -1259,7 +1322,101 @@ impl HostContext for KernelHostContext {
         })
     }
 
+    /// One blob's bytes, read through the host's own blob store. A host that
+    /// keeps none says so instead of handing back an empty image.
+    fn read_blob<'a>(&'a self, blob_id: &'a BlobId) -> BoxFuture<'a, anyhow::Result<BlobData>> {
+        let blobs = self.blobs.clone();
+        Box::pin(async move {
+            let Some(blobs) = blobs else {
+                return Err(unsupported("host/blob.read"));
+            };
+            blobs.read_blob(blob_id).await
+        })
+    }
+
+    fn index_put<'a>(&'a self, document: IndexDocument) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let doc = PluginIndexDoc {
+                id: document.id,
+                companion_id: document.companion_id,
+                data_class: data_class_name(document.data_class).to_owned(),
+                text: document.text,
+                metadata_json: serde_json::to_string(&document.metadata)?,
+                embedding: document.embedding,
+                embedding_space_id: document.embedding_space_id,
+            };
+            self.store
+                .put_plugin_index(&self.plugin_id, &doc, &now_iso8601())
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn index_get<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Option<IndexDocument>>> {
+        Box::pin(async move {
+            let doc = self.store.get_plugin_index(&self.plugin_id, id).await?;
+            doc.map(index_document).transpose()
+        })
+    }
+
+    fn index_delete<'a>(&'a self, id: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            self.store.delete_plugin_index(&self.plugin_id, id).await?;
+            Ok(())
+        })
+    }
+
+    fn index_search<'a>(
+        &'a self,
+        query: IndexQuery,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<IndexHit>>> {
+        Box::pin(async move {
+            let limit = u32::try_from(query.limit).unwrap_or(u32::MAX).max(1);
+            let hits = self
+                .store
+                .search_plugin_index(
+                    &self.plugin_id,
+                    &PluginIndexQuery {
+                        text: query.text,
+                        embedding: query.embedding,
+                        embedding_space_id: query.embedding_space_id,
+                        companion_id: query.companion_id,
+                        data_class: None,
+                        limit,
+                    },
+                )
+                .await?;
+            hits.into_iter()
+                .map(|hit| {
+                    Ok(IndexHit {
+                        id: hit.id,
+                        companion_id: hit.companion_id,
+                        text: hit.text,
+                        metadata: serde_json::from_str(&hit.metadata_json)?,
+                        score: hit.score as f32,
+                    })
+                })
+                .collect()
+        })
+    }
+
     fn data_dir(&self) -> Option<&std::path::Path> {
         self.data_dir.as_deref()
     }
+}
+
+/// One stored document as a plugin reads it back.
+fn index_document(doc: PluginIndexDoc) -> anyhow::Result<IndexDocument> {
+    Ok(IndexDocument {
+        id: doc.id,
+        companion_id: doc.companion_id,
+        data_class: data_class_of(&doc.data_class),
+        text: doc.text,
+        metadata: serde_json::from_str(&doc.metadata_json)?,
+        embedding: doc.embedding,
+        embedding_space_id: doc.embedding_space_id,
+    })
 }

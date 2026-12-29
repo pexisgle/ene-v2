@@ -18,7 +18,6 @@ use ene_domain::{
 use ene_protocol::control::{
     ActiveTurnState, ChatMessagePayload, MessageInput, PresenceState, ServerControlMessage,
     TurnDeltaPayload, TurnExpressionPayload, TurnFailure, TurnPhase, TurnStatePayload,
-    TurnStreamPhase,
 };
 use ene_store::timeline::StoredMessage;
 use serde::{Deserialize, Serialize};
@@ -327,7 +326,6 @@ impl CoreState {
                 companion_id: companion_id.clone(),
                 turn_id: turn_id.clone(),
                 origin_utterance_id: origin_utterance_id.clone(),
-                phase: TurnStreamPhase::Main,
                 text: String::new(),
                 cleared: true,
             }),
@@ -341,7 +339,6 @@ impl CoreState {
                 companion_id: companion_id.clone(),
                 turn_id,
                 origin_utterance_id,
-                phase: TurnStreamPhase::Main,
                 text: buffered_text,
                 cleared: false,
             }),
@@ -484,7 +481,7 @@ impl CoreState {
 
     /// Appends what a turn just wrote and sends it to the presence its companion
     /// is on. A companion nobody holds draws nothing, though its text is kept.
-    pub fn turn_text(&mut self, turn_id: &TurnId, phase: TurnStreamPhase, text: &str) {
+    pub fn turn_text(&mut self, turn_id: &TurnId, text: &str) {
         let Some(turn) = self.active_turns.get_mut(turn_id) else {
             return;
         };
@@ -493,7 +490,6 @@ impl CoreState {
             companion_id: turn.state.companion_id.clone(),
             turn_id: turn_id.clone(),
             origin_utterance_id: turn.state.origin_utterance_id.clone(),
-            phase,
             text: text.to_owned(),
             cleared: false,
         };
@@ -989,7 +985,7 @@ mod tests {
         };
         let turn_id = turn.state.turn_id.clone();
         state.begin_turn(turn);
-        state.turn_text(&turn_id, TurnStreamPhase::Main, "途中まで話した");
+        state.turn_text(&turn_id, "途中まで話した");
         drained(&mut frames);
 
         let epoch = state

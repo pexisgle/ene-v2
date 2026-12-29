@@ -3,7 +3,7 @@
 //! Every failure the kernel reports is a [`KernelError`]: one stable
 //! [`ErrorReason`] for the wire boundary, one human sentence, and the field
 //! that broke when there is one. Storage failures are translated here, so no
-//! `sqlx` type ever reaches the host app.
+//! `rusqlite` or `ene-store` type ever reaches the host app.
 
 use ene_domain::types::ErrorReason;
 use ene_store::StoreError;
@@ -92,6 +92,13 @@ impl KernelError {
     /// A model or hook call was cancelled or ran out of time.
     pub fn timeout(message: impl Into<String>) -> Self {
         Self::of(ErrorReason::Timeout, message)
+    }
+
+    /// The standard resource route has no enabled plugin behind it: the person
+    /// turned its `action_sets` provider off, so the route answers `409`
+    /// instead of pretending the resource is empty.
+    pub fn plugin_disabled(message: impl Into<String>) -> Self {
+        Self::of(ErrorReason::PluginDisabled, message)
     }
 
     /// An erasure could not finish everywhere; the message names what is left.

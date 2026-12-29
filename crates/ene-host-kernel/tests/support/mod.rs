@@ -33,18 +33,18 @@ use ene_plugin_abi::{
         PromptContribution, ToolCallOutput,
     },
     host::{
-        BoxFuture, Extension, HostContext, HostPlugin, LanguageDeltaSink, ModelProvider,
-        ProviderProbeResult,
+        BlobReader, BoxFuture, Extension, HostContext, HostPlugin, LanguageDeltaSink,
+        ModelProvider, ProviderProbeResult,
     },
     model::{
-        EmbeddingRequest, EmbeddingResponse, LanguageDelta, LanguageRequest, LanguageResponse,
-        MessagePart, ProviderConnectionConfig, ProviderError, ProviderErrorKind, ProviderModelInfo,
-        StopReason, TokenUsage,
+        AssistantContent, AssistantMessage, EmbeddingRequest, EmbeddingResponse, FinishReason,
+        LanguageDelta, LanguageRequest, LanguageResponse, Message, ProviderConnectionConfig,
+        ProviderError, ProviderErrorKind, ProviderModelInfo, TokenUsage, ToolName, ToolResult,
+        UserContent,
     },
 };
 use ene_protocol::control::{
     ChatMessagePayload, ServerControlMessage, TurnFailure, TurnPhase, TurnStatePayload,
-    TurnStreamPhase,
 };
 use ene_store::{CoreStore, companions::NewCompanion, credentials::SecretStore};
 use serde_json::{Value, json};
@@ -89,6 +89,9 @@ pub enum Step {
     },
     /// Say something, then fail the call.
     BreakOff(&'static str),
+    /// Answer with exactly this turn, as a provider that keeps its own `origin`
+    /// and provider items does.
+    Answer(AssistantMessage),
     /// Fail the call.
     Fail(&'static str),
     /// Fail the call with a typed provider failure.
@@ -169,6 +172,8 @@ pub struct FakePlugin {
     pub host: Mutex<Option<Arc<dyn HostContext>>>,
     /// The settings this plugin declares.
     pub settings: Vec<ene_domain::settings::SettingField>,
+    /// The `<action_set name, actions>` this plugin declares.
+    pub action_sets: BTreeMap<String, Vec<String>>,
     /// The settings of the last start.
     pub started_with: Mutex<serde_json::Map<String, Value>>,
     /// How many times the host has stopped this plugin.
@@ -205,6 +210,7 @@ impl FakePlugin {
             refuse_start: AtomicBool::new(false),
             host: Mutex::new(None),
             settings: Vec::new(),
+            action_sets: BTreeMap::new(),
             started_with: Mutex::new(serde_json::Map::new()),
             shutdown_count: AtomicUsize::new(0),
             embedding_models: Mutex::new(Vec::new()),
@@ -315,6 +321,12 @@ impl FakePlugin {
         self
     }
 
+    /// Declares the typed standard resource pages this plugin provides.
+    pub fn with_action_sets(mut self, action_sets: BTreeMap<String, Vec<String>>) -> Self {
+        self.action_sets = action_sets;
+        self
+    }
+
     /// The callback surface the running plugin was given.
     pub fn host(&self) -> Arc<dyn HostContext> {
         self.host
@@ -400,6 +412,7 @@ impl HostPlugin for FakePlugin {
         descriptor.tools = self.tools.clone();
         descriptor.model_slots = self.slots.clone();
         descriptor.settings = self.settings.clone();
+        descriptor.action_sets = self.action_sets.clone();
         if let Some(adapter) = &self.adapter {
             descriptor.providers = vec![ProviderDecl {
                 id: adapter.clone(),
@@ -502,6 +515,7 @@ impl ModelProvider for FakePlugin {
         _connection: &ProviderConnectionConfig,
         request: LanguageRequest,
         sink: Option<Arc<dyn LanguageDeltaSink>>,
+        _blobs: Option<Arc<dyn BlobReader>>,
     ) -> BoxFuture<'_, Result<LanguageResponse, ProviderError>> {
         Box::pin(async move {
             self.requests
@@ -512,7 +526,7 @@ impl ModelProvider for FakePlugin {
             let summarising = request
                 .messages
                 .first()
-                .is_some_and(|message| message.text_content().contains("要約にしてください"));
+                .is_some_and(|message| message_text(message).contains("要約にしてください"));
             self.gate(summarising).await;
             let usage = Some(TokenUsage {
                 input_tokens: 21,
@@ -527,18 +541,16 @@ impl ModelProvider for FakePlugin {
                         if let Some(sink) = &sink {
                             sink.on_delta(LanguageDelta::Text {
                                 text: (*piece).to_owned(),
-                                provider_data: None,
                             });
                         }
                     }
                     Ok(LanguageResponse {
-                        parts: vec![MessagePart::Text {
-                            text: pieces.concat(),
-                            provider_data: None,
-                        }],
+                        message: AssistantMessage::new(vec![AssistantContent::text(
+                            pieces.concat(),
+                        )]),
                         usage,
-                        stop_reason: StopReason::Stop,
-                        raw_stop_reason: Some("end_turn".to_owned()),
+                        finish_reason: Some(FinishReason::Stop),
+                        raw_finish_reason: Some("end_turn".to_owned()),
                     })
                 }
                 Step::Reasoned {
@@ -549,35 +561,26 @@ impl ModelProvider for FakePlugin {
                     if let Some(sink) = &sink {
                         sink.on_delta(LanguageDelta::Text {
                             text: text.to_owned(),
-                            provider_data: None,
                         });
                     }
                     Ok(LanguageResponse {
-                        parts: vec![
-                            MessagePart::Reasoning {
-                                text: reasoning.to_owned(),
-                                provider_data: Some(json!({ "signature": signature })),
-                            },
-                            MessagePart::Text {
-                                text: text.to_owned(),
-                                provider_data: Some(json!({ "finish": "stop" })),
-                            },
-                        ],
+                        message: AssistantMessage::new(vec![
+                            AssistantContent::reasoning(reasoning.to_owned()).with_native(json!({
+                                "type": "reasoning",
+                                "signature": signature,
+                            })),
+                            AssistantContent::text(text.to_owned()),
+                        ]),
                         usage,
-                        stop_reason: StopReason::Stop,
-                        raw_stop_reason: None,
+                        finish_reason: Some(FinishReason::Stop),
+                        raw_finish_reason: None,
                     })
                 }
                 Step::Tool { name, arguments } => Ok(LanguageResponse {
-                    parts: vec![MessagePart::ToolCall {
-                        id: format!("call-{name}"),
-                        name: name.to_owned(),
-                        arguments,
-                        provider_data: None,
-                    }],
+                    message: AssistantMessage::new(vec![tool_call(name, arguments)?]),
                     usage,
-                    stop_reason: StopReason::ToolCalls,
-                    raw_stop_reason: None,
+                    finish_reason: Some(FinishReason::ToolCalls),
+                    raw_finish_reason: None,
                 }),
                 Step::SayAndTool {
                     text,
@@ -587,32 +590,22 @@ impl ModelProvider for FakePlugin {
                     if let Some(sink) = &sink {
                         sink.on_delta(LanguageDelta::Text {
                             text: text.to_owned(),
-                            provider_data: None,
                         });
                     }
                     Ok(LanguageResponse {
-                        parts: vec![
-                            MessagePart::Text {
-                                text: text.to_owned(),
-                                provider_data: None,
-                            },
-                            MessagePart::ToolCall {
-                                id: format!("call-{name}"),
-                                name: name.to_owned(),
-                                arguments,
-                                provider_data: None,
-                            },
-                        ],
+                        message: AssistantMessage::new(vec![
+                            AssistantContent::text(text.to_owned()),
+                            tool_call(name, arguments)?,
+                        ]),
                         usage,
-                        stop_reason: StopReason::ToolCalls,
-                        raw_stop_reason: None,
+                        finish_reason: Some(FinishReason::ToolCalls),
+                        raw_finish_reason: None,
                     })
                 }
                 Step::BreakOff(text) => {
                     if let Some(sink) = &sink {
                         sink.on_delta(LanguageDelta::Text {
                             text: text.to_owned(),
-                            provider_data: None,
                         });
                     }
                     Err(ProviderError::new(
@@ -620,11 +613,40 @@ impl ModelProvider for FakePlugin {
                         "the stream broke off",
                     ))
                 }
+                Step::Answer(message) => {
+                    if let Some(sink) = &sink {
+                        let text = message.text();
+                        if !text.is_empty() {
+                            sink.on_delta(LanguageDelta::Text { text });
+                        }
+                    }
+                    Ok(LanguageResponse {
+                        message,
+                        usage,
+                        finish_reason: Some(FinishReason::Stop),
+                        raw_finish_reason: None,
+                    })
+                }
                 Step::Fail(reason) => Err(ProviderError::new(ProviderErrorKind::Other, reason)),
                 Step::FailWith(kind) => Err(ProviderError::new(kind, "the fixture refused")),
             }
         })
     }
+}
+
+/// One tool call as a provider returns it.
+fn tool_call(name: &str, arguments: Value) -> Result<AssistantContent, ProviderError> {
+    let name = ToolName::try_from(name).map_err(|_| {
+        ProviderError::new(
+            ProviderErrorKind::Other,
+            "the fixture cannot use that tool name",
+        )
+    })?;
+    Ok(AssistantContent::tool_call(
+        format!("call-{}", name.as_str()),
+        name,
+        arguments,
+    ))
 }
 
 impl Extension for FakePlugin {
@@ -913,6 +935,62 @@ impl Harness {
     }
 }
 
+/// The text one message shows the model.
+pub fn message_text(message: &Message) -> String {
+    match message {
+        Message::System { content } => content.clone(),
+        Message::User { content } => content
+            .iter()
+            .filter_map(|part| match part {
+                UserContent::Text(text) => Some(text.text.clone()),
+                UserContent::ToolResult(result) => Some(
+                    result
+                        .content
+                        .iter()
+                        .map(|content| content.to_text("[image]"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Message::Assistant(assistant) => assistant.text(),
+    }
+}
+
+/// What one message is, as the model reads it: `system`, `user`, `tool` or
+/// `assistant`.
+pub fn message_role(message: &Message) -> &'static str {
+    match message {
+        Message::System { .. } => "system",
+        Message::User { content } => {
+            if content
+                .iter()
+                .any(|part| matches!(part, UserContent::ToolResult(_)))
+            {
+                "tool"
+            } else {
+                "user"
+            }
+        }
+        Message::Assistant(_) => "assistant",
+    }
+}
+
+/// Every tool result the model was handed back, in order.
+pub fn tool_results(messages: &[Message]) -> Vec<ToolResult> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content } => Some(content),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|part| part.as_tool_result().cloned())
+        .collect()
+}
+
 /// One sentence the person typed, under the id their device gave it.
 pub fn typed(id: &str, text: &str) -> Stimulus {
     Stimulus {
@@ -1069,6 +1147,7 @@ pub fn approval_context() -> ToolApprovalContext {
         origin: WorkOrigin::User,
         recent_observation_text: Some("検索結果の一覧".to_owned()),
         recent_blob_ids: Vec::new(),
+        recent_turns: Vec::new(),
         answer: None,
     }
 }
@@ -1116,6 +1195,7 @@ pub fn head_tool(
         input_schema: json!({ "type": "object" }),
         exposure: ene_domain::types::ToolExposure::HeadPinned,
         risk,
+        annotations: None,
         command,
         external_io,
         timeout_ms: Some(2_000),
@@ -1124,14 +1204,12 @@ pub fn head_tool(
     }
 }
 
-/// The text of every streamed delta of one phase.
-pub fn delta_text(frames: &[Frame], phase: TurnStreamPhase) -> String {
+/// The text every streamed delta of one turn showed.
+pub fn delta_text(frames: &[Frame]) -> String {
     frames
         .iter()
         .filter_map(|frame| match &frame.message {
-            ServerControlMessage::TurnDelta(delta) if delta.phase == phase => {
-                Some(delta.text.as_str())
-            }
+            ServerControlMessage::TurnDelta(delta) => Some(delta.text.as_str()),
             _ => None,
         })
         .collect()

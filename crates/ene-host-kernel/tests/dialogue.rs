@@ -1,6 +1,6 @@
 //! The `cascade` dialogue end to end: streaming, the internal tools, erasure, the
-//! recorded turn steps, failure retraction, the optional QuickReply and the erase
-//! guard behind a running compaction.
+//! recorded turn steps, failure retraction and the erase guard behind a running
+//! compaction.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
 
@@ -12,8 +12,8 @@ use ene_domain::{
     types::SpeakerKind,
 };
 use ene_host_kernel::plugins::PluginRegistry;
-use ene_plugin_abi::model::{ChatMessage, ChatRole, MessagePart, ToolChoice};
-use ene_protocol::control::{ServerControlMessage, TurnPhase, TurnStreamPhase};
+use ene_plugin_abi::model::{AssistantContent, AssistantMessage, Message, ToolChoice};
+use ene_protocol::control::{ServerControlMessage, TurnPhase};
 use ene_store::{CoreStore, timeline::NewMessage, turns::TurnStepKind};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
@@ -30,7 +30,7 @@ async fn a_tagged_reply_is_split_and_stored() {
     let events = harness.exchange("やあ").await;
 
     assert_eq!(
-        delta_text(&events, TurnStreamPhase::Main),
+        delta_text(&events),
         "こんにちは！",
         "the tag never reaches what the person reads"
     );
@@ -97,28 +97,20 @@ async fn the_head_searches_its_own_timeline() {
             request
                 .messages
                 .iter()
-                .any(|message| message.role == ChatRole::Tool)
+                .any(|message| message_role(message) == "tool")
         })
         .expect("the tool result went back to the model");
-    let tool_text = with_result
-        .messages
+    let tool_text = tool_results(&with_result.messages)
         .iter()
-        .filter(|message| message.role == ChatRole::Tool)
-        .flat_map(|message| message.parts.iter())
-        .filter_map(|part| match part {
-            MessagePart::ToolResult { text, .. } => Some(text.clone()),
-            _ => None,
-        })
+        .flat_map(|result| result.content.clone())
+        .map(|content| content.to_text("[image]"))
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
         tool_text.contains("こんにちは！"),
         "the search found the stored reply: {tool_text}"
     );
-    assert_eq!(
-        delta_text(&events, TurnStreamPhase::Main),
-        "さっき「こんにちは！」って言ったよ"
-    );
+    assert_eq!(delta_text(&events), "さっき「こんにちは！」って言ったよ");
 }
 
 #[tokio::test]
@@ -235,7 +227,7 @@ async fn a_turn_that_fails_before_it_speaks_retracts_the_message() {
 async fn a_silent_reaction_saves_nothing() {
     let provider = Arc::new(
         FakePlugin::provider("fake", "fake")
-            .with_script(vec![Step::Text(vec!["[[expr:happy]]", "<silent/>"])]),
+            .with_script(vec![Step::Text(vec!["[[expr:happy]]", "[[silent]]"])]),
     );
     let mut harness = Harness::start(provider).await;
 
@@ -253,55 +245,6 @@ async fn a_silent_reaction_saves_nothing() {
         page.messages.len(),
         1,
         "only the person's own stimulus is recorded"
-    );
-}
-
-#[tokio::test]
-async fn the_quick_reply_runs_only_once_its_slot_is_assigned() {
-    let provider =
-        Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["はい"])]));
-    let mut harness = Harness::start(provider.clone()).await;
-
-    let events = harness.exchange("やあ").await;
-    assert!(
-        !phases(&events).contains(&TurnPhase::QuickReply),
-        "nothing is configured, so nothing fills the silence"
-    );
-    assert_eq!(provider.requests().len(), 1);
-
-    harness
-        .kernel
-        .put_model_assignments(vec![
-            assignment("language", "test-model"),
-            assignment("dialogue.quick_reply", "test-model"),
-        ])
-        .await
-        .expect("the quick reply slot is assigned");
-    provider.push_script(vec![
-        Step::Text(vec!["ちょっと見てみるね"]),
-        Step::Text(vec!["本題です"]),
-    ]);
-
-    let events = harness.exchange("調べて").await;
-    assert!(phases(&events).contains(&TurnPhase::QuickReply));
-    assert_eq!(
-        delta_text(&events, TurnStreamPhase::QuickReply),
-        "ちょっと見てみるね"
-    );
-    assert_eq!(delta_text(&events, TurnStreamPhase::Main), "本題です");
-    let stored = messages(&events);
-    assert_eq!(stored[0].text, "ちょっと見てみるね本題です");
-    let handoff = provider
-        .requests()
-        .pop()
-        .expect("the main call followed the quick reply");
-    assert!(
-        handoff
-            .messages
-            .iter()
-            .any(|message| message.role == ChatRole::System
-                && message.text_content().contains("本回答")),
-        "the handoff note reaches the main call's dynamic tail"
     );
 }
 
@@ -381,22 +324,42 @@ async fn a_node_only_client_has_no_companion_to_speak_to() {
     assert_eq!(refusal.reason, ene_domain::types::ErrorReason::NotPresent);
 }
 
-/// The parts of one recorded step, decoded the way the kernel writes them.
-fn step_parts(parts_json: &str) -> Vec<MessagePart> {
-    serde_json::from_str(parts_json).expect("the step holds parts")
+/// The message one recorded step holds, decoded the way the kernel writes it.
+fn step_message(parts_json: &str) -> Message {
+    serde_json::from_str(parts_json).expect("the step holds a message")
 }
 
-/// The messages of one recorded input step.
-fn step_messages(parts_json: &str) -> Vec<ChatMessage> {
-    serde_json::from_str(parts_json).expect("the step holds messages")
+/// The answer one recorded step holds.
+fn step_response(parts_json: &str) -> AssistantMessage {
+    serde_json::from_str(parts_json).expect("the step holds an assistant message")
 }
 
-/// Every part of one recorded request, in order.
-fn request_parts(request: &ene_plugin_abi::model::LanguageRequest) -> Vec<MessagePart> {
-    request
-        .messages
+/// Every tool call of one recorded answer, by name.
+fn tool_calls(assistant: &AssistantMessage) -> Vec<String> {
+    assistant
+        .tool_calls()
+        .map(|call| call.function.name.as_str().to_owned())
+        .collect()
+}
+
+/// Every text block of one recorded answer, in order.
+fn assistant_texts(assistant: &AssistantMessage) -> Vec<String> {
+    assistant
+        .content
         .iter()
-        .flat_map(|message| message.parts.clone())
+        .filter_map(|content| content.as_text().map(str::to_owned))
+        .collect()
+}
+
+/// Every tool call the model was ever sent back in one request.
+fn sent_tool_calls(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant(assistant) => Some(assistant),
+            _ => None,
+        })
+        .flat_map(tool_calls)
         .collect()
 }
 
@@ -439,15 +402,14 @@ async fn a_turn_records_what_was_sent_and_what_came_back() {
         vec![0, 1, 2, 3]
     );
 
-    let sent = step_messages(&steps[0].parts_json);
-    assert_eq!(
-        sent.last().expect("the person's words are last").role,
-        ChatRole::User
-    );
+    // The input step is the person's own message, and nothing else: the
+    // dynamic tail of the turn is never baked into the record.
+    let sent = step_message(&steps[0].parts_json);
+    assert_eq!(message_role(&sent), "user");
+    assert!(message_text(&sent).contains("やあ"), "{sent:?}");
     assert!(
-        sent.iter().any(|message| message.role == ChatRole::System
-            && message.text_content().contains("現在の日時")),
-        "the dynamic tail travels with the recorded input"
+        !message_text(&sent).contains("現在の日時"),
+        "the transient dynamic tail is not persisted: {sent:?}"
     );
     assert_eq!(
         steps[0]
@@ -458,18 +420,19 @@ async fn a_turn_records_what_was_sent_and_what_came_back() {
     );
     assert_eq!(steps[0].model.as_deref(), Some("test-model"));
 
-    let first = step_parts(&steps[1].parts_json);
-    assert!(
-        matches!(first.first(), Some(MessagePart::ToolCall { name, .. }) if name == "session_search"),
+    let first = step_response(&steps[1].parts_json);
+    assert_eq!(
+        tool_calls(&first),
+        vec!["session_search".to_owned()],
         "the model's own tool call is kept as it was returned"
     );
-    let result = step_messages(&steps[2].parts_json);
-    assert_eq!(result[0].role, ChatRole::Tool);
+    let result = step_message(&steps[2].parts_json);
+    assert_eq!(message_role(&result), "tool");
     assert_eq!(steps[3].model.as_deref(), Some("test-model"));
 }
 
 #[tokio::test]
-async fn the_next_turn_replays_the_recorded_reasoning_and_its_provider_data() {
+async fn the_next_turn_replays_the_recorded_reasoning_and_its_signature() {
     let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
         Step::Reasoned {
             reasoning: "あいさつを返そう",
@@ -483,33 +446,39 @@ async fn the_next_turn_replays_the_recorded_reasoning_and_its_provider_data() {
     harness.exchange("今日はどう？").await;
 
     let second = provider.requests().pop().expect("the second turn was sent");
-    let reasoning = request_parts(&second)
-        .into_iter()
-        .find_map(|part| match part {
-            MessagePart::Reasoning {
-                text,
-                provider_data,
-            } => Some((text, provider_data)),
+    let replayed = second
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Assistant(assistant) => Some(assistant.clone()),
+            _ => None,
+        })
+        .expect("the answer of the earlier turn is replayed");
+    let reasoning = replayed
+        .content
+        .iter()
+        .find_map(|content| match content {
+            AssistantContent::Reasoning(reasoning) => Some(reasoning),
             _ => None,
         })
         .expect("the reasoning of the earlier turn is replayed");
-    assert_eq!(reasoning.0, "あいさつを返そう");
-    assert_eq!(
-        reasoning.1,
-        Some(json!({ "signature": "sig-1" })),
-        "the same model keeps the provider data it produced"
-    );
+    assert_eq!(reasoning.text, "あいさつを返そう");
     assert!(
-        request_parts(&second).iter().any(|part| matches!(part,
-            MessagePart::Text { text, provider_data }
-                if text == "おはよう！"
-                    && provider_data.as_ref() == Some(&json!({ "finish": "stop" })))),
+        reasoning
+            .native
+            .as_ref()
+            .is_some_and(|native| native.item["signature"] == json!("sig-1")),
+        "the same model keeps the signature it produced: {reasoning:?}"
+    );
+    assert_eq!(
+        assistant_texts(&replayed),
+        vec!["おはよう！".to_owned()],
         "the sent prefix is replayed as it was sent"
     );
 }
 
 #[tokio::test]
-async fn switching_the_model_strips_the_foreign_provider_data_but_keeps_the_reasoning() {
+async fn switching_the_model_strips_the_foreign_signature_but_keeps_the_reasoning() {
     let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
         Step::Reasoned {
             reasoning: "あいさつを返そう",
@@ -528,29 +497,29 @@ async fn switching_the_model_strips_the_foreign_provider_data_but_keeps_the_reas
     harness.exchange("今日はどう？").await;
 
     let switched = provider.requests().pop().expect("the switch was sent");
-    let parts = request_parts(&switched);
-    let reasoning = parts
+    let replayed = switched
+        .messages
         .iter()
-        .find_map(|part| match part {
-            MessagePart::Reasoning {
-                text,
-                provider_data,
-            } => Some((text.clone(), provider_data.clone())),
+        .find_map(|message| match message {
+            Message::Assistant(assistant) => Some(assistant),
             _ => None,
         })
         .expect("the readable reasoning still travels");
-    assert_eq!(reasoning.0, "あいさつを返そう");
-    assert_eq!(
-        reasoning.1, None,
-        "what another model produced is never handed to this one"
-    );
+    let reasoning = replayed
+        .content
+        .iter()
+        .find_map(|content| match content {
+            AssistantContent::Reasoning(reasoning) => Some(reasoning),
+            _ => None,
+        })
+        .expect("the reasoning is still there");
+    assert_eq!(reasoning.text, "あいさつを返そう");
     assert!(
-        parts.iter().all(|part| match part {
-            MessagePart::Text { provider_data, .. }
-            | MessagePart::Reasoning { provider_data, .. } => provider_data.is_none(),
-            _ => true,
-        }),
-        "no foreign provider data survives the switch"
+        replayed
+            .content
+            .iter()
+            .all(|content| content.native_item().is_none()),
+        "what another model produced is never handed to this one: {replayed:?}"
     );
 }
 
@@ -609,8 +578,7 @@ async fn a_tool_call_the_head_never_ran_is_not_replayed() {
 
     let next = provider.requests().pop().expect("the next turn was sent");
     assert!(
-        !request_parts(&next).iter().any(|part| matches!(part,
-            MessagePart::ToolCall { name, .. } if name == "never_run")),
+        !sent_tool_calls(&next.messages).contains(&"never_run".to_owned()),
         "a call the head never ran is left out of the replay, or the provider refuses the turn"
     );
 }
@@ -648,7 +616,7 @@ async fn calling_a_mid_reply_companion_hands_the_turn_over_without_stopping_it()
         "the reply finishes on the new presence instead of being stopped"
     );
     assert_eq!(
-        delta_text(&events, TurnStreamPhase::Main),
+        delta_text(&events),
         "途中です",
         "the reply reaches the person once"
     );
@@ -693,7 +661,7 @@ async fn a_failed_turn_is_never_replayed_into_the_next_prompt() {
     let texts = second
         .messages
         .iter()
-        .map(ene_plugin_abi::model::ChatMessage::text_content)
+        .map(message_text)
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
@@ -872,7 +840,7 @@ fn summary_calls(provider: &FakePlugin) -> usize {
             request
                 .messages
                 .first()
-                .is_some_and(|message| message.text_content().contains("要約にしてください"))
+                .is_some_and(|message| message_text(message).contains("要約にしてください"))
         })
         .count()
 }
@@ -944,34 +912,58 @@ async fn an_erase_while_a_turn_finishes_never_writes_the_reply() {
 }
 
 #[tokio::test]
-async fn a_quick_reply_that_fails_fast_does_not_stall_the_reply() {
+async fn a_rejected_signature_is_sent_once_more_without_it() {
     let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
-        Step::Fail("the quick model fell over"),
+        Step::Reasoned {
+            reasoning: "あいさつを返そう",
+            signature: "sig-1",
+            text: "おはよう！",
+        },
+        // The provider refuses the replayed signature, as a real one does when
+        // it no longer accepts what it signed.
+        Step::FailWith(ene_plugin_abi::model::ProviderErrorKind::UnsupportedInput),
         Step::Text(vec!["本題です"]),
     ]));
     let mut harness = Harness::start(provider.clone()).await;
-    harness
-        .kernel
-        .put_model_assignments(vec![
-            assignment("language", "test-model"),
-            assignment("dialogue.quick_reply", "test-model"),
-        ])
-        .await
-        .expect("the quick reply slot is assigned");
+    harness.exchange("おはよう").await;
 
-    let started = std::time::Instant::now();
-    let events = harness.exchange("やあ").await;
-    let elapsed = started.elapsed();
+    let events = harness.exchange("調べて").await;
 
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "a quick reply that fails before its first token never holds the main reply: {elapsed:?}"
-    );
     assert_eq!(ending(&events).0, TurnPhase::Completed);
     assert_eq!(
         messages(&events)[0].text,
         "本題です",
-        "the main reply answers at once instead of after the budget"
+        "the retry still answers the person"
+    );
+    let answers = provider.requests();
+    let retry = answers.last().expect("the retry was sent");
+    assert!(
+        retry
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Assistant(assistant) => Some(assistant),
+                _ => None,
+            })
+            .all(|assistant| assistant
+                .content
+                .iter()
+                .all(|content| content.native_item().is_none())),
+        "the signature that was refused is never sent twice"
+    );
+    assert!(
+        answers
+            .iter()
+            .any(|request| request.messages.iter().any(|message| {
+                match message {
+                    Message::Assistant(assistant) => assistant
+                        .content
+                        .iter()
+                        .any(|content| content.native_item().is_some()),
+                    _ => false,
+                }
+            })),
+        "the first attempt did carry the signature"
     );
 }
 

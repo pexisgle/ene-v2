@@ -24,6 +24,7 @@ pub mod models;
 pub mod plugins;
 pub mod prompt;
 mod resident;
+pub mod settings;
 pub mod state;
 
 use crate::{
@@ -41,15 +42,19 @@ use ene_domain::{
     character::BundledCharacter,
     id::{ClientId, CompanionId, ConnectionId, MessageId, PluginId, TurnId, UtteranceId},
     safety::{
-        Answerer, FrozenCall, InteractionRequest, Stimulus, StimulusKind, ToolApprovalContext,
+        Answerer, ConversationTurn, FrozenCall, InteractionRequest, Stimulus, StimulusKind,
+        ToolApprovalContext,
     },
     types::{SpeakerKind, Urgency},
 };
 use ene_plugin_abi::{
-    host::{HostContext, HostPlugin, ProviderProbeResult},
+    host::{BlobReader, HostContext, HostPlugin, ProviderProbeResult},
     model::{ChatImage, ProviderModelInfo},
 };
-use ene_protocol::control::{ActiveTurnState, PresenceState, ServerControlMessage};
+use ene_protocol::{
+    control::{ActiveTurnState, PresenceState, ServerControlMessage},
+    http::{HostSettingsView, PutHostSettingsRequest},
+};
 use ene_store::{
     CoreStore,
     companions::{NewCompanion, StoredCompanion},
@@ -62,6 +67,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -76,6 +82,7 @@ pub use models::{
 };
 pub use plugins::{BeforeToolDecision, PluginHealth, PluginView};
 pub use prompt::{DialoguePrompt, PresenceView, PromptContext, build_dialogue_messages};
+pub use settings::{HOST_SETTINGS_ID, HostSettings, KIND_HOST_SETTINGS};
 pub use state::{
     ClientHello, CompanionResidency, Frame, NodeDeclaration, PresenceDeclaration, chat_payload,
 };
@@ -184,19 +191,44 @@ pub struct PluginConfig {
 impl Kernel {
     /// Opens the kernel over one store, one secret store and one plugin
     /// registry, loading the companions that are already stored.
+    ///
+    /// A host with a blob store opens it with [`Kernel::with_blob_reader`]
+    /// instead, so a plugin can read an image's bytes by id.
     pub async fn new(
         store: CoreStore,
         secrets: SecretStore,
         plugins: Arc<PluginRegistry>,
     ) -> KernelResult<Self> {
+        Self::build(store, secrets, plugins, None).await
+    }
+
+    /// The same kernel, with the host's `BlobStore` behind it.
+    pub async fn with_blob_reader(
+        store: CoreStore,
+        secrets: SecretStore,
+        plugins: Arc<PluginRegistry>,
+        blobs: Arc<dyn BlobReader>,
+    ) -> KernelResult<Self> {
+        Self::build(store, secrets, plugins, Some(blobs)).await
+    }
+
+    /// Opens the kernel and hands out the callback surface of each plugin.
+    async fn build(
+        store: CoreStore,
+        secrets: SecretStore,
+        plugins: Arc<PluginRegistry>,
+        blobs: Option<Arc<dyn BlobReader>>,
+    ) -> KernelResult<Self> {
         let router = Arc::new(ModelRouter::new(
             store.clone(),
             secrets.clone(),
             plugins.clone(),
+            blobs.clone(),
         ));
         plugins.attach_host(Arc::new(KernelEnvironment {
             store: store.clone(),
             router: router.clone(),
+            blobs,
         }));
         let (frames, _) = broadcast::channel(state::FRAME_CAPACITY);
         let mut state = CoreState::new(frames);
@@ -564,6 +596,67 @@ impl Kernel {
         to_day: Option<&str>,
     ) -> KernelResult<Vec<UsageRow>> {
         query_usage(&self.inner.store, from_day, to_day).await
+    }
+
+    /// The host-wide settings, with the revision a save must base on.
+    pub async fn host_settings(&self) -> KernelResult<HostSettingsView> {
+        settings::view(&self.inner.store).await
+    }
+
+    /// Saves the host-wide settings. An unknown IANA timezone is refused by
+    /// name, and a save based on a revision that has moved since is refused
+    /// rather than applied over the change it missed.
+    pub async fn put_host_settings(
+        &self,
+        request: PutHostSettingsRequest,
+    ) -> KernelResult<HostSettingsView> {
+        settings::save(&self.inner.store, request).await
+    }
+
+    /// Writes one consistent copy of the whole database to `dest`, answering
+    /// how many bytes it wrote. The host keeps serving while it runs.
+    pub async fn backup_database(&self, dest: &Path) -> KernelResult<u64> {
+        Ok(self.inner.store.backup_to(dest).await?)
+    }
+
+    /// Runs one typed standard resource route (`/v1/memories`, `/v1/mind`,
+    /// `/v1/skills`, `/v1/schedules`, `/v1/audit`) against the plugin that
+    /// declares its `action_sets`.
+    ///
+    /// No enabled plugin behind a page is `409 plugin_disabled`, never an empty
+    /// list: the person turned that capability off, and the screen says so.
+    pub async fn dispatch_action_set(
+        &self,
+        set: &str,
+        action: &str,
+        params: Value,
+    ) -> KernelResult<Value> {
+        self.inner
+            .plugins
+            .invoke_action_set(set, action, params)
+            .await
+    }
+
+    /// The recent turns of one companion's conversation, for the
+    /// one-roundtrip Auto screening a `before_tool` hook reads
+    /// ([work](docs/design/work.md)).
+    pub async fn recent_conversation_turns(
+        &self,
+        companion_id: &CompanionId,
+        limit: u32,
+    ) -> KernelResult<Vec<ConversationTurn>> {
+        let page = self
+            .inner
+            .store
+            .list_history(Some(companion_id), None, None, limit)
+            .await?;
+        Ok(page.messages.into_iter().map(conversation_turn).collect())
+    }
+
+    /// Moves one confirmation from the companion to the person, and answers
+    /// whether it moved: the `companion -> user` escalation.
+    pub fn escalate_interaction_to_user(&self, request: &mut InteractionRequest) -> bool {
+        request.escalate_to_user()
     }
 
     /// Every plugin and the state the person gave it.
@@ -1152,6 +1245,15 @@ fn plugin_list(plugins: &[PluginId]) -> String {
         .join(", ")
 }
 
+/// One stored message as a `before_tool` hook reads the recent conversation.
+fn conversation_turn(message: StoredMessage) -> ConversationTurn {
+    ConversationTurn {
+        speaker_kind: message.speaker_kind,
+        speaker_name: message.speaker_name,
+        text: message.text,
+    }
+}
+
 fn parse_instant(text: &str) -> KernelResult<jiff::Timestamp> {
     text.parse()
         .map_err(|_| KernelError::invalid("opened_at", format!("{text} is not an ISO instant")))
@@ -1161,6 +1263,7 @@ fn parse_instant(text: &str) -> KernelResult<jiff::Timestamp> {
 struct KernelEnvironment {
     store: CoreStore,
     router: Arc<ModelRouter>,
+    blobs: Option<Arc<dyn BlobReader>>,
 }
 
 impl HostContextFactory for KernelEnvironment {
@@ -1168,6 +1271,7 @@ impl HostContextFactory for KernelEnvironment {
         Arc::new(KernelHostContext::new(
             self.store.clone(),
             self.router.clone(),
+            self.blobs.clone(),
             plugin_id.clone(),
         ))
     }

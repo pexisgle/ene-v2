@@ -13,7 +13,7 @@ use ene_domain::{
     types::{ErrorReason, Urgency},
 };
 use ene_host_kernel::{Frame, Kernel};
-use ene_plugin_abi::{descriptor::HookEvent, hooks::OnStimulusOutput, model::ChatRole};
+use ene_plugin_abi::{descriptor::HookEvent, hooks::OnStimulusOutput};
 use ene_protocol::control::{ServerControlMessage, TurnPhase};
 use ene_store::credentials::SecretStore;
 use std::{collections::BTreeMap, sync::Arc};
@@ -218,12 +218,12 @@ async fn background_is_kept_for_the_next_turn_and_never_answers() {
     assert!(
         messages
             .iter()
-            .any(|message| message.role == ChatRole::System
-                && message.text_content().contains("エディタに変更がある")),
+            .any(|message| message_role(message) == "system"
+                && message_text(message).contains("エディタに変更がある")),
         "the reading rides in the dynamic tail: {messages:#?}"
     );
     assert_eq!(
-        messages.last().expect("input").text_content(),
+        message_text(messages.last().expect("input")),
         "やあ",
         "the person's words stay the input"
     );
@@ -287,7 +287,7 @@ async fn queued_news_answers_after_the_running_turn_in_one_go() {
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2, "the two rows are one turn");
-    let read = requests[1].messages.last().expect("input").text_content();
+    let read = message_text(requests[1].messages.last().expect("input"));
     assert!(read.contains("予定の時間です"), "{read}");
     assert!(read.contains("調べものが終わりました"), "{read}");
     assert!(
@@ -509,11 +509,7 @@ async fn a_hook_cannot_quiet_the_persons_words() {
     assert_eq!(ending(&events).0, TurnPhase::Completed);
     assert_eq!(messages(&events).len(), 1, "the companion answered");
     assert_eq!(
-        provider.requests()[0]
-            .messages
-            .last()
-            .expect("input")
-            .text_content(),
+        message_text(provider.requests()[0].messages.last().expect("input")),
         "やあ",
         "the person's words are still what the model reads"
     );

@@ -15,11 +15,11 @@ use ene_domain::{
 };
 use ene_plugin_abi::{
     descriptor::ModelSlotDecl,
-    host::{HostPlugin, LanguageDeltaSink, ModelProvider, ProviderProbeResult},
+    host::{BlobReader, HostPlugin, LanguageDeltaSink, ModelProvider, ProviderProbeResult},
     model::{
-        ChatMessage, EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse,
-        ProviderConnectionConfig, ProviderError, ProviderErrorKind, ProviderModelInfo,
-        ReasoningDepth, SttRequest, SttResponse, TokenUsage, ToolChoice, TtsRequest, TtsResponse,
+        Effort, EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse, Message,
+        ProviderConnectionConfig, ProviderError, ProviderErrorKind, ProviderModelInfo, SttRequest,
+        SttResponse, TokenUsage, ToolChoice, TtsRequest, TtsResponse,
     },
 };
 use ene_store::{
@@ -47,8 +47,6 @@ pub const LOCAL_ADAPTER: &str = "local";
 pub const SLOT_DECISION: &str = "decision";
 /// The default slot of the language modality.
 pub const SLOT_LANGUAGE: &str = "language";
-/// The slot the optional QuickReply uses.
-pub const SLOT_QUICK_REPLY: &str = "dialogue.quick_reply";
 /// The slot the core sliding summary uses.
 pub const SLOT_SUMMARY: &str = "summary";
 
@@ -291,7 +289,7 @@ fn slot_chain(slots: &[ModelSlotDecl], slot: &str, modality: Modality) -> Vec<St
 fn built_in_fallback(slot: &str) -> Option<&'static str> {
     match slot {
         SLOT_DECISION => Some(SLOT_LANGUAGE),
-        SLOT_QUICK_REPLY | SLOT_SUMMARY | "memory.reflection" => Some(SLOT_LANGUAGE),
+        SLOT_SUMMARY | "memory.reflection" => Some(SLOT_LANGUAGE),
         "approval.decision" | "attention.triage" => Some(SLOT_DECISION),
         "work.light" | "work.deep" => Some("work.standard"),
         "work.standard" => Some(SLOT_LANGUAGE),
@@ -340,12 +338,13 @@ impl Counts {
 pub struct LanguageCall<'a> {
     pub slot: &'a str,
     pub companion_id: Option<&'a CompanionId>,
-    pub messages: Vec<ChatMessage>,
+    pub messages: Vec<Message>,
     pub tools: Vec<ene_domain::types::ToolDef>,
     /// Kept next to `tools`: asking for no tool call never means dropping the
     /// tool list, so the cached prefix holds.
     pub tool_choice: ToolChoice,
-    pub reasoning: ReasoningDepth,
+    /// How deep the model should reason; `None` leaves the provider default.
+    pub reasoning: Option<Effort>,
     pub max_tokens: Option<u32>,
     pub priority: ModelPriority,
     pub local_only: bool,
@@ -360,6 +359,7 @@ impl std::fmt::Debug for LanguageCall<'_> {
             .field("messages", &self.messages.len())
             .field("tools", &self.tools.len())
             .field("tool_choice", &self.tool_choice)
+            .field("reasoning", &self.reasoning)
             .field("priority", &self.priority)
             .field("local_only", &self.local_only)
             .finish()
@@ -380,22 +380,39 @@ pub struct EmbeddingCall<'a> {
 }
 
 /// The four-modality model router.
-#[derive(Debug)]
 pub struct ModelRouter {
     store: CoreStore,
     secrets: SecretStore,
     plugins: Arc<PluginRegistry>,
+    /// The host's blob store, so a provider can read the bytes of a message's
+    /// image by id. `None` when the host keeps none.
+    blobs: Option<Arc<dyn BlobReader>>,
     gate: PriorityGate,
 }
 
+impl std::fmt::Debug for ModelRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelRouter")
+            .field("blobs", &self.blobs.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl ModelRouter {
-    /// A router over one store, one secret store and the plugin registry that
-    /// provides the connections' adapters.
-    pub fn new(store: CoreStore, secrets: SecretStore, plugins: Arc<PluginRegistry>) -> Self {
+    /// A router over one store, one secret store, the plugin registry that
+    /// provides the connections' adapters, and the host's blob store when it
+    /// has one.
+    pub fn new(
+        store: CoreStore,
+        secrets: SecretStore,
+        plugins: Arc<PluginRegistry>,
+        blobs: Option<Arc<dyn BlobReader>>,
+    ) -> Self {
         Self {
             store,
             secrets,
             plugins,
+            blobs,
             gate: PriorityGate::default(),
         }
     }
@@ -435,8 +452,7 @@ impl ModelRouter {
         )
     }
 
-    /// Whether one slot is assigned outright, used to decide whether the
-    /// optional QuickReply runs at all.
+    /// Whether one slot is assigned outright, without following its fallbacks.
     pub async fn is_slot_configured(
         &self,
         slot: &str,
@@ -512,7 +528,7 @@ impl ModelRouter {
         };
         let _yielding = self.gate.enter(call.priority).await;
         let response = tokio::select! {
-            result = provider.language(&connection, request, call.sink) => {
+            result = provider.language(&connection, request, call.sink, self.blobs.clone()) => {
                 result.map_err(|error| refused(&resolved.connection.adapter, &error))?
             }
             () = cancel.cancelled() => {
@@ -1089,7 +1105,6 @@ mod tests {
             "approval.decision",
             "attention.triage",
             SLOT_DECISION,
-            SLOT_QUICK_REPLY,
             SLOT_SUMMARY,
             "work.deep",
         ] {
@@ -1250,17 +1265,17 @@ mod tests {
             assignments: &assignments,
             slots: &[],
         };
-        assert!(!is_slot_configured(&catalog, SLOT_QUICK_REPLY, None));
+        assert!(!is_slot_configured(&catalog, SLOT_SUMMARY, None));
         assert!(is_slot_configured(&catalog, "language", None));
 
-        let orphan = vec![assignment(SLOT_QUICK_REPLY, "gone", "small")];
+        let orphan = vec![assignment(SLOT_SUMMARY, "gone", "small")];
         let catalog = ModelCatalog {
             connections: &connections,
             assignments: &orphan,
             slots: &[],
         };
         assert!(
-            !is_slot_configured(&catalog, SLOT_QUICK_REPLY, None),
+            !is_slot_configured(&catalog, SLOT_SUMMARY, None),
             "an assignment to a deleted connection is not configured"
         );
     }

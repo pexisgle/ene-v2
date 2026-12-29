@@ -10,23 +10,17 @@
 use crate::adapters::{self, AdapterSpec, Family};
 use anyhow::{Result, anyhow, ensure};
 use ene_domain::types::{Modality, ToolDef};
-use ene_plugin_abi::host::{LanguageDeltaSink, ProviderProbeResult};
+use ene_plugin_abi::host::{BlobReader, LanguageDeltaSink, ProviderProbeResult};
 use ene_plugin_abi::model::{
-    ChatMessage, ChatRole, EmbeddingRequest, EmbeddingResponse, LanguageDelta, LanguageRequest,
-    LanguageResponse, MessagePart, ModelToolCall, ProviderConnectionConfig, ProviderError,
-    ProviderErrorKind, ProviderModelInfo, ReasoningDepth, StopReason, SttRequest, SttResponse,
-    TokenUsage, ToolChoice, TtsRequest, TtsResponse,
+    AssistantContent, AssistantMessage, EmbeddingRequest, EmbeddingResponse, FinishReason,
+    LanguageDelta, LanguageRequest, LanguageResponse, ProviderConnectionConfig, ProviderError,
+    ProviderErrorKind, ProviderModelInfo, StreamEvent, SttRequest, SttResponse, TokenUsage,
+    ToolDefinition, ToolName, TtsRequest, TtsResponse, Usage,
 };
 use futures_util::StreamExt as _;
 use rig_core::audio_generation::AudioGenerationRequestBuilder;
 use rig_core::catalog::ModelFacts;
-use rig_core::completion::message::{
-    AssistantContent, AssistantMessage, CallId, ImageMediaType, MimeType as _,
-    ToolChoice as RigToolChoice, ToolName, ToolResult, ToolResultContent, UserContent,
-};
-use rig_core::completion::{
-    CompletionRequest, CompletionResponse, Effort, FinishReason, Message, ToolDefinition, Usage,
-};
+use rig_core::completion::{CompletionRequest, CompletionResponse};
 use rig_core::http_client::DynHttpClient;
 use rig_core::providers::anthropic::AnthropicConfig;
 use rig_core::providers::gemini::GeminiConfig;
@@ -34,7 +28,7 @@ use rig_core::providers::openai::wire::{Auth, Dialect, DimensionsField, OPENROUT
 use rig_core::providers::openai::{OpenAIConfig, Route};
 use rig_core::providers::registry::ProviderConfig;
 use rig_core::schemars::Schema;
-use rig_core::streaming::{Item, StreamEvent};
+use rig_core::streaming::Item;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -287,10 +281,16 @@ fn sakura_dialect() -> Dialect {
 }
 
 /// One language call, streaming deltas to `sink` as they arrive.
+///
+/// `blobs` belongs to the contract for a provider that reads an image a
+/// message references by blob id. This plugin never reads one: a message
+/// carries its image bytes directly (`UserContent::Image`), so the host
+/// resolves any blob before the call.
 pub(crate) async fn language(
     conn: &Connection,
     request: LanguageRequest,
     sink: Option<Arc<dyn LanguageDeltaSink>>,
+    _blobs: Option<Arc<dyn BlobReader>>,
 ) -> Result<LanguageResponse, ProviderError> {
     conn.require(Modality::Language, "language calls")?;
     let model = conn.rig_config()?.completion_model(
@@ -320,36 +320,38 @@ fn emit_event(event: &StreamEvent, sink: &Option<Arc<dyn LanguageDeltaSink>>) {
     let Some(sink) = sink else { return };
     match event {
         StreamEvent::Text { text, .. } => {
-            sink.on_delta(LanguageDelta::Text {
-                text: text.clone(),
-                provider_data: None,
-            });
+            sink.on_delta(LanguageDelta::Text { text: text.clone() });
         }
         StreamEvent::Reasoning { text, .. } => {
-            sink.on_delta(LanguageDelta::Reasoning {
-                text: text.clone(),
-                provider_data: None,
-            });
+            sink.on_delta(LanguageDelta::Reasoning { text: text.clone() });
         }
         // A call streams its arguments as fragments, so its delta is the
         // finished call, with the provider item it was decoded from.
-        StreamEvent::End { content, .. } => {
-            if let Some(call) = model_tool_call(content) {
-                sink.on_delta(LanguageDelta::ToolCall { call });
-            }
+        StreamEvent::End {
+            content: AssistantContent::ToolCall(call),
+            ..
+        } => {
+            sink.on_delta(LanguageDelta::ToolCall { call: call.clone() });
         }
         _ => {}
     }
 }
 
 /// The collected answer of a finished call, with its last deltas emitted.
+///
+/// The turn is the response's own: its blocks in provider order, each
+/// keeping the provider item it was decoded from, and its `origin`, so the
+/// next call on the same provider and model replays a reasoning signature
+/// verbatim.
 fn deliver(
     response: &CompletionResponse,
     sink: &Option<Arc<dyn LanguageDeltaSink>>,
 ) -> LanguageResponse {
-    let parts: Vec<MessagePart> = response.choice.iter().filter_map(message_part).collect();
+    let message = AssistantMessage::new(response.choice.clone())
+        .with_origin(Some(response.origin.clone()))
+        .with_stop(Some(response.stop()));
     let usage = token_usage(&response.usage);
-    let (stop_reason, raw_stop_reason) = stop_reason(response);
+    let (finish_reason, raw_finish_reason) = finish_reasons(response);
     if let Some(sink) = sink {
         if let Some(usage) = &usage {
             sink.on_delta(LanguageDelta::Usage {
@@ -357,77 +359,29 @@ fn deliver(
             });
         }
         sink.on_delta(LanguageDelta::Done {
-            stop_reason,
-            raw_stop_reason: raw_stop_reason.clone(),
+            finish_reason: finish_reason.clone(),
+            raw_finish_reason: raw_finish_reason.clone(),
         });
     }
     LanguageResponse {
-        parts,
+        message,
         usage,
-        stop_reason,
-        raw_stop_reason,
+        finish_reason,
+        raw_finish_reason,
     }
 }
 
-/// One Rig answer block as an ABI part, carrying the provider item it was
-/// decoded from as `provider_data`. Images and provider-only items have no
-/// part the host can store.
-fn message_part(content: &AssistantContent) -> Option<MessagePart> {
-    let provider_data = content.native_item().cloned();
-    match content {
-        AssistantContent::Text(text) => Some(MessagePart::Text {
-            text: text.text.clone(),
-            provider_data,
-        }),
-        AssistantContent::Reasoning(reasoning) => Some(MessagePart::Reasoning {
-            text: reasoning.text.clone(),
-            provider_data,
-        }),
-        AssistantContent::ToolCall(_) => {
-            model_tool_call(content).map(|call| MessagePart::ToolCall {
-                id: call.id,
-                name: call.name,
-                arguments: call.arguments,
-                provider_data: call.provider_data,
-            })
-        }
-        // Images and provider-only items have no part the host can store,
-        // and so has any block a newer Rig adds.
-        _ => None,
-    }
-}
-
-/// Why a call stopped, from the provider's finish reason, and the
-/// provider's own spelling when Rig kept it verbatim.
-fn stop_reason(response: &CompletionResponse) -> (StopReason, Option<String>) {
-    if response.aborted.is_some() {
-        return (StopReason::Cancelled, None);
-    }
-    if response.error.is_some() {
-        return (StopReason::Error, None);
+/// Why the call ended, as Rig normalized it, and the provider's own
+/// spelling when the reason is outside Rig's vocabulary. A call the caller
+/// aborted or the provider failed reports no finish reason: how it ended
+/// lives in the turn's `stop`.
+fn finish_reasons(response: &CompletionResponse) -> (Option<FinishReason>, Option<String>) {
+    if response.aborted.is_some() || response.error.is_some() {
+        return (None, None);
     }
     match response.finish_reason() {
-        Some(FinishReason::Stop) => (StopReason::Stop, None),
-        Some(FinishReason::Length) => (StopReason::Length, None),
-        Some(FinishReason::ToolCalls) => (StopReason::ToolCalls, None),
-        Some(FinishReason::ContentFilter) => (StopReason::Refused, None),
-        // A reason outside Rig's vocabulary fails the turn; Rig carries
-        // the provider's own spelling in it.
-        Some(FinishReason::Other(raw)) => (StopReason::Error, Some(raw)),
-        // A reason a newer Rig adds fails the turn rather than passing
-        // as a clean stop.
-        Some(_) => (StopReason::Error, None),
-        None => {
-            let has_calls = response
-                .choice
-                .iter()
-                .any(|part| part.as_tool_call().is_some());
-            if has_calls {
-                (StopReason::ToolCalls, None)
-            } else {
-                (StopReason::Stop, None)
-            }
-        }
+        Some(FinishReason::Other(raw)) => (Some(FinishReason::Other(raw.clone())), Some(raw)),
+        reason => (reason, None),
     }
 }
 
@@ -444,28 +398,15 @@ fn token_usage(usage: &Usage) -> Option<TokenUsage> {
     })
 }
 
-/// One Rig tool call block as the ABI's tool call, with the provider item
-/// it was decoded from as `provider_data`.
-fn model_tool_call(content: &AssistantContent) -> Option<ModelToolCall> {
-    let AssistantContent::ToolCall(call) = content else {
-        return None;
-    };
-    Some(ModelToolCall {
-        id: call.id.to_string(),
-        name: call.function.name.as_str().to_owned(),
-        arguments: Value::Object(call.function.arguments.clone()),
-        provider_data: content.native_item().cloned(),
-    })
-}
-
 /// The completion request a language request maps to.
+///
+/// The messages are Rig's own, so a past assistant turn goes back exactly
+/// as the provider produced it: its `origin` and every block's provider
+/// item included, which is what lets the same provider and model replay a
+/// reasoning signature verbatim.
 fn completion_request(request: &LanguageRequest) -> Result<CompletionRequest> {
-    let messages = request
+    let (last, rest) = request
         .messages
-        .iter()
-        .map(|message| chat_message(message, &request.messages))
-        .collect::<Result<Vec<_>>>()?;
-    let (last, rest) = messages
         .split_last()
         .ok_or_else(|| anyhow!("a language request needs at least one message"))?;
     let mut completion = CompletionRequest::new(last.clone()).messages(rest.iter().cloned());
@@ -474,19 +415,9 @@ fn completion_request(request: &LanguageRequest) -> Result<CompletionRequest> {
     }
     // The choice never thins the tool list: `none` keeps the tools in
     // place and only forbids calling them.
-    completion = completion.tool_choice(match request.tool_choice {
-        ToolChoice::Auto => RigToolChoice::Auto,
-        ToolChoice::None => RigToolChoice::None,
-        ToolChoice::Required => RigToolChoice::Required,
-    });
-    match &request.reasoning {
-        ReasoningDepth::Default => {}
-        ReasoningDepth::Minimal => completion = completion.reasoning(Effort::Minimal),
-        ReasoningDepth::Level(level) => {
-            if let Some(effort) = effort_level(level) {
-                completion = completion.reasoning(effort);
-            }
-        }
+    completion = completion.tool_choice(request.tool_choice.clone());
+    if let Some(effort) = request.reasoning {
+        completion = completion.reasoning(effort);
     }
     // The reasoning parts of the history stay reasoning where the target
     // reads them, instead of flattening into plain text.
@@ -510,172 +441,10 @@ fn output_schema(request: &LanguageRequest) -> Result<Option<Schema>> {
         .map_err(|error| anyhow!("the output schema is not a valid JSON Schema: {error}"))
 }
 
-/// The portable effort a named reasoning level maps to, when Rig has one.
-/// Rig's effort is a closed set, so a provider's own level name outside it
-/// leaves the provider's default depth in place.
-fn effort_level(level: &str) -> Option<Effort> {
-    match level {
-        "minimal" => Some(Effort::Minimal),
-        "low" => Some(Effort::Low),
-        "medium" => Some(Effort::Medium),
-        "high" => Some(Effort::High),
-        "xhigh" => Some(Effort::XHigh),
-        "max" => Some(Effort::Max),
-        _ => None,
-    }
-}
-
-/// One ABI chat message as a Rig message. `history` names the calls a
-/// tool result may answer.
-fn chat_message(message: &ChatMessage, history: &[ChatMessage]) -> Result<Message> {
-    match message.role {
-        ChatRole::System => Ok(Message::system(message.text_content())),
-        ChatRole::User => user_message(message, history),
-        ChatRole::Assistant => assistant_message(message),
-        ChatRole::Tool => tool_message(message, history),
-    }
-}
-
-/// A user turn: its text, its images and the tool results it carries.
-fn user_message(message: &ChatMessage, history: &[ChatMessage]) -> Result<Message> {
-    let mut content = Vec::new();
-    for part in &message.parts {
-        match part {
-            MessagePart::Text { text, .. } => {
-                content.push(UserContent::text(text.clone()));
-            }
-            MessagePart::Image {
-                media_type, data, ..
-            } => {
-                let media_type = ImageMediaType::from_mime_type(media_type)
-                    .ok_or_else(|| anyhow!("'{media_type}' is not an image a model reads"))?;
-                content.push(UserContent::image_raw(data.clone(), Some(media_type), None));
-            }
-            MessagePart::ToolResult {
-                tool_call_id,
-                text,
-                is_error,
-                ..
-            } => {
-                content.push(UserContent::ToolResult(tool_result(
-                    tool_call_id,
-                    text,
-                    *is_error,
-                    history,
-                )?));
-            }
-            _ => {}
-        }
-    }
-    ensure!(
-        !content.is_empty(),
-        "a user message needs text or a tool result"
-    );
-    Ok(Message::User { content })
-}
-
-/// An assistant turn: its text, reasoning and the calls it made.
-/// `provider_data` stays out of the request: Rig replays a provider item
-/// only for a turn whose origin names the same wire, provider and model,
-/// which an ABI message does not carry.
-fn assistant_message(message: &ChatMessage) -> Result<Message> {
-    let mut content = Vec::new();
-    for part in &message.parts {
-        match part {
-            MessagePart::Text { text, .. } if !text.is_empty() => {
-                content.push(AssistantContent::text(text.clone()));
-            }
-            MessagePart::Reasoning { text, .. } if !text.is_empty() => {
-                content.push(AssistantContent::reasoning(text.clone()));
-            }
-            MessagePart::ToolCall {
-                id,
-                name,
-                arguments,
-                ..
-            } => {
-                content.push(AssistantContent::tool_call(
-                    id.clone(),
-                    tool_name(name)?,
-                    arguments.clone(),
-                ));
-            }
-            _ => {}
-        }
-    }
-    ensure!(
-        !content.is_empty(),
-        "an assistant message needs text, reasoning or a tool call"
-    );
-    Ok(Message::Assistant(AssistantMessage::new(content)))
-}
-
-/// A tool turn: the results it carries, each bound to the call it answers.
-fn tool_message(message: &ChatMessage, history: &[ChatMessage]) -> Result<Message> {
-    let mut content = Vec::new();
-    for part in &message.parts {
-        if let MessagePart::ToolResult {
-            tool_call_id,
-            text,
-            is_error,
-            ..
-        } = part
-        {
-            content.push(UserContent::ToolResult(tool_result(
-                tool_call_id,
-                text,
-                *is_error,
-                history,
-            )?));
-        }
-    }
-    ensure!(
-        !content.is_empty(),
-        "a tool message needs the call it answers"
-    );
-    Ok(Message::User { content })
-}
-
-/// A tool result bound to the call it answers, whose name the history
-/// holds.
-fn tool_result(
-    tool_call_id: &str,
-    text: &str,
-    is_error: bool,
-    history: &[ChatMessage],
-) -> Result<ToolResult> {
-    let name = tool_call_name(history, tool_call_id)
-        .ok_or_else(|| anyhow!("a tool result answers a call the conversation never made"))?;
-    Ok(ToolResult {
-        call: CallId::from_wire(tool_call_id),
-        name: tool_name(name)?,
-        content: vec![ToolResultContent::text(text)],
-        is_error,
-    })
-}
-
-/// The name of the call `id` the conversation made.
-fn tool_call_name<'a>(history: &'a [ChatMessage], id: &str) -> Option<&'a str> {
-    history
-        .iter()
-        .flat_map(|message| &message.parts)
-        .find_map(|part| match part {
-            MessagePart::ToolCall {
-                id: call_id, name, ..
-            } if call_id == id => Some(name.as_str()),
-            _ => None,
-        })
-}
-
-/// A tool name Rig accepts.
-fn tool_name(name: &str) -> Result<ToolName> {
-    ToolName::new(name.to_owned()).map_err(|_| anyhow!("a tool name must not be empty"))
-}
-
 /// One ABI tool definition as a Rig tool definition.
 fn tool_definition(tool: &ToolDef) -> Result<ToolDefinition> {
     Ok(ToolDefinition::new(
-        tool_name(&tool.name)?,
+        ToolName::new(tool.name.clone())?,
         tool.description.clone(),
         tool.input_schema.clone(),
     ))
@@ -1156,18 +925,19 @@ fn pcm_of(bytes: &[u8]) -> (Vec<u8>, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ene_plugin_abi::model::default_model_priority;
+    use ene_plugin_abi::model::{Message, ToolCall, ToolChoice, default_model_priority};
+    use rig_core::completion::message::{CallId, Origin, ToolFunction};
     use serde_json::json;
 
     /// A minimal language request of `text` to the fixture model.
     fn language_request(text: &str) -> LanguageRequest {
         LanguageRequest {
             model: "fixture".to_owned(),
-            messages: vec![ChatMessage::user(text)],
+            messages: vec![Message::user(text)],
             tools: Vec::new(),
             tool_choice: ToolChoice::Auto,
             output_schema: None,
-            reasoning: ReasoningDepth::Default,
+            reasoning: None,
             max_tokens: None,
             temperature: None,
             priority: default_model_priority(),
@@ -1205,5 +975,91 @@ mod tests {
         request.output_schema = Some(json!("not a schema"));
         let error = completion_request(&request).expect_err("a string is not a schema");
         assert!(error.to_string().contains("output schema"), "{error}");
+    }
+
+    /// The turn a provider returns: reasoning whose signature lives in its
+    /// provider item, text, and a tool call with its own provider item.
+    fn assistant_turn() -> Vec<AssistantContent> {
+        vec![
+            AssistantContent::reasoning("think first")
+                .with_native(json!({"type": "reasoning", "signature": "sig-1"})),
+            AssistantContent::text("hello"),
+            AssistantContent::ToolCall(ToolCall::new(
+                CallId::from_wire("call-1"),
+                ToolFunction::new(
+                    ToolName::try_from("search").expect("a non-empty tool name"),
+                    json!({"q": "rust"}),
+                ),
+            ))
+            .with_native(json!({"id": "call-1", "type": "function"})),
+        ]
+    }
+
+    /// The collected turn keeps its `origin` and every block's provider
+    /// item, and the next request replays it unchanged.
+    #[test]
+    fn deliver_preserves_origin_and_native_items_for_replay() -> Result<()> {
+        let origin = Origin::new("openai.chat", "openai", "fixture");
+        let response =
+            CompletionResponse::new(assistant_turn(), Usage::new(), origin.clone(), Value::Null)
+                .with_finish_reason(FinishReason::ToolCalls);
+
+        let delivered = deliver(&response, &None);
+        assert_eq!(delivered.message.origin, Some(origin));
+        assert_eq!(delivered.finish_reason, Some(FinishReason::ToolCalls));
+        assert_eq!(delivered.raw_finish_reason, None);
+        let AssistantContent::Reasoning(reasoning) = &delivered.message.content[0] else {
+            anyhow::bail!("the reasoning block is gone");
+        };
+        assert_eq!(
+            reasoning.native.as_ref().map(|native| native.item.clone()),
+            Some(json!({"type": "reasoning", "signature": "sig-1"})),
+            "the reasoning signature stays in the block's provider item"
+        );
+
+        // The next call on the same connection sends the turn back exactly
+        // as the provider produced it.
+        let mut request = language_request("next");
+        request.messages = vec![
+            Message::user("hi"),
+            Message::Assistant(delivered.message.clone()),
+            Message::user("next"),
+        ];
+        let completion = completion_request(&request)?;
+        let Message::Assistant(replayed) = &*completion.chat_history[1] else {
+            anyhow::bail!("the assistant turn is gone from the request");
+        };
+        assert_eq!(
+            replayed, &delivered.message,
+            "the turn replays with its origin and provider items intact"
+        );
+        Ok(())
+    }
+
+    /// A finish reason outside Rig's vocabulary keeps the provider's own
+    /// spelling, and a call the caller aborted reports no finish reason.
+    #[test]
+    fn deliver_reports_the_finish_reason_cleanly() -> Result<()> {
+        let origin = Origin::new("openai.chat", "openai", "fixture");
+        let other = CompletionResponse::new(Vec::new(), Usage::new(), origin, Value::Null)
+            .with_finish_reason(FinishReason::Other("end_turn".to_owned()));
+        let delivered = deliver(&other, &None);
+        assert_eq!(
+            delivered.finish_reason,
+            Some(FinishReason::Other("end_turn".to_owned()))
+        );
+        assert_eq!(delivered.raw_finish_reason, Some("end_turn".to_owned()));
+
+        let aborted: CompletionResponse = serde_json::from_value(json!({
+            "choice": [],
+            "usage": {},
+            "origin": { "api": "openai.chat", "provider": "openai", "model": "fixture" },
+            "aborted": "the caller stopped reading",
+            "raw": null,
+        }))?;
+        let delivered = deliver(&aborted, &None);
+        assert_eq!(delivered.finish_reason, None);
+        assert_eq!(delivered.raw_finish_reason, None);
+        Ok(())
     }
 }

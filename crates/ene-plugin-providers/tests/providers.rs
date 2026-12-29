@@ -14,9 +14,9 @@ use ene_domain::id::ConnectionId;
 use ene_domain::types::{EmbeddingPurpose, LocalizedText, Modality, Risk, ToolDef, ToolExposure};
 use ene_plugin_abi::host::{HostPlugin, LanguageDeltaSink};
 use ene_plugin_abi::model::{
-    ChatMessage, EmbeddingRequest, LanguageDelta, LanguageRequest, ModelToolCall,
-    ProviderConnectionConfig, ProviderError, ProviderErrorKind, ReasoningDepth, StopReason,
-    SttRequest, TokenUsage, ToolChoice, TtsRequest, default_model_priority,
+    EmbeddingRequest, FinishReason, LanguageDelta, LanguageRequest, Message,
+    ProviderConnectionConfig, ProviderError, ProviderErrorKind, SttRequest, TokenUsage, ToolChoice,
+    TtsRequest, default_model_priority,
 };
 use ene_plugin_providers::CloudProvidersPlugin;
 use serde_json::{Map, Value, json};
@@ -68,11 +68,11 @@ fn connection(adapter: &str, base: &str, key: Option<&str>) -> ProviderConnectio
 fn language_request(text: &str) -> LanguageRequest {
     LanguageRequest {
         model: "fixture".to_owned(),
-        messages: vec![ChatMessage::user(text)],
+        messages: vec![Message::user(text)],
         tools: Vec::new(),
         tool_choice: ToolChoice::Auto,
         output_schema: None,
-        reasoning: ReasoningDepth::Default,
+        reasoning: None,
         max_tokens: None,
         temperature: None,
         priority: default_model_priority(),
@@ -92,6 +92,7 @@ fn tool_def(name: &str) -> ToolDef {
         }),
         exposure: ToolExposure::Work,
         risk: Risk::ReadOnly,
+        annotations: None,
         command: false,
         external_io: false,
         timeout_ms: None,
@@ -174,25 +175,34 @@ async fn openai_compatible_streams_text_tool_calls_and_usage() -> anyhow::Result
     let sink = Arc::new(Collector::default());
 
     let response = plugin
-        .language(&conn, language_request("hi"), Some(sink.clone()))
+        .language(&conn, language_request("hi"), Some(sink.clone()), None)
         .await?;
 
     assert_eq!(response.text(), "Hello world");
-    // The call carries the provider item it was decoded from.
-    let call_provider_data = json!({
-        "id": "call_1",
-        "type": "function",
-        "function": { "name": "search", "arguments": "{\"q\":\"rust\"}" }
-    });
-    assert_eq!(
-        response.tool_calls(),
-        vec![ModelToolCall {
-            id: "call_1".to_owned(),
-            name: "search".to_owned(),
-            arguments: json!({"q": "rust"}),
-            provider_data: Some(call_provider_data.clone()),
-        }]
+    // The turn is the provider's own: it names who produced it, and each
+    // block keeps the provider item it was decoded from, so the next call
+    // on this connection replays it verbatim.
+    assert!(
+        response.message.origin.is_some(),
+        "the turn names the wire, provider and model that produced it"
     );
+    let call_block = response
+        .message
+        .content
+        .iter()
+        .find(|block| block.as_tool_call().is_some())
+        .expect("the fixture called a tool");
+    assert!(
+        call_block.native_item().is_some(),
+        "the call keeps the provider item it was decoded from"
+    );
+    let call = call_block.as_tool_call().expect("a tool call block");
+    assert_eq!(call.function.name.as_str(), "search");
+    assert_eq!(
+        Value::Object(call.function.arguments.clone()),
+        json!({"q": "rust"})
+    );
+    assert_eq!(response.tool_calls().len(), 1);
     assert_eq!(
         response.usage,
         Some(TokenUsage {
@@ -203,46 +213,113 @@ async fn openai_compatible_streams_text_tool_calls_and_usage() -> anyhow::Result
             cost_is_estimate: false,
         })
     );
-    assert_eq!(response.stop_reason, StopReason::ToolCalls);
+    assert_eq!(response.finish_reason, Some(FinishReason::ToolCalls));
+    assert_eq!(response.raw_finish_reason, None);
+    let deltas = sink.0.lock().unwrap();
+    assert_eq!(deltas.len(), 5, "{deltas:?}");
     assert_eq!(
-        *sink.0.lock().unwrap(),
-        vec![
-            LanguageDelta::Text {
-                text: "Hello".to_owned(),
-                provider_data: None,
+        deltas[0],
+        LanguageDelta::Text {
+            text: "Hello".to_owned(),
+        }
+    );
+    assert_eq!(
+        deltas[1],
+        LanguageDelta::Text {
+            text: " world".to_owned(),
+        }
+    );
+    let LanguageDelta::ToolCall { call } = &deltas[2] else {
+        panic!("the third delta is the finished call, not {deltas:?}");
+    };
+    assert_eq!(call.function.name.as_str(), "search");
+    assert_eq!(
+        Value::Object(call.function.arguments.clone()),
+        json!({"q": "rust"})
+    );
+    assert_eq!(
+        deltas[3],
+        LanguageDelta::Usage {
+            usage: TokenUsage {
+                input_tokens: 11,
+                cached_input_tokens: 0,
+                output_tokens: 7,
+                cost_usd: None,
+                cost_is_estimate: false,
             },
-            LanguageDelta::Text {
-                text: " world".to_owned(),
-                provider_data: None,
-            },
-            LanguageDelta::ToolCall {
-                call: ModelToolCall {
-                    id: "call_1".to_owned(),
-                    name: "search".to_owned(),
-                    arguments: json!({"q": "rust"}),
-                    provider_data: Some(call_provider_data.clone()),
-                },
-            },
-            LanguageDelta::Usage {
-                usage: TokenUsage {
-                    input_tokens: 11,
-                    cached_input_tokens: 0,
-                    output_tokens: 7,
-                    cost_usd: None,
-                    cost_is_estimate: false,
-                },
-            },
-            LanguageDelta::Done {
-                stop_reason: StopReason::ToolCalls,
-                raw_stop_reason: None,
-            },
-        ]
+        }
+    );
+    assert_eq!(
+        deltas[4],
+        LanguageDelta::Done {
+            finish_reason: Some(FinishReason::ToolCalls),
+            raw_finish_reason: None,
+        }
     );
     let asked = asked.lock().unwrap();
     assert_eq!(asked[0].0.as_deref(), Some("Bearer sk-test"));
     let sent = String::from_utf8_lossy(&asked[0].1);
     assert!(sent.contains("\"model\":\"fixture\""), "{sent}");
     assert!(sent.contains("\"stream\":true"), "{sent}");
+    Ok(())
+}
+
+/// A past assistant turn goes back exactly as the provider produced it:
+/// the next request on the same connection carries the turn, its call and
+/// the tool result that answers the call.
+#[tokio::test]
+async fn a_past_assistant_turn_replays_into_the_next_request() -> anyhow::Result<()> {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&asked);
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: Bytes| {
+            let record = Arc::clone(&record);
+            async move {
+                record.lock().unwrap().push(body.to_vec());
+                sse(STREAM)
+            }
+        }),
+    );
+    let (_server, base) = serve(router).await?;
+    let plugin = CloudProvidersPlugin
+        .model_provider()
+        .expect("the plugin is a provider");
+    let conn = connection("openai_compatible", &format!("{base}/v1"), Some("sk-test"));
+
+    let first = plugin
+        .language(&conn, language_request("hi"), None, None)
+        .await?;
+    let turn = first.message.clone();
+    let call = turn
+        .tool_calls()
+        .next()
+        .expect("the fixture called a tool")
+        .clone();
+
+    let mut request = language_request("again");
+    // The call replays as a call only where the request declares its tool:
+    // a request that declares none gets the history's calls as text.
+    request.tools = vec![tool_def("search")];
+    request.messages = vec![
+        Message::user("hi"),
+        Message::Assistant(turn),
+        Message::tool_result(call.id.clone(), call.function.name.clone(), "sunny"),
+        Message::user("again"),
+    ];
+    plugin.language(&conn, request, None, None).await?;
+
+    let asked = asked.lock().unwrap();
+    let sent = String::from_utf8_lossy(&asked[1]);
+    assert!(
+        sent.contains("\"tool_calls\""),
+        "the past turn replays as a structured call, not flattened text: {sent}"
+    );
+    assert!(
+        sent.contains("\"tool_call_id\":\"call_1\""),
+        "the tool result answers the past call: {sent}"
+    );
+    assert!(sent.contains("sunny"), "the tool result replayed: {sent}");
     Ok(())
 }
 
@@ -271,7 +348,7 @@ async fn tool_choice_none_keeps_the_tools_in_the_request() -> anyhow::Result<()>
     request.tools = vec![tool_def("search")];
     request.tool_choice = ToolChoice::None;
 
-    plugin.language(&conn, request, None).await?;
+    plugin.language(&conn, request, None, None).await?;
 
     let asked = asked.lock().unwrap();
     let sent = String::from_utf8_lossy(&asked[0]);
@@ -305,7 +382,7 @@ async fn the_api_mode_choice_selects_the_completion_route() -> anyhow::Result<()
         conn.settings.insert("api_mode".to_owned(), json!(mode));
         assert!(
             plugin
-                .language(&conn, language_request("hi"), None)
+                .language(&conn, language_request("hi"), None, None)
                 .await
                 .is_err()
         );
@@ -502,7 +579,7 @@ async fn a_language_call_names_the_kind_of_every_failure() -> anyhow::Result<()>
     ] {
         let conn = failing(status).await?;
         let error = plugin
-            .language(&conn, language_request("hi"), None)
+            .language(&conn, language_request("hi"), None, None)
             .await
             .expect_err("the mock refuses every call");
         assert_failure(&error, kind);
@@ -518,7 +595,7 @@ async fn a_language_call_names_the_kind_of_every_failure() -> anyhow::Result<()>
     drop(listener);
     let conn = connection("openai_compatible", &format!("{dead}/v1"), Some(KEY));
     let error = plugin
-        .language(&conn, language_request("hi"), None)
+        .language(&conn, language_request("hi"), None, None)
         .await
         .expect_err("nothing listens there");
     assert_eq!(
