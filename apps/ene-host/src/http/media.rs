@@ -87,22 +87,17 @@ pub async fn get_avatar(
 }
 
 /// `PUT /v1/companions/{id}`: create or replace a companion. The request names
-/// no voices, so the saved ones stay as they are.
+/// no voices, so the kernel keeps any previously saved ones intact.
 pub async fn put_companion(
     State(state): State<Arc<HostState>>,
     Path(companion_id): Path<CompanionId>,
     Json(request): Json<PutCompanionRequest>,
 ) -> ApiResult<StatusCode> {
-    let voices_json = state
-        .store
-        .get_companion(&companion_id)
-        .await?
-        .map_or_else(|| "[]".to_owned(), |saved| saved.voices_json);
     let companion = NewCompanion {
         id: companion_id,
         avatar_sha256: request.avatar_sha256,
         profile: request.profile,
-        voices_json,
+        voices_json: String::new(),
     };
     state
         .kernel

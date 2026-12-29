@@ -66,7 +66,7 @@ flowchart TB
 `ene-host` は最小のマイクロカーネルとして設計し、統一プラグイン基盤を Host の 1 か所だけに集約します。
 
 ### コアが直接所有するもの（最小核）
-1. コンパニオンごとの常駐ループ：居場所・進行中のターン・待ち行列はそのコンパニオンのループだけが持ち、ほかの場所に写しを作りません。刺激・呼び出し・停止・消去はすべてループへ送り、1 つずつ処理します（[常駐ループ](design/core-concepts.md#コンパニオンごとの常駐ループ)）。コンパニオンに属さない状態は、接続中の端末とプラグインの登録だけです。プラグインの有効状態・マニフェスト・登録済みフック/ツールはメモリに単一所有し、呼び出しごとのディスク走査を行いません。
+1. コンパニオンごとの常駐ループと共有状態：居場所・進行中のターン・接続中端末・ラウンドロビン状態などの参照用スナップショットは同期的な `CoreState` に一本化し、各コンパニオンの常駐ループはターンの直列実行・割り込み・消去待ちと `inbox` の処理に専念します（[常駐ループ](design/core-concepts.md#コンパニオンごとの常駐ループ)）。プラグインの有効状態・マニフェスト・登録済みフック/ツールはメモリに単一所有し、呼び出しごとのディスク走査を行いません。
 2. 統一 `Stimulus` & Attention 層と排他 `Presence` 管理：発話・テキスト・タッチ・時間経過（ハートビート／アイドル）・画面観測・センサー・予定・作業完了などあらゆる出来事を単一の型 `Stimulus` として受け取り、4 段階の優先度（`Interrupt` / `Queue` / `DropIfBusy` / `Background`）、汎用 `Watch` 購読、コンパニオンごとの単一 `Presence` 排他常駐（後勝ち移動）、複数コンパニオン同席時の事前発話者ルーティングおよびキャラクター間会話リレーを司ります。
 3. 連続タイムライン（日本語 FTS5 検索対応）・ゼロ待ちバックグラウンド圧縮・不変の `Profile`・並列 `WorkSession` 状態管理：会話部屋で分けないマスター発言ログ（`messages`）とキャラ別タイムライン（`companion_timeline`）、1〜2 文字の日本語も索引検索できる過去会話全文検索（`session_search`）、コンテキスト使用率に応じた裏側での非同期スライディング要約と並列 `on_compact` フック発火、受信箱（`inbox`：不在時も完了時点で履歴保存＋再接続時の重複しない声かけ）、独立して並列実行できる `WorkSession` と中断トークンをコアが管理します。
 4. 統一ツール実行パイプラインと薄い安全殻：「手（`WorkSession`）」が呼ぶ Host プラグイン由来のツールもリモート `Node` 由来のツール（`rmcp` MCP 互換スキーマ）もすべて 1 本のパイプラインで処理し、拒否権（Veto）・有効な `critical` フックの Fail-Closed・実行対象の凍結（`FrozenCall`）＋作業の目的・発端・直前観測・直近会話履歴の読み取り文脈付与・プラグイン管理境界の分離と `on_stimulus` 改ざん禁止・回答者の区別（および `companion → user` 昇格）を強制します。`before_tool` は全フックの判定（`Allow` / `Ask` / `Deny`）を集めて最も厳しいものを採り、確認カード・保存・再開はコアが受け持ちます。確認は `静的ルール → Auto判断LLM（DecisionModel・ポリシー設定可） → 頭/本人` の 3 段階で最小化し、`Interaction`（確認待ち）は `WorkSession` のチェックポイントと共に DB へ保存して不在・再起動をまたいで再開できます（軽量 OS サンドボックスは `~/ene` 専用作業フォルダーに対する誤操作防止機構として備えます）。
@@ -84,29 +84,30 @@ Wire 仕様・内部ドメイン型・永続化スキーマを明確に分離し
 
 - `ene-domain`：通信にも DB にも依存しない純粋なドメイン型と不変条件（`Stimulus`、`Expression` パーサ、安全不変条件の型など）です。
 - `ene-protocol`：HTTP/OpenAPI + WebSocket の Wire DTO（`Node` ツール契約は `rmcp` MCP 互換）を担います。`TurnPhase` のような共通の列挙は `ene-domain` の型をそのまま使います。クライアントへの通知とスナップショットはカーネルがこの型で直接作り、同じ形の内部イベントを挟んで詰め替えることはしません。DB の行の型とは分けたままにします。
-- `ene-store`（単一 `rusqlite` コア DB `ene.sqlite`）：**1 Writer（`BEGIN IMMEDIATE` 直列書き込み）＋ N Readers（並列読み取りプール）** 構成で [コア DB の表](#コア-db-の表)を管理し、SQLite WAL 本来の並列読み取り性能とデッドロック防止を両立します。`secure_delete = ON` を有効化し、物理消去時は `PRAGMA wal_checkpoint(TRUNCATE)` まで確認します。また SQLite Online Backup API（`VACUUM INTO`）によるホスト無停止バックアップを提供します。
-- プラグインストレージの単一トランザクション統合：各プラグインには `HostContext` を通じて、プラグイン ID と `data_class`（`conversation` / `settings`）で隔離された **名前空間付き KV（`plugin_kv`）** と **名前空間付きハイブリッド検索索引（`plugin_index`：日本語 unigram/bigram FTS5 ＋ メモリキャッシュ付き Vector）**、およびファイル配置用の専用ディレクトリ（`<state>/plugins-data/<plugin_id>/`：`SKILL.md` やローカル推論エンジン・GGUF 用）を提供します。これにより、記憶プラグインが別 SQLite DB を重複管理する必要がなくなり、履歴全消去（`POST /v1/history/erase`）がコア履歴と全プラグイン（無効中を含む）をまたいで **1 つの SQLite トランザクションで 100% 原子的に完了**します。
-- 資格情報隔離：API キー等の秘密情報は OS キーチェーン（Windows では Low-IL プロセスからの読み取りを防ぐため、`S:(ML;OICI;NRNW;;;ME)` で保護した `ene-host` 状態フォルダー内の DPAPI 暗号化ファイル、ヘッドレス環境では所有者限定ファイル／環境変数）へ隔離し、平文設定や SQLite へ残しません。
+- `ene-store`（単一 `rusqlite` コア DB `ene.sqlite`）：**1 Writer（`BEGIN IMMEDIATE` 直列書き込み）＋ N Readers（並列読み取りプール）** 構成で [コア DB の表](#コア-db-の表)を管理し、SQLite WAL 本来の並列読み取り性能とデッドロック防止を両立します。`secure_delete = ON` を有効化し、物理消去時は `PRAGMA wal_checkpoint(TRUNCATE)` まで確認します。また SQLite Online Backup API（ファイル DB では独立した読み取り専用接続）による、書き込みを止めないホスト無停止バックアップを提供します。
+- プラグインストレージと短命 Blob：各プラグインには `HostContext` を通じて、プラグイン ID と `data_class`（`conversation` / `settings`）で隔離された **名前空間付き KV（`plugin_kv`）** と **名前空間付きハイブリッド検索索引（`plugin_index`：列分離 `unigrams` / `bigrams` の日本語 FTS5 ＋ メモリキャッシュ付き Vector）**、およびファイル配置用の専用ディレクトリ（`<state>/plugins-data/<plugin_id>/`：`SKILL.md` やローカル推論エンジン・GGUF 用）を提供します。また短命 `BlobStore` は `<state>/blobs/` に永続化し、再起動時の復元と期限切れ／追い出し時のファイル削除を行います。これにより、記憶プラグインが別 SQLite DB を重複管理する必要がなくなり、履歴全消去（`POST /v1/history/erase`）がコア履歴と全プラグイン（無効中を含む）をまたいで **1 つの SQLite トランザクションで 100% 原子的に完了**します。
+- 資格情報隔離：API キー等の秘密情報（プラグインの `SettingType::Secret` を含む）は OS キーチェーン（現時点の Windows 実装は `ene-store` を `#![forbid(unsafe_code)]` に保つため `keyring-core` / 所有者限定ファイルを使用し、将来的には Low-IL プロセスからの読み取りを防ぐため `S:(ML;OICI;NRNW;;;ME)` で保護した `ene-host` 状態フォルダー内の DPAPI 暗号化ファイルへ移行予定。ヘッドレス環境では所有者限定ファイル／環境変数）へ隔離し、平文設定や SQLite へ残しません。
 
 ### コア DB の表
 
 表の名前と役割は先に決め、列はその表を使う段階で決めます。後の段階の表は、マイグレーションで足します。どの表も `STRICT` とし、時刻は API と共通の RFC 3339（UTC）文字列（定期予定や静音時間帯の現地時刻計算用にホスト設定として IANA `timezone` を保持）、設定エンティティは `revision` による楽観的ロックを持ちます。
 
-検索・結合・外部キー・原子トランザクションが必要な領域は正規化テーブルに置き、件数が少なく丸ごと読み書きする設定系エンティティ（ホスト設定・`pairings`・`connection_checks`・`model_assignments`・`plugin_states`・`watches` 等）は `revision` 楽観ロック付きの汎用 `records(kind, id, revision, body_json, updated_at)` へ集約します（端末 `clients` と接続 `connections` は参照整合性を保って管理します）。
+検索・結合・外部キー・原子トランザクションが必要な領域は正規化テーブルに置き、件数が少なく丸ごと読み書きする設定系エンティティ（ホスト設定・`pairings`・`connection_checks`・`model_assignments`・`plugin_states`・`watches` 等）は `revision` 楽観ロック付きの汎用 `records(kind, id, revision, body_json, updated_at)` へ集約します。ペアリング済み端末（`clients`）はトークン照合と Node 有効フラグの原子更新のため正規化テーブルとして分離します。
 
 | 段階 | 表 | 役割 |
 | --- | --- | --- |
-| 文字の会話 | `records` | ホスト設定（IANA `timezone` を含む）・端末・ペアリング申請・接続・疎通結果・モデル割り当て・プラグイン状態などの設定エンティティ（`kind` 別、`revision` 楽観ロック付き） |
+| 文字の会話 | `records` | ホスト設定（IANA `timezone` を含む）・ペアリング申請・接続・疎通結果・モデル割り当て・プラグイン状態などの設定エンティティ（`kind` 別、`revision` 楽観ロック付き） |
+| | `clients` | ペアリング済み端末（`client_id` PK、`token_sha256` UNIQUE、`label`、`roles_json`、`node_enabled`、`node_revision`、`revision`、`paired_at`、`updated_at`） |
 | | `companions` | コンパニオン。`Profile`・声・アバター・居場所（端末・休み中か・世代番号）・「静かにして」の期限 |
 | | `messages` | 人とコンパニオンが実際に言ったこと（マスター発言ログ） |
-| | `messages_fts` | 過去の会話の全文検索（1〜2 文字の日本語も索引ヒットする文字 unigram/bigram FTS5） |
+| | `messages_fts` | 過去の会話の全文検索（列分離 `unigrams` / `bigrams` で 1〜2 文字の日本語検索とフレーズ一致を行う FTS5） |
 | | `companion_timeline` | どの子がどの発言を知っているか。`(companion_id, message_id)` の複合ユニーク |
 | | `companion_summaries` | キャラ別の要約と、どの発言まで含むか |
 | | `turns` | ターンの発端・状態・結果 |
 | | `turn_steps` | ターンの中でモデルへ送った安定入力と、モデルが返した `rig-core` 応答部品（推論署名とツール呼び出しを含む。一時的な `dynamic_tail` は焼き込まない） |
 | | `model_usage` | 日・用途・コンパニオン・モデルごとの使用量 |
 | 記憶・プラグイン | `plugin_kv` | プラグイン別の構造化データ（`plugin_id`, `data_class` で会話由来と設定を区分） |
-| | `plugin_index` / `plugin_index_fts` | プラグイン別の日本語 FTS5 ＋ 埋め込みベクトル索引（記憶プラグイン等が利用。`data_class` 付きでコア履歴と同一トランザクションで物理消去可能） |
+| | `plugin_index` / `plugin_index_fts` | プラグイン別の列分離 `unigrams` / `bigrams` 日本語 FTS5 ＋ 埋め込みベクトル索引（記憶プラグイン等が利用。`data_class` 付きでコア履歴と同一トランザクションで物理消去可能） |
 | 作業と承認 | `work_sessions`・`work_runs` | 作業と、その途中のチェックポイント保存 |
 | | `interactions`・`inbox` | 確認（`companion → user` 昇格状態を含む）、受信箱（未読通知を含む） |
 

@@ -128,6 +128,11 @@ pub struct LanguageRequest {
     /// Use only local connections; never fail over to a cloud model.
     #[serde(default)]
     pub local_only: bool,
+    /// Index of the last stable message in `messages` before per-turn dynamic
+    /// context, so providers with explicit cache markers (e.g. Anthropic) can
+    /// mark the prefix boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_prefix_end: Option<usize>,
 }
 
 /// One streamed piece of a language answer.
@@ -390,11 +395,13 @@ mod tests {
             temperature: Some(0.2),
             priority: ModelPriority::Background,
             local_only: true,
+            cache_prefix_end: Some(0),
         };
         let value = serde_json::to_value(&request)?;
         assert_eq!(value["reasoning"], json!("minimal"));
         assert_eq!(value["tool_choice"], json!("none"));
         assert_eq!(value["priority"], json!("background"));
+        assert_eq!(value["cache_prefix_end"], json!(0));
         assert_eq!(serde_json::from_value::<LanguageRequest>(value)?, request);
         Ok(())
     }

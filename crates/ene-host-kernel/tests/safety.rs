@@ -35,7 +35,11 @@ use tokio_util::sync::CancellationToken;
 /// `true` marks a bundled plugin, whose pinned tools start approved.
 async fn registry_of(plugins: Vec<(Arc<FakePlugin>, bool)>) -> Arc<PluginRegistry> {
     let store = CoreStore::open_in_memory().await.expect("memory store");
-    let registry = Arc::new(PluginRegistry::load(store).await.expect("plugin registry"));
+    let registry = Arc::new(
+        PluginRegistry::load(store, ene_store::credentials::SecretStore::memory())
+            .await
+            .expect("plugin registry"),
+    );
     for (plugin, bundled) in plugins {
         registry
             .register(plugin, bundled)
@@ -228,7 +232,9 @@ impl Extension for DeclaresOnly {}
 #[tokio::test]
 async fn a_critical_tool_hook_that_never_answers_refuses_the_call() {
     let store = CoreStore::open_in_memory().await.expect("memory store");
-    let registry = PluginRegistry::load(store).await.expect("registry");
+    let registry = PluginRegistry::load(store, ene_store::credentials::SecretStore::memory())
+        .await
+        .expect("registry");
     registry
         .register(Arc::new(DeclaresOnly), true)
         .await
@@ -499,12 +505,18 @@ async fn a_critical_hook_that_is_not_loaded_refuses_the_call() {
             .answering_before_tool(vec![BeforeToolVerdict::Allow]),
     );
     {
-        let registry = Arc::new(PluginRegistry::load(store.clone()).await.expect("registry"));
+        let registry = Arc::new(
+            PluginRegistry::load(store.clone(), ene_store::credentials::SecretStore::memory())
+                .await
+                .expect("registry"),
+        );
         registry.register(approval, true).await.expect("registered");
     }
 
     // A later run where the plugin failed to load: the saved declaration rules.
-    let registry = PluginRegistry::load(store).await.expect("registry");
+    let registry = PluginRegistry::load(store, ene_store::credentials::SecretStore::memory())
+        .await
+        .expect("registry");
     let decision = registry
         .run_before_tool(
             &frozen_call(),
@@ -596,6 +608,7 @@ async fn a_disabled_critical_plugin_stops_blocking() {
             Map::new(),
             false,
             Vec::new(),
+            None,
         )
         .await
         .expect("disabled without the plugin");
@@ -1069,6 +1082,7 @@ async fn only_internal_approved_tools_reach_the_head() {
             Map::new(),
             true,
             vec!["schedule".to_owned()],
+            None,
         )
         .await
         .expect("the person approved the external plugin's tool");
@@ -1079,7 +1093,13 @@ async fn only_internal_approved_tools_reach_the_head() {
     );
 
     registry
-        .configure(&PluginId::from("a.bundled"), Map::new(), false, Vec::new())
+        .configure(
+            &PluginId::from("a.bundled"),
+            Map::new(),
+            false,
+            Vec::new(),
+            None,
+        )
         .await
         .expect("the person turned it off");
     assert_eq!(names(&registry), vec!["schedule".to_owned()]);
@@ -1195,7 +1215,13 @@ async fn the_head_is_refused_a_tool_it_was_not_given() {
     let mut harness = Harness::start_with(vec![provider.clone(), unapproved.clone(), hands]).await;
     harness
         .plugins
-        .configure(&PluginId::from("a.memory"), Map::new(), true, Vec::new())
+        .configure(
+            &PluginId::from("a.memory"),
+            Map::new(),
+            true,
+            Vec::new(),
+            None,
+        )
         .await
         .expect("the person approved nothing for the head");
 
@@ -1254,7 +1280,11 @@ async fn a_critical_stimulus_hook_that_is_down_withholds_an_observation() {
 async fn a_critical_stimulus_hook_that_is_not_loaded_withholds_an_observation() {
     let store = CoreStore::open_in_memory().await.expect("memory store");
     {
-        let registry = Arc::new(PluginRegistry::load(store.clone()).await.expect("registry"));
+        let registry = Arc::new(
+            PluginRegistry::load(store.clone(), ene_store::credentials::SecretStore::memory())
+                .await
+                .expect("registry"),
+        );
         registry
             .register(
                 Arc::new(FakePlugin::hook("ene.perception").registering_on(
@@ -1269,7 +1299,9 @@ async fn a_critical_stimulus_hook_that_is_not_loaded_withholds_an_observation() 
     }
 
     // A later run where the plugin failed to load: the saved declaration rules.
-    let registry = PluginRegistry::load(store).await.expect("registry");
+    let registry = PluginRegistry::load(store, ene_store::credentials::SecretStore::memory())
+        .await
+        .expect("registry");
     let mut observation = stimulus_of(StimulusKind::PresenceObservation, Urgency::Queue, "画面");
     assert_eq!(
         registry
@@ -1412,7 +1444,7 @@ async fn a_plugin_that_is_off_or_down_refuses_its_actions() {
         .expect("a healthy plugin answers its action");
 
     registry
-        .configure(&id, Map::new(), false, Vec::new())
+        .configure(&id, Map::new(), false, Vec::new(), None)
         .await
         .expect("the person turned it off");
     let off = registry
@@ -1422,7 +1454,7 @@ async fn a_plugin_that_is_off_or_down_refuses_its_actions() {
     assert_eq!(off.reason, ene_domain::types::ErrorReason::Conflict);
 
     registry
-        .configure(&id, Map::new(), true, Vec::new())
+        .configure(&id, Map::new(), true, Vec::new(), None)
         .await
         .expect("the person turned it back on");
     registry.mark_tripped(&id, "the breaker stopped it");

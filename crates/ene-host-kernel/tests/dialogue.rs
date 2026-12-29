@@ -253,6 +253,15 @@ async fn erasing_the_history_discards_the_compaction_that_was_running() {
     let gates = Gates::new();
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start(provider.clone()).await;
+    let mut small = assignment("language", "test-model");
+    small
+        .settings
+        .insert("context_length".to_owned(), serde_json::json!(4_096));
+    harness
+        .kernel
+        .put_model_assignments(vec![(small, 1)])
+        .await
+        .expect("sets small context window");
     provider.set_gates(gates.clone());
 
     // Twelve exchanges give twenty-four messages, past the soft threshold.
@@ -716,7 +725,7 @@ async fn a_restarted_host_closes_the_turn_it_left_open() {
         .expect("a turn was left running");
 
     let registry = Arc::new(
-        PluginRegistry::load(store.clone())
+        PluginRegistry::load(store.clone(), ene_store::credentials::SecretStore::memory())
             .await
             .expect("plugin registry"),
     );
@@ -879,8 +888,17 @@ fn summary_calls(provider: &FakePlugin) -> usize {
 async fn compaction_never_refolds_what_the_summary_already_covers() {
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start(provider.clone()).await;
+    let mut small = assignment("language", "test-model");
+    small
+        .settings
+        .insert("context_length".to_owned(), serde_json::json!(4_096));
+    harness
+        .kernel
+        .put_model_assignments(vec![(small, 1)])
+        .await
+        .expect("sets small context window");
 
-    // Twelve exchanges give twenty-four messages, past the soft threshold.
+    // Twelve exchanges give twenty-four messages, past the soft threshold for 4K.
     for index in 0..12 {
         harness.exchange(&format!("message {index}")).await;
     }

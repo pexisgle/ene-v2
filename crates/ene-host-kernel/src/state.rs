@@ -12,12 +12,13 @@ use crate::error::{KernelError, KernelResult};
 use ene_domain::{
     expression::Expression,
     id::{ClientId, CompanionId, TurnId},
-    safety::{Attachment, Stimulus},
-    types::{BodyCatalog, ClientRole, ToolDef},
+    safety::{Attachment, Stimulus, StimulusKind},
+    types::{BodyCatalog, ClientRole, SpeakerKind, ToolDef},
 };
 use ene_protocol::control::{
-    ActiveTurnState, ChatMessagePayload, MessageInput, PresenceState, ServerControlMessage,
-    TurnDeltaPayload, TurnExpressionPayload, TurnFailure, TurnPhase, TurnStatePayload,
+    ActiveTurnState, ChatMessagePayload, MessageCause, MessageInput, PresenceState,
+    ServerControlMessage, TurnDeltaPayload, TurnExpressionPayload, TurnFailure, TurnPhase,
+    TurnStatePayload,
 };
 use ene_store::timeline::StoredMessage;
 use serde::{Deserialize, Serialize};
@@ -139,6 +140,7 @@ pub struct CoreState {
     presences: BTreeMap<ClientId, ConnectedPresence>,
     nodes: BTreeMap<ClientId, ConnectedNode>,
     residency: BTreeMap<CompanionId, CompanionResidency>,
+    round_robin: BTreeMap<ClientId, usize>,
     voice_floor_client_id: Option<ClientId>,
     active_turns: BTreeMap<TurnId, RunningTurn>,
     /// Moves on whenever messages disappear, so a client that missed one knows
@@ -155,6 +157,7 @@ impl CoreState {
             presences: BTreeMap::new(),
             nodes: BTreeMap::new(),
             residency: BTreeMap::new(),
+            round_robin: BTreeMap::new(),
             voice_floor_client_id: None,
             active_turns: BTreeMap::new(),
             history_epoch: now_millis(),
@@ -387,6 +390,22 @@ impl CoreState {
     /// Where one companion lives now.
     pub fn residency_of(&self, companion_id: &CompanionId) -> Option<&CompanionResidency> {
         self.residency.get(companion_id)
+    }
+
+    /// Picks one companion from `candidates` on `client_id` in round-robin
+    /// order, advancing the cursor for the next unaddressed message.
+    pub fn pick_round_robin(
+        &mut self,
+        client_id: &ClientId,
+        candidates: &[CompanionId],
+    ) -> Option<CompanionId> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let cursor = self.round_robin.entry(client_id.clone()).or_insert(0);
+        let picked = candidates[*cursor % candidates.len()].clone();
+        *cursor = (*cursor + 1) % candidates.len();
+        Some(picked)
     }
 
     /// The companions currently shown on one presence, in id order.
@@ -645,9 +664,7 @@ pub fn chat_payload(message: &StoredMessage) -> ChatMessagePayload {
         companion_id: message.companion_id.clone(),
         speaker_name: Some(message.speaker_name.clone()).filter(|name| !name.is_empty()),
         turn_id: message.turn_id.clone(),
-        // The stored message keeps the full cause in its turn record; the
-        // heading it shows above the text is not one of the columns here.
-        cause: None,
+        cause: message_cause(message),
         origin_utterance_id: message.origin_utterance_id.clone(),
         origin_client_id: message.origin_client_id.clone(),
         witness_companion_ids: message.witness_companion_ids.clone(),
@@ -657,6 +674,23 @@ pub fn chat_payload(message: &StoredMessage) -> ChatMessagePayload {
         interrupted: message.interrupted,
         created_at: message.created_at.clone(),
     }
+}
+
+/// The display heading above a companion message that was not prompted by
+/// the person's own words.
+fn message_cause(message: &StoredMessage) -> Option<MessageCause> {
+    if message.speaker_kind != SpeakerKind::Companion {
+        return None;
+    }
+    let raw_kind = message.cause_kind.as_deref()?;
+    let kind = crate::stimulus_kind_from_name(raw_kind)?;
+    if kind == StimulusKind::UserText {
+        return None;
+    }
+    Some(MessageCause {
+        kind,
+        label: message.cause_label.clone().unwrap_or_default(),
+    })
 }
 
 /// How the person's message reached the host, when the column says it.

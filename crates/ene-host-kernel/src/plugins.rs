@@ -30,7 +30,7 @@ use ene_domain::{
         Answerer, ApprovalAnswer, CallScope, FrozenCall, InteractionChoice, Stimulus,
         ToolApprovalContext,
     },
-    settings::{keep_secrets, validate_settings},
+    settings::{keep_secrets, merge_secrets, split_secrets, validate_settings},
     types::{LocalizedText, Modality, Risk, ToolDef, ToolExposure},
 };
 use ene_plugin_abi::{
@@ -48,6 +48,7 @@ use ene_plugin_abi::{
 };
 use ene_store::{
     CoreStore,
+    credentials::SecretStore,
     plugin_index::{PluginIndexDoc, PluginIndexQuery},
     plugin_kv::{DATA_CLASS_CONVERSATION, DATA_CLASS_SETTINGS},
 };
@@ -110,6 +111,8 @@ pub struct PluginView {
     pub loaded: bool,
     pub approved_tools: Vec<String>,
     pub critical_hooks: Vec<HookEvent>,
+    /// The stored revision of this plugin's state record (`0` if never saved).
+    pub revision: u64,
 }
 
 /// What the kernel decides about one tool call once the hooks have spoken. The
@@ -143,8 +146,9 @@ pub trait HostContextFactory: Send + Sync {
 /// The plugins this host knows, and the state the person gave them.
 pub struct PluginRegistry {
     store: CoreStore,
+    secrets: SecretStore,
     loaded: RwLock<BTreeMap<PluginId, LoadedPlugin>>,
-    persisted: RwLock<BTreeMap<PluginId, StoredPluginState>>,
+    persisted: RwLock<BTreeMap<PluginId, (StoredPluginState, u64)>>,
     host: RwLock<Option<Arc<dyn HostContextFactory>>>,
 }
 
@@ -173,21 +177,60 @@ struct HookRun {
     plugin: Arc<dyn HostPlugin>,
 }
 
+/// The `SecretStore` account holding one plugin's secret settings map (JSON).
+fn plugin_secret_slot(plugin_id: &PluginId) -> String {
+    format!("plugin.{plugin_id}.secrets")
+}
+
 impl PluginRegistry {
     /// Loads the saved plugin state, before any plugin is registered.
-    pub async fn load(store: CoreStore) -> KernelResult<Self> {
+    pub async fn load(store: CoreStore, secrets: SecretStore) -> KernelResult<Self> {
         let persisted = store
             .list_records::<StoredPluginState>(KIND_PLUGIN_STATE)
             .await?
             .into_iter()
-            .map(|record| (PluginId::from(record.id), record.value))
+            .map(|record| (PluginId::from(record.id), (record.value, record.revision)))
             .collect();
         Ok(Self {
             store,
+            secrets,
             loaded: RwLock::new(BTreeMap::new()),
             persisted: RwLock::new(persisted),
             host: RwLock::new(None),
         })
+    }
+
+    /// Reads the secret settings map for one plugin.
+    async fn load_plugin_secrets(&self, plugin_id: &PluginId) -> BTreeMap<String, String> {
+        let slot = plugin_secret_slot(plugin_id);
+        match self.secrets.get(&slot).await {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|error| {
+                tracing::warn!(%error, plugin = %plugin_id, "plugin secrets could not be decoded");
+                BTreeMap::new()
+            }),
+            Err(ene_store::StoreError::NotFound(_)) => BTreeMap::new(),
+            Err(error) => {
+                tracing::warn!(%error, plugin = %plugin_id, "plugin secrets could not be read");
+                BTreeMap::new()
+            }
+        }
+    }
+
+    /// Persists (or deletes when empty) the secret settings map for one plugin.
+    async fn save_plugin_secrets(
+        &self,
+        plugin_id: &PluginId,
+        secrets: &BTreeMap<String, String>,
+    ) -> KernelResult<()> {
+        let slot = plugin_secret_slot(plugin_id);
+        if secrets.is_empty() {
+            self.secrets.delete(&slot).await?;
+            return Ok(());
+        }
+        let encoded = serde_json::to_string(secrets)
+            .map_err(|error| KernelError::internal(error.to_string()))?;
+        self.secrets.set(&slot, Some(&encoded)).await?;
+        Ok(())
     }
 
     /// Gives the registry the way to build a plugin's callback surface.
@@ -204,12 +247,12 @@ impl PluginRegistry {
     ) -> KernelResult<PluginId> {
         let descriptor = plugin.descriptor();
         let plugin_id = descriptor.id.clone();
-        let mut state = self
+        let (mut state, revision) = self
             .persisted
             .read()
             .get(&plugin_id)
             .cloned()
-            .unwrap_or_else(StoredPluginState::first_install);
+            .unwrap_or_else(|| (StoredPluginState::first_install(), 0));
         state.critical_hooks = descriptor
             .hooks
             .iter()
@@ -227,12 +270,21 @@ impl PluginRegistry {
                 }
             }
         }
+        let (sanitized, extracted) = split_secrets(&descriptor.settings, &state.settings);
+        if !extracted.is_empty() {
+            let mut stored_secrets = self.load_plugin_secrets(&plugin_id).await;
+            stored_secrets.extend(extracted);
+            self.save_plugin_secrets(&plugin_id, &stored_secrets)
+                .await?;
+            state.settings = sanitized;
+        }
         let enabled = state.enabled;
-        let settings = state.settings.clone();
+        let saved_settings = state.settings.clone();
+        let new_revision = self.save(&plugin_id, &state, revision).await?;
         self.persisted
             .write()
-            .insert(plugin_id.clone(), state.clone());
-        self.save(&plugin_id, &state).await?;
+            .insert(plugin_id.clone(), (state, new_revision));
+        let descriptor_settings = descriptor.settings.clone();
         self.loaded.write().insert(
             plugin_id.clone(),
             LoadedPlugin {
@@ -242,68 +294,113 @@ impl PluginRegistry {
             },
         );
         if enabled {
-            self.initialize(&plugin_id, plugin, settings).await;
+            let secrets = self.load_plugin_secrets(&plugin_id).await;
+            let runtime_settings = merge_secrets(&descriptor_settings, &saved_settings, &secrets);
+            self.initialize(&plugin_id, plugin, runtime_settings).await;
         }
         Ok(plugin_id)
     }
 
     /// Applies new settings and the on/off switch, starting or stopping the
     /// plugin to match.
+    ///
+    /// `expected_revision` is checked atomically by SQLite inside `put_record`,
+    /// eliminating any TOCTOU window between the HTTP layer and this registry.
     pub async fn configure(
         &self,
         plugin_id: &PluginId,
         settings: Map<String, Value>,
         enabled: bool,
         approved_tools: Vec<String>,
-    ) -> KernelResult<()> {
-        let state = self
-            .save_config(plugin_id, settings, enabled, approved_tools)
+        expected_revision: Option<u64>,
+    ) -> KernelResult<u64> {
+        let (revision, runtime_settings) = self
+            .save_config(
+                plugin_id,
+                settings,
+                enabled,
+                approved_tools,
+                expected_revision,
+            )
             .await?;
         let Some(loaded) = self.loaded.read().get(plugin_id).cloned() else {
             // The plugin is not loaded this run; its saved state still rules.
-            return Ok(());
+            return Ok(revision);
         };
-        self.restart(plugin_id, &loaded, state.settings).await;
-        Ok(())
+        self.restart(plugin_id, &loaded, runtime_settings).await;
+        Ok(revision)
     }
 
-    /// Validates and stores new plugin settings, answering what was saved.
+    /// Validates, separates secrets, and stores new plugin settings atomically.
     async fn save_config(
         &self,
         plugin_id: &PluginId,
         settings: Map<String, Value>,
         enabled: bool,
         approved_tools: Vec<String>,
-    ) -> KernelResult<StoredPluginState> {
+        expected_revision: Option<u64>,
+    ) -> KernelResult<(u64, Map<String, Value>)> {
         let descriptor = self
             .loaded
             .read()
             .get(plugin_id)
             .map(|loaded| loaded.descriptor.clone());
-        let mut state = self
+        let (mut state, current_revision) = self
             .persisted
             .read()
             .get(plugin_id)
             .cloned()
             .ok_or_else(|| KernelError::not_found(format!("plugin {plugin_id}")))?;
-        // Without the declaration nothing says which settings are secret, so a
-        // plugin that did not load keeps the ones it has.
-        if let Some(descriptor) = &descriptor {
-            let settings = keep_secrets(&descriptor.settings, &state.settings, settings);
-            if !settings.is_empty() {
-                validate_settings(&descriptor.settings, &settings, false).map_err(|error| {
+        let existing_secrets = self.load_plugin_secrets(plugin_id).await;
+        let runtime_settings = if let Some(descriptor) = &descriptor {
+            let merged_saved =
+                merge_secrets(&descriptor.settings, &state.settings, &existing_secrets);
+            let resolved = keep_secrets(&descriptor.settings, &merged_saved, settings);
+            if !resolved.is_empty() {
+                validate_settings(&descriptor.settings, &resolved, false).map_err(|error| {
                     KernelError::invalid(error.path.clone(), error.message.clone())
                 })?;
             }
-            state.settings = settings;
-        }
+            let (sanitized, new_secrets) = split_secrets(&descriptor.settings, &resolved);
+            state.settings = sanitized;
+            let expected = expected_revision.unwrap_or(current_revision);
+            state.enabled = enabled;
+            state.approved_tools = approved_tools;
+            let new_revision = self
+                .store
+                .put_record(
+                    KIND_PLUGIN_STATE,
+                    plugin_id.as_str(),
+                    expected,
+                    &state,
+                    &now_iso8601(),
+                )
+                .await?;
+            self.save_plugin_secrets(plugin_id, &new_secrets).await?;
+            self.persisted
+                .write()
+                .insert(plugin_id.clone(), (state, new_revision));
+            return Ok((new_revision, resolved));
+        } else {
+            state.settings.clone()
+        };
+        let expected = expected_revision.unwrap_or(current_revision);
         state.enabled = enabled;
         state.approved_tools = approved_tools;
+        let new_revision = self
+            .store
+            .put_record(
+                KIND_PLUGIN_STATE,
+                plugin_id.as_str(),
+                expected,
+                &state,
+                &now_iso8601(),
+            )
+            .await?;
         self.persisted
             .write()
-            .insert(plugin_id.clone(), state.clone());
-        self.save(plugin_id, &state).await?;
-        Ok(state)
+            .insert(plugin_id.clone(), (state, new_revision));
+        Ok((new_revision, runtime_settings))
     }
 
     /// Stops the old instance and starts the new settings, when it was running.
@@ -317,7 +414,7 @@ impl PluginRegistry {
             .persisted
             .read()
             .get(plugin_id)
-            .is_some_and(|state| state.enabled);
+            .is_some_and(|(state, _)| state.enabled);
         if let Err(error) = loaded.plugin.shutdown().await {
             tracing::warn!(%error, plugin = %plugin_id, "the plugin did not stop cleanly");
         }
@@ -353,7 +450,7 @@ impl PluginRegistry {
         let loaded = self.loaded.read();
         persisted
             .iter()
-            .map(|(plugin_id, state)| {
+            .map(|(plugin_id, (state, revision))| {
                 let plugin = loaded.get(plugin_id);
                 PluginView {
                     descriptor: plugin.map_or_else(
@@ -378,6 +475,7 @@ impl PluginRegistry {
                     loaded: plugin.is_some(),
                     approved_tools: state.approved_tools.clone(),
                     critical_hooks: state.critical_hooks.clone(),
+                    revision: *revision,
                 }
             })
             .collect()
@@ -423,7 +521,7 @@ impl PluginRegistry {
         let persisted = self.persisted.read();
         let mut tools = Vec::new();
         for (plugin_id, plugin) in self.loaded.read().iter() {
-            let Some(state) = persisted.get(plugin_id) else {
+            let Some((state, _)) = persisted.get(plugin_id) else {
                 continue;
             };
             if !state.enabled || plugin.health != PluginHealth::Healthy {
@@ -772,7 +870,7 @@ impl PluginRegistry {
             .persisted
             .read()
             .get(plugin_id)
-            .map(|state| state.enabled)
+            .map(|(state, _)| state.enabled)
             .ok_or_else(|| KernelError::not_found(format!("plugin {plugin_id}")))?;
         if !enabled {
             return Err(KernelError::conflict(format!(
@@ -848,6 +946,7 @@ impl PluginRegistry {
     pub async fn erase_data(&self, plugin_id: &PluginId) -> KernelResult<()> {
         self.store.erase_plugin_kv(plugin_id, false).await?;
         self.store.erase_plugin_index(plugin_id, true).await?;
+        self.secrets.delete(&plugin_secret_slot(plugin_id)).await?;
         if let Some(directory) = self.store.plugin_data_dir(plugin_id) {
             match std::fs::remove_dir_all(&directory) {
                 Ok(()) => {}
@@ -890,22 +989,23 @@ impl PluginRegistry {
         }
     }
 
-    async fn save(&self, plugin_id: &PluginId, state: &StoredPluginState) -> KernelResult<()> {
+    async fn save(
+        &self,
+        plugin_id: &PluginId,
+        state: &StoredPluginState,
+        expected_revision: u64,
+    ) -> KernelResult<u64> {
         let revision = self
             .store
-            .get_record::<StoredPluginState>(KIND_PLUGIN_STATE, plugin_id.as_str())
-            .await?
-            .map_or(0, |record| record.revision);
-        self.store
             .put_record(
                 KIND_PLUGIN_STATE,
                 plugin_id.as_str(),
-                revision,
+                expected_revision,
                 state,
                 &now_iso8601(),
             )
             .await?;
-        Ok(())
+        Ok(revision)
     }
 
     /// Every enabled, healthy plugin, in id order.
@@ -916,7 +1016,9 @@ impl PluginRegistry {
             .iter()
             .filter(|(plugin_id, plugin)| {
                 plugin.health == PluginHealth::Healthy
-                    && persisted.get(*plugin_id).is_some_and(|state| state.enabled)
+                    && persisted
+                        .get(*plugin_id)
+                        .is_some_and(|(state, _)| state.enabled)
             })
             .map(|(_, plugin)| plugin.clone())
             .collect()
@@ -925,7 +1027,10 @@ impl PluginRegistry {
     fn owner_of(&self, tool_name: &str) -> Option<OwnedTool> {
         let persisted = self.persisted.read();
         for (plugin_id, plugin) in self.loaded.read().iter() {
-            if !persisted.get(plugin_id).is_some_and(|state| state.enabled) {
+            if !persisted
+                .get(plugin_id)
+                .is_some_and(|(state, _)| state.enabled)
+            {
                 continue;
             }
             if plugin.health != PluginHealth::Healthy {
@@ -955,7 +1060,9 @@ impl PluginRegistry {
             .iter()
             .filter(|(plugin_id, plugin)| {
                 plugin.health == PluginHealth::Healthy
-                    && persisted.get(*plugin_id).is_some_and(|state| state.enabled)
+                    && persisted
+                        .get(*plugin_id)
+                        .is_some_and(|(state, _)| state.enabled)
             })
             .filter_map(|(plugin_id, plugin)| {
                 let subscription = plugin
@@ -984,7 +1091,7 @@ impl PluginRegistry {
     fn fail_closed(&self, event: HookEvent) -> Option<String> {
         let persisted = self.persisted.read();
         let loaded = self.loaded.read();
-        for (plugin_id, state) in persisted.iter() {
+        for (plugin_id, (state, _)) in persisted.iter() {
             if !state.enabled || !state.critical_hooks.contains(&event) {
                 continue;
             }
@@ -1242,6 +1349,7 @@ impl HostContext for KernelHostContext {
                 max_tokens: request.max_tokens,
                 priority: request.priority,
                 local_only: request.local_only,
+                cache_prefix_end: request.cache_prefix_end,
                 sink,
             };
             let cancel = CancellationToken::new();

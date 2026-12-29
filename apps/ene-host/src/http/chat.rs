@@ -230,18 +230,20 @@ pub async fn list_work_sessions(
 
 /// `POST /v1/work/sessions/{id}/stop`: interrupt one work session.
 ///
-/// Nothing executes work in this wiring, so stopping means the session is
-/// removed and its run rows cascade away with it.
+/// Nothing executes work in this wiring yet, so stopping marks the session
+/// `cancelled` while keeping its record intact.
 pub async fn stop_work_session(
     State(state): State<Arc<HostState>>,
     Path(session_id): Path<WorkSessionId>,
 ) -> ApiResult<StatusCode> {
-    let known = state
+    let mut known = state
         .store
         .get_work_session(&session_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("work session {session_id}")))?;
-    state.store.delete_work_session(&known.id).await?;
+    known.status = "cancelled".to_owned();
+    known.updated_at = jiff::Timestamp::now().to_string();
+    state.store.put_work_session(&known).await?;
     state.announce(Area::WorkSessions).await;
     Ok(StatusCode::NO_CONTENT)
 }

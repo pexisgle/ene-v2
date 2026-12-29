@@ -16,8 +16,8 @@ use axum::{
     http::StatusCode,
 };
 use ene_domain::id::{ConnectionId, PluginId};
+use ene_host_kernel::PluginConfig;
 use ene_host_kernel::models::{StoredConnection, StoredModelAssignment};
-use ene_host_kernel::{PluginConfig, plugins::KIND_PLUGIN_STATE};
 use ene_protocol::control::ConnectionCheckView;
 use ene_protocol::http::{
     BackupRequest, BackupResponse, HistoryEraseResponse, HostSettingsView, PluginActionRequest,
@@ -193,17 +193,6 @@ pub async fn put_plugin(
             "disabling ene.approval requires local host authorization",
         ));
     }
-    let stored = state
-        .store
-        .get_record::<serde_json::Value>(KIND_PLUGIN_STATE, plugin_id.as_str())
-        .await?;
-    let revision = stored.as_ref().map_or(0, |record| record.revision);
-    if revision != request.revision {
-        return Err(ApiError::changed_elsewhere(format!(
-            "plugin {plugin_id} is based on revision {revision}, not {}",
-            request.revision
-        )));
-    }
     let approved_tools = state
         .kernel
         .list_plugins()
@@ -216,7 +205,10 @@ pub async fn put_plugin(
         enabled: request.enabled,
         approved_tools,
     };
-    state.kernel.configure_plugin(&plugin_id, config).await?;
+    state
+        .kernel
+        .configure_plugin(&plugin_id, config, Some(request.revision))
+        .await?;
     state.announce(Area::Settings).await;
     Ok(StatusCode::NO_CONTENT)
 }

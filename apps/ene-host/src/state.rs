@@ -52,10 +52,22 @@ pub struct Connection {
     pub closed: CancellationToken,
 }
 
+/// One pending disconnect grace timer, uniquely identified so an older timer
+/// that wakes late can never expire a newer one for the same client.
+#[derive(Clone, Debug)]
+pub struct GraceHandle {
+    id: u64,
+    pub cancel: CancellationToken,
+}
+
 /// The Control WS sessions this host currently holds.
 #[derive(Clone, Debug, Default)]
 pub struct Connections {
     open: Arc<RwLock<BTreeMap<ClientId, Connection>>>,
+    /// Pending disconnect grace timers, cancelled when a client reconnects, is
+    /// revoked, or the host shuts down.
+    grace: Arc<RwLock<BTreeMap<ClientId, GraceHandle>>>,
+    next_grace_id: Arc<AtomicU64>,
 }
 
 impl Connections {
@@ -64,15 +76,48 @@ impl Connections {
     ///
     /// A device that reconnects replaces its previous session: that session's
     /// token is cancelled here, so its Control WS closes with `4004`
-    /// (`docs/api.md` 3-1, `CLOSE_REPLACED`) and its Voice WS follows.
+    /// (`docs/api.md` 3-1, `CLOSE_REPLACED`) and its Voice WS follows. Any
+    /// pending disconnect grace timer for the same device is cancelled too.
     pub fn open(&self, connection: Connection) -> CancellationToken {
         let closed = connection.closed.clone();
+        self.cancel_grace(&connection.client_id);
         let mut open = self.open.write();
         if let Some(previous) = open.get(&connection.client_id) {
             previous.closed.cancel();
         }
         open.insert(connection.client_id.clone(), connection);
         closed
+    }
+
+    /// Arms a disconnect grace handle for `client_id` (cancelling any previous).
+    pub fn start_grace(&self, client_id: &ClientId) -> GraceHandle {
+        let handle = GraceHandle {
+            id: self.next_grace_id.fetch_add(1, Ordering::Relaxed),
+            cancel: CancellationToken::new(),
+        };
+        if let Some(previous) = self.grace.write().insert(client_id.clone(), handle.clone()) {
+            previous.cancel.cancel();
+        }
+        handle
+    }
+
+    /// Clears a finished grace handle if it is still the active one.
+    pub fn finish_grace(&self, client_id: &ClientId, handle: &GraceHandle) -> bool {
+        let mut grace = self.grace.write();
+        let matches = grace
+            .get(client_id)
+            .is_some_and(|current| current.id == handle.id);
+        if matches {
+            grace.remove(client_id);
+        }
+        matches
+    }
+
+    /// Cancels any pending disconnect grace timer for `client_id`.
+    pub fn cancel_grace(&self, client_id: &ClientId) {
+        if let Some(pending) = self.grace.write().remove(client_id) {
+            pending.cancel.cancel();
+        }
     }
 
     /// Replaces the declaration of a session that is already open.
@@ -84,6 +129,7 @@ impl Connections {
 
     /// Forgets one session.
     pub fn close(&self, client_id: &ClientId) {
+        self.cancel_grace(client_id);
         if let Some(connection) = self.open.write().remove(client_id) {
             connection.closed.cancel();
         }
@@ -171,6 +217,9 @@ pub struct HostState {
     /// Cancelled when the host stops serving, so every open socket closes with
     /// `1012` (`docs/api.md` 3-1, `CLOSE_SERVICE_RESTART`).
     pub shutdown: CancellationToken,
+    /// How long a disconnected client's residency and node entry stay alive
+    /// waiting for a reconnect (`docs/api.md` 3-3).
+    pub disconnect_grace: std::time::Duration,
     version: AtomicU64,
     /// Held while one area is announced, so an older frame never follows a
     /// newer one.
@@ -211,9 +260,16 @@ impl HostState {
             handshakes: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES)),
             sessions: tokio::sync::Mutex::new(()),
             shutdown,
+            disconnect_grace: std::time::Duration::ZERO,
             version: AtomicU64::new(1),
             announcing: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Sets the disconnect grace period before vacating a client's companions.
+    pub fn with_disconnect_grace(mut self, grace: std::time::Duration) -> Self {
+        self.disconnect_grace = grace;
+        self
     }
 
     /// Whether this principal is the person's own device, rather than a paired
@@ -417,18 +473,11 @@ impl HostState {
     }
 
     async fn plugin_views(&self) -> ApiResult<Vec<PluginSettingsView>> {
-        let revisions: BTreeMap<String, u64> = self
-            .store
-            .list_records::<serde_json::Value>(ene_host_kernel::plugins::KIND_PLUGIN_STATE)
-            .await?
-            .into_iter()
-            .map(|record| (record.id, record.revision))
-            .collect();
         Ok(self
             .kernel
             .list_plugins()
             .into_iter()
-            .map(|plugin| plugin_view(&plugin, &revisions))
+            .map(|plugin| plugin_view(&plugin))
             .collect())
     }
 
@@ -465,7 +514,7 @@ impl HostState {
 /// One plugin as the settings frame names it, without its secrets. Only the
 /// declaration says which settings are secret, so a plugin that did not load
 /// this run shows none of them.
-fn plugin_view(plugin: &PluginView, revisions: &BTreeMap<String, u64>) -> PluginSettingsView {
+fn plugin_view(plugin: &PluginView) -> PluginSettingsView {
     PluginSettingsView {
         plugin_id: plugin.descriptor.id.clone(),
         enabled: plugin.enabled,
@@ -476,10 +525,7 @@ fn plugin_view(plugin: &PluginView, revisions: &BTreeMap<String, u64>) -> Plugin
         } else {
             BTreeMap::new()
         },
-        revision: revisions
-            .get(plugin.descriptor.id.as_str())
-            .copied()
-            .unwrap_or(0),
+        revision: plugin.revision,
     }
 }
 

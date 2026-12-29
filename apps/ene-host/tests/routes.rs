@@ -1084,3 +1084,104 @@ fn profile(name: &str) -> Profile {
         expressions: Vec::new(),
     }
 }
+
+#[tokio::test]
+async fn presence_lists_pending_pairings_with_derived_sas_code() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let anon = ene_client_sdk::http::HostHttpClient::new(host.host.base_url.clone(), None);
+    let created = anon
+        .create_pairing(&CreatePairingRequest {
+            client_id: ClientId::from("phone-list-test"),
+            label: "Phone".to_owned(),
+            roles: vec![ClientRole::Presence],
+            client_nonce: "client-nonce-abc".to_owned(),
+        })
+        .await?;
+    let expected_sas = ene_protocol::http::derive_pairing_sas(
+        &created.pairing_id,
+        &created.server_nonce,
+        "client-nonce-abc",
+        None,
+    );
+    let list = host.http.list_pairings().await?;
+    let entry = list
+        .iter()
+        .find(|item| item.pairing_id == created.pairing_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!("pending pairing missing from GET /v1/pairings: {list:?}")
+        })?;
+    ensure!(entry.sas_code == expected_sas, "SAS mismatch");
+    ensure!(entry.status == PairingStatus::Pending);
+
+    host.http.approve_pairing(&created.pairing_id).await?;
+    let polled = anon
+        .poll_pairing(&created.pairing_id, &created.secret)
+        .await?;
+    ensure!(polled.token.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn disconnect_grace_keeps_residency_on_fast_reconnect_and_vacates_after_expiry()
+-> anyhow::Result<()> {
+    let state_dir = tempfile::tempdir()?;
+    let config = HostConfig::new(state_dir.path())
+        .with_disconnect_grace(std::time::Duration::from_millis(150));
+    let running = HostServer::start(config).await?;
+    let http = ene_client_sdk::http::HostHttpClient::new(
+        running.base_url.clone(),
+        Some(running.local_token.clone()),
+    );
+    http.put_companion(
+        &CompanionId::from("ene"),
+        &PutCompanionRequest {
+            profile: profile("ene"),
+            avatar_sha256: None,
+            revision: 0,
+        },
+    )
+    .await?;
+
+    let control = ene_client_sdk::control::ControlConfig {
+        base_url: running.base_url.clone(),
+        token: running.local_token.clone(),
+        client_id: running.local_client_id.clone(),
+        label: "Desk".to_owned(),
+        watch_kinds: Vec::new(),
+        presence: Some(ene_protocol::control::PresenceCaps::default()),
+        node: None,
+    };
+    let session = ControlSession::connect(&control).await?;
+    // Confirm companion landed on this device.
+    let before = running.kernel.subscribe().presences;
+    ensure!(
+        before
+            .iter()
+            .any(|p| p.active_companion_ids.contains(&CompanionId::from("ene"))),
+        "companion placed on connected presence"
+    );
+
+    // Drop and reconnect inside the grace window: residency stays.
+    drop(session);
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let session2 = ControlSession::connect(&control).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    let during = running.kernel.subscribe().presences;
+    ensure!(
+        during
+            .iter()
+            .any(|p| p.active_companion_ids.contains(&CompanionId::from("ene"))),
+        "reconnecting within grace keeps residency: {during:?}"
+    );
+
+    // Drop and stay away past the grace window: residency is vacated.
+    drop(session2);
+    tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+    let after = running.kernel.subscribe().presences;
+    ensure!(
+        after.is_empty(),
+        "staying disconnected past grace vacates presence: {after:?}"
+    );
+    running.stop().await;
+    Ok(())
+}

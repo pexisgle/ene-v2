@@ -6,6 +6,7 @@ use crate::types::LocalizedText;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// One allowed value of a `choice` setting.
@@ -143,6 +144,107 @@ pub fn keep_secrets(
         }
     }
     given
+}
+
+/// Separates declared `secret` values from a settings map so only redacted
+/// placeholders (`null`) ever enter SQLite or JSON records, while the real
+/// strings go into the host's `SecretStore` keyed by their dotted path
+/// (`"key"`, `"parent.child"`, `"list[0].secret"`).
+pub fn split_secrets(
+    fields: &[SettingField],
+    values: &Map<String, Value>,
+) -> (Map<String, Value>, BTreeMap<String, String>) {
+    let mut sanitized = values.clone();
+    let mut secrets = BTreeMap::new();
+    split_secrets_at(fields, &mut sanitized, &mut secrets, "");
+    (sanitized, secrets)
+}
+
+fn split_secrets_at(
+    fields: &[SettingField],
+    values: &mut Map<String, Value>,
+    secrets: &mut BTreeMap<String, String>,
+    prefix: &str,
+) {
+    for field in fields {
+        let path = join(prefix, &field.key);
+        match (field.kind, values.get_mut(&field.key)) {
+            (SettingType::Secret, Some(value)) => {
+                if let Some(secret) = value.as_str().filter(|s| !s.is_empty()) {
+                    secrets.insert(path, secret.to_owned());
+                    *value = Value::Null;
+                } else {
+                    values.remove(&field.key);
+                }
+            }
+            (SettingType::Object, Some(Value::Object(inner))) => {
+                split_secrets_at(&field.fields, inner, secrets, &path);
+            }
+            (SettingType::List, Some(Value::Array(rows))) => {
+                for (index, row) in rows.iter_mut().enumerate() {
+                    if let Some(map) = row.as_object_mut() {
+                        split_secrets_at(
+                            &field.item_fields,
+                            map,
+                            secrets,
+                            &format!("{path}[{index}]"),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Restores secrets previously extracted with [`split_secrets`] back into a
+/// sanitized settings map for runtime plugin initialization or `keep_secrets`.
+pub fn merge_secrets(
+    fields: &[SettingField],
+    sanitized: &Map<String, Value>,
+    secrets: &BTreeMap<String, String>,
+) -> Map<String, Value> {
+    let mut merged = sanitized.clone();
+    merge_secrets_at(fields, &mut merged, secrets, "");
+    merged
+}
+
+fn merge_secrets_at(
+    fields: &[SettingField],
+    values: &mut Map<String, Value>,
+    secrets: &BTreeMap<String, String>,
+    prefix: &str,
+) {
+    for field in fields {
+        let path = join(prefix, &field.key);
+        match field.kind {
+            SettingType::Secret => {
+                if let Some(secret) = secrets.get(&path) {
+                    values.insert(field.key.clone(), Value::String(secret.clone()));
+                }
+            }
+            SettingType::Object => {
+                if let Some(Value::Object(inner)) = values.get_mut(&field.key) {
+                    merge_secrets_at(&field.fields, inner, secrets, &path);
+                }
+            }
+            SettingType::List => {
+                if let Some(Value::Array(rows)) = values.get_mut(&field.key) {
+                    for (index, row) in rows.iter_mut().enumerate() {
+                        if let Some(map) = row.as_object_mut() {
+                            merge_secrets_at(
+                                &field.item_fields,
+                                map,
+                                secrets,
+                                &format!("{path}[{index}]"),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Whether a secret holds anything.
@@ -459,5 +561,56 @@ mod tests {
 
         let not_a_row = values(&json!({"rules": ["git *"]}));
         assert!(validate_settings(&fields, &not_a_row, true).is_err());
+    }
+
+    #[test]
+    fn split_and_merge_secrets_isolate_nested_and_list_values() {
+        let mut nested = field("auth", SettingType::Object);
+        nested.fields = vec![
+            field("token", SettingType::Secret),
+            field("user", SettingType::Text),
+        ];
+        let mut hosts = field("hosts", SettingType::List);
+        hosts.item_fields = vec![
+            field("host", SettingType::Text),
+            field("key", SettingType::Secret),
+        ];
+        let fields = [
+            field("api_key", SettingType::Secret),
+            field("empty_key", SettingType::Secret),
+            nested,
+            hosts,
+        ];
+        let full = values(&json!({
+            "api_key": "sk-top",
+            "empty_key": "",
+            "auth": { "token": "tok-1", "user": "alice" },
+            "hosts": [
+                { "host": "a", "key": "k-a" },
+                { "host": "b", "key": "" }
+            ]
+        }));
+        let (sanitized, secrets) = split_secrets(&fields, &full);
+        assert_eq!(
+            Value::Object(sanitized.clone()),
+            json!({
+                "api_key": null,
+                "auth": { "token": null, "user": "alice" },
+                "hosts": [
+                    { "host": "a", "key": null },
+                    { "host": "b" }
+                ]
+            })
+        );
+        assert_eq!(secrets.get("api_key").map(String::as_str), Some("sk-top"));
+        assert_eq!(secrets.get("auth.token").map(String::as_str), Some("tok-1"));
+        assert_eq!(secrets.get("hosts[0].key").map(String::as_str), Some("k-a"));
+        assert!(!secrets.contains_key("empty_key"));
+        assert!(!secrets.contains_key("hosts[1].key"));
+
+        let merged = merge_secrets(&fields, &sanitized, &secrets);
+        assert_eq!(merged.get("api_key"), Some(&json!("sk-top")));
+        assert_eq!(merged["auth"]["token"], json!("tok-1"));
+        assert_eq!(merged["hosts"][0]["key"], json!("k-a"));
     }
 }

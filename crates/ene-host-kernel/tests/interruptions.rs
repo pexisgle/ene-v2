@@ -53,7 +53,13 @@ fn request(provider: &FakePlugin, index: usize) -> Vec<(String, String)> {
 fn position(request: &[(String, String)], role: &str, text: &str) -> usize {
     request
         .iter()
-        .position(|(seen, said)| seen == role && said == text)
+        .position(|(seen, said)| {
+            seen == role
+                && (said == text
+                    || (role == "user"
+                        && said.starts_with("[実行時コンテキスト]\n")
+                        && said.ends_with(&format!("\n{text}"))))
+        })
         .unwrap_or_else(|| panic!("{role} {text:?} is not in the prompt: {request:#?}"))
 }
 
@@ -424,14 +430,12 @@ async fn three_messages_in_a_row_all_land_in_order() {
 }
 
 #[tokio::test]
-async fn two_companions_in_one_room_both_answer_in_order() {
+async fn two_companions_in_one_room_route_to_one_speaker_and_both_witness() {
     let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
         Step::Text(vec!["うん。"]),
         Step::Text(vec!["そうだね。"]),
         Step::Text(vec!["まだ話すよ。"]),
         Step::Text(vec!["おしまい。"]),
-        Step::Text(vec!["またね。"]),
-        Step::Text(vec!["いいね。"]),
     ]));
     let mut harness = Harness::start(provider.clone()).await;
     // A second companion sits on the same presence.
@@ -446,32 +450,52 @@ async fn two_companions_in_one_room_both_answer_in_order() {
         .await
         .expect("the room is joined");
 
+    // Principle 5: an unaddressed message selects ONE speaker via round-robin
+    // instead of running both full-context models in parallel.
     harness.send("みんな元気？").await;
     let _first = harness.turn_events().await;
+    harness.send("もう一回").await;
     let _second = harness.turn_events().await;
 
     let history = settle(&harness).await;
-    assert_eq!(texts(&history)[0], "みんな元気？");
+    let speakers: Vec<CompanionId> = history
+        .iter()
+        .filter(|message| message.speaker_kind == SpeakerKind::Companion)
+        .filter_map(|message| message.companion_id.clone())
+        .collect();
     assert_eq!(
-        history
-            .iter()
-            .filter(|message| message.speaker_kind == SpeakerKind::Companion)
-            .count(),
+        speakers.len(),
         2,
-        "both companions answered: {:?}",
+        "one reply per utterance: {:?}",
         texts(&history)
     );
+    assert_ne!(
+        speakers[0], speakers[1],
+        "round-robin rotates across co-present companions: {speakers:?}"
+    );
+    // Both companions still witness every message in their timelines.
+    for msg in &history {
+        assert_eq!(
+            msg.witness_companion_ids.len(),
+            2,
+            "both companions witness the shared conversation: {msg:?}"
+        );
+    }
 
-    // Two more messages in a row, with two companions listening: nothing hangs.
-    harness.send("もう一回").await;
-    harness.send("まだまだ").await;
-    let history = settle(&harness).await;
-    let said: Vec<&str> = history
-        .iter()
-        .filter(|message| message.speaker_kind == SpeakerKind::User)
-        .map(|message| message.text.as_str())
-        .collect();
-    assert_eq!(said, ["みんな元気？", "もう一回", "まだまだ"]);
+    // Explicit name mention routes directly to that companion.
+    harness.send("mio、おはよう").await;
+    let _third = harness.turn_events().await;
+    let after = settle(&harness).await;
+    assert_eq!(
+        after.last().and_then(|m| m.companion_id.as_ref()),
+        Some(&CompanionId::from("mio")),
+        "named mention routes to mio"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        3,
+        "three utterances produced exactly three model calls"
+    );
 }
 
 #[tokio::test]

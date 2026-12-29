@@ -65,7 +65,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// How many messages of the timeline one turn is shown at most.
-const HISTORY_MESSAGES: u32 = 40;
+const HISTORY_MESSAGES: u32 = 200;
 /// How many tool round trips a turn may take before it must answer.
 const MAX_TOOL_ROUNDS: u32 = 8;
 /// The built-in past-conversation search the head always keeps.
@@ -665,6 +665,7 @@ async fn stream_reply(
         // prefix cache survives the last round.
         let final_round = round == MAX_TOOL_ROUNDS;
         round += 1;
+        let cache_prefix_end = (messages.len() >= 2).then(|| messages.len() - 2);
         let recalled = inner
             .router
             .language_with(
@@ -682,6 +683,7 @@ async fn stream_reply(
                     max_tokens: None,
                     priority: ModelPriority::Interactive,
                     local_only,
+                    cache_prefix_end,
                     sink: Some(sink.clone()),
                 },
                 cancel,

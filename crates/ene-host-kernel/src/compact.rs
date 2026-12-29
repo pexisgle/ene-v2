@@ -29,11 +29,9 @@ use tokio_util::sync::CancellationToken;
 /// How many messages stay raw after a compaction.
 const KEEP_RAW: usize = 8;
 /// How many messages one compaction reads.
-const COMPACT_PAGE: u32 = 60;
-/// The soft threshold in messages.
-const SOFT_MESSAGES: usize = 24;
-/// The soft threshold in characters.
-const SOFT_CHARS: usize = 6_000;
+const COMPACT_PAGE: u32 = 200;
+/// Default model context window when an assignment specifies none.
+const DEFAULT_CONTEXT_LENGTH: u64 = 32_768;
 /// The output ceiling of one summary.
 const SUMMARY_TOKENS: u32 = 600;
 
@@ -63,7 +61,15 @@ fn spawn(inner: Arc<KernelInner>, companion_id: CompanionId, forced: bool) {
     });
 }
 
-/// Whether the recent history passed either soft threshold.
+/// Soft compaction thresholds derived from the assigned model's `context_length`.
+fn soft_thresholds(context_length: u64) -> (usize, usize) {
+    let ctx = usize::try_from(context_length).unwrap_or(usize::MAX);
+    let soft_chars = (ctx.saturating_mul(2).saturating_mul(65) / 100).max(2_000);
+    let soft_messages = (ctx / 256).max(24);
+    (soft_messages, soft_chars)
+}
+
+/// Whether the recent history passed either soft threshold for the active model.
 ///
 /// Only what the summary does not already cover is counted: reading the whole
 /// page would re-trigger a compaction on every turn once a companion has enough
@@ -72,11 +78,30 @@ async fn needs_compaction(inner: &Arc<KernelInner>, companion_id: &CompanionId) 
     let Some(messages) = unsummarised(inner, companion_id).await else {
         return false;
     };
+    let context_length = inner
+        .router
+        .resolve_slot(
+            crate::models::SLOT_LANGUAGE,
+            Some(companion_id),
+            ene_domain::types::Modality::Language,
+            false,
+        )
+        .await
+        .ok()
+        .and_then(|resolved| {
+            resolved
+                .settings
+                .get("context_length")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .filter(|&len| len >= 1_024)
+        .unwrap_or(DEFAULT_CONTEXT_LENGTH);
+    let (soft_messages, soft_chars) = soft_thresholds(context_length);
     let characters: usize = messages
         .iter()
         .map(|message| message.text.chars().count())
         .sum();
-    messages.len() >= SOFT_MESSAGES || characters >= SOFT_CHARS
+    messages.len() >= soft_messages || characters >= soft_chars
 }
 
 /// The messages the summary does not cover yet, oldest first.
@@ -231,6 +256,7 @@ async fn summarise(
                 max_tokens: Some(SUMMARY_TOKENS),
                 priority: ModelPriority::Background,
                 local_only: false,
+                cache_prefix_end: None,
                 sink: None,
             },
             &CancellationToken::new(),

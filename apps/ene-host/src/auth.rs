@@ -22,6 +22,7 @@ use ene_protocol::http::{
     derive_pairing_sas,
 };
 use ene_store::CoreStore;
+use ene_store::clients::NewClient;
 use jiff::Timestamp;
 use parking_lot::Mutex;
 use private_fs::PrivateDir;
@@ -31,14 +32,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use subtle::ConstantTimeEq;
 
-/// The `records` kind of one paired device.
-pub const KIND_CLIENTS: &str = "clients";
-/// The `records` kind of one token hash, pointing at its device.
-pub const KIND_TOKENS: &str = "tokens";
 /// The `records` kind of one pairing application.
 pub const KIND_PAIRINGS: &str = "pairings";
-/// The `records` kind of one node's enabled switch.
-pub const KIND_NODES: &str = "nodes";
 
 /// The claim secret header `GET /v1/pairings/{id}` authenticates with.
 pub const PAIRING_SECRET_HEADER: &str = "x-pairing-secret";
@@ -85,27 +80,6 @@ pub struct IssuedToken {
     pub client_id: ClientId,
     /// What it grants.
     pub roles: Vec<ClientRole>,
-}
-
-/// One paired device as stored. The token is represented by its hash only.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct ClientRecord {
-    label: String,
-    roles: Vec<ClientRole>,
-    token_sha256: String,
-    paired_at: String,
-}
-
-/// One token hash, pointing at the device that holds it.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct TokenRecord {
-    client_id: ClientId,
-}
-
-/// One node's enabled switch, kept beside the device it belongs to.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct NodeRecord {
-    enabled: bool,
 }
 
 /// One pairing application as stored. Neither the claim secret nor the token
@@ -237,7 +211,7 @@ impl AuthStore {
         }
     }
 
-    /// Creates (or re-creates) one device record and its token hash.
+    /// Creates (or re-creates) one device row and its token hash atomically.
     async fn store_client(
         &self,
         client_id: &ClientId,
@@ -246,50 +220,19 @@ impl AuthStore {
     ) -> ApiResult<IssuedToken> {
         let token = random_token()?;
         let hash = token_hash(&token);
-        let record = ClientRecord {
+        let new = NewClient {
+            client_id: client_id.clone(),
+            token_sha256: hash,
             label: label.to_owned(),
             roles: roles.to_vec(),
-            token_sha256: hash.clone(),
             paired_at: Timestamp::now().to_string(),
         };
-        let revision = self
-            .store
-            .get_record::<ClientRecord>(KIND_CLIENTS, client_id.as_str())
-            .await?
-            .map_or(0, |existing| existing.revision);
-        if revision > 0 {
-            // A re-paired device loses the token it had: only the newest one
-            // may replace a live session.
-            self.forget_token_of(client_id).await?;
-        }
-        self.store
-            .put_record(KIND_CLIENTS, client_id.as_str(), revision, &record, &now())
-            .await?;
-        let pointed = TokenRecord {
-            client_id: client_id.clone(),
-        };
-        self.store
-            .put_record(KIND_TOKENS, &hash, 0, &pointed, &now())
-            .await?;
+        self.store.upsert_client(&new).await?;
         Ok(IssuedToken {
             token,
             client_id: client_id.clone(),
             roles: roles.to_vec(),
         })
-    }
-
-    /// Removes the token index row of one device.
-    async fn forget_token_of(&self, client_id: &ClientId) -> ApiResult<()> {
-        if let Some(record) = self
-            .store
-            .get_record::<ClientRecord>(KIND_CLIENTS, client_id.as_str())
-            .await?
-        {
-            self.store
-                .delete_record(KIND_TOKENS, &record.value.token_sha256)
-                .await?;
-        }
-        Ok(())
     }
 
     /// The device a bearer token belongs to, or `None` when it is unknown or
@@ -299,24 +242,15 @@ impl AuthStore {
             return None;
         }
         let hash = token_hash(token);
-        let pointed = self
-            .store
-            .get_record::<TokenRecord>(KIND_TOKENS, &hash)
-            .await
-            .ok()??;
-        let record = self
-            .store
-            .get_record::<ClientRecord>(KIND_CLIENTS, pointed.value.client_id.as_str())
-            .await
-            .ok()??;
-        let stored = record.value.token_sha256.as_bytes();
+        let client = self.store.find_client_by_token_hash(&hash).await.ok()??;
+        let stored = client.token_sha256.as_bytes();
         if !bool::from(stored.ct_eq(hash.as_bytes())) {
             return None;
         }
         Some(AuthPrincipal {
-            client_id: pointed.value.client_id,
-            roles: record.value.roles,
-            label: record.value.label,
+            client_id: client.client_id,
+            roles: client.roles,
+            label: client.label,
         })
     }
 
@@ -541,28 +475,22 @@ impl AuthStore {
     pub async fn list_clients(&self) -> ApiResult<Vec<ClientSummary>> {
         Ok(self
             .store
-            .list_records::<ClientRecord>(KIND_CLIENTS)
+            .list_clients()
             .await?
             .into_iter()
-            .map(|record| ClientSummary {
-                client_id: ClientId::from(record.id),
-                label: record.value.label,
-                roles: record.value.roles,
-                paired_at: record.value.paired_at,
-                revision: record.revision,
+            .map(|client| ClientSummary {
+                client_id: client.client_id,
+                label: client.label,
+                roles: client.roles,
+                paired_at: client.paired_at,
+                revision: client.revision,
             })
             .collect())
     }
 
     /// Revokes a device's token. Revoking an unknown device is not an error.
     pub async fn revoke_client(&self, client_id: &ClientId) -> ApiResult<()> {
-        self.forget_token_of(client_id).await?;
-        self.store
-            .delete_record(KIND_CLIENTS, client_id.as_str())
-            .await?;
-        self.store
-            .delete_record(KIND_NODES, client_id.as_str())
-            .await?;
+        self.store.delete_client(client_id).await?;
         tracing::info!(client = %client_id, "a device was revoked");
         Ok(())
     }
@@ -572,9 +500,11 @@ impl AuthStore {
     pub async fn node_enabled(&self, client_id: &ClientId) -> ApiResult<(bool, u64)> {
         Ok(self
             .store
-            .get_record::<NodeRecord>(KIND_NODES, client_id.as_str())
+            .get_client(client_id)
             .await?
-            .map_or((true, 0), |record| (record.value.enabled, record.revision)))
+            .map_or((true, 0), |client| {
+                (client.node_enabled, client.node_revision)
+            }))
     }
 
     /// Pauses or resumes one node's tool publication.
@@ -584,19 +514,9 @@ impl AuthStore {
         enabled: bool,
         revision: u64,
     ) -> ApiResult<u64> {
-        self.store
-            .get_record::<ClientRecord>(KIND_CLIENTS, client_id.as_str())
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("client {client_id}")))?;
         Ok(self
             .store
-            .put_record(
-                KIND_NODES,
-                client_id.as_str(),
-                revision,
-                &NodeRecord { enabled },
-                &now(),
-            )
+            .set_client_node_enabled(client_id, enabled, revision, &now())
             .await?)
     }
 

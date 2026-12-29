@@ -385,8 +385,11 @@ impl Session {
     /// Only the session that still holds the registry entry disconnects the
     /// device: a stale session that closes after a newer connection of the same
     /// device reconnected must neither unregister nor disconnect that newer one.
+    /// When `disconnect_grace > 0` and the host is not shutting down, the
+    /// kernel keeps residency and node state until the grace period elapses
+    /// without a reconnect (`docs/api.md` 3-3).
     async fn depart(&mut self) {
-        let departed = {
+        let (is_node, grace_token) = {
             let _ordered = self.state.sessions.lock().await;
             if !self
                 .state
@@ -395,17 +398,56 @@ impl Session {
             {
                 return;
             }
-            if let Err(error) = self
-                .state
-                .kernel
-                .disconnect_client(&self.principal.client_id)
-                .await
-            {
-                tracing::debug!(%error, "the client was already gone from the kernel");
+            let is_node = self.roles.contains(&ClientRole::Node);
+            if self.state.disconnect_grace.is_zero() || self.state.shutdown.is_cancelled() {
+                if let Err(error) = self
+                    .state
+                    .kernel
+                    .disconnect_client(&self.principal.client_id)
+                    .await
+                {
+                    tracing::debug!(%error, "the client was already gone from the kernel");
+                }
+                (is_node, None)
+            } else {
+                (
+                    is_node,
+                    Some(
+                        self.state
+                            .connections
+                            .start_grace(&self.principal.client_id),
+                    ),
+                )
             }
-            self.roles.contains(&ClientRole::Node)
         };
-        if departed {
+        if let Some(handle) = grace_token {
+            let state = self.state.clone();
+            let client_id = self.principal.client_id.clone();
+            let grace = state.disconnect_grace;
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = tokio::time::sleep(grace) => {
+                        let _ordered = state.sessions.lock().await;
+                        if handle.cancel.is_cancelled() || !state.connections.finish_grace(&client_id, &handle) {
+                            return;
+                        }
+                        if let Err(error) = state.kernel.disconnect_client(&client_id).await {
+                            tracing::debug!(%error, "the client was already gone from the kernel");
+                        }
+                        drop(_ordered);
+                        if is_node {
+                            state.announce(Area::Nodes).await;
+                        }
+                    }
+                    () = handle.cancel.cancelled() => {}
+                    () = state.shutdown.cancelled() => {
+                        state.connections.cancel_grace(&client_id);
+                    }
+                }
+            });
+            return;
+        }
+        if is_node {
             self.state.announce(Area::Nodes).await;
         }
     }

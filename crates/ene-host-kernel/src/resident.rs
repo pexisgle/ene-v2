@@ -8,8 +8,7 @@
 //! implies, so a client that sees an end never finds work the turn left behind.
 
 use crate::{
-    KernelInner, KernelResult,
-    clock::now_iso8601,
+    KernelInner,
     dialogue::{TurnEnd, TurnPlan, close_record, run_turn},
     state::RunningTurn,
     stimulus_kind_name, stimulus_label, stimulus_text,
@@ -64,11 +63,6 @@ pub(crate) enum Order {
     Inbox,
     /// Stops the running turn, or the one waiting to answer an utterance.
     Stop(StopTarget),
-    /// Moves the companion and answers the presence generation it left it at.
-    Move {
-        change: Move,
-        done: oneshot::Sender<KernelResult<u64>>,
-    },
     /// Stops for an erasure, answers when stopped, and waits to be let go.
     Pause {
         stopped: oneshot::Sender<()>,
@@ -80,15 +74,6 @@ pub(crate) enum Order {
 pub(crate) enum StopTarget {
     Turn(TurnId),
     Utterance(UtteranceId),
-}
-
-/// Where one companion should be after an [`Order::Move`].
-#[derive(Clone)]
-pub(crate) enum Move {
-    Call { client_id: ClientId },
-    Dismiss { client_id: ClientId },
-    PlaceIfUnheld { client_id: ClientId },
-    Vacate { client_id: ClientId },
 }
 
 /// Starts the resident loop of one companion.
@@ -200,9 +185,6 @@ impl Resident {
             Order::Inbox => {}
             Order::Yield { settled, words } => self.on_yield(settled, words).await,
             Order::Stop(target) => self.stop(&target),
-            Order::Move { change, done } => {
-                done.send(self.apply_move(&inner, change).await).ok();
-            }
             Order::Pause { stopped, resume } => self.pause(stopped, resume).await,
         }
     }
@@ -298,45 +280,6 @@ impl Resident {
         self.due = None;
         stopped.send(()).ok();
         resume.await.ok();
-    }
-
-    /// Moves the companion, then writes the row, so memory and database move in
-    /// one order. The state sends the frames the move implies itself.
-    async fn apply_move(&mut self, inner: &Arc<KernelInner>, change: Move) -> KernelResult<u64> {
-        let companion_id = &self.companion_id;
-        let write = match change {
-            Move::Call { client_id } => {
-                inner.with_state(|state| state.call_companion(&client_id, companion_id))?;
-                Some((Some(client_id), false))
-            }
-            Move::Dismiss { client_id } => {
-                inner.with_state(|state| state.dismiss_companion(&client_id, companion_id))?;
-                Some((None, true))
-            }
-            Move::PlaceIfUnheld { client_id } => {
-                let placed = inner
-                    .with_state(|state| state.place_companion_if_unheld(&client_id, companion_id));
-                placed.then_some((Some(client_id), false))
-            }
-            Move::Vacate { client_id } => {
-                let freed =
-                    inner.with_state(|state| state.vacate_companion(&client_id, companion_id));
-                freed.then_some((None, false))
-            }
-        };
-        if let Some((client_id, dismissed)) = write
-            && let Err(error) = inner
-                .store
-                .set_companion_presence(companion_id, client_id.as_ref(), dismissed, &now_iso8601())
-                .await
-        {
-            tracing::warn!(%error, companion = %self.companion_id, "the companion presence was not saved");
-        }
-        Ok(inner.with_state(|state| {
-            state
-                .residency_of(companion_id)
-                .map_or(0, |residency| residency.presence_epoch)
-        }))
     }
 
     /// Applies the end of the turn this loop was running: what it left behind

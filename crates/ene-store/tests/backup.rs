@@ -131,3 +131,31 @@ async fn a_backup_of_an_in_memory_store_reaches_the_file() -> TestResult {
     assert_eq!(history.messages[0].text, "said in memory");
     Ok(())
 }
+
+#[tokio::test]
+async fn writes_proceed_concurrently_with_a_file_backup() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let store = CoreStore::open(state.path()).await?;
+    make_companion(&store, "ene").await?;
+    for i in 0..50 {
+        say(&store, &format!("seed message {i}")).await?;
+    }
+
+    let copy = tempfile::tempdir()?;
+    let dest = copy.path().join("ene.sqlite");
+    let backup_store = store.clone();
+    let backup_task = tokio::spawn(async move { backup_store.backup_to(&dest).await });
+    // Writes must not deadlock or stall waiting on the writer mutex.
+    say(&store, "concurrent write").await?;
+    let size = backup_task.await??;
+    assert!(size > 0);
+    assert_eq!(
+        store
+            .list_history(None, None, None, 100)
+            .await?
+            .messages
+            .len(),
+        51
+    );
+    Ok(())
+}

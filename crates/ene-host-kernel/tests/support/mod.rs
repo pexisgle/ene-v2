@@ -543,7 +543,6 @@ impl ModelProvider for FakePlugin {
         _connection: &ProviderConnectionConfig,
         request: LanguageRequest,
         sink: Option<Arc<dyn LanguageDeltaSink>>,
-        _blobs: Option<Arc<dyn BlobReader>>,
     ) -> BoxFuture<'_, Result<LanguageResponse, ProviderError>> {
         Box::pin(async move {
             self.requests
@@ -901,7 +900,7 @@ impl Harness {
         let store = CoreStore::open_in_memory().await.expect("memory store");
         let secrets = SecretStore::memory();
         let registry = Arc::new(
-            PluginRegistry::load(store.clone())
+            PluginRegistry::load(store.clone(), secrets.clone())
                 .await
                 .expect("plugin registry"),
         );
@@ -945,7 +944,7 @@ impl Harness {
     pub async fn restart(&mut self, plugins: Vec<Arc<FakePlugin>>) {
         self.kernel.shutdown().await;
         let registry = Arc::new(
-            PluginRegistry::load(self.store.clone())
+            PluginRegistry::load(self.store.clone(), SecretStore::memory())
                 .await
                 .expect("plugin registry"),
         );
@@ -1113,6 +1112,22 @@ pub fn message_text(message: &Message) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         Message::Assistant(assistant) => assistant.text(),
+    }
+}
+
+/// The final text part of a `User` message, stripping any leading runtime
+/// context block (`[実行時コンテキスト]`).
+pub fn latest_user_text(message: &Message) -> String {
+    match message {
+        Message::User { content } => content
+            .iter()
+            .rev()
+            .find_map(|part| match part {
+                UserContent::Text(text) => Some(text.text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default(),
+        other => message_text(other),
     }
 }
 

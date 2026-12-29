@@ -417,7 +417,7 @@ Presence のスピーカーは `(utterance_id, segment_id, caption, expressions,
 | --- | --- | --- |
 | 基本・疎通 | `GET /v1/health` | ホスト稼働状態・対応するプロトコルの版の確認 |
 | 画面の配信 | `GET /` | 公式の Web 版を同一オリジンで配信するために空けておく。Web 版ができるまでは `404` |
-| ペアリング・端末 | `POST /v1/pairings` / `GET /v1/pairings/{id}` / `POST /v1/pairings/{id}/approve` / `DELETE /v1/pairings/{id}` | 新規端末・Node のペアリング申請、トークンの受け取り（1 回だけ）、`presence` による承認、取消 |
+| ペアリング・端末 | `POST /v1/pairings` / `GET /v1/pairings` / `GET /v1/pairings/{id}` / `POST /v1/pairings/{id}/approve` / `DELETE /v1/pairings/{id}` | 新規端末・Node のペアリング申請、有効な申請一覧（照合コードはローカル導出）、トークンの受け取り（1 回だけ）、`presence` による承認、取消 |
 | | `GET /v1/clients` / `DELETE /v1/clients/{client_id}` | ペアリング済み端末の一覧・トークン失効 |
 | | `GET /v1/nodes` / `PUT /v1/nodes/{client_id}` | ペアリング済み Node 端末の一覧・有効/一時無効の切替（ペアリング承認時は既定で有効） |
 | 短命 Blob | `POST /v1/blobs` / `GET /v1/blobs/{id}` | 画面キャプチャや画像添付の一時アップロード・取得（未参照 Blob は短時間 TTL、未圧縮の対話ターンおよび進行中 `WorkSession` が参照中の分は KV キャッシュと推論署名を壊さないよう次の `on_compact` および総容量上限まで保持。会話ログ自体には永続化しない） |

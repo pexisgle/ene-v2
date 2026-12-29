@@ -321,6 +321,8 @@ mod tests {
             interrupted: false,
             internal_tool_json: None,
             created_at: NOW.to_owned(),
+            cause_kind: None,
+            cause_label: None,
             witness_companion_ids: vec![CompanionId::from("ene")],
         }
     }

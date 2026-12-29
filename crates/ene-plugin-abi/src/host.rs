@@ -454,15 +454,14 @@ pub trait ModelProvider: Send + Sync {
 
     /// Runs one language call on one connection, streaming deltas to `sink`.
     ///
-    /// A provider that reads images takes `blobs` to resolve the ones the
-    /// messages reference, and answers `unsupported_input` rather than
-    /// dropping an image its model cannot read.
+    /// The host resolves any image blob references to bytes before calling
+    /// the provider; a provider whose model cannot read images answers
+    /// `unsupported_input` rather than dropping them.
     fn language(
         &self,
         _connection: &ProviderConnectionConfig,
         _request: LanguageRequest,
         _sink: Option<Arc<dyn LanguageDeltaSink>>,
-        _blobs: Option<Arc<dyn BlobReader>>,
     ) -> BoxFuture<'_, Result<LanguageResponse, ProviderError>> {
         Box::pin(async { Err(not_served("language calls")) })
     }

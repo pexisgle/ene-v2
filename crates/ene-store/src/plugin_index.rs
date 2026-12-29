@@ -11,7 +11,7 @@
 //! same `BEGIN IMMEDIATE ... COMMIT` as the core history they came from.
 
 use crate::db::{CoreStore, Result, optional_query, placeholders_from};
-use crate::japanese::{tokenize_for_index, tokenize_for_query};
+use crate::japanese::{tokenize_columns, tokenize_for_query};
 use crate::plugin_kv::DATA_CLASS_CONVERSATION;
 use ene_domain::id::{CompanionId, PluginId};
 use parking_lot::RwLock;
@@ -524,9 +524,10 @@ fn write_document(
         ],
     )?;
     connection.execute(FTS_OF_ONE, params![plugin_id.as_str(), doc.id])?;
+    let tokens = tokenize_columns(&doc.text);
     connection.execute(
-        "INSERT INTO plugin_index_fts (plugin_id, doc_id, tokens) VALUES (?1, ?2, ?3)",
-        params![plugin_id.as_str(), doc.id, tokenize_for_index(&doc.text)],
+        "INSERT INTO plugin_index_fts (plugin_id, doc_id, unigrams, bigrams) VALUES (?1, ?2, ?3, ?4)",
+        params![plugin_id.as_str(), doc.id, tokens.unigrams, tokens.bigrams],
     )?;
     Ok(())
 }
@@ -571,6 +572,45 @@ pub(crate) fn erase_conversation_rows(
             connection.execute(DOCS_OF_EVERY_CONVERSATION, [])?;
         }
     }
+    Ok(())
+}
+
+/// Rebuilds `plugin_index_fts` from `plugin_index` when row counts diverge
+/// (for example after a tokenizer migration recreated the FTS table).
+pub(crate) fn rebuild_plugin_index_if_needed(connection: &mut Connection) -> Result<()> {
+    let docs: i64 =
+        connection.query_row("SELECT COUNT(*) FROM plugin_index", [], |row| row.get(0))?;
+    let indexed: i64 =
+        connection.query_row("SELECT COUNT(*) FROM plugin_index_fts", [], |row| {
+            row.get(0)
+        })?;
+    if docs == indexed {
+        return Ok(());
+    }
+    tracing::info!(docs, indexed, "rebuilding the plugin search index");
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM plugin_index_fts", [])?;
+    let stored = {
+        let mut statement = tx.prepare("SELECT plugin_id, id, text FROM plugin_index")?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (plugin_id, doc_id, text) in stored {
+        let tokens = tokenize_columns(&text);
+        tx.execute(
+            "INSERT INTO plugin_index_fts (plugin_id, doc_id, unigrams, bigrams)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![plugin_id, doc_id, tokens.unigrams, tokens.bigrams],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 

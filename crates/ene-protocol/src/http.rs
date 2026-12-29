@@ -116,6 +116,28 @@ pub struct PairingPollResponse {
     pub expires_at: Option<String>,
 }
 
+/// One active pairing application returned by `GET /v1/pairings`, including
+/// the host's locally derived SAS verification code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PairingSummary {
+    pub pairing_id: String,
+    pub client_id: ClientId,
+    pub label: String,
+    pub roles: Vec<ClientRole>,
+    /// The 6-digit SAS code derived locally by the host.
+    pub sas_code: String,
+    pub status: PairingStatus,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+/// `GET /v1/pairings`: active pairing applications waiting for approval or
+/// collection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PairingListResponse {
+    pub pairings: Vec<PairingSummary>,
+}
+
 /// One paired device in `GET /v1/clients`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ClientSummary {

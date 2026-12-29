@@ -337,12 +337,22 @@ impl CoreStore {
 
     /// Copies the whole database to `dest` and returns how many bytes it holds.
     ///
-    /// The copy goes through SQLite's online backup, one page batch at a time,
-    /// so the host keeps answering while it runs. The file appears at `dest`
-    /// only once it is complete: it is written next to it and renamed into
-    /// place.
+    /// For a file-backed database, the backup runs on its own read-only
+    /// connection so writes on the writer connection never wait for it. The
+    /// file appears at `dest` only once it is complete: it is written next to
+    /// it and renamed into place.
     pub async fn backup_to(&self, dest: &Path) -> Result<u64> {
         let dest = dest.to_owned();
+        if let Some(dir) = self.inner.state_dir.clone() {
+            return tokio::task::spawn_blocking(move || {
+                let mut source =
+                    Connection::open_with_flags(dir.join(DATABASE_FILE), READER_FLAGS)?;
+                configure_reader(&source)?;
+                backup_to_file(&mut source, &dest)
+            })
+            .await
+            .map_err(join_error)?;
+        }
         self.write(move |connection| backup_to_file(connection, &dest))
             .await
     }
@@ -395,7 +405,8 @@ fn open_writer(path: &Path) -> Result<Connection> {
 fn prepare(connection: &mut Connection) -> Result<()> {
     configure_writer(connection)?;
     migrations::run(connection)?;
-    crate::timeline::rebuild_message_index_if_needed(connection)
+    crate::timeline::rebuild_message_index_if_needed(connection)?;
+    crate::plugin_index::rebuild_plugin_index_if_needed(connection)
 }
 
 /// The pragmas of the one connection that writes.

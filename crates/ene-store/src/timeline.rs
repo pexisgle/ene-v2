@@ -7,7 +7,7 @@
 //! the message itself.
 
 use crate::db::{CoreStore, Result, RowExt, StoreError, optional_query, other, placeholders_from};
-use crate::japanese::{tokenize_for_index, tokenize_for_query};
+use crate::japanese::{tokenize_columns, tokenize_for_query};
 use crate::plugin_index;
 use crate::plugin_kv::DATA_CLASS_CONVERSATION;
 use ene_domain::id::{ClientId, CompanionId, MessageId, TurnId, UtteranceId};
@@ -80,6 +80,10 @@ pub struct StoredMessage {
     pub internal_tool_json: Option<String>,
     /// When the message was said.
     pub created_at: String,
+    /// The stimulus kind of the turn that produced this message, when any.
+    pub cause_kind: Option<String>,
+    /// The display heading of the turn that produced this message, when any.
+    pub cause_label: Option<String>,
     /// The companions whose timelines currently witness the message.
     pub witness_companion_ids: Vec<CompanionId>,
 }
@@ -158,6 +162,8 @@ struct MessageRow {
     interrupted: bool,
     internal_tool_json: Option<String>,
     created_at: String,
+    cause_kind: Option<String>,
+    cause_label: Option<String>,
 }
 
 impl MessageRow {
@@ -177,6 +183,8 @@ impl MessageRow {
             interrupted: row.get("interrupted")?,
             internal_tool_json: row.text("internal_tool_json")?,
             created_at: row.get("created_at")?,
+            cause_kind: row.text("cause_kind")?,
+            cause_label: row.text("cause_label")?,
         })
     }
 
@@ -196,6 +204,8 @@ impl MessageRow {
             interrupted: self.interrupted,
             internal_tool_json: self.internal_tool_json,
             created_at: self.created_at,
+            cause_kind: self.cause_kind,
+            cause_label: self.cause_label,
             witness_companion_ids: witnesses,
         })
     }
@@ -267,33 +277,46 @@ impl SummaryRow {
 /// and the insert read the same one.
 const MESSAGE_COLUMNS: &str = "m.seq, m.id, m.speaker_kind, m.companion_id, m.speaker_name,
     m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, m.text,
-    m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at";
+    m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at,
+    t.cause_kind, t.cause_label";
 
 /// One page of a companion's timeline, reading forward from `?2`.
 const TIMELINE_FORWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id,
         m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, m.text,
-        m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at
-    FROM companion_timeline ct JOIN messages m ON m.id = ct.message_id
+        m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at,
+        t.cause_kind, t.cause_label
+    FROM companion_timeline ct
+    JOIN messages m ON m.id = ct.message_id
+    LEFT JOIN turns t ON t.id = m.turn_id
     WHERE ct.companion_id = ?1 AND m.seq > ?2 ORDER BY m.seq ASC LIMIT ?3";
 
 /// One page of a companion's timeline, reading backward from `?2`.
 const TIMELINE_BACKWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id,
         m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, m.text,
-        m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at
-    FROM companion_timeline ct JOIN messages m ON m.id = ct.message_id
+        m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at,
+        t.cause_kind, t.cause_label
+    FROM companion_timeline ct
+    JOIN messages m ON m.id = ct.message_id
+    LEFT JOIN turns t ON t.id = m.turn_id
     WHERE ct.companion_id = ?1 AND m.seq < ?2 ORDER BY m.seq DESC LIMIT ?3";
 
 /// One page of the master log, reading forward from `?1`.
 const MASTER_FORWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id,
         m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, m.text,
-        m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at
-    FROM messages m WHERE m.seq > ?1 ORDER BY m.seq ASC LIMIT ?2";
+        m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at,
+        t.cause_kind, t.cause_label
+    FROM messages m
+    LEFT JOIN turns t ON t.id = m.turn_id
+    WHERE m.seq > ?1 ORDER BY m.seq ASC LIMIT ?2";
 
 /// One page of the master log, reading backward from `?1`.
 const MASTER_BACKWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id,
         m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, m.text,
-        m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at
-    FROM messages m WHERE m.seq < ?1 ORDER BY m.seq DESC LIMIT ?2";
+        m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at,
+        t.cause_kind, t.cause_label
+    FROM messages m
+    LEFT JOIN turns t ON t.id = m.turn_id
+    WHERE m.seq < ?1 ORDER BY m.seq DESC LIMIT ?2";
 
 /// The full-text search over one companion's timeline, newest first.
 const SEARCH_TIMELINE: &str = "SELECT m.seq, m.id, m.speaker_name, m.text, m.created_at
@@ -583,13 +606,16 @@ fn insert_message(
             msg.created_at,
         ],
     )?;
+    let tokens = tokenize_columns(&msg.text);
     connection.execute(
-        "INSERT INTO messages_fts (message_id, tokens) VALUES (?1, ?2)",
-        params![msg.id.as_str(), tokenize_for_index(&msg.text)],
+        "INSERT INTO messages_fts (message_id, unigrams, bigrams) VALUES (?1, ?2, ?3)",
+        params![msg.id.as_str(), tokens.unigrams, tokens.bigrams],
     )?;
     let row = optional_query(
         connection,
-        &format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.id = ?1"),
+        &format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN turns t ON t.id = m.turn_id WHERE m.id = ?1"
+        ),
         params![msg.id.as_str()],
         MessageRow::from_row,
     )?
@@ -848,9 +874,10 @@ pub(crate) fn rebuild_message_index_if_needed(connection: &mut Connection) -> Re
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (id, text) in stored {
+        let tokens = tokenize_columns(&text);
         tx.execute(
-            "INSERT INTO messages_fts (message_id, tokens) VALUES (?1, ?2)",
-            params![id, tokenize_for_index(&text)],
+            "INSERT INTO messages_fts (message_id, unigrams, bigrams) VALUES (?1, ?2, ?3)",
+            params![id, tokens.unigrams, tokens.bigrams],
         )?;
     }
     tx.commit()?;
@@ -863,6 +890,67 @@ fn count_rows(connection: &Connection, table: &str) -> Result<i64> {
         row.get::<_, i64>(0)
     })?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod phrase_search_tests {
+    use super::*;
+    use crate::companions::NewCompanion;
+    use ene_domain::types::Profile;
+
+    const TEST_NOW: &str = "2026-01-01T00:00:00Z";
+
+    #[tokio::test]
+    async fn phrase_search_rejects_separated_bigram_false_positives() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        let ene = CompanionId::from("ene");
+        store
+            .put_companion(
+                0,
+                &NewCompanion {
+                    id: ene.clone(),
+                    avatar_sha256: None,
+                    profile: Profile {
+                        name: "ene".to_owned(),
+                        persona: String::new(),
+                        speech: String::new(),
+                        facets: Vec::new(),
+                        examples: Vec::new(),
+                        background: Vec::new(),
+                        expressions: Vec::new(),
+                    },
+                    voices_json: "[]".to_owned(),
+                },
+                TEST_NOW,
+            )
+            .await?;
+        for text in ["東京に行った。北京駅に着いた。", "東京駅に着いた。"] {
+            store
+                .append_message(
+                    &NewMessage {
+                        id: MessageId::new_uuid(),
+                        speaker_kind: SpeakerKind::User,
+                        companion_id: None,
+                        speaker_name: "user".to_owned(),
+                        turn_id: None,
+                        origin_utterance_id: None,
+                        origin_client_id: None,
+                        input: None,
+                        text: text.to_owned(),
+                        attachments_json: "[]".to_owned(),
+                        interrupted: false,
+                        internal_tool_json: None,
+                        created_at: TEST_NOW.to_owned(),
+                    },
+                    std::slice::from_ref(&ene),
+                )
+                .await?;
+        }
+        let hits = store.search_companion_history(&ene, "東京駅", 10).await?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, "東京駅に着いた。");
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -71,40 +71,60 @@ fn push_cjk(cjk: &mut Vec<char>, runs: &mut Vec<Run>) {
     }
 }
 
-/// The text of one index entry: every token of the text, space separated, for
-/// an FTS5 table that only splits tokens apart.
-///
-/// `"猫の予定"` becomes `"猫 の 予 定 猫の の予 予定"`.
+/// Column-separated tokens stored in FTS5 (`unigrams` and `bigrams`) so
+/// 1-character queries hit `unigrams` and 2+-character CJK runs perform
+/// order-sensitive phrase matching over `bigrams`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedTokens {
+    /// Every CJK character as a unigram and every lowercased ASCII word.
+    pub unigrams: String,
+    /// Adjacent CJK character pairs in order and every lowercased ASCII word.
+    pub bigrams: String,
+}
+
+/// Tokenizes `text` into separate `unigrams` and `bigrams` columns.
 #[must_use]
-pub fn tokenize_for_index(text: &str) -> String {
-    let mut tokens: Vec<String> = Vec::new();
+pub fn tokenize_columns(text: &str) -> IndexedTokens {
+    let mut unigrams: Vec<String> = Vec::new();
+    let mut bigrams_col: Vec<String> = Vec::new();
     for run in runs(text) {
         match run {
-            Run::Word(word) => tokens.push(word),
+            Run::Word(word) => {
+                unigrams.push(word.clone());
+                bigrams_col.push(word);
+            }
             Run::Cjk(chars) => {
-                tokens.extend(chars.iter().map(char::to_string));
-                tokens.extend(bigrams(&chars));
+                unigrams.extend(chars.iter().map(char::to_string));
+                bigrams_col.extend(bigrams(&chars));
             }
         }
     }
-    tokens.join(" ")
+    IndexedTokens {
+        unigrams: unigrams.join(" "),
+        bigrams: bigrams_col.join(" "),
+    }
 }
 
-/// The FTS5 query matching what [`tokenize_for_index`] stored, or `None` when
+/// The FTS5 query matching what [`tokenize_columns`] stored, or `None` when
 /// the query holds no searchable character.
 ///
-/// An ASCII word is one quoted token. A single CJK character is its quoted
-/// unigram, so one-character queries match. Longer CJK runs are the quoted
-/// adjacent bigrams joined with `AND`, so `"東京駅"` asks for `"東京"` and
-/// `"京駅"` together while `"予定"` stays one precise token.
+/// An ASCII word queries `unigrams:"word"`. A single CJK character queries
+/// `unigrams:"猫"`. Longer CJK runs become an order-sensitive phrase match on
+/// `bigrams` (e.g. `"東京駅"` -> `bigrams:"東京 京駅"`), so separated tokens
+/// like `"東京"` + `"北京駅"` do not produce false positives.
 #[must_use]
 pub fn tokenize_for_query(query: &str) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for run in runs(query) {
         match run {
-            Run::Word(word) => parts.push(quoted(&word)),
-            Run::Cjk(chars) if chars.len() == 1 => parts.push(quoted(&chars[0].to_string())),
-            Run::Cjk(chars) => parts.extend(bigrams(&chars).into_iter().map(|pair| quoted(&pair))),
+            Run::Word(word) => parts.push(format!("unigrams:{}", quoted(&word))),
+            Run::Cjk(chars) if chars.len() == 1 => {
+                parts.push(format!("unigrams:{}", quoted(&chars[0].to_string())));
+            }
+            Run::Cjk(chars) => {
+                let phrase = bigrams(&chars).join(" ");
+                parts.push(format!("bigrams:{}", quoted(&phrase)));
+            }
         }
     }
     if parts.is_empty() {
@@ -130,43 +150,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_japanese_run_becomes_unigrams_then_bigrams() {
-        assert_eq!(tokenize_for_index("猫の予定"), "猫 の 予 定 猫の の予 予定");
-        assert_eq!(tokenize_for_index("予定"), "予 定 予定");
-        assert_eq!(tokenize_for_index("東京駅"), "東 京 駅 東京 京駅");
+    fn a_japanese_run_splits_into_unigrams_and_bigrams() {
+        let tokens = tokenize_columns("猫の予定");
+        assert_eq!(tokens.unigrams, "猫 の 予 定");
+        assert_eq!(tokens.bigrams, "猫の の予 予定");
+
+        let station = tokenize_columns("東京駅");
+        assert_eq!(station.unigrams, "東 京 駅");
+        assert_eq!(station.bigrams, "東京 京駅");
     }
 
     #[test]
     fn ascii_words_are_lowercased_and_kept_whole() {
-        assert_eq!(tokenize_for_index("Rust"), "rust");
-        assert_eq!(tokenize_for_index("gpt_4o and Rust"), "gpt_4o and rust");
-        assert_eq!(tokenize_for_index("2024年"), "2024 年");
+        let tokens = tokenize_columns("gpt_4o and Rust");
+        assert_eq!(tokens.unigrams, "gpt_4o and rust");
+        assert_eq!(tokens.bigrams, "gpt_4o and rust");
+
+        let mixed = tokenize_columns("2024年");
+        assert_eq!(mixed.unigrams, "2024 年");
+        assert_eq!(mixed.bigrams, "2024");
     }
 
     #[test]
     fn runs_are_separated_by_punctuation_and_spaces() {
-        assert_eq!(tokenize_for_index("東京、駅へ。"), "東 京 東京 駅 へ 駅へ");
-        assert_eq!(tokenize_for_index("猫 の 予定"), "猫 の 予 定 予定");
-        assert_eq!(tokenize_for_index("!!!"), "");
-        assert_eq!(tokenize_for_index(""), "");
+        let tokens = tokenize_columns("東京、駅へ。");
+        assert_eq!(tokens.unigrams, "東 京 駅 へ");
+        assert_eq!(tokens.bigrams, "東京 駅へ");
+
+        let empty = tokenize_columns("!!!");
+        assert_eq!(empty.unigrams, "");
+        assert_eq!(empty.bigrams, "");
     }
 
     #[test]
-    fn a_query_quotes_words_and_pairs_them() {
-        assert_eq!(tokenize_for_query("Rust").as_deref(), Some("\"rust\""));
-        assert_eq!(tokenize_for_query("猫").as_deref(), Some("\"猫\""));
-        assert_eq!(tokenize_for_query("予定").as_deref(), Some("\"予定\""));
+    fn a_query_uses_unigrams_for_short_tokens_and_phrases_for_cjk_runs() {
+        assert_eq!(
+            tokenize_for_query("Rust").as_deref(),
+            Some("unigrams:\"rust\"")
+        );
+        assert_eq!(tokenize_for_query("猫").as_deref(), Some("unigrams:\"猫\""));
+        assert_eq!(
+            tokenize_for_query("予定").as_deref(),
+            Some("bigrams:\"予定\"")
+        );
         assert_eq!(
             tokenize_for_query("東京駅").as_deref(),
-            Some("\"東京\" AND \"京駅\"")
+            Some("bigrams:\"東京 京駅\"")
         );
         assert_eq!(
             tokenize_for_query("猫の予定").as_deref(),
-            Some("\"猫の\" AND \"の予\" AND \"予定\"")
+            Some("bigrams:\"猫の の予 予定\"")
         );
         assert_eq!(
             tokenize_for_query("Rust 予定").as_deref(),
-            Some("\"rust\" AND \"予定\"")
+            Some("unigrams:\"rust\" AND bigrams:\"予定\"")
         );
         assert_eq!(tokenize_for_query(""), None);
         assert_eq!(tokenize_for_query(" 、。"), None);
@@ -176,7 +213,7 @@ mod tests {
     fn a_quote_only_separates_the_words_around_it() {
         assert_eq!(
             tokenize_for_query("say\"hi").as_deref(),
-            Some("\"say\" AND \"hi\"")
+            Some("unigrams:\"say\" AND unigrams:\"hi\"")
         );
         assert_eq!(quoted("a\"b"), "\"a\"\"b\"");
     }

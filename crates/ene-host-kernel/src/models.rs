@@ -174,6 +174,8 @@ pub struct SlotRequest<'a> {
     pub companion_id: Option<&'a CompanionId>,
     pub modality: Modality,
     pub local_only: bool,
+    /// When true, skip assignments that explicitly declare `supports_images: false`.
+    pub requires_images: bool,
 }
 
 /// What the resolver may choose from.
@@ -204,12 +206,25 @@ pub fn resolve_model_slot(
     catalog: &ModelCatalog<'_>,
     request: &SlotRequest<'_>,
 ) -> KernelResult<ResolvedModel> {
+    resolve_model_candidates(catalog, request)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| unavailable_error(request))
+}
+
+/// Resolves every eligible model along the slot's fallback chain in priority
+/// order, deduplicated by `(connection_id, model_id)`.
+pub fn resolve_model_candidates(
+    catalog: &ModelCatalog<'_>,
+    request: &SlotRequest<'_>,
+) -> KernelResult<Vec<ResolvedModel>> {
     if request.slot.trim().is_empty() {
         return Err(KernelError::invalid("slot", "a slot name is required"));
     }
+    let mut resolved = Vec::new();
+    let mut seen: BTreeSet<(ConnectionId, String)> = BTreeSet::new();
     for slot in slot_chain(catalog.slots, request.slot, request.modality) {
-        let candidates = candidates(catalog, &slot, request.companion_id);
-        for candidate in candidates {
+        for candidate in candidates(catalog, &slot, request.companion_id) {
             let Some(connection) = catalog
                 .connections
                 .iter()
@@ -220,22 +235,52 @@ pub fn resolve_model_slot(
             if request.local_only && !is_local_connection(connection) {
                 continue;
             }
-            return Ok(ResolvedModel {
-                slot: slot.clone(),
-                connection: connection.clone(),
-                model_id: candidate.model_id.clone(),
-                settings: candidate.settings.clone(),
-                modality: request.modality,
-            });
+            if request.requires_images
+                && candidate.settings.get("supports_images") == Some(&Value::Bool(false))
+            {
+                continue;
+            }
+            if seen.insert((connection.id.clone(), candidate.model_id.clone())) {
+                resolved.push(ResolvedModel {
+                    slot: slot.clone(),
+                    connection: connection.clone(),
+                    model_id: candidate.model_id.clone(),
+                    settings: candidate.settings.clone(),
+                    modality: request.modality,
+                });
+            }
         }
     }
-    if request.local_only {
-        return Err(KernelError::unavailable("no local model available"));
+    if resolved.is_empty() {
+        return Err(unavailable_error(request));
     }
-    Err(KernelError::unavailable(format!(
-        "no model is assigned to the `{}` slot",
-        request.slot
-    )))
+    Ok(resolved)
+}
+
+fn unavailable_error(request: &SlotRequest<'_>) -> KernelError {
+    if request.local_only {
+        KernelError::unavailable("no local model available")
+    } else if request.requires_images {
+        KernelError::unsupported_input(format!(
+            "no image-capable model is assigned for the `{}` slot",
+            request.slot
+        ))
+    } else {
+        KernelError::unavailable(format!(
+            "no model is assigned to the `{}` slot",
+            request.slot
+        ))
+    }
+}
+
+/// Whether any user message carries an image part.
+fn messages_have_images(messages: &[Message]) -> bool {
+    messages.iter().any(|message| match message {
+        Message::User { content } => content
+            .iter()
+            .any(|part| matches!(part, UserContent::Image(_))),
+        _ => false,
+    })
 }
 
 /// Whether one slot is assigned outright, without following its fallbacks.
@@ -371,6 +416,7 @@ pub struct LanguageCall<'a> {
     pub max_tokens: Option<u32>,
     pub priority: ModelPriority,
     pub local_only: bool,
+    pub cache_prefix_end: Option<usize>,
     pub sink: Option<Arc<dyn LanguageDeltaSink>>,
 }
 
@@ -493,6 +539,23 @@ impl ModelRouter {
         ))
     }
 
+    /// Resolves every eligible model for `request` against what is stored now.
+    pub async fn resolve_candidates(
+        &self,
+        request: &SlotRequest<'_>,
+    ) -> KernelResult<Vec<ResolvedModel>> {
+        let (connections, assignments) = self.catalog().await?;
+        let slots = self.plugins.model_slot_declarations();
+        resolve_model_candidates(
+            &ModelCatalog {
+                connections: &connections,
+                assignments: &assignments,
+                slots: &slots,
+            },
+            request,
+        )
+    }
+
     /// Resolves the model one slot would answer with now, without calling it.
     pub async fn resolve_slot(
         &self,
@@ -506,6 +569,7 @@ impl ModelRouter {
             companion_id,
             modality,
             local_only,
+            requires_images: false,
         })
         .await
     }
@@ -521,58 +585,85 @@ impl ModelRouter {
 
     /// One language call, answering the connection and model that served it so
     /// the caller can record which provider produced the reply.
+    ///
+    /// When the request carries images and a candidate fails with
+    /// `UnsupportedInput`, the next candidate in the fallback chain is tried.
     pub async fn language_with(
         &self,
         call: LanguageCall<'_>,
         cancel: &CancellationToken,
     ) -> KernelResult<(ResolvedModel, LanguageResponse)> {
-        let resolved = self
-            .resolve(&SlotRequest {
+        let requires_images = messages_have_images(&call.messages);
+        let candidates = self
+            .resolve_candidates(&SlotRequest {
                 slot: call.slot,
                 companion_id: call.companion_id,
                 modality: Modality::Language,
                 local_only: call.local_only,
+                requires_images,
             })
             .await?;
-        let plugin = self.provider(&resolved.connection.adapter, Modality::Language)?;
-        let provider = provider_of(&plugin, &resolved.connection.adapter)?;
-        let connection = self.connection_config(&resolved.connection).await;
         let mut messages = call.messages;
         // The one place a reference becomes bytes: after the slot is known and
         // right before the provider reads them, so no provider ever sees one.
         self.with_image_bytes(&mut messages).await;
-        let request = LanguageRequest {
-            model: resolved.model_id.clone(),
-            messages,
-            tools: call.tools,
-            tool_choice: call.tool_choice,
-            output_schema: None,
-            reasoning: call.reasoning,
-            // A caller that names no ceiling gets one derived from the
-            // assignment, so the saved settings reach the call.
-            max_tokens: call
-                .max_tokens
-                .or_else(|| Some(reply_ceiling(&resolved.settings))),
-            temperature: None,
-            priority: call.priority,
-            local_only: call.local_only,
-        };
+        let last_index = candidates.len().saturating_sub(1);
         let _yielding = self.gate.enter(call.priority).await;
-        let response = tokio::select! {
-            result = provider.language(&connection, request, call.sink, self.blobs.clone()) => {
-                result.map_err(|error| refused(&resolved.connection.adapter, &error))?
+        for (index, resolved) in candidates.into_iter().enumerate() {
+            let plugin = self.provider(&resolved.connection.adapter, Modality::Language)?;
+            let provider = provider_of(&plugin, &resolved.connection.adapter)?;
+            let connection = self.connection_config(&resolved.connection).await;
+            let request = LanguageRequest {
+                model: resolved.model_id.clone(),
+                messages: messages.clone(),
+                tools: call.tools.clone(),
+                tool_choice: call.tool_choice.clone(),
+                output_schema: None,
+                reasoning: call.reasoning,
+                // A caller that names no ceiling gets one derived from the
+                // assignment, so the saved settings reach the call.
+                max_tokens: call
+                    .max_tokens
+                    .or_else(|| Some(reply_ceiling(&resolved.settings))),
+                temperature: None,
+                priority: call.priority,
+                local_only: call.local_only,
+                cache_prefix_end: call.cache_prefix_end,
+            };
+            let result = tokio::select! {
+                result = provider.language(&connection, request, call.sink.clone()) => result,
+                () = cancel.cancelled() => {
+                    return Err(KernelError::timeout("the language call was cancelled"));
+                }
+            };
+            match result {
+                Ok(response) => {
+                    self.record(
+                        &resolved,
+                        call.companion_id,
+                        Counts::from_tokens(response.usage.as_ref()),
+                    )
+                    .await;
+                    return Ok((resolved, response));
+                }
+                Err(error)
+                    if requires_images
+                        && index < last_index
+                        && error.kind == ProviderErrorKind::UnsupportedInput =>
+                {
+                    tracing::info!(
+                        slot = %resolved.slot,
+                        model = %resolved.model_id,
+                        "image input rejected; falling back to next candidate in chain"
+                    );
+                }
+                Err(error) => return Err(refused(&resolved.connection.adapter, &error)),
             }
-            () = cancel.cancelled() => {
-                return Err(KernelError::timeout("the language call was cancelled"));
-            }
-        };
-        self.record(
-            &resolved,
-            call.companion_id,
-            Counts::from_tokens(response.usage.as_ref()),
-        )
-        .await;
-        Ok((resolved, response))
+        }
+        Err(KernelError::unavailable(format!(
+            "no model is assigned to the `{}` slot",
+            call.slot
+        )))
     }
 
     /// One embedding call.
@@ -587,6 +678,7 @@ impl ModelRouter {
                 companion_id: call.companion_id,
                 modality: Modality::Embedding,
                 local_only: call.local_only,
+                requires_images: false,
             })
             .await?;
         let plugin = self.provider(&resolved.connection.adapter, Modality::Embedding)?;
@@ -634,6 +726,7 @@ impl ModelRouter {
                 companion_id,
                 modality: Modality::Stt,
                 local_only: false,
+                requires_images: false,
             })
             .await?;
         let plugin = self.provider(&resolved.connection.adapter, Modality::Stt)?;
@@ -669,6 +762,7 @@ impl ModelRouter {
                 companion_id,
                 modality: Modality::Tts,
                 local_only: false,
+                requires_images: false,
             })
             .await?;
         let plugin = self.provider(&resolved.connection.adapter, Modality::Tts)?;
@@ -1142,6 +1236,7 @@ mod tests {
                 companion_id: None,
                 modality: Modality::Language,
                 local_only,
+                requires_images: false,
             },
         )
     }
@@ -1217,6 +1312,7 @@ mod tests {
                 companion_id: Some(&CompanionId::from("ene")),
                 modality: Modality::Language,
                 local_only: false,
+                requires_images: false,
             },
         )
         .expect("the override answers first");
@@ -1233,6 +1329,7 @@ mod tests {
                 companion_id: Some(&CompanionId::from("other")),
                 modality: Modality::Language,
                 local_only: false,
+                requires_images: false,
             },
         )
         .expect("another companion takes the host slot");
@@ -1361,5 +1458,36 @@ mod tests {
             !is_slot_configured(&catalog, SLOT_SUMMARY, None),
             "an assignment to a deleted connection is not configured"
         );
+    }
+
+    #[test]
+    fn image_requests_skip_models_marked_non_vision() {
+        let connections = vec![
+            connection("fast", "openai", Some("https://api.example.com")),
+            connection("main", "openai", Some("https://api.example.com")),
+        ];
+        let mut text_only = assignment(SLOT_DECISION, "fast", "text-small");
+        text_only
+            .settings
+            .insert("supports_images".to_owned(), Value::Bool(false));
+        let assignments = vec![text_only, assignment(SLOT_LANGUAGE, "main", "vision-main")];
+        let catalog = ModelCatalog {
+            connections: &connections,
+            assignments: &assignments,
+            slots: &[],
+        };
+        let resolved = resolve_model_slot(
+            &catalog,
+            &SlotRequest {
+                slot: SLOT_DECISION,
+                companion_id: None,
+                modality: Modality::Language,
+                local_only: false,
+                requires_images: true,
+            },
+        )
+        .expect("falls back to vision-capable language model");
+        assert_eq!(resolved.model_id, "vision-main");
+        assert_eq!(resolved.slot, SLOT_LANGUAGE);
     }
 }

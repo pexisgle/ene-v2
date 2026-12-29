@@ -140,12 +140,12 @@
 
 ### 7-1. 呼び出しと応答
 
-`Language` の呼び出しは、`rig-core` と重複する独自シリアライズ DTO 層を二重に作らず、In-Process `HostPlugin` 境界（`ene-plugin-abi`）上で **`rig-core`（`0.47+`）のメッセージ・ツール・ストリーミング型と `BlobStore` 読み取りハンドルを直接連携**します。これにより自作の変換ボイラープレートを最小化し、画像添付やプロバイダー固有の推論署名メタデータが境界で欠落する問題を根絶します。
+`Language` の呼び出しは、`rig-core` と重複する独自シリアライズ DTO 層を二重に作らず、In-Process `HostPlugin` 境界（`ene-plugin-abi`）上で **`rig-core`（`0.47+`）のメッセージ・ツール・ストリーミング型を直接連携**します。これにより自作の変換ボイラープレートを最小化し、画像添付やプロバイダー固有の推論署名メタデータが境界で欠落する問題を根絶します。画像バイト列の解決はコア側で済ませてから渡すため、`ModelProvider::language` へ `BlobReader` ハンドルは渡しません。
 
 | もの | 中身 |
 | --- | --- |
-| メッセージ・部品 | `rig-core` の `Message`（`UserContent`・`AssistantMessage`・`ToolResult`）。各 `AssistantContent`（テキスト・`Reasoning`・`ToolCall`）は `rig-core` 標準の `native_item` と生成元情報（ワイヤ・プロバイダー・モデル）をそのまま保持し、画像は `BlobStore` から直接解決して渡す |
-| 呼び出し | 先頭の指示、`Message` の並び、`ToolDefinition` の一覧、`ToolChoice`（`Auto`・`None`・`Required`）、出力の JSON Schema（`output_schema`）、推論の深さ（`Effort`）、出力上限、優先度、`local_only` |
+| メッセージ・部品 | `rig-core` の `Message`（`UserContent`・`AssistantMessage`・`ToolResult`）。各 `AssistantContent`（テキスト・`Reasoning`・`ToolCall`）は `rig-core` 標準の `native_item` と生成元情報（ワイヤ・プロバイダー・モデル）をそのまま保持し、画像はコアが `BlobStore` から解決した中身を直接渡す |
+| 呼び出し | 先頭の指示、`Message` の並び、`ToolDefinition` の一覧、`ToolChoice`（`Auto`・`None`・`Required`）、出力の JSON Schema（`output_schema`）、推論の深さ（`Effort`）、出力上限、優先度、`local_only`、安定先頭部の終端位置（`cache_prefix_end`：明示的なキャッシュ指定が要る提供元では `rig-core` の `CachePoint` へ変換） |
 | 応答のストリーム | `StreamEvent`（文字の断片、推論断片、確定したツール呼び出し）、使用量（キャッシュ入力・提供元費用を含む `Usage`）、終了理由（`FinishReason`） |
 
 - ツールを使わせたくないとき（ツール往復上限到達時など）は、一覧を残したまま `ToolChoice::None` にします。

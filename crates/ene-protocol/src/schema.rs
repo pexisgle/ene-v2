@@ -10,9 +10,10 @@ use crate::http::{
     BackupRequest, BackupResponse, BlobUploadResponse, ChatSendRequest, ClientSummary,
     CreatePairingRequest, CreatePairingResponse, ErrorResponse, HealthResponse,
     HistoryEraseResponse, HistoryQuery, HistoryResponse, HostSettingsView,
-    InteractionAnswerRequest, PairingPollResponse, PluginActionRequest, PluginActionResponse,
-    PutCompanionRequest, PutConnectionRequest, PutHostSettingsRequest, PutModelAssignmentsRequest,
-    PutPluginRequest, SetNodeEnabledRequest, StimulusRequest, UsageQuery, UsageResponse,
+    InteractionAnswerRequest, PairingListResponse, PairingPollResponse, PluginActionRequest,
+    PluginActionResponse, PutCompanionRequest, PutConnectionRequest, PutHostSettingsRequest,
+    PutModelAssignmentsRequest, PutPluginRequest, SetNodeEnabledRequest, StimulusRequest,
+    UsageQuery, UsageResponse,
 };
 use crate::voice::{ClientVoiceMessage, ServerVoiceMessage};
 use schemars::JsonSchema;
@@ -42,6 +43,10 @@ pub fn protocol_schemas() -> serde_json::Value {
     schemas.insert(
         "http.pairing.create_response".to_owned(),
         schema_of::<CreatePairingResponse>(),
+    );
+    schemas.insert(
+        "http.pairing.list_response".to_owned(),
+        schema_of::<PairingListResponse>(),
     );
     schemas.insert(
         "http.pairing.poll_response".to_owned(),

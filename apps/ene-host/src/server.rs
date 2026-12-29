@@ -55,6 +55,9 @@ pub struct HostConfig {
     pub allowed_origins: Vec<String>,
     /// Extra Host plugins to register beside the built-in providers.
     pub extra_plugins: Vec<Arc<dyn HostPlugin>>,
+    /// How long a disconnected client's residency and node entry are held
+    /// before being vacated (`docs/api.md` 3-3: 30s in production, 0 in tests).
+    pub disconnect_grace: std::time::Duration,
 }
 
 impl std::fmt::Debug for HostConfig {
@@ -67,6 +70,7 @@ impl std::fmt::Debug for HostConfig {
             .field("allowed_hosts", &self.allowed_hosts)
             .field("allowed_origins", &self.allowed_origins)
             .field("extra_plugins", &self.extra_plugins.len())
+            .field("disconnect_grace", &self.disconnect_grace)
             .finish()
     }
 }
@@ -86,7 +90,14 @@ impl HostConfig {
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
             extra_plugins: Vec::new(),
+            disconnect_grace: std::time::Duration::ZERO,
         }
+    }
+
+    /// Sets the disconnect grace period before vacating a client's companions.
+    pub fn with_disconnect_grace(mut self, grace: std::time::Duration) -> Self {
+        self.disconnect_grace = grace;
+        self
     }
 
     /// The same host with a different secret store.
@@ -173,26 +184,30 @@ impl HostServer {
             create_folders(&[parent])?;
         }
         let store = CoreStore::open(&config.state_dir).await?;
-        // One blob store serves both sides: the HTTP routes that accept an
-        // upload, and the kernel's plugins, which read the bytes by id.
-        let blobs = Arc::new(BlobStore::new());
+        // One persistent blob store serves both sides: the HTTP routes that
+        // accept an upload, and the kernel's plugins, which read the bytes by id.
+        let blobs = Arc::new(BlobStore::open(&config.state_dir)?);
         let kernel = open_kernel(&store, &config, blobs.clone()).await?;
+        kernel.refresh_all_blobs().await;
         let listener = tokio::net::TcpListener::bind(config.bind).await?;
         let addr = listener.local_addr()?;
         let base_url = Url::parse(&format!("http://{addr}/"))?;
         let guard = HostGuard::new(config.allowed_hosts.clone(), config.allowed_origins.clone());
         let shutdown = CancellationToken::new();
-        let state = Arc::new(HostState::new(
-            kernel.clone(),
-            store.clone(),
-            HostFolders {
-                state: &config.state_dir,
-                runtime: &config.runtime_dir,
-            },
-            guard,
-            blobs,
-            shutdown.clone(),
-        ));
+        let state = Arc::new(
+            HostState::new(
+                kernel.clone(),
+                store.clone(),
+                HostFolders {
+                    state: &config.state_dir,
+                    runtime: &config.runtime_dir,
+                },
+                guard,
+                blobs,
+                shutdown.clone(),
+            )
+            .with_disconnect_grace(config.disconnect_grace),
+        );
         let issued = state
             .auth
             .issue_local_client(
@@ -237,11 +252,11 @@ async fn open_kernel(
     config: &HostConfig,
     blobs: Arc<BlobStore>,
 ) -> anyhow::Result<Kernel> {
-    let registry = Arc::new(PluginRegistry::load(store.clone()).await?);
+    let registry = Arc::new(PluginRegistry::load(store.clone(), config.secrets.clone()).await?);
     let kernel =
         Kernel::with_blob_reader(store.clone(), config.secrets.clone(), registry, blobs).await?;
     kernel
-        .register_plugin(Arc::new(CloudProvidersPlugin), true)
+        .register_plugin(Arc::new(CloudProvidersPlugin::new()), true)
         .await?;
     for plugin in &config.extra_plugins {
         kernel.register_plugin(plugin.clone(), false).await?;

@@ -40,8 +40,8 @@ use std::{
 };
 use support::{
     CLIENT, COMPANION, FakePlugin, Gates, Harness, PluginRegistryExt as _, Step, assignment,
-    connection, delta_text, ending, field, head_tool, message_role, message_text, messages,
-    settings, typed,
+    connection, delta_text, ending, field, head_tool, latest_user_text, message_role, message_text,
+    messages, settings, typed,
 };
 
 const LATER: &str = "2026-01-02T00:00:00Z";
@@ -179,7 +179,7 @@ async fn a_stopped_plugins_data_can_be_erased() {
     let folder = tempfile::tempdir().expect("a folder");
     let store = CoreStore::open(folder.path()).await.expect("store");
     let registry = Arc::new(
-        ene_host_kernel::plugins::PluginRegistry::load(store.clone())
+        ene_host_kernel::plugins::PluginRegistry::load(store.clone(), SecretStore::memory())
             .await
             .expect("registry"),
     );
@@ -200,7 +200,7 @@ async fn a_stopped_plugins_data_can_be_erased() {
     std::fs::create_dir_all(&data).expect("made");
     std::fs::write(data.join("index.sqlite"), b"notes").expect("written");
     kernel
-        .configure_plugin(&plugin.id(), config(json!({}), false))
+        .configure_plugin(&plugin.id(), config(json!({}), false), None)
         .await
         .expect("turned off");
 
@@ -302,7 +302,7 @@ async fn a_plugin_that_starts_again_is_healthy_again() {
     plugin.refuse_start.store(false, Ordering::SeqCst);
     harness
         .kernel
-        .configure_plugin(&plugin.id(), config(json!({}), true))
+        .configure_plugin(&plugin.id(), config(json!({}), true), None)
         .await
         .expect("configured");
     assert_eq!(
@@ -323,13 +323,29 @@ async fn saving_what_the_settings_screen_shows_keeps_a_plugins_secret() {
     let save = |values: Value| {
         harness
             .kernel
-            .configure_plugin(&plugin_id, config(values, true))
+            .configure_plugin(&plugin_id, config(values, true), None)
     };
     let started = || Value::Object(plugin.started_with.lock().expect("settings").clone());
 
     save(json!({"token": "t-1", "name": "x"}))
         .await
         .expect("saved");
+    // The SQLite record must never hold the plaintext secret.
+    let stored = harness
+        .store
+        .get_record::<serde_json::Value>(
+            ene_host_kernel::plugins::KIND_PLUGIN_STATE,
+            plugin_id.as_str(),
+        )
+        .await
+        .expect("record read")
+        .expect("record exists");
+    assert!(
+        !stored.value.to_string().contains("t-1"),
+        "plaintext secret leaked into SQLite: {}",
+        stored.value
+    );
+    assert_eq!(stored.value["settings"]["token"], json!(null));
     save(json!({"token": null, "name": "y"}))
         .await
         .expect("saved again");
@@ -546,7 +562,7 @@ async fn the_persons_words_are_kept_as_typed_whatever_a_hook_does() {
     let mut harness = Harness::start_with(vec![provider.clone(), hook]).await;
 
     harness.exchange("番号は123").await;
-    let read = message_text(provider.requests()[0].messages.last().expect("input"));
+    let read = latest_user_text(provider.requests()[0].messages.last().expect("input"));
     assert_eq!(read, "番号は***", "the model reads what the hook left");
     harness.send("ひとりごと").await;
     assert_eq!(
@@ -1024,6 +1040,15 @@ async fn a_compaction_that_covers_a_turn_stops_keeping_its_image() {
     let memory =
         Arc::new(FakePlugin::hook("ene.memory").registering_on(&[HookEvent::OnCompact], false, 0));
     let mut harness = harness_with(&[&memory]).await;
+    let mut small = assignment("language", "test-model");
+    small
+        .settings
+        .insert("context_length".to_owned(), serde_json::json!(4_096));
+    harness
+        .kernel
+        .put_model_assignments(vec![(small, 1)])
+        .await
+        .expect("sets small context window");
     let blob_id = harness.blobs.put("image/png", vec![6, 6, 6]);
     let stimulus = Stimulus {
         blob_ids: vec![blob_id.clone()],
@@ -1102,16 +1127,50 @@ async fn a_message_someone_answered_is_not_taken_back() {
     let mut harness = Harness::start(provider).await;
     with_company(&harness).await;
     harness.send("だれかいる？").await;
-    let mut events = harness.turn_events().await;
-    events.extend(harness.turn_events().await);
+    let events = harness.turn_events().await;
+    // The first speaker failed, so ask the second companion explicitly.
+    harness
+        .kernel
+        .submit_stimulus(
+            &ClientId::from(CLIENT),
+            ene_domain::safety::Stimulus {
+                id: ene_domain::id::UtteranceId::new_uuid().to_string(),
+                kind: ene_domain::safety::StimulusKind::UserText,
+                urgency: ene_domain::types::Urgency::Interrupt,
+                source_client_id: Some(ClientId::from(CLIENT)),
+                target_companion_id: Some(CompanionId::from("mio")),
+                text: Some("mio、いる？".to_owned()),
+                attachments: Vec::new(),
+                watch_ids: Vec::new(),
+                blob_ids: Vec::new(),
+                local_only: false,
+                metadata: std::collections::BTreeMap::new(),
+            },
+        )
+        .await
+        .expect("mio answers");
+    let second = harness.turn_events().await;
 
-    let retracted = events.iter().any(|frame| {
-        matches!(&frame.message,
-            ServerControlMessage::TurnState(TurnStatePayload { failure: Some(failure), .. })
-            if failure.retracted_text.is_some())
-    });
-    assert!(!retracted, "the other companion answered it");
-    assert_eq!(texts(&timeline(&harness).await), ["だれかいる？", "いるよ"]);
+    assert!(
+        events.iter().any(|frame| {
+            matches!(&frame.message,
+                ServerControlMessage::TurnState(TurnStatePayload { failure: Some(failure), .. })
+                if failure.retracted_text.is_some())
+        }),
+        "with Principle 5 single-speaker routing, a lone failed turn retracts its message"
+    );
+    assert_eq!(texts(&timeline(&harness).await), ["mio、いる？", "いるよ"]);
+    assert!(
+        second.iter().any(|frame| {
+            matches!(
+                &frame.message,
+                ServerControlMessage::TurnState(state)
+                    if state.companion_id == CompanionId::from("mio")
+                        && state.phase == TurnPhase::Completed
+            )
+        }),
+        "mio completed her turn: {second:?}"
+    );
 }
 
 #[tokio::test]
@@ -1123,8 +1182,7 @@ async fn a_message_nobody_answered_is_taken_back_once() {
     let mut harness = Harness::start(provider).await;
     with_company(&harness).await;
     harness.send("だれかいる？").await;
-    let mut events = harness.turn_events().await;
-    events.extend(harness.turn_events().await);
+    let events = harness.turn_events().await;
     let retracted = events
         .iter()
         .filter(|frame| {
@@ -1167,18 +1225,22 @@ async fn a_plugins_dynamic_tail_is_never_baked_into_the_recorded_turn() {
     );
     let mut requests = provider.requests();
     let last = requests.pop().expect("the second turn was sent");
+    let ene_plugin_abi::model::Message::User { content } = last.messages.last().expect("input")
+    else {
+        panic!("the latest input must be a user message");
+    };
     assert_eq!(
-        message_text(last.messages.last().expect("input")),
-        "それで？",
+        content.last().and_then(|part| part.as_text()),
+        Some("それで？"),
         "the latest input is still last"
     );
     let first = requests.pop().expect("the first turn was sent");
     assert!(
-        first
-            .messages
-            .iter()
-            .any(|message| message_role(message) == "system"
-                && message_text(message).contains("いまは機嫌がいい")),
+        !message_text(&first.messages[0]).contains("いまは機嫌がいい"),
+        "the dynamic tail never enters the cached system message"
+    );
+    assert!(
+        message_text(first.messages.last().expect("input")).contains("いまは機嫌がいい"),
         "the live turn reads it: {:?}",
         first.messages
     );
@@ -1256,6 +1318,15 @@ async fn every_message_is_folded_once_or_still_read_raw() {
         Arc::new(FakePlugin::hook("a.memory").registering_on(&[HookEvent::OnCompact], false, 100));
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start_with(vec![provider.clone(), memory.clone()]).await;
+    let mut small = assignment("language", "test-model");
+    small
+        .settings
+        .insert("context_length".to_owned(), serde_json::json!(4_096));
+    harness
+        .kernel
+        .put_model_assignments(vec![(small, 1)])
+        .await
+        .expect("sets small context window");
     let companion = CompanionId::from(COMPANION);
     for index in 0..30 {
         harness.exchange(&format!("message {index}")).await;
@@ -1295,14 +1366,14 @@ async fn every_message_is_folded_once_or_still_read_raw() {
             request
                 .messages
                 .last()
-                .is_some_and(|message| message_text(message) == "最後")
+                .is_some_and(|message| latest_user_text(message) == "最後")
         })
         .expect("the last dialogue call");
     assert!(
         request
             .messages
             .last()
-            .is_some_and(|message| message_text(message) == "最後"),
+            .is_some_and(|message| latest_user_text(message) == "最後"),
         "the turn answers what the person just said"
     );
 }
@@ -1683,17 +1754,94 @@ async fn the_host_settings_timezone_reaches_the_prompt() {
 
     harness.exchange("やあ").await;
     let sent = provider.requests().pop().expect("the turn was sent");
-    let dynamic = sent
-        .messages
-        .iter()
-        .find(|message| {
-            message_role(message) == "system" && message_text(message).contains("現在の日時")
-        })
-        .expect("the dynamic tail carries the clock");
-    let text = message_text(dynamic);
+    assert!(
+        !message_text(&sent.messages[0]).contains("現在の日時"),
+        "the clock never enters the cached system message"
+    );
+    let text = message_text(
+        sent.messages
+            .last()
+            .expect("the dynamic tail rides with the latest input"),
+    );
     assert!(
         text.contains("+09:00") && text.contains("Asia/Tokyo"),
         "the prompt shows the person's own clock: {text}"
+    );
+}
+
+#[tokio::test]
+async fn large_context_window_does_not_compact_after_24_short_messages() {
+    let memory =
+        Arc::new(FakePlugin::hook("a.memory").registering_on(&[HookEvent::OnCompact], false, 100));
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start_with(vec![provider, memory.clone()]).await;
+    let mut large = assignment("language", "test-model");
+    large
+        .settings
+        .insert("context_length".to_owned(), serde_json::json!(128_000));
+    harness
+        .kernel
+        .put_model_assignments(vec![(large, 1)])
+        .await
+        .expect("sets 128k context window");
+    for i in 0..12 {
+        harness.exchange(&format!("short {i}")).await;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        memory.seen_compacts.lock().expect("compacts").is_empty(),
+        "128k model must not compact after 24 short messages"
+    );
+}
+
+#[tokio::test]
+async fn non_user_turn_populates_message_cause() {
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["見たよ"])]),
+    );
+    let mut harness = Harness::start(provider).await;
+    let mut metadata = BTreeMap::new();
+    metadata.insert("label".to_owned(), json!("画面の見守り"));
+    harness
+        .kernel
+        .submit_stimulus(
+            &ClientId::from(CLIENT),
+            Stimulus {
+                id: "obs-cause-1".to_owned(),
+                kind: StimulusKind::PresenceObservation,
+                urgency: Urgency::DropIfBusy,
+                source_client_id: Some(ClientId::from(CLIENT)),
+                target_companion_id: Some(CompanionId::from(COMPANION)),
+                text: Some("エディタが開いた".to_owned()),
+                attachments: Vec::new(),
+                watch_ids: Vec::new(),
+                blob_ids: Vec::new(),
+                local_only: false,
+                metadata,
+            },
+        )
+        .await
+        .expect("submitted");
+    let events = harness.turn_events().await;
+    let live = messages(&events);
+    assert_eq!(live.len(), 1);
+    let cause = live[0].cause.as_ref().expect("live message carries cause");
+    assert_eq!(cause.kind, StimulusKind::PresenceObservation);
+    assert_eq!(cause.label, "画面の見守り");
+
+    let page = harness
+        .kernel
+        .list_history(Some(&CompanionId::from(COMPANION)), None, 10)
+        .await
+        .expect("history");
+    let stored = ene_host_kernel::chat_payload(&page.messages[0]);
+    assert_eq!(
+        stored.cause.as_ref().map(|c| c.kind),
+        Some(StimulusKind::PresenceObservation)
+    );
+    assert_eq!(
+        stored.cause.as_ref().map(|c| c.label.as_str()),
+        Some("画面の見守り")
     );
 }
 
@@ -1869,7 +2017,11 @@ async fn a_resource_page_reaches_the_plugin_that_declares_it() {
 
     harness
         .kernel
-        .configure_plugin(&PluginId::from("ene.memory"), config(json!({}), false))
+        .configure_plugin(
+            &PluginId::from("ene.memory"),
+            config(json!({}), false),
+            None,
+        )
         .await
         .expect("the person turns it off");
     let off = harness

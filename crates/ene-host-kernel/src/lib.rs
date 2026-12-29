@@ -36,7 +36,7 @@ use crate::{
         list_model_assignments, put_connection, put_model_assignments, query_usage,
     },
     plugins::{HostContextFactory, KernelHostContext, OnStimulusOutcome, PluginRegistry},
-    resident::{Move, Order, StopTarget},
+    resident::{Order, StopTarget},
     state::CoreState,
 };
 use ene_domain::{
@@ -339,10 +339,18 @@ impl Kernel {
     pub async fn connect_client(&self, hello: ClientHello) -> KernelResult<Vec<CompanionId>> {
         let client_id = hello.client_id.clone();
         self.inner.with_state(|state| state.connect_client(&hello));
-        self.move_every_companion(&Move::PlaceIfUnheld {
-            client_id: client_id.clone(),
-        })
-        .await;
+        let placed: Vec<CompanionId> = self.inner.with_state(|state| {
+            let known: Vec<CompanionId> = self.companions();
+            known
+                .into_iter()
+                .filter(|id| state.place_companion_if_unheld(&client_id, id))
+                .collect()
+        });
+        for companion_id in &placed {
+            self.persist_presence(companion_id, Some(&client_id), false)
+                .await;
+            self.send_order(companion_id, Order::Inbox);
+        }
         Ok(self
             .inner
             .with_state(|state| state.companions_on(&client_id)))
@@ -366,12 +374,18 @@ impl Kernel {
 
     /// Forgets a client and frees the companions that were on it.
     pub async fn disconnect_client(&self, client_id: &ClientId) -> KernelResult<()> {
-        self.move_every_companion(&Move::Vacate {
-            client_id: client_id.clone(),
-        })
-        .await;
-        self.inner
-            .with_state(|state| state.disconnect_client(client_id));
+        let vacated: Vec<CompanionId> = self.inner.with_state(|state| {
+            let known = self.companions();
+            let freed = known
+                .into_iter()
+                .filter(|id| state.vacate_companion(client_id, id))
+                .collect();
+            state.disconnect_client(client_id);
+            freed
+        });
+        for companion_id in &vacated {
+            self.persist_presence(companion_id, None, false).await;
+        }
         Ok(())
     }
 
@@ -384,13 +398,16 @@ impl Kernel {
         client_id: &ClientId,
         companion_id: &CompanionId,
     ) -> KernelResult<u64> {
-        self.move_companion(
-            companion_id,
-            Move::Call {
-                client_id: client_id.clone(),
-            },
-        )
-        .await
+        if !self.inner.loops.lock().contains_key(companion_id) {
+            return Err(KernelError::not_found(format!("companion {companion_id}")));
+        }
+        let epoch = self
+            .inner
+            .with_state(|state| state.call_companion(client_id, companion_id))?;
+        self.persist_presence(companion_id, Some(client_id), false)
+            .await;
+        self.send_order(companion_id, Order::Inbox);
+        Ok(epoch)
     }
 
     /// Puts a companion to rest until it is called again.
@@ -399,13 +416,30 @@ impl Kernel {
         client_id: &ClientId,
         companion_id: &CompanionId,
     ) -> KernelResult<u64> {
-        self.move_companion(
-            companion_id,
-            Move::Dismiss {
-                client_id: client_id.clone(),
-            },
-        )
-        .await
+        if !self.inner.loops.lock().contains_key(companion_id) {
+            return Err(KernelError::not_found(format!("companion {companion_id}")));
+        }
+        let epoch = self
+            .inner
+            .with_state(|state| state.dismiss_companion(client_id, companion_id))?;
+        self.persist_presence(companion_id, None, true).await;
+        Ok(epoch)
+    }
+
+    async fn persist_presence(
+        &self,
+        companion_id: &CompanionId,
+        client_id: Option<&ClientId>,
+        dismissed: bool,
+    ) {
+        if let Err(error) = self
+            .inner
+            .store
+            .set_companion_presence(companion_id, client_id, dismissed, &now_iso8601())
+            .await
+        {
+            tracing::warn!(%error, companion = %companion_id, "the companion presence was not saved");
+        }
     }
 
     /// What a connection starts from, and the frames after it.
@@ -452,38 +486,32 @@ impl Kernel {
             .is_some_and(|loops| loops.send(order).is_ok())
     }
 
-    /// Asks one loop to move its companion, and waits for the answer.
-    async fn move_companion(&self, companion_id: &CompanionId, change: Move) -> KernelResult<u64> {
-        let (done, answer) = oneshot::channel();
-        if !self.send_order(companion_id, Order::Move { change, done }) {
-            return Err(KernelError::not_found(format!("companion {companion_id}")));
-        }
-        answer
-            .await
-            .map_err(|_| KernelError::unavailable(format!("the loop of {companion_id} ended")))?
-    }
-
-    /// Sends one move to every loop, and waits for each to apply it.
-    async fn move_every_companion(&self, change: &Move) {
-        for companion_id in self.companions() {
-            if let Err(error) = self.move_companion(&companion_id, change.clone()).await {
-                tracing::debug!(%error, "a companion loop was already gone");
-            }
-        }
-    }
-
     /// Every companion, in id order.
     pub async fn list_companions(&self) -> KernelResult<Vec<StoredCompanion>> {
         Ok(self.inner.store.list_companions().await?)
     }
 
     /// Creates or re-profiles a companion and answers its new revision.
+    ///
+    /// On an update (`expected_revision > 0`), an empty `voices_json` keeps
+    /// the companion's previously saved voices intact so the HTTP layer does
+    /// not need to read the store directly.
     pub async fn put_companion(
         &self,
-        companion: NewCompanion,
+        mut companion: NewCompanion,
         expected_revision: u64,
     ) -> KernelResult<u64> {
         let companion_id = companion.id.clone();
+        if expected_revision > 0 && companion.voices_json.trim().is_empty() {
+            companion.voices_json = self
+                .inner
+                .store
+                .get_companion(&companion_id)
+                .await?
+                .map_or_else(|| "[]".to_owned(), |saved| saved.voices_json);
+        } else if companion.voices_json.trim().is_empty() {
+            companion.voices_json = "[]".to_owned();
+        }
         let revision = self
             .inner
             .store
@@ -495,6 +523,14 @@ impl Kernel {
             resident::spawn(&self.inner, companion_id);
         }
         Ok(revision)
+    }
+
+    /// Recomputes kept blobs across every companion (called on startup after
+    /// reopening a persistent blob store).
+    pub async fn refresh_all_blobs(&self) {
+        for companion_id in self.companions() {
+            refresh_blobs(&self.inner, &companion_id).await;
+        }
     }
 
     /// Deletes a companion, its timeline and what only it remembered.
@@ -696,11 +732,16 @@ impl Kernel {
     }
 
     /// Applies new plugin settings and the on/off switch.
+    ///
+    /// When `expected_revision` is `Some(rev)`, the write enforces optimistic
+    /// locking atomically inside SQLite and fails with `changed_elsewhere` if
+    /// the stored revision moved.
     pub async fn configure_plugin(
         &self,
         plugin_id: &PluginId,
         config: PluginConfig,
-    ) -> KernelResult<()> {
+        expected_revision: Option<u64>,
+    ) -> KernelResult<u64> {
         self.inner
             .plugins
             .configure(
@@ -708,6 +749,7 @@ impl Kernel {
                 config.settings,
                 config.enabled,
                 config.approved_tools,
+                expected_revision,
             )
             .await
     }
@@ -798,7 +840,7 @@ impl Kernel {
         {
             return Ok(true);
         }
-        let targets = self.targets(client_id, &stimulus)?;
+        let targets = self.targets(client_id, &stimulus).await?;
         // A companion no loop holds is refused before the words are saved.
         if let Some(missing) = targets
             .iter()
@@ -1182,13 +1224,17 @@ impl Kernel {
         Ok(())
     }
 
-    /// Which companions answer one stimulus.
+    /// Which companion answers one stimulus (Principle 5 pre-routing).
     ///
-    /// The person's words, a touch and an observation come from what the person
-    /// did on this device, so they are only for the companion here. A node event
-    /// may name a companion anywhere: a sensor reports to the companion that
-    /// asked it to watch.
-    fn targets(&self, client_id: &ClientId, stimulus: &Stimulus) -> KernelResult<Vec<CompanionId>> {
+    /// When multiple companions share a presence and no target is named, at
+    /// most ONE companion is selected — by explicit name/id mention on
+    /// `user.text`, or round-robin otherwise — while `witnesses()` still
+    /// records the message in every co-present companion's timeline.
+    async fn targets(
+        &self,
+        client_id: &ClientId,
+        stimulus: &Stimulus,
+    ) -> KernelResult<Vec<CompanionId>> {
         let present = self
             .inner
             .with_state(|state| state.companions_on(client_id));
@@ -1198,7 +1244,22 @@ impl Kernel {
                     "no companion is on {client_id}"
                 )));
             }
-            return Ok(present);
+            if present.len() == 1 {
+                return Ok(present);
+            }
+            if stimulus.kind == StimulusKind::UserText
+                && let Some(text) = stimulus.text.as_deref()
+                && let Some(mentioned) = self.find_mentioned_companion(&present, text).await
+            {
+                return Ok(vec![mentioned]);
+            }
+            let chosen = self
+                .inner
+                .with_state(|state| state.pick_round_robin(client_id, &present))
+                .ok_or_else(|| {
+                    KernelError::not_present(format!("no companion is on {client_id}"))
+                })?;
+            return Ok(vec![chosen]);
         };
         // The caller refuses a companion that does not exist.
         let known = self.inner.loops.lock().contains_key(target);
@@ -1208,6 +1269,34 @@ impl Kernel {
             )));
         }
         Ok(vec![target.clone()])
+    }
+
+    /// Returns the single companion whose name or id is explicitly mentioned
+    /// in `text`, or `None` when zero or multiple match.
+    async fn find_mentioned_companion(
+        &self,
+        present: &[CompanionId],
+        text: &str,
+    ) -> Option<CompanionId> {
+        let companions = self.inner.store.list_companions().await.ok()?;
+        let lower = text.to_lowercase();
+        let mut matched = Vec::new();
+        for id in present {
+            let name = companions
+                .iter()
+                .find(|c| &c.id == id)
+                .map(|c| c.profile.name.to_lowercase());
+            let hit = lower.contains(&id.as_str().to_lowercase())
+                || name.is_some_and(|n| !n.is_empty() && lower.contains(&n));
+            if hit {
+                matched.push(id.clone());
+            }
+        }
+        if matched.len() == 1 {
+            matched.into_iter().next()
+        } else {
+            None
+        }
     }
 
     fn witnesses(&self, client_id: &ClientId, targets: &[CompanionId]) -> Vec<CompanionId> {
@@ -1374,6 +1463,25 @@ pub(crate) fn stimulus_kind_name(kind: StimulusKind) -> &'static str {
         StimulusKind::InteractionOpened => "interaction.opened",
         StimulusKind::CompanionRelay => "companion.relay",
         StimulusKind::PluginEvent => "plugin.event",
+    }
+}
+
+pub(crate) fn stimulus_kind_from_name(name: &str) -> Option<StimulusKind> {
+    match name {
+        "user.text" => Some(StimulusKind::UserText),
+        "presence.touch" => Some(StimulusKind::PresenceTouch),
+        "presence.observation" => Some(StimulusKind::PresenceObservation),
+        "presence.returned" => Some(StimulusKind::PresenceReturned),
+        "node.event" => Some(StimulusKind::NodeEvent),
+        "time.idle" => Some(StimulusKind::TimeIdle),
+        "schedule.due" => Some(StimulusKind::ScheduleDue),
+        "work.finished" => Some(StimulusKind::WorkFinished),
+        "work.progress" => Some(StimulusKind::WorkProgress),
+        "work.asked" => Some(StimulusKind::WorkAsked),
+        "interaction.opened" => Some(StimulusKind::InteractionOpened),
+        "companion.relay" => Some(StimulusKind::CompanionRelay),
+        "plugin.event" => Some(StimulusKind::PluginEvent),
+        _ => None,
     }
 }
 

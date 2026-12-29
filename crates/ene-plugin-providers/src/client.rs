@@ -10,17 +10,17 @@
 use crate::adapters::{self, AdapterSpec, Family};
 use anyhow::{Result, anyhow, ensure};
 use ene_domain::types::{Modality, ToolDef};
-use ene_plugin_abi::host::{BlobReader, LanguageDeltaSink, ProviderProbeResult};
+use ene_plugin_abi::host::{LanguageDeltaSink, ProviderProbeResult};
 use ene_plugin_abi::model::{
     AssistantContent, AssistantMessage, EmbeddingRequest, EmbeddingResponse, FinishReason,
-    LanguageDelta, LanguageRequest, LanguageResponse, ProviderConnectionConfig, ProviderError,
-    ProviderErrorKind, ProviderModelInfo, StreamEvent, SttRequest, SttResponse, TokenUsage,
-    ToolDefinition, ToolName, TtsRequest, TtsResponse, Usage,
+    LanguageDelta, LanguageRequest, LanguageResponse, Message, ProviderConnectionConfig,
+    ProviderError, ProviderErrorKind, ProviderModelInfo, StreamEvent, SttRequest, SttResponse,
+    TokenUsage, ToolDefinition, ToolName, TtsRequest, TtsResponse, Usage,
 };
 use futures_util::StreamExt as _;
 use rig_core::audio_generation::AudioGenerationRequestBuilder;
 use rig_core::catalog::ModelFacts;
-use rig_core::completion::{CompletionRequest, CompletionResponse};
+use rig_core::completion::{CachePoint, CompletionRequest, CompletionResponse};
 use rig_core::http_client::DynHttpClient;
 use rig_core::providers::anthropic::AnthropicConfig;
 use rig_core::providers::gemini::GeminiConfig;
@@ -62,6 +62,17 @@ pub(crate) struct Connection {
     config: Option<ProviderConfig>,
     /// The path a transcription is posted to, under the base URL.
     transcribe_path: String,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection")
+            .field("adapter", &self.spec.id)
+            .field("base", &self.base)
+            .field("has_key", &self.key.is_some())
+            .field("transcribe_path", &self.transcribe_path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Connection {
@@ -282,15 +293,12 @@ fn sakura_dialect() -> Dialect {
 
 /// One language call, streaming deltas to `sink` as they arrive.
 ///
-/// `blobs` belongs to the contract for a provider that reads an image a
-/// message references by blob id. This plugin never reads one: a message
-/// carries its image bytes directly (`UserContent::Image`), so the host
-/// resolves any blob before the call.
+/// The host resolves every blob reference to raw image bytes before calling
+/// the provider.
 pub(crate) async fn language(
     conn: &Connection,
     request: LanguageRequest,
     sink: Option<Arc<dyn LanguageDeltaSink>>,
-    _blobs: Option<Arc<dyn BlobReader>>,
 ) -> Result<LanguageResponse, ProviderError> {
     conn.require(Modality::Language, "language calls")?;
     let model = conn.rig_config()?.completion_model(
@@ -425,6 +433,20 @@ fn completion_request(request: &LanguageRequest) -> Result<CompletionRequest> {
     completion.max_tokens = request.max_tokens.map(u64::from);
     completion.temperature = request.temperature.map(f64::from);
     completion.output_schema = output_schema(request)?;
+    if let Some(end) = request.cache_prefix_end {
+        let clamped = end.min(request.messages.len().saturating_sub(1));
+        let non_system = request
+            .messages
+            .iter()
+            .take(clamped + 1)
+            .filter(|message| !matches!(message, Message::System { .. }))
+            .count();
+        completion.cache_points.push(if non_system == 0 {
+            CachePoint::System
+        } else {
+            CachePoint::Messages(non_system)
+        });
+    }
     Ok(completion)
 }
 
@@ -549,7 +571,12 @@ async fn probe_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>> {
 async fn openai_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>, ProviderError> {
     let json = get_json(conn, format!("{}/models", conn.base)).await?;
     Ok(listed(conn.spec, &json, "data", |entry| {
-        entry.get("id").and_then(Value::as_str).map(|id| (id, id))
+        let id = entry.get("id").and_then(Value::as_str)?;
+        let declared_images = entry
+            .pointer("/architecture/input_modalities")
+            .and_then(Value::as_array)
+            .map(|modalities| modalities.iter().any(|item| item.as_str() == Some("image")));
+        Some((id, id, declared_images))
     }))
 }
 
@@ -557,13 +584,12 @@ async fn openai_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>, Prov
 async fn anthropic_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>, ProviderError> {
     let json = get_json(conn, format!("{}/v1/models", conn.base)).await?;
     Ok(listed(conn.spec, &json, "data", |entry| {
-        entry.get("id").and_then(Value::as_str).map(|id| {
-            let label = entry
-                .get("display_name")
-                .and_then(Value::as_str)
-                .unwrap_or(id);
-            (id, label)
-        })
+        let id = entry.get("id").and_then(Value::as_str)?;
+        let label = entry
+            .get("display_name")
+            .and_then(Value::as_str)
+            .unwrap_or(id);
+        Some((id, label, None))
     }))
 }
 
@@ -571,14 +597,13 @@ async fn anthropic_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>, P
 async fn gemini_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>, ProviderError> {
     let json = get_json(conn, format!("{}/v1beta/models", conn.base)).await?;
     Ok(listed(conn.spec, &json, "models", |entry| {
-        entry.get("name").and_then(Value::as_str).map(|name| {
-            let id = name.strip_prefix("models/").unwrap_or(name);
-            let label = entry
-                .get("displayName")
-                .and_then(Value::as_str)
-                .unwrap_or(id);
-            (id, label)
-        })
+        let name = entry.get("name").and_then(Value::as_str)?;
+        let id = name.strip_prefix("models/").unwrap_or(name);
+        let label = entry
+            .get("displayName")
+            .and_then(Value::as_str)
+            .unwrap_or(id);
+        Some((id, label, None))
     }))
 }
 
@@ -588,7 +613,7 @@ fn listed<'a>(
     spec: &AdapterSpec,
     json: &'a Value,
     key: &str,
-    entry: impl Fn(&'a Value) -> Option<(&'a str, &'a str)>,
+    entry: impl Fn(&'a Value) -> Option<(&'a str, &'a str, Option<bool>)>,
 ) -> Vec<ProviderModelInfo> {
     json.get(key)
         .and_then(Value::as_array)
@@ -596,7 +621,7 @@ fn listed<'a>(
             entries
                 .iter()
                 .filter_map(entry)
-                .map(|(id, label)| model_info(spec, id, label))
+                .map(|(id, label, declared_images)| model_info(spec, id, label, declared_images))
                 .collect()
         })
 }
@@ -605,18 +630,35 @@ fn listed<'a>(
 /// speaker list.
 async fn voicevox_models(conn: &Connection) -> Result<Vec<ProviderModelInfo>, ProviderError> {
     let _speakers = get_json(conn, format!("{}/speakers", conn.base)).await?;
-    Ok(vec![model_info(conn.spec, "voicevox", "VOICEVOX")])
+    Ok(vec![model_info(
+        conn.spec,
+        "voicevox",
+        "VOICEVOX",
+        Some(false),
+    )])
 }
 
 /// One listed model, with the adapter's modalities.
-fn model_info(spec: &AdapterSpec, id: &str, label: &str) -> ProviderModelInfo {
+fn model_info(
+    spec: &AdapterSpec,
+    id: &str,
+    label: &str,
+    declared_images: Option<bool>,
+) -> ProviderModelInfo {
+    let lower = id.to_ascii_lowercase();
+    let non_vision_model = lower.contains("embedding")
+        || lower.contains("whisper")
+        || lower.contains("tts")
+        || lower.contains("audio");
+    let supports_images = declared_images
+        .unwrap_or_else(|| spec.modalities.contains(&Modality::Language) && !non_vision_model);
     ProviderModelInfo {
         id: id.to_owned(),
         label: label.to_owned(),
         modalities: spec.modalities.to_vec(),
         context_length: None,
         max_output_tokens: None,
-        supports_images: false,
+        supports_images,
         supports_tools: spec.modalities.contains(&Modality::Language),
     }
 }
@@ -942,6 +984,7 @@ mod tests {
             temperature: None,
             priority: default_model_priority(),
             local_only: false,
+            cache_prefix_end: None,
         }
     }
 

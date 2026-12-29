@@ -151,6 +151,7 @@ pub fn router(state: Arc<HostState>) -> Router {
 /// Every route only a paired `presence` device may reach.
 fn presence_routes() -> Router<Arc<HostState>> {
     Router::new()
+        .route("/v1/pairings", get(pairings::list_pairings))
         .route(
             "/v1/pairings/{pairing_id}/approve",
             post(pairings::approve_pairing),

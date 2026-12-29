@@ -222,17 +222,34 @@ async fn background_is_kept_for_the_next_turn_and_never_answers() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 1, "one turn, one model call");
     let messages = &requests[0].messages;
-    assert!(
+    assert_eq!(
         messages
             .iter()
-            .any(|message| message_role(message) == "system"
-                && message_text(message).contains("エディタに変更がある")),
-        "the reading rides in the dynamic tail: {messages:#?}"
+            .filter(|message| message_role(message) == "system")
+            .count(),
+        1,
+        "only the leading system message may have role system: {messages:#?}"
+    );
+    assert!(
+        !message_text(&messages[0]).contains("エディタに変更がある"),
+        "the reading never leaks into the cached system prompt"
+    );
+    let last = messages.last().expect("input");
+    assert_eq!(message_role(last), "user");
+    let ene_plugin_abi::model::Message::User { content } = last else {
+        panic!("last message must be user");
+    };
+    assert!(
+        content
+            .first()
+            .and_then(|p| p.as_text())
+            .is_some_and(|t| t.contains("エディタに変更がある")),
+        "the reading rides in the runtime context part of the final user message: {messages:#?}"
     );
     assert_eq!(
-        message_text(messages.last().expect("input")),
-        "やあ",
-        "the person's words stay the input"
+        content.last().and_then(|p| p.as_text()),
+        Some("やあ"),
+        "the person's words stay the last part"
     );
 
     let page = harness
@@ -516,7 +533,7 @@ async fn a_hook_cannot_quiet_the_persons_words() {
     assert_eq!(ending(&events).0, TurnPhase::Completed);
     assert_eq!(messages(&events).len(), 1, "the companion answered");
     assert_eq!(
-        message_text(provider.requests()[0].messages.last().expect("input")),
+        latest_user_text(provider.requests()[0].messages.last().expect("input")),
         "やあ",
         "the person's words are still what the model reads"
     );

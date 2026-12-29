@@ -77,6 +77,7 @@ fn language_request(text: &str) -> LanguageRequest {
         temperature: None,
         priority: default_model_priority(),
         local_only: false,
+        cache_prefix_end: None,
     }
 }
 
@@ -168,14 +169,15 @@ async fn openai_compatible_streams_text_tool_calls_and_usage() -> anyhow::Result
         }),
     );
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin
+    let host_plugin = CloudProvidersPlugin::new();
+    let plugin = host_plugin
         .model_provider()
         .expect("the plugin is a provider");
     let conn = connection("openai_compatible", &format!("{base}/v1"), Some("sk-test"));
     let sink = Arc::new(Collector::default());
 
     let response = plugin
-        .language(&conn, language_request("hi"), Some(sink.clone()), None)
+        .language(&conn, language_request("hi"), Some(sink.clone()))
         .await?;
 
     assert_eq!(response.text(), "Hello world");
@@ -282,14 +284,13 @@ async fn a_past_assistant_turn_replays_into_the_next_request() -> anyhow::Result
         }),
     );
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin
+    let host_plugin = CloudProvidersPlugin::new();
+    let plugin = host_plugin
         .model_provider()
         .expect("the plugin is a provider");
     let conn = connection("openai_compatible", &format!("{base}/v1"), Some("sk-test"));
 
-    let first = plugin
-        .language(&conn, language_request("hi"), None, None)
-        .await?;
+    let first = plugin.language(&conn, language_request("hi"), None).await?;
     let turn = first.message.clone();
     let call = turn
         .tool_calls()
@@ -307,7 +308,7 @@ async fn a_past_assistant_turn_replays_into_the_next_request() -> anyhow::Result
         Message::tool_result(call.id.clone(), call.function.name.clone(), "sunny"),
         Message::user("again"),
     ];
-    plugin.language(&conn, request, None, None).await?;
+    plugin.language(&conn, request, None).await?;
 
     let asked = asked.lock().unwrap();
     let sent = String::from_utf8_lossy(&asked[1]);
@@ -340,7 +341,8 @@ async fn tool_choice_none_keeps_the_tools_in_the_request() -> anyhow::Result<()>
         }),
     );
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin
+    let host_plugin = CloudProvidersPlugin::new();
+    let plugin = host_plugin
         .model_provider()
         .expect("the plugin is a provider");
     let conn = connection("openai_compatible", &format!("{base}/v1"), Some("sk-test"));
@@ -348,7 +350,7 @@ async fn tool_choice_none_keeps_the_tools_in_the_request() -> anyhow::Result<()>
     request.tools = vec![tool_def("search")];
     request.tool_choice = ToolChoice::None;
 
-    plugin.language(&conn, request, None, None).await?;
+    plugin.language(&conn, request, None).await?;
 
     let asked = asked.lock().unwrap();
     let sent = String::from_utf8_lossy(&asked[0]);
@@ -371,7 +373,8 @@ async fn the_api_mode_choice_selects_the_completion_route() -> anyhow::Result<()
         }
     });
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin
+    let host_plugin = CloudProvidersPlugin::new();
+    let plugin = host_plugin
         .model_provider()
         .expect("the plugin is a provider");
     for (mode, path) in [
@@ -382,7 +385,7 @@ async fn the_api_mode_choice_selects_the_completion_route() -> anyhow::Result<()
         conn.settings.insert("api_mode".to_owned(), json!(mode));
         assert!(
             plugin
-                .language(&conn, language_request("hi"), None, None)
+                .language(&conn, language_request("hi"), None)
                 .await
                 .is_err()
         );
@@ -424,7 +427,8 @@ async fn embedding_space_id_ignores_the_api_key() -> anyhow::Result<()> {
         }),
     );
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin
+    let host_plugin = CloudProvidersPlugin::new();
+    let plugin = host_plugin
         .model_provider()
         .expect("the plugin is a provider");
     let request = |model: &str| EmbeddingRequest {
@@ -482,7 +486,8 @@ async fn list_models_and_probe_never_leak_the_key() -> anyhow::Result<()> {
         }),
     );
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin
+    let host_plugin = CloudProvidersPlugin::new();
+    let plugin = host_plugin
         .model_provider()
         .expect("the plugin is a provider");
     let good = connection("openai_compatible", &format!("{base}/v1"), Some("sk-good"));
@@ -557,7 +562,8 @@ fn assert_failure(error: &ProviderError, kind: ProviderErrorKind) {
 /// classification and status.
 #[tokio::test]
 async fn a_language_call_names_the_kind_of_every_failure() -> anyhow::Result<()> {
-    let plugin = CloudProvidersPlugin
+    let host_plugin = CloudProvidersPlugin::new();
+    let plugin = host_plugin
         .model_provider()
         .expect("the plugin is a provider");
     for (status, kind) in [
@@ -579,7 +585,7 @@ async fn a_language_call_names_the_kind_of_every_failure() -> anyhow::Result<()>
     ] {
         let conn = failing(status).await?;
         let error = plugin
-            .language(&conn, language_request("hi"), None, None)
+            .language(&conn, language_request("hi"), None)
             .await
             .expect_err("the mock refuses every call");
         assert_failure(&error, kind);
@@ -595,7 +601,7 @@ async fn a_language_call_names_the_kind_of_every_failure() -> anyhow::Result<()>
     drop(listener);
     let conn = connection("openai_compatible", &format!("{dead}/v1"), Some(KEY));
     let error = plugin
-        .language(&conn, language_request("hi"), None, None)
+        .language(&conn, language_request("hi"), None)
         .await
         .expect_err("nothing listens there");
     assert_eq!(
@@ -611,7 +617,8 @@ async fn a_language_call_names_the_kind_of_every_failure() -> anyhow::Result<()>
 /// asked for, from the status and the `Retry-After` header alone.
 #[tokio::test]
 async fn a_listing_call_names_the_kind_and_the_wait_of_every_failure() -> anyhow::Result<()> {
-    let plugin = CloudProvidersPlugin
+    let host_plugin = CloudProvidersPlugin::new();
+    let plugin = host_plugin
         .model_provider()
         .expect("the plugin is a provider");
     for (status, kind) in [
@@ -691,7 +698,8 @@ async fn voicevox_tts_runs_query_then_synthesis() -> anyhow::Result<()> {
             }),
         );
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin
+    let host_plugin = CloudProvidersPlugin::new();
+    let plugin = host_plugin
         .model_provider()
         .expect("the plugin is a provider");
     let conn = connection("voicevox", &base, None);
@@ -740,7 +748,8 @@ async fn openai_stt_uploads_a_wav_and_reads_the_transcript() -> anyhow::Result<(
         }),
     );
     let (_server, base) = serve(router).await?;
-    let plugin = CloudProvidersPlugin
+    let host_plugin = CloudProvidersPlugin::new();
+    let plugin = host_plugin
         .model_provider()
         .expect("the plugin is a provider");
     let conn = connection("openai", &format!("{base}/v1"), Some("sk-test"));
@@ -776,7 +785,7 @@ async fn openai_stt_uploads_a_wav_and_reads_the_transcript() -> anyhow::Result<(
 /// conversation data.
 #[test]
 fn the_descriptor_declares_the_standard_adapters() {
-    let plugin = CloudProvidersPlugin;
+    let plugin = CloudProvidersPlugin::new();
     let descriptor = plugin.descriptor();
     assert_eq!(descriptor.id.as_str(), "ene.providers");
     assert!(!descriptor.stores_conversation_data);
@@ -818,4 +827,97 @@ fn the_descriptor_declares_the_standard_adapters() {
             .iter()
             .any(|field| field.key == "api_mode" && !field.choices.is_empty())
     );
+}
+
+#[tokio::test]
+async fn connection_pool_reuses_clients_and_invalidates_on_key_change() -> anyhow::Result<()> {
+    let router = Router::new().route(
+        "/v1/models",
+        get(|| async { axum::Json(json!({ "data": [] })) }),
+    );
+    let (_server, base) = serve(router).await?;
+    let plugin = CloudProvidersPlugin::new();
+    let provider = plugin.model_provider().expect("provider");
+    let first = connection("openai_compatible", &format!("{base}/v1"), Some("sk-1"));
+    provider.list_models(&first).await?;
+    provider.list_models(&first).await?;
+    assert_eq!(plugin.cached_connection_count(), 1);
+
+    let rotated = connection("openai_compatible", &format!("{base}/v1"), Some("sk-2"));
+    provider.list_models(&rotated).await?;
+    assert_eq!(plugin.cached_connection_count(), 2);
+
+    plugin.shutdown().await?;
+    assert_eq!(plugin.cached_connection_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn anthropic_places_cache_control_at_cache_prefix_end() -> anyhow::Result<()> {
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let record = Arc::clone(&captured);
+    let router = Router::new().route(
+        "/v1/messages",
+        post(move |body: Bytes| {
+            let record = Arc::clone(&record);
+            async move {
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&body) {
+                    record.lock().unwrap().push(parsed);
+                }
+                sse(concat!(
+                    "event: message_start\n",
+                    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+                    "event: message_delta\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+                    "event: message_stop\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                ))
+            }
+        }),
+    );
+    let (_server, base) = serve(router).await?;
+    let plugin = CloudProvidersPlugin::new();
+    let provider = plugin.model_provider().expect("provider");
+    let conn = connection("anthropic", &base, Some("sk-ant-test"));
+    let request = LanguageRequest {
+        model: "claude-sonnet-4-6".to_owned(),
+        messages: vec![
+            Message::system("stable profile"),
+            Message::user("hi"),
+            Message::Assistant(ene_plugin_abi::model::AssistantMessage::new(vec![
+                ene_plugin_abi::model::AssistantContent::text("hello!"),
+            ])),
+            Message::User {
+                content: vec![
+                    ene_plugin_abi::model::UserContent::text("[runtime]\nnow=1"),
+                    ene_plugin_abi::model::UserContent::text("what now?"),
+                ],
+            },
+        ],
+        tools: Vec::new(),
+        tool_choice: ToolChoice::Auto,
+        output_schema: None,
+        reasoning: None,
+        max_tokens: Some(64),
+        temperature: None,
+        priority: default_model_priority(),
+        local_only: false,
+        cache_prefix_end: Some(2),
+    };
+    provider.language(&conn, request, None).await?;
+    let sent = captured.lock().unwrap().pop().expect("request captured");
+    assert_eq!(sent["system"].as_array().map(Vec::len), Some(1));
+    assert!(
+        !sent["system"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("now=1"),
+        "dynamic context never hoisted into system: {sent}"
+    );
+    assert_eq!(
+        sent["messages"][1]["content"][0]["cache_control"]["type"],
+        json!("ephemeral"),
+        "cache breakpoint sits on the assistant turn before dynamic input: {sent}"
+    );
+    Ok(())
 }

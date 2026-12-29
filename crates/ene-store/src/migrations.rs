@@ -38,6 +38,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0004_turn_order",
         sql: include_str!("../migrations/0004_turn_order.sql"),
     },
+    Migration {
+        version: 5,
+        name: "0005_fts_phrase_and_clients",
+        sql: include_str!("../migrations/0005_fts_phrase_and_clients.sql"),
+    },
 ];
 
 /// The table the applied versions are kept in.
@@ -147,17 +152,21 @@ mod tests {
         let mut connection = Connection::open_in_memory()?;
         legacy_database(&connection)?;
         run(&mut connection)?;
-        assert_eq!(applied_versions(&connection)?, vec![1, 2, 3, 4]);
-        // The search index now stores the tokens of the Japanese tokenizer.
-        assert!(column_names(&connection, "messages_fts")?.contains(&"tokens".to_owned()));
+        assert_eq!(applied_versions(&connection)?, vec![1, 2, 3, 4, 5]);
+        // The search index now stores column-separated unigrams and bigrams.
+        let fts_cols = column_names(&connection, "messages_fts")?;
+        assert!(fts_cols.contains(&"unigrams".to_owned()));
+        assert!(fts_cols.contains(&"bigrams".to_owned()));
         // The plugin index arrived with the third migration.
         assert!(table_exists(&connection, "plugin_index")?);
         assert!(table_exists(&connection, "plugin_index_fts")?);
-        // The turn order arrived with the last one.
+        // The turn order arrived with the fourth one.
         assert!(column_names(&connection, "turns")?.contains(&"after_seq".to_owned()));
+        // The normalized clients table arrived with the fifth one.
+        assert!(table_exists(&connection, "clients")?);
         // Running again applies nothing.
         run(&mut connection)?;
-        assert_eq!(applied_versions(&connection)?.len(), 4);
+        assert_eq!(applied_versions(&connection)?.len(), 5);
         Ok(())
     }
 
@@ -255,6 +264,14 @@ mod tests {
                  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
                  next_attempt_at TEXT,
                  created_at TEXT NOT NULL
+             ) STRICT;
+             CREATE TABLE records (
+                 kind TEXT NOT NULL,
+                 id TEXT NOT NULL,
+                 revision INTEGER NOT NULL CHECK (revision > 0),
+                 body_json TEXT NOT NULL,
+                 updated_at TEXT NOT NULL,
+                 PRIMARY KEY (kind, id)
              ) STRICT;",
         )?;
         Ok(())

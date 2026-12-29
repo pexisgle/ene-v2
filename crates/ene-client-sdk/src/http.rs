@@ -23,9 +23,10 @@ use ene_protocol::http::{
     BackupRequest, BackupResponse, BlobUploadResponse, ChatSendRequest, ClientSummary,
     CreatePairingRequest, CreatePairingResponse, ErrorResponse, HealthResponse,
     HistoryEraseResponse, HistoryQuery, HistoryResponse, HostSettingsView,
-    InteractionAnswerRequest, PairingPollResponse, PluginActionRequest, PluginActionResponse,
-    PutCompanionRequest, PutConnectionRequest, PutHostSettingsRequest, PutModelAssignmentsRequest,
-    PutPluginRequest, SetNodeEnabledRequest, StimulusRequest, UsageQuery, UsageResponse,
+    InteractionAnswerRequest, PairingListResponse, PairingPollResponse, PairingSummary,
+    PluginActionRequest, PluginActionResponse, PutCompanionRequest, PutConnectionRequest,
+    PutHostSettingsRequest, PutModelAssignmentsRequest, PutPluginRequest, SetNodeEnabledRequest,
+    StimulusRequest, UsageQuery, UsageResponse,
 };
 use reqwest::Method;
 use serde::Serialize;
@@ -267,6 +268,20 @@ impl HostHttpClient {
             .request(Method::GET, &path)?
             .header(PAIRING_SECRET_HEADER, claim_secret);
         self.send(builder).await
+    }
+
+    /// `GET /v1/pairings`: list active pairing applications with their SAS codes.
+    pub async fn list_pairings(&self) -> Result<Vec<PairingSummary>, SdkError> {
+        Ok(self
+            .send::<PairingListResponse>(self.request(Method::GET, "v1/pairings")?)
+            .await?
+            .pairings)
+    }
+
+    /// `DELETE /v1/pairings/{id}`: cancel a waiting pairing application.
+    pub async fn cancel_pairing(&self, pairing_id: &str) -> Result<(), SdkError> {
+        let path = format!("v1/pairings/{pairing_id}");
+        self.send_empty(self.request(Method::DELETE, &path)?).await
     }
 
     /// `POST /v1/pairings/{id}/approve`: approve a pairing application.

@@ -40,6 +40,7 @@ async fn serve(
         allowed_hosts: split(&args.allowed_hosts),
         allowed_origins: split(&args.allowed_origins),
         extra_plugins: Vec::new(),
+        disconnect_grace: std::time::Duration::from_secs(30),
     };
     let host = HostServer::start(config).await?;
     tracing::info!(

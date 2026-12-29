@@ -17,7 +17,8 @@ use axum::{
 };
 use ene_domain::id::ClientId;
 use ene_protocol::http::{
-    CreatePairingRequest, CreatePairingResponse, PairingPollResponse, SetNodeEnabledRequest,
+    CreatePairingRequest, CreatePairingResponse, PairingListResponse, PairingPollResponse,
+    PairingStatus, PairingSummary, SetNodeEnabledRequest,
 };
 use std::sync::Arc;
 
@@ -38,6 +39,40 @@ pub async fn poll_pairing(
 ) -> ApiResult<Json<PairingPollResponse>> {
     let secret = pairing_secret(&headers)?;
     Ok(Json(state.auth.poll_pairing(&pairing_id, &secret).await?))
+}
+
+/// `GET /v1/pairings`: list active pairing applications with their locally
+/// derived SAS verification codes so a presence screen can approve them.
+pub async fn list_pairings(
+    State(state): State<Arc<HostState>>,
+) -> ApiResult<Json<PairingListResponse>> {
+    let now = jiff::Timestamp::now();
+    let mut pairings = Vec::new();
+    for (pairing_id, record) in state.auth.pairings().await? {
+        let active = matches!(
+            record.status,
+            PairingStatus::Pending | PairingStatus::Approved
+        );
+        let expired = record
+            .expires_at
+            .parse::<jiff::Timestamp>()
+            .is_ok_and(|expires_at| expires_at <= now);
+        if !active || expired {
+            continue;
+        }
+        let sas_code = record.sas_code(&pairing_id);
+        pairings.push(PairingSummary {
+            pairing_id,
+            client_id: record.client_id,
+            label: record.label,
+            roles: record.roles,
+            sas_code,
+            status: record.status,
+            created_at: record.created_at,
+            expires_at: record.expires_at,
+        });
+    }
+    Ok(Json(PairingListResponse { pairings }))
 }
 
 /// `POST /v1/pairings/{id}/approve`: the person approves on a paired presence.

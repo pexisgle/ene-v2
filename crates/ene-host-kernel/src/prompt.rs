@@ -1,22 +1,26 @@
 //! The pure four-layer prompt projector.
 //!
 //! ```text
-//! 1. System  : base rules + Profile + plugin static_prefix   (cached)
-//! 2. history : optional summary + the projected history      (cached)
-//! 3. System  : timestamp + Body catalog + SpeechGuide + plugin dynamic_tail
-//! 4. User    : the latest input
+//! 1. System  : base rules + Profile + plugin static_prefix + optional summary (cached)
+//! 2. history : the projected history                                          (cached)
+//! 3. User    : [runtime context: timestamp + Body + SpeechGuide + plugin dynamic_tail]
+//!              + the latest input
 //! ```
 //!
-//! Layers 1 and 2 never mention anything that changes with the device, so a
-//! presence that moves, or a reading voice that is switched off, leaves the
-//! cached prefix byte-identical: only layer 3 changes.
+//! Layers 1 and 2 are the only stable prefix and never mention anything that
+//! changes with the device, voice or wall clock. Layer 3 rides as the leading
+//! text part of the final `Message::User` rather than as a mid-conversation
+//! `Message::System`, so providers without mid-conversation system roles
+//! (Anthropic, Gemini) never hoist dynamic text into the top-level system
+//! prompt and bust the prefix KV cache.
 //!
 //! Layer 2 is built in [`history`](crate::history) from one order, the message
 //! sequence: the recorded turns are replayed as `rig-core`'s own messages
 //! where they belong in it — the user input, the model's `AssistantMessage`
 //! with its reasoning, its signatures and its `origin`, and the tool results —
 //! and the rest of the timeline is projected as text. This module only places
-//! that history between the summary and the live tail.
+//! that history between the single leading `System` message and the final
+//! `User` message.
 //!
 //! Layer 3 is this turn's `dynamic_tail` and is never written back into
 //! `turn_steps`, so a past turn stays exactly what it was and a corrected old
@@ -71,7 +75,10 @@ pub struct PromptContext<'a> {
     pub dynamic_tails: &'a [(PluginId, String)],
 }
 
-/// Projects one turn into the four layers the model sees.
+/// Projects one turn into the four layers the model sees:
+/// - index `0`: one stable `Message::System` (rules, profile, static prefixes, optional summary)
+/// - `1..len-1`: projected history
+/// - `len-1`: one `Message::User` with the runtime context part first and `latest` second
 pub fn build_dialogue_messages(
     prompt: &DialoguePrompt<'_>,
     context: &PromptContext<'_>,
@@ -84,10 +91,13 @@ pub fn build_dialogue_messages(
     ))];
     push_static_prefixes(&mut messages, context.static_prefixes);
 
-    if let Some(summary) = prompt.summary.filter(|text| !text.trim().is_empty()) {
-        messages.push(system(format!(
-            "これまでの会話の要約（古い出来事は薄れている）:\n{summary}"
-        )));
+    if let Some(summary) = prompt.summary.filter(|text| !text.trim().is_empty())
+        && let Some(first) = messages.first_mut()
+    {
+        append_text(
+            first,
+            &format!("これまでの会話の要約（古い出来事は薄れている）:\n{summary}"),
+        );
     }
     messages.extend(prompt.history.iter().cloned());
 
@@ -101,13 +111,20 @@ pub fn build_dialogue_messages(
             prompt.presence.speech.instructions.trim()
         ));
     }
-    for (_, tail) in context.dynamic_tails {
+    let mut sorted_tails: Vec<&(PluginId, String)> = context.dynamic_tails.iter().collect();
+    sorted_tails.sort_by(|left, right| left.0.cmp(&right.0));
+    for (_, tail) in sorted_tails {
         if !tail.trim().is_empty() {
             dynamic.push(tail.trim().to_owned());
         }
     }
-    messages.push(system(dynamic.join("\n\n")));
-    messages.push(user_text(latest));
+    let runtime_context = format!("[実行時コンテキスト]\n{}", dynamic.join("\n\n"));
+    messages.push(Message::User {
+        content: vec![
+            UserContent::text(runtime_context),
+            UserContent::text(latest),
+        ],
+    });
     messages
 }
 
@@ -115,13 +132,6 @@ pub fn build_dialogue_messages(
 fn system(text: impl Into<String>) -> Message {
     Message::System {
         content: text.into(),
-    }
-}
-
-/// One user message of plain text.
-fn user_text(text: impl Into<String>) -> Message {
-    Message::User {
-        content: vec![UserContent::text(text)],
     }
 }
 
@@ -278,6 +288,13 @@ mod tests {
         }
     }
 
+    /// One user message of plain text.
+    fn user_text(text: impl Into<String>) -> Message {
+        Message::User {
+            content: vec![UserContent::text(text)],
+        }
+    }
+
     /// One morning the projector is given, as [`history`](crate::history)
     /// would have built it.
     fn history() -> Vec<Message> {
@@ -330,32 +347,35 @@ mod tests {
         let roles: Vec<&str> = messages.iter().map(role_of).collect();
         assert_eq!(
             roles,
-            vec![
-                "system",
-                "system",
-                "user",
-                "assistant",
-                "user",
-                "system",
-                "user"
-            ]
+            vec!["system", "user", "assistant", "user", "user"],
+            "only index 0 may be system so Anthropic/Gemini keep the prefix cached"
         );
-        assert_eq!(text_of(&messages[2]), "[ユーザー]: おはよう");
+        assert_eq!(text_of(&messages[1]), "[ユーザー]: おはよう");
         assert_eq!(
-            text_of(&messages[3]),
+            text_of(&messages[2]),
             "おはよう！",
             "its own words are assistant"
         );
-        assert_eq!(text_of(&messages[4]), "[しずく]: おはようございます");
+        assert_eq!(text_of(&messages[3]), "[しずく]: おはようございます");
+        let Message::User { content } = &messages[4] else {
+            panic!("the final message must be user");
+        };
+        assert_eq!(content.len(), 2);
+        assert!(
+            content[0]
+                .as_text()
+                .is_some_and(|t| t.starts_with("[実行時コンテキスト]")),
+            "the dynamic context leads the final user message"
+        );
         assert_eq!(
-            text_of(&messages[6]),
-            "今日なにする？",
-            "the latest input is last"
+            content[1].as_text(),
+            Some("今日なにする？"),
+            "the latest input is the last part"
         );
     }
 
     #[test]
-    fn the_first_layer_carries_the_profile_and_the_plugin_prefix() {
+    fn the_first_layer_carries_the_profile_summary_and_the_plugin_prefix() {
         let first = text_of(&layered_messages()[0]);
         for expected in [
             "名前: エネ",
@@ -367,16 +387,29 @@ mod tests {
             "表現の語彙",
             "育った距離感: 近い",
             "[[silent]]",
+            "enjoying a quiet morning",
         ] {
             assert!(first.contains(expected), "{expected}\n{first}");
+        }
+        for forbidden in [
+            "2026-01-01T09:00:00",
+            "いまは機嫌がいい",
+            "音声で読み上げられます",
+        ] {
+            assert!(
+                !first.contains(forbidden),
+                "{forbidden} leaked into system:\n{first}"
+            );
         }
     }
 
     #[test]
     fn the_dynamic_tail_carries_the_device_and_the_turn() {
         let messages = layered_messages();
-        assert!(text_of(&messages[1]).contains("enjoying a quiet morning"));
-        let dynamic = text_of(&messages[5]);
+        let Message::User { content } = &messages[4] else {
+            panic!("the final message must be user");
+        };
+        let dynamic = content[0].as_text().expect("runtime context text");
         for expected in [
             "2026-01-01T09:00:00+09:00[Asia/Tokyo]",
             "[[expr:<name>]]",
@@ -404,7 +437,7 @@ mod tests {
         let dynamic = text_of(&messages[1]);
         assert!(!dynamic.contains("[[expr:<name>]]"), "{dynamic}");
         assert!(!dynamic.contains("音声で読み上げられます"));
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 2);
     }
 
     #[test]
@@ -425,9 +458,8 @@ mod tests {
         };
         let on = build_dialogue_messages(&prompt_on, &PromptContext::default(), "やあ");
         let off = build_dialogue_messages(&prompt_off, &PromptContext::default(), "やあ");
-        // The dynamic tail is the last layer before the latest input.
-        assert!(text_of(&on[on.len() - 2]).contains("ゆっくり朗読します"));
-        assert!(!text_of(&off[off.len() - 2]).contains("ゆっくり朗読します"));
+        assert!(text_of(on.last().expect("last")).contains("ゆっくり朗読します"));
+        assert!(!text_of(off.last().expect("last")).contains("ゆっくり朗読します"));
         assert_eq!(on[0], off[0]);
     }
 
@@ -455,11 +487,12 @@ mod tests {
         };
         let second = build_dialogue_messages(&moved, &PromptContext::default(), "やあ");
 
-        assert_eq!(first[0], second[0], "layer 1 is cached");
-        assert_eq!(first[1], second[1], "the summary is cached");
-        assert_eq!(first[2..5], second[2..5], "the history is cached");
-        assert_ne!(first[5], second[5], "only the dynamic tail changes");
-        assert_eq!(first[6], second[6]);
+        let split = first.len() - 1;
+        assert_eq!(first[..split], second[..split], "layers 1 and 2 are cached");
+        assert_ne!(
+            first[split], second[split],
+            "only the final user message changes"
+        );
     }
 
     #[test]
@@ -474,7 +507,7 @@ mod tests {
             history: &[],
         };
         let messages = build_dialogue_messages(&prompt, &PromptContext::default(), "やあ");
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 2);
         assert!(
             !messages
                 .iter()

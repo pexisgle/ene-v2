@@ -25,6 +25,7 @@
 //! ([`db::CoreStore::flush_erasure`]), and the cached embeddings of the erased
 //! rows are dropped in the same call.
 
+pub mod clients;
 pub mod companions;
 pub mod credentials;
 pub mod db;

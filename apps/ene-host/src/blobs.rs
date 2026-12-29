@@ -19,6 +19,7 @@ use ene_protocol::http::BlobUploadResponse;
 use jiff::Timestamp;
 use parking_lot::Mutex;
 use private_fs::PrivateDir;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -45,10 +46,20 @@ struct Blob {
     readable_by: BTreeSet<ClientId>,
 }
 
+/// Persisted sidecar metadata for one file-backed blob.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BlobMeta {
+    content_type: String,
+    owner: ClientId,
+    expires_at_unix_secs: i64,
+    readable_by: BTreeSet<ClientId>,
+}
+
 /// The bounded, short-lived blob store.
 #[derive(Debug)]
 pub struct BlobStore {
     inner: Mutex<Inner>,
+    dir: Option<PathBuf>,
     ttl: Duration,
     capacity: usize,
 }
@@ -71,15 +82,78 @@ impl Default for BlobStore {
 }
 
 impl BlobStore {
-    /// A store with the documented bounds.
+    /// An in-memory store with the documented bounds (for tests).
     pub fn new() -> Self {
         Self::with_limits(MAX_BLOB_TOTAL, BLOB_TTL)
     }
 
-    /// A store with explicit bounds, for tests and for a constrained host.
+    /// A file-backed store under `<state_dir>/blobs` so blobs referenced by
+    /// uncompressed turns survive host restarts.
+    pub fn open(state_dir: &Path) -> ApiResult<Self> {
+        let dir = state_dir.join("blobs");
+        let directory = PrivateDir::ensure(&dir).map_err(|error| {
+            ApiError::internal(format!("the blob folder is not writable: {error}"))
+        })?;
+        let mut inner = Inner::default();
+        let now_unix = Timestamp::now().as_second();
+        let now_instant = Instant::now();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut loaded: Vec<(i64, BlobId, Blob)> = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Ok(meta_bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let Ok(meta) = serde_json::from_slice::<BlobMeta>(&meta_bytes) else {
+                    continue;
+                };
+                let bin_name = format!("{stem}.bin");
+                let Ok(mut file) = directory.open_file(&bin_name) else {
+                    continue;
+                };
+                let mut bytes = Vec::new();
+                if std::io::Read::read_to_end(&mut file, &mut bytes).is_err() {
+                    continue;
+                }
+                let remaining_secs = (meta.expires_at_unix_secs - now_unix).max(0) as u64;
+                loaded.push((
+                    meta.expires_at_unix_secs,
+                    BlobId::from(stem),
+                    Blob {
+                        bytes,
+                        content_type: meta.content_type,
+                        owner: meta.owner,
+                        expires_at: now_instant + Duration::from_secs(remaining_secs),
+                        readable_by: meta.readable_by,
+                    },
+                ));
+            }
+            loaded.sort_by_key(|(expires, _, _)| *expires);
+            for (_, blob_id, blob) in loaded {
+                inner.total += blob.bytes.len();
+                inner.order.push_back(blob_id.clone());
+                inner.blobs.insert(blob_id, blob);
+            }
+        }
+        Ok(Self {
+            inner: Mutex::new(inner),
+            dir: Some(dir),
+            ttl: BLOB_TTL,
+            capacity: MAX_BLOB_TOTAL,
+        })
+    }
+
+    /// An in-memory store with explicit bounds, for tests and for a constrained host.
     pub fn with_limits(capacity: usize, ttl: Duration) -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
+            dir: None,
             ttl,
             capacity,
         }
@@ -101,33 +175,68 @@ impl BlobStore {
                 format!("a blob may be at most {MAX_BLOB_BYTES} bytes"),
             ));
         }
+        let content_type = normalised_type(content_type);
+        let now = Timestamp::now();
+        let seconds = i64::try_from(self.ttl.as_secs()).unwrap_or(900);
+        let expires_ts = Timestamp::from_second(now.as_second() + seconds).unwrap_or(now);
         let expires_at = Instant::now() + self.ttl;
         let blob_id = BlobId::new_uuid();
+        if let Some(dir) = self.dir.as_deref() {
+            persist_blob(
+                dir,
+                &blob_id,
+                &bytes,
+                &BlobMeta {
+                    content_type: content_type.clone(),
+                    owner: owner.clone(),
+                    expires_at_unix_secs: expires_ts.as_second(),
+                    readable_by: BTreeSet::new(),
+                },
+            )?;
+        }
         let mut inner = self.inner.lock();
-        evict_expired(&mut inner);
+        let mut removed = evict_expired(&mut inner);
         // Room is made before the upload is added: what the person sends now is
         // never the one to go, even when the conversation keeps all the rest.
-        while inner.total + bytes.len() > self.capacity && drop_one(&mut inner) {}
+        while inner.total + bytes.len() > self.capacity {
+            match drop_one(&mut inner) {
+                Some(victim) => removed.push(victim),
+                None => break,
+            }
+        }
         inner.total += bytes.len();
         inner.order.push_back(blob_id.clone());
         inner.blobs.insert(
             blob_id.clone(),
             Blob {
                 bytes,
-                content_type: normalised_type(content_type),
+                content_type,
                 owner: owner.clone(),
                 expires_at,
                 readable_by: BTreeSet::new(),
             },
         );
         drop(inner);
-        let now = Timestamp::now();
-        let seconds = i64::try_from(self.ttl.as_secs()).unwrap_or(900);
-        let expires_at = Timestamp::from_second(now.as_second() + seconds).unwrap_or(now);
+        self.remove_files(&removed);
         Ok(BlobUploadResponse {
             blob_id,
-            expires_at: expires_at.to_string(),
+            expires_at: expires_ts.to_string(),
         })
+    }
+
+    fn remove_files(&self, blob_ids: &[BlobId]) {
+        let Some(dir) = self.dir.as_deref() else {
+            return;
+        };
+        let Ok(directory) = PrivateDir::open(dir) else {
+            return;
+        };
+        for blob_id in blob_ids {
+            let _bin =
+                directory.remove_file(format!("{blob_id}.bin"), private_fs::Durability::None);
+            let _meta =
+                directory.remove_file(format!("{blob_id}.json"), private_fs::Durability::None);
+        }
     }
 
     /// One blob's bytes and media type.
@@ -136,18 +245,23 @@ impl BlobStore {
     /// blobs it uploaded itself or one `node.invoke` explicitly opened for it.
     pub fn get(&self, blob_id: &BlobId, principal: &AuthPrincipal) -> ApiResult<(Vec<u8>, String)> {
         let mut inner = self.inner.lock();
-        evict_expired(&mut inner);
-        let blob = inner
+        let removed = evict_expired(&mut inner);
+        let outcome = inner
             .blobs
             .get(blob_id)
-            .ok_or_else(|| ApiError::not_found(format!("blob {blob_id}")))?;
-        if !readable(blob, principal) {
-            return Err(ApiError::forbidden(format!(
-                "blob {blob_id} was not opened to {}",
-                principal.client_id
-            )));
-        }
-        Ok((blob.bytes.clone(), blob.content_type.clone()))
+            .ok_or_else(|| ApiError::not_found(format!("blob {blob_id}")))
+            .and_then(|blob| {
+                if !readable(blob, principal) {
+                    return Err(ApiError::forbidden(format!(
+                        "blob {blob_id} was not opened to {}",
+                        principal.client_id
+                    )));
+                }
+                Ok((blob.bytes.clone(), blob.content_type.clone()))
+            });
+        drop(inner);
+        self.remove_files(&removed);
+        outcome
     }
 
     /// Checks that this device may read every one of `blob_ids`, without
@@ -155,20 +269,27 @@ impl BlobStore {
     /// when the model is called.
     pub fn check_readable(&self, blob_ids: &[BlobId], principal: &AuthPrincipal) -> ApiResult<()> {
         let mut inner = self.inner.lock();
-        evict_expired(&mut inner);
+        let removed = evict_expired(&mut inner);
+        let mut outcome = Ok(());
         for blob_id in blob_ids {
-            let blob = inner
-                .blobs
-                .get(blob_id)
-                .ok_or_else(|| ApiError::not_found(format!("blob {blob_id}")))?;
-            if !readable(blob, principal) {
-                return Err(ApiError::forbidden(format!(
-                    "blob {blob_id} was not opened to {}",
-                    principal.client_id
-                )));
+            match inner.blobs.get(blob_id) {
+                None => {
+                    outcome = Err(ApiError::not_found(format!("blob {blob_id}")));
+                    break;
+                }
+                Some(blob) if !readable(blob, principal) => {
+                    outcome = Err(ApiError::forbidden(format!(
+                        "blob {blob_id} was not opened to {}",
+                        principal.client_id
+                    )));
+                    break;
+                }
+                Some(_) => {}
             }
         }
-        Ok(())
+        drop(inner);
+        self.remove_files(&removed);
+        outcome
     }
 
     /// Opens one blob to a node device, as `node.invoke.readable_blob_ids`
@@ -198,11 +319,14 @@ impl BlobStore {
     /// this host never held, answers `None` rather than empty bytes.
     pub fn read(&self, blob_id: &BlobId) -> Option<BlobData> {
         let mut inner = self.inner.lock();
-        evict_expired(&mut inner);
-        inner.blobs.get(blob_id).map(|blob| BlobData {
+        let removed = evict_expired(&mut inner);
+        let data = inner.blobs.get(blob_id).map(|blob| BlobData {
             bytes: blob.bytes.clone(),
             media_type: blob.content_type.clone(),
-        })
+        });
+        drop(inner);
+        self.remove_files(&removed);
+        data
     }
 
     /// Replaces the blobs one companion's dialogue keeps alive: a kept blob does
@@ -215,7 +339,9 @@ impl BlobStore {
         } else {
             inner.kept.insert(companion_id.clone(), blob_ids);
         }
-        evict_expired(&mut inner);
+        let removed = evict_expired(&mut inner);
+        drop(inner);
+        self.remove_files(&removed);
     }
 }
 
@@ -254,7 +380,7 @@ fn kept(inner: &Inner, blob_id: &BlobId) -> bool {
 }
 
 /// Drops every blob whose time is up and that no history keeps alive.
-fn evict_expired(inner: &mut Inner) {
+fn evict_expired(inner: &mut Inner) -> Vec<BlobId> {
     let now = Instant::now();
     let expired: Vec<BlobId> = inner
         .blobs
@@ -262,15 +388,16 @@ fn evict_expired(inner: &mut Inner) {
         .filter(|(blob_id, blob)| blob.expires_at <= now && !kept(inner, blob_id))
         .map(|(blob_id, _)| blob_id.clone())
         .collect();
-    for blob_id in expired {
-        remove(inner, &blob_id);
+    for blob_id in &expired {
+        remove(inner, blob_id);
     }
+    expired
 }
 
 /// Drops the oldest blob nobody keeps, and only then the oldest kept one: the
 /// size bound holds whatever the conversation still names, while a blob another
-/// companion keeps is the last to go. Answers whether it dropped one.
-fn drop_one(inner: &mut Inner) -> bool {
+/// companion keeps is the last to go.
+fn drop_one(inner: &mut Inner) -> Option<BlobId> {
     let unkept = inner
         .order
         .iter()
@@ -282,12 +409,23 @@ fn drop_one(inner: &mut Inner) -> bool {
             .iter()
             .find(|blob_id| inner.blobs.contains_key(blob_id))
             .cloned()
-    });
-    let Some(blob_id) = victim else {
-        return false;
-    };
-    remove(inner, &blob_id);
-    true
+    })?;
+    remove(inner, &victim);
+    Some(victim)
+}
+
+fn persist_blob(dir: &Path, blob_id: &BlobId, bytes: &[u8], meta: &BlobMeta) -> ApiResult<()> {
+    let directory = PrivateDir::ensure(dir)
+        .map_err(|error| ApiError::internal(format!("the blob folder is not writable: {error}")))?;
+    let meta_bytes = serde_json::to_vec(meta)
+        .map_err(|error| ApiError::internal(format!("blob metadata failed: {error}")))?;
+    directory
+        .write_atomic_durable(format!("{blob_id}.bin"), bytes)
+        .map_err(|error| ApiError::internal(format!("the blob was not saved: {error}")))?;
+    directory
+        .write_atomic_durable(format!("{blob_id}.json"), &meta_bytes)
+        .map_err(|error| ApiError::internal(format!("blob metadata was not saved: {error}")))?;
+    Ok(())
 }
 
 /// Removes one blob and keeps the byte count and the order honest.
@@ -576,5 +714,20 @@ mod tests {
         );
         assert!(!is_hex_digest(&"a".repeat(63)));
         assert!(!is_hex_digest(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn a_file_backed_blob_survives_reopening_the_store() -> ApiResult<()> {
+        let state = tempfile::tempdir().expect("temp dir");
+        let owner = ClientId::from("desk");
+        let uploaded = {
+            let store = BlobStore::open(state.path())?;
+            store.put(b"persisted-png".to_vec(), "image/png", &owner)?
+        };
+        let reopened = BlobStore::open(state.path())?;
+        let data = reopened.read(&uploaded.blob_id).expect("blob reloaded");
+        assert_eq!(data.bytes, b"persisted-png");
+        assert_eq!(data.media_type, "image/png");
+        Ok(())
     }
 }
