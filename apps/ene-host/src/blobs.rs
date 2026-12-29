@@ -5,15 +5,16 @@
 //! A `blob_id` is the only way a binary travels between a client and the host:
 //! the Control WS stays pure JSON (`docs/api.md` section 1). Blobs live in this
 //! process's memory under a total-size LRU and a fifteen-minute TTL, and are
-//! never written to the conversation log or the database. Avatars do persist,
-//! named by the SHA-256 of their bytes, so a companion's model is fetched once
-//! and verified forever.
+//! never written to the conversation log or the database. A blob a companion's
+//! dialogue still names is kept past that TTL, until no history replays it any
+//! more. Avatars do persist, named by the SHA-256 of their bytes, so a
+//! companion's model is fetched once and verified forever.
 
 use crate::auth::AuthPrincipal;
 use crate::error::{ApiError, ApiResult};
-use ene_domain::id::{BlobId, ClientId};
+use ene_domain::id::{BlobId, ClientId, CompanionId};
+use ene_host_kernel::BlobKeeper;
 use ene_plugin_abi::host::{BlobData, BlobReader, BoxFuture};
-use ene_plugin_abi::model::ChatImage;
 use ene_protocol::http::BlobUploadResponse;
 use jiff::Timestamp;
 use parking_lot::Mutex;
@@ -56,8 +57,11 @@ pub struct BlobStore {
 #[derive(Debug, Default)]
 struct Inner {
     blobs: BTreeMap<BlobId, Blob>,
+    /// Every blob, oldest first.
     order: VecDeque<BlobId>,
     total: usize,
+    /// The blobs each companion's dialogue still names, replaced as a whole.
+    kept: BTreeMap<CompanionId, BTreeSet<BlobId>>,
 }
 
 impl Default for BlobStore {
@@ -101,6 +105,9 @@ impl BlobStore {
         let blob_id = BlobId::new_uuid();
         let mut inner = self.inner.lock();
         evict_expired(&mut inner);
+        // Room is made before the upload is added: what the person sends now is
+        // never the one to go, even when the conversation keeps all the rest.
+        while inner.total + bytes.len() > self.capacity && drop_one(&mut inner) {}
         inner.total += bytes.len();
         inner.order.push_back(blob_id.clone());
         inner.blobs.insert(
@@ -113,9 +120,6 @@ impl BlobStore {
                 readable_by: BTreeSet::new(),
             },
         );
-        while inner.total > self.capacity {
-            drop_oldest(&mut inner);
-        }
         drop(inner);
         let now = Timestamp::now();
         let seconds = i64::try_from(self.ttl.as_secs()).unwrap_or(900);
@@ -137,10 +141,7 @@ impl BlobStore {
             .blobs
             .get(blob_id)
             .ok_or_else(|| ApiError::not_found(format!("blob {blob_id}")))?;
-        let permitted = principal.is_presence()
-            || blob.owner == principal.client_id
-            || blob.readable_by.contains(&principal.client_id);
-        if !permitted {
+        if !readable(blob, principal) {
             return Err(ApiError::forbidden(format!(
                 "blob {blob_id} was not opened to {}",
                 principal.client_id
@@ -149,19 +150,25 @@ impl BlobStore {
         Ok((blob.bytes.clone(), blob.content_type.clone()))
     }
 
-    /// The images a message names, ready for the model.
-    pub fn images(
-        &self,
-        blob_ids: &[BlobId],
-        principal: &AuthPrincipal,
-    ) -> ApiResult<Vec<ChatImage>> {
-        blob_ids
-            .iter()
-            .map(|blob_id| {
-                let (data, media_type) = self.get(blob_id, principal)?;
-                Ok(ChatImage { media_type, data })
-            })
-            .collect()
+    /// Checks that this device may read every one of `blob_ids`, without
+    /// copying a byte: a message names what it carries, and the kernel reads it
+    /// when the model is called.
+    pub fn check_readable(&self, blob_ids: &[BlobId], principal: &AuthPrincipal) -> ApiResult<()> {
+        let mut inner = self.inner.lock();
+        evict_expired(&mut inner);
+        for blob_id in blob_ids {
+            let blob = inner
+                .blobs
+                .get(blob_id)
+                .ok_or_else(|| ApiError::not_found(format!("blob {blob_id}")))?;
+            if !readable(blob, principal) {
+                return Err(ApiError::forbidden(format!(
+                    "blob {blob_id} was not opened to {}",
+                    principal.client_id
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Opens one blob to a node device, as `node.invoke.readable_blob_ids`
@@ -197,6 +204,19 @@ impl BlobStore {
             media_type: blob.content_type.clone(),
         })
     }
+
+    /// Replaces the blobs one companion's dialogue keeps alive: a kept blob does
+    /// not expire by its TTL, and one that stops being kept goes as soon as its
+    /// TTL has passed.
+    pub fn keep(&self, companion_id: &CompanionId, blob_ids: BTreeSet<BlobId>) {
+        let mut inner = self.inner.lock();
+        if blob_ids.is_empty() {
+            inner.kept.remove(companion_id);
+        } else {
+            inner.kept.insert(companion_id.clone(), blob_ids);
+        }
+        evict_expired(&mut inner);
+    }
 }
 
 impl BlobReader for BlobStore {
@@ -208,13 +228,38 @@ impl BlobReader for BlobStore {
     }
 }
 
-/// Drops every blob whose time is up.
+impl BlobKeeper for BlobStore {
+    fn keep_for<'a>(
+        &'a self,
+        companion_id: &'a CompanionId,
+        blob_ids: BTreeSet<BlobId>,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            self.keep(companion_id, blob_ids);
+            Ok(())
+        })
+    }
+}
+
+/// Whether this device may read one blob.
+fn readable(blob: &Blob, principal: &AuthPrincipal) -> bool {
+    principal.is_presence()
+        || blob.owner == principal.client_id
+        || blob.readable_by.contains(&principal.client_id)
+}
+
+/// Whether a blob its TTL passed is still kept by a companion.
+fn kept(inner: &Inner, blob_id: &BlobId) -> bool {
+    inner.kept.values().any(|kept| kept.contains(blob_id))
+}
+
+/// Drops every blob whose time is up and that no history keeps alive.
 fn evict_expired(inner: &mut Inner) {
     let now = Instant::now();
     let expired: Vec<BlobId> = inner
         .blobs
         .iter()
-        .filter(|(_, blob)| blob.expires_at <= now)
+        .filter(|(blob_id, blob)| blob.expires_at <= now && !kept(inner, blob_id))
         .map(|(blob_id, _)| blob_id.clone())
         .collect();
     for blob_id in expired {
@@ -222,21 +267,35 @@ fn evict_expired(inner: &mut Inner) {
     }
 }
 
-/// Drops the oldest live blob, to stay inside the size bound.
-fn drop_oldest(inner: &mut Inner) {
-    while let Some(blob_id) = inner.order.pop_front() {
-        if inner.blobs.contains_key(&blob_id) {
-            remove(inner, &blob_id);
-            return;
-        }
-    }
+/// Drops the oldest blob nobody keeps, and only then the oldest kept one: the
+/// size bound holds whatever the conversation still names, while a blob another
+/// companion keeps is the last to go. Answers whether it dropped one.
+fn drop_one(inner: &mut Inner) -> bool {
+    let unkept = inner
+        .order
+        .iter()
+        .find(|blob_id| inner.blobs.contains_key(blob_id) && !kept(inner, blob_id))
+        .cloned();
+    let victim = unkept.or_else(|| {
+        inner
+            .order
+            .iter()
+            .find(|blob_id| inner.blobs.contains_key(blob_id))
+            .cloned()
+    });
+    let Some(blob_id) = victim else {
+        return false;
+    };
+    remove(inner, &blob_id);
+    true
 }
 
-/// Removes one blob and keeps the byte count honest.
+/// Removes one blob and keeps the byte count and the order honest.
 fn remove(inner: &mut Inner, blob_id: &BlobId) {
     if let Some(blob) = inner.blobs.remove(blob_id) {
         inner.total = inner.total.saturating_sub(blob.bytes.len());
     }
+    inner.order.retain(|id| id != blob_id);
 }
 
 /// The media type an upload is kept under.
@@ -427,6 +486,79 @@ mod tests {
                 .is_err(),
             "an expired blob is reported as gone"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_kept_blob_outlives_its_ttl_until_no_companion_keeps_it() -> ApiResult<()> {
+        // A TTL that has always passed, so keeping is the only thing that holds
+        // a blob.
+        let store = BlobStore::with_limits(MAX_BLOB_TOTAL, Duration::from_secs(0));
+        let uploaded = store.put(b"png".to_vec(), "image/png", &ClientId::from("phone"))?;
+        let ene = CompanionId::from("ene");
+        let mio = CompanionId::from("mio");
+        store.keep(&ene, BTreeSet::from([uploaded.blob_id.clone()]));
+        assert!(
+            store.read(&uploaded.blob_id).is_some(),
+            "a blob a turn still names does not expire"
+        );
+
+        store.keep(&mio, BTreeSet::from([uploaded.blob_id.clone()]));
+        store.keep(&ene, BTreeSet::new());
+        assert!(
+            store.read(&uploaded.blob_id).is_some(),
+            "another companion still keeps it"
+        );
+
+        store.keep(&mio, BTreeSet::new());
+        assert!(
+            store.read(&uploaded.blob_id).is_none(),
+            "it goes once nobody keeps it and its time is up"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_size_bound_drops_an_unkept_blob_before_a_kept_one() -> ApiResult<()> {
+        let store = BlobStore::with_limits(8, BLOB_TTL);
+        let ene = CompanionId::from("ene");
+        let kept = store.put(b"1234".to_vec(), "", &ClientId::from("desk"))?;
+        store.keep(&ene, BTreeSet::from([kept.blob_id.clone()]));
+        let loose = store.put(b"5678".to_vec(), "", &ClientId::from("desk"))?;
+        let fresh = store.put(b"9012".to_vec(), "", &ClientId::from("desk"))?;
+
+        assert!(
+            store.read(&loose.blob_id).is_none(),
+            "the oldest blob nobody keeps made room"
+        );
+        assert!(store.read(&kept.blob_id).is_some());
+        assert!(store.read(&fresh.blob_id).is_some());
+        assert!(store.size().1 <= 8, "the bound still holds");
+        Ok(())
+    }
+
+    #[test]
+    fn the_size_bound_holds_when_every_blob_is_kept() -> ApiResult<()> {
+        let store = BlobStore::with_limits(8, BLOB_TTL);
+        let ene = CompanionId::from("ene");
+        let first = store.put(b"1234".to_vec(), "", &ClientId::from("desk"))?;
+        let second = store.put(b"5678".to_vec(), "", &ClientId::from("desk"))?;
+        store.keep(
+            &ene,
+            BTreeSet::from([first.blob_id.clone(), second.blob_id.clone()]),
+        );
+        let fresh = store.put(b"9012".to_vec(), "", &ClientId::from("desk"))?;
+
+        assert!(
+            store.read(&fresh.blob_id).is_some(),
+            "what was just uploaded can still be sent"
+        );
+        assert!(
+            store.read(&first.blob_id).is_none(),
+            "the oldest kept blob made room"
+        );
+        assert!(store.read(&second.blob_id).is_some());
+        assert!(store.size().1 <= 8, "the bound holds over everything");
         Ok(())
     }
 

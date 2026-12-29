@@ -12,15 +12,15 @@
 //!
 //! API keys never travel inside these requests; the host keeps them.
 
-use ene_domain::id::ConnectionId;
+use ene_domain::id::{BlobId, ConnectionId};
 use ene_domain::types::{EmbeddingPurpose, Modality, ModelPriority, ToolDef};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub use rig_core::completion::message::{
-    AssistantContent, AssistantMessage, CallId, ToolCall, ToolChoice, ToolName, ToolResult,
-    ToolResultContent, UserContent,
+    AssistantContent, AssistantMessage, CallId, DocumentSourceKind, ImageMediaType, MimeType,
+    ToolCall, ToolChoice, ToolName, ToolResult, ToolResultContent, UserContent,
 };
 pub use rig_core::completion::{Effort, FinishReason, Message, ToolDefinition, Usage};
 pub use rig_core::streaming::StreamEvent;
@@ -31,13 +31,34 @@ pub fn default_model_priority() -> ModelPriority {
     ModelPriority::Work
 }
 
-/// An image as the model reads it, with its bytes: the kernel resolves a
-/// `BlobId` through [`BlobReader`](crate::host::BlobReader) and hands the
-/// bytes over, because the message types carry content, never host handles.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ChatImage {
-    pub media_type: String,
-    pub data: Vec<u8>,
+/// The scheme a message names one of the host's blobs with: the only way a
+/// binary travels, so a turn records a reference and the bytes stay where the
+/// host keeps them.
+pub const BLOB_URL_PREFIX: &str = "ene-blob:";
+
+/// One image as the model reads it: a reference to the host's blob, never its
+/// bytes. The recorded step and the message sent for the same turn are then the
+/// same, and the model router puts the bytes in right before the call.
+pub fn blob_reference(blob_id: &BlobId) -> UserContent {
+    UserContent::image_url(format!("{BLOB_URL_PREFIX}{blob_id}"), None, None)
+}
+
+/// The blob one content part names, when it names one.
+pub fn blob_reference_id(content: &UserContent) -> Option<BlobId> {
+    let UserContent::Image(image) = content else {
+        return None;
+    };
+    let DocumentSourceKind::Url(url) = &image.data else {
+        return None;
+    };
+    let id = url.strip_prefix(BLOB_URL_PREFIX)?;
+    (!id.is_empty()).then(|| BlobId::from(id))
+}
+
+/// The media type an image's declared type names, when this build knows it. An
+/// unknown one leaves the type unset, for the provider to sniff.
+pub fn image_media_type(media_type: &str) -> Option<ImageMediaType> {
+    ImageMediaType::from_mime_type(media_type)
 }
 
 /// What one model call consumed. Absent numbers stay absent: the host
@@ -504,14 +525,24 @@ mod tests {
     }
 
     #[test]
-    fn chat_image_roundtrips() -> anyhow::Result<()> {
-        let image = ChatImage {
-            media_type: "image/png".to_owned(),
-            data: vec![1, 2, 3],
-        };
-        let value = serde_json::to_value(&image)?;
-        assert_eq!(value["media_type"], json!("image/png"));
-        assert_eq!(serde_json::from_value::<ChatImage>(value)?, image);
+    fn a_blob_reference_names_the_blob_and_carries_no_bytes() -> anyhow::Result<()> {
+        let blob_id = BlobId::new_uuid();
+        let part = blob_reference(&blob_id);
+        assert_eq!(blob_reference_id(&part).as_ref(), Some(&blob_id));
+        let value = serde_json::to_value(&part)?;
+        assert_eq!(value["data"]["type"], json!("url"));
+        assert!(
+            value.to_string().len() < 200,
+            "a reference stays small: {value}"
+        );
+        assert_eq!(
+            blob_reference_id(&UserContent::image_raw(vec![1, 2, 3], None, None)),
+            None,
+            "an image that carries its own bytes names no blob"
+        );
+        assert_eq!(blob_reference_id(&UserContent::text("hi")), None);
+        assert_eq!(image_media_type("image/svg+xml"), Some(ImageMediaType::SVG));
+        assert_eq!(image_media_type("image/tiff"), None);
         Ok(())
     }
 

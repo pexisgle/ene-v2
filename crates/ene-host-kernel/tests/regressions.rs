@@ -5,18 +5,23 @@
 mod support;
 
 use ene_domain::{
-    id::{BlobId, ClientId, CompanionId, MessageId, PluginId},
+    id::{ClientId, CompanionId, ConnectionId, MessageId, PluginId},
     safety::{Answerer, Attachment, InteractionRequest, Stimulus, StimulusKind, StimulusPatch},
     settings::{SettingField, SettingType},
     types::{EmbeddingPurpose, ErrorReason, ModelPriority, Risk, SpeakerKind, Urgency},
 };
-use ene_host_kernel::{Kernel, PluginConfig, models::StoredConnection, plugins::PluginHealth};
+use ene_host_kernel::{
+    Kernel, PluginConfig,
+    models::{KIND_MODEL_ASSIGNMENT, StoredConnection},
+    plugins::PluginHealth,
+};
 use ene_plugin_abi::{
     descriptor::{DataClass, HookEvent},
     hooks::{OnStimulusOutput, PromptContribution},
     host::{IndexDocument, IndexQuery},
     model::{
-        AssistantMessage, ChatImage, EmbeddingRequest, Message, ProviderErrorKind, UserContent,
+        AssistantMessage, DocumentSourceKind, EmbeddingRequest, LanguageRequest, Message,
+        ProviderErrorKind, UserContent,
     },
 };
 use ene_protocol::control::{ServerControlMessage, TurnPhase, TurnStatePayload};
@@ -29,7 +34,7 @@ use ene_store::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -342,13 +347,11 @@ async fn an_embedding_slot_name_is_never_taken_for_a_model() {
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let harness = Harness::start(provider.clone()).await;
     harness
-        .kernel
-        .put_model_assignments(vec![
+        .save_assignments(vec![
             assignment("language", "test-model"),
             assignment("embedding", "embed-1"),
         ])
-        .await
-        .expect("assigned");
+        .await;
     provider
         .host()
         .model_embedding(EmbeddingRequest {
@@ -394,7 +397,7 @@ async fn a_message_that_was_not_accepted_can_be_sent_again() {
         .expect("dismissed");
     let refused = harness
         .kernel
-        .submit_stimulus(&client, typed("m-1", "いる？"), Vec::new())
+        .submit_stimulus(&client, typed("m-1", "いる？"))
         .await
         .expect_err("nobody is here");
     assert_eq!(refused.reason, ErrorReason::NotPresent);
@@ -406,7 +409,7 @@ async fn a_message_that_was_not_accepted_can_be_sent_again() {
         .expect("called");
     harness
         .kernel
-        .submit_stimulus(&client, typed("m-1", "いる？"), Vec::new())
+        .submit_stimulus(&client, typed("m-1", "いる？"))
         .await
         .expect("accepted");
     assert_eq!(ending(&harness.turn_events().await).0, TurnPhase::Completed);
@@ -420,10 +423,10 @@ async fn a_message_sent_twice_at_once_is_saved_once() {
     let (first, second) = tokio::join!(
         harness
             .kernel
-            .submit_stimulus(&client, typed("m-1", "やあ"), Vec::new()),
+            .submit_stimulus(&client, typed("m-1", "やあ")),
         harness
             .kernel
-            .submit_stimulus(&client, typed("m-1", "やあ"), Vec::new()),
+            .submit_stimulus(&client, typed("m-1", "やあ")),
     );
     assert!(first.expect("accepted"), "the sentence was taken up");
     assert!(second.expect("accepted"), "a resend is accepted too");
@@ -439,7 +442,7 @@ async fn a_resend_of_the_same_utterance_is_stored_once_across_a_restart() {
     assert!(
         harness
             .kernel
-            .submit_stimulus(&client, typed("utterance-1", "やあ"), Vec::new())
+            .submit_stimulus(&client, typed("utterance-1", "やあ"))
             .await
             .expect("accepted")
     );
@@ -451,7 +454,7 @@ async fn a_resend_of_the_same_utterance_is_stored_once_across_a_restart() {
     assert!(
         harness
             .kernel
-            .submit_stimulus(&client, typed("utterance-1", "やあ"), Vec::new())
+            .submit_stimulus(&client, typed("utterance-1", "やあ"))
             .await
             .expect("accepted"),
         "a resend is accepted without running again"
@@ -498,7 +501,6 @@ async fn what_a_device_notices_is_never_the_persons_words() {
                 urgency: Urgency::Queue,
                 ..typed("seen-1", "うん、送って")
             },
-            Vec::new(),
         )
         .await
         .expect("accepted");
@@ -661,54 +663,413 @@ async fn a_context_overflow_folds_the_history_even_below_the_soft_thresholds() {
     );
 }
 
+/// Every image one request carried, whichever message it was in.
+fn request_images(request: &LanguageRequest) -> Vec<(Vec<u8>, Option<String>)> {
+    request
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content } => Some(content),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|part| {
+            let UserContent::Image(image) = part else {
+                return None;
+            };
+            let bytes = match &image.data {
+                DocumentSourceKind::Raw(bytes) => bytes.clone(),
+                _ => Vec::new(),
+            };
+            let media_type = serde_json::to_value(&image.media_type)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned));
+            Some((bytes, media_type))
+        })
+        .collect()
+}
+
+/// One request as the provider received it.
+fn request(provider: &FakePlugin, index: usize) -> LanguageRequest {
+    provider
+        .requests()
+        .into_iter()
+        .nth(index)
+        .unwrap_or_else(|| panic!("request {index} was made"))
+}
+
+/// The last message of one request, which is the input of its turn.
+fn input_of(provider: &FakePlugin, index: usize) -> Message {
+    request(provider, index)
+        .messages
+        .last()
+        .cloned()
+        .expect("the input")
+}
+
 #[tokio::test]
 async fn a_message_reaches_the_model_with_its_files_and_images() {
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start(provider.clone()).await;
-    let image = ChatImage {
-        media_type: "image/png".to_owned(),
-        data: vec![1, 2, 3],
-    };
+    let blob_id = harness.blobs.put("image/png", vec![1, 2, 3]);
     let stimulus = Stimulus {
         attachments: vec![Attachment {
             name: "memo.txt".to_owned(),
             content: "牛乳".to_owned(),
         }],
-        blob_ids: vec![BlobId::new_uuid()],
+        blob_ids: vec![blob_id],
         ..typed("m-1", "これ見て")
     };
     harness
         .kernel
-        .submit_stimulus(&ClientId::from(CLIENT), stimulus, vec![image.clone()])
+        .submit_stimulus(&ClientId::from(CLIENT), stimulus)
         .await
         .expect("accepted");
     harness.turn_events().await;
-    let requests = provider.requests();
-    let read = requests[0].messages.last().expect("input");
-    let images: Vec<&UserContent> = match read {
-        Message::User { content } => content
-            .iter()
-            .filter(|part| matches!(part, UserContent::Image(_)))
-            .collect(),
-        _ => Vec::new(),
-    };
+    let read = input_of(&provider, 0);
+    let images = request_images(&request(&provider, 0));
     assert_eq!(
         images.len(),
         1,
         "the image travels with the input: {read:?}"
     );
-    let block = serde_json::to_value(images[0]).expect("the image prints");
-    assert_eq!(block["data"]["value"], json!([1, 2, 3]));
+    assert_eq!(images[0].0, vec![1, 2, 3], "the provider reads the bytes");
     assert_eq!(
-        block["media_type"],
-        json!("png"),
+        images[0].1.as_deref(),
+        Some("png"),
         "the media type the host declared survives"
     );
-    let text = message_text(read);
+    let text = message_text(&read);
     for part in ["これ見て", "memo.txt", "牛乳"] {
         assert!(text.contains(part), "{text}");
     }
     assert_eq!(texts(&timeline(&harness).await), ["これ見て", "うん。"]);
+}
+
+#[tokio::test]
+async fn a_recorded_turn_names_its_image_and_the_next_turn_reads_the_bytes_again() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+    // A photo the size of a real one: as a JSON number array it would dwarf
+    // everything else the turn records.
+    let bytes: Vec<u8> = (0..100 * 1024).map(|index| (index % 251) as u8).collect();
+    let blob_id = harness.blobs.put("image/jpeg", bytes.clone());
+    let stimulus = Stimulus {
+        blob_ids: vec![blob_id.clone()],
+        ..typed("m-1", "これ見て")
+    };
+    harness
+        .kernel
+        .submit_stimulus(&ClientId::from(CLIENT), stimulus)
+        .await
+        .expect("accepted");
+    harness.turn_events().await;
+
+    let first = request_images(&request(&provider, 0));
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, bytes, "the provider reads the bytes themselves");
+    assert_eq!(first[0].1.as_deref(), Some("jpeg"));
+
+    let turns = harness
+        .store
+        .list_turns_with_steps(&CompanionId::from(COMPANION), None)
+        .await
+        .expect("the turns");
+    let input = turns[0]
+        .1
+        .iter()
+        .find(|step| step.kind == TurnStepKind::Input)
+        .expect("the input is step 0");
+    assert!(
+        input.parts_json.len() < 1024,
+        "the recorded input stays small: {} bytes",
+        input.parts_json.len()
+    );
+    assert!(
+        input.parts_json.contains(blob_id.as_str()),
+        "it names the blob: {}",
+        input.parts_json
+    );
+    assert!(
+        !input.parts_json.contains("raw"),
+        "no bytes are written: {}",
+        input.parts_json
+    );
+    for step in &turns[0].1 {
+        assert!(
+            !step.parts_json.contains("1,2,3,4"),
+            "no step holds the bytes: {}",
+            step.parts_json
+        );
+    }
+
+    // The blob is still kept, so the next turn sends the same image again.
+    harness.exchange("もう一回").await;
+    let second = request_images(&request(&provider, 1));
+    assert_eq!(
+        second.len(),
+        1,
+        "a replayed reference is resolved again: {:?}",
+        request(&provider, 1)
+    );
+    assert_eq!(second[0].0, bytes);
+    assert_eq!(second[0].1.as_deref(), Some("jpeg"));
+}
+
+#[tokio::test]
+async fn an_image_that_is_gone_becomes_text_and_the_turn_goes_on() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+    let blob_id = harness.blobs.put("image/png", vec![9, 9, 9]);
+    let stimulus = Stimulus {
+        blob_ids: vec![blob_id.clone()],
+        ..typed("m-1", "これ見て")
+    };
+    harness
+        .kernel
+        .submit_stimulus(&ClientId::from(CLIENT), stimulus)
+        .await
+        .expect("accepted");
+    harness.turn_events().await;
+    harness.blobs.forget(&blob_id);
+
+    let frames = harness.exchange("まだある？").await;
+    assert_eq!(
+        ending(&frames).0,
+        TurnPhase::Completed,
+        "a lost image does not cost the turn"
+    );
+    let asked = serde_json::to_string(&request(&provider, 1)).expect("the request prints");
+    assert!(
+        asked.contains("（画像は期限切れのため、もう見られません）"),
+        "the person's image is replaced by text: {asked}"
+    );
+    assert!(
+        !asked.contains(blob_id.as_str()),
+        "no reference reaches the provider: {asked}"
+    );
+    assert!(
+        request_images(&request(&provider, 1)).is_empty(),
+        "no bytes either: {asked}"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_stimulus_keeps_no_bytes_and_is_delivered_with_its_image() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+    let bytes = vec![7, 7, 7, 7];
+    let blob_id = harness.blobs.put("image/png", bytes.clone());
+    let stimulus = Stimulus {
+        kind: StimulusKind::ScheduleDue,
+        urgency: Urgency::Queue,
+        blob_ids: vec![blob_id.clone()],
+        ..typed("q-1", "あとで見て")
+    };
+    harness
+        .kernel
+        .submit_stimulus(&ClientId::from(CLIENT), stimulus)
+        .await
+        .expect("accepted");
+
+    let rows = harness
+        .store
+        .list_inbox(&CompanionId::from(COMPANION))
+        .await
+        .expect("the inbox");
+    assert_eq!(rows.len(), 1);
+    let stored: Stimulus = serde_json::from_str(&rows[0].payload_json).expect("the stimulus");
+    assert_eq!(stored.blob_ids, vec![blob_id.clone()]);
+    assert!(
+        !rows[0].payload_json.contains("7,7,7,7"),
+        "the inbox row holds no bytes: {}",
+        rows[0].payload_json
+    );
+
+    let frames = harness.turn_events().await;
+    assert_eq!(ending(&frames).0, TurnPhase::Completed);
+    let images = request_images(&request(&provider, 0));
+    assert_eq!(images.len(), 1, "the delivered turn reads the image");
+    assert_eq!(images[0].0, bytes);
+}
+
+#[tokio::test]
+async fn an_image_only_a_local_model_saw_never_reaches_a_cloud_one() {
+    let cloud = Arc::new(FakePlugin::provider("fake", "fake"));
+    let local = Arc::new(FakePlugin::provider("local-plugin", "local"));
+    let mut harness = Harness::start_with(vec![cloud.clone(), local.clone()]).await;
+    let local_connection = StoredConnection {
+        id: ConnectionId::from("here"),
+        adapter: "local".to_owned(),
+        label: "this machine".to_owned(),
+        endpoint: None,
+        secret_slot: None,
+        settings: serde_json::Map::new(),
+        is_local: true,
+    };
+    harness
+        .kernel
+        .put_connection(local_connection, None, 0)
+        .await
+        .expect("the local connection");
+    harness
+        .save_assignments(vec![support::assignment_on(
+            "here",
+            "language",
+            "local-model",
+        )])
+        .await;
+
+    let blob_id = harness.blobs.put("image/png", vec![4, 4, 4]);
+    let observation = Stimulus {
+        kind: StimulusKind::PresenceObservation,
+        urgency: Urgency::Queue,
+        local_only: true,
+        blob_ids: vec![blob_id],
+        ..typed("seen-1", "画面が変わった")
+    };
+    harness
+        .kernel
+        .submit_stimulus(&ClientId::from(CLIENT), observation)
+        .await
+        .expect("accepted");
+    let seen = harness.turn_events().await;
+    assert_eq!(ending(&seen).0, TurnPhase::Completed);
+    assert_eq!(
+        request_images(&request(&local, 0)).len(),
+        1,
+        "the local model reads the image"
+    );
+
+    // The same companion, now on a cloud model.
+    harness
+        .save_assignments(vec![assignment("language", "test-model")])
+        .await;
+    let frames = harness.exchange("どう？").await;
+    assert_eq!(ending(&frames).0, TurnPhase::Completed);
+    let asked = serde_json::to_string(&cloud.requests()).expect("the requests print");
+    assert!(
+        !asked.contains("期限切れのため"),
+        "neither the image nor the text about it leaves the machine: {asked}"
+    );
+    assert!(
+        request_images(&request(&cloud, 0)).is_empty(),
+        "no image either: {asked}"
+    );
+}
+
+#[tokio::test]
+async fn a_blob_is_kept_until_its_history_is_erased() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider).await;
+    let blob_id = harness.blobs.put("image/png", vec![5, 5, 5]);
+    let stimulus = Stimulus {
+        blob_ids: vec![blob_id.clone()],
+        ..typed("m-1", "これ見て")
+    };
+    harness
+        .kernel
+        .submit_stimulus(&ClientId::from(CLIENT), stimulus)
+        .await
+        .expect("accepted");
+    harness.turn_events().await;
+    assert_eq!(
+        harness.blobs.kept(&CompanionId::from(COMPANION)),
+        BTreeSet::from([blob_id.clone()]),
+        "the turn's own image is kept"
+    );
+
+    harness
+        .kernel
+        .erase_history(Some(&CompanionId::from(COMPANION)))
+        .await
+        .expect("erased");
+    assert!(
+        harness.blobs.kept(&CompanionId::from(COMPANION)).is_empty(),
+        "an erased history keeps nothing"
+    );
+}
+
+#[tokio::test]
+async fn an_image_is_kept_from_the_moment_its_turn_starts() {
+    let gates = Gates::new();
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+    provider.hold_dialogue(gates.clone());
+    let blob_id = harness.blobs.put("image/png", vec![5, 5, 5]);
+    let stimulus = Stimulus {
+        blob_ids: vec![blob_id.clone()],
+        ..typed("m-1", "これ見て")
+    };
+    harness
+        .kernel
+        .submit_stimulus(&ClientId::from(CLIENT), stimulus)
+        .await
+        .expect("accepted");
+    tokio::time::timeout(Duration::from_secs(10), gates.wait_started())
+        .await
+        .expect("the reply started");
+    assert_eq!(
+        harness.blobs.kept(&CompanionId::from(COMPANION)),
+        BTreeSet::from([blob_id]),
+        "a reply that takes longer than the TTL still has its image"
+    );
+    provider.release_dialogue();
+    gates.proceed().await;
+    harness.turn_events().await;
+}
+
+#[tokio::test]
+async fn a_compaction_that_covers_a_turn_stops_keeping_its_image() {
+    let memory =
+        Arc::new(FakePlugin::hook("ene.memory").registering_on(&[HookEvent::OnCompact], false, 0));
+    let mut harness = harness_with(&[&memory]).await;
+    let blob_id = harness.blobs.put("image/png", vec![6, 6, 6]);
+    let stimulus = Stimulus {
+        blob_ids: vec![blob_id.clone()],
+        ..typed("m-1", "これ見て")
+    };
+    harness
+        .kernel
+        .submit_stimulus(&ClientId::from(CLIENT), stimulus)
+        .await
+        .expect("accepted");
+    harness.turn_events().await;
+    assert!(
+        harness
+            .blobs
+            .kept(&CompanionId::from(COMPANION))
+            .contains(&blob_id)
+    );
+
+    // Enough words behind it that the older half is folded away, this turn
+    // included.
+    for index in 0..30 {
+        said(&harness.store, &format!("そのあとの話 {index}")).await;
+    }
+    harness.exchange("まだ話してる").await;
+    for _ in 0..100 {
+        if !memory.seen_compacts.lock().expect("compacts").is_empty()
+            && !harness
+                .blobs
+                .kept(&CompanionId::from(COMPANION))
+                .contains(&blob_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !memory.seen_compacts.lock().expect("compacts").is_empty(),
+        "a compaction ran"
+    );
+    assert!(
+        !harness
+            .blobs
+            .kept(&CompanionId::from(COMPANION))
+            .contains(&blob_id),
+        "a turn the summary covers is never replayed, so its image is let go"
+    );
 }
 
 /// A second companion on the same device.
@@ -1517,4 +1878,391 @@ async fn a_resource_page_reaches_the_plugin_that_declares_it() {
         .await
         .expect_err("a plugin the person turned off answers nothing");
     assert_eq!(off.reason, ErrorReason::PluginDisabled);
+}
+
+/// One message of a companion, straight in `ene`'s timeline: what another
+/// companion said in the room.
+async fn heard_from(store: &CoreStore, companion: &str, text: &str) -> MessageId {
+    let message = NewMessage {
+        id: MessageId::new_uuid(),
+        speaker_kind: SpeakerKind::Companion,
+        companion_id: Some(CompanionId::from(companion)),
+        speaker_name: "ミオ".to_owned(),
+        turn_id: None,
+        origin_utterance_id: None,
+        origin_client_id: None,
+        input: None,
+        text: text.to_owned(),
+        attachments_json: "[]".to_owned(),
+        interrupted: false,
+        internal_tool_json: None,
+        created_at: LATER.to_owned(),
+    };
+    store
+        .append_message(&message, &[CompanionId::from(COMPANION)])
+        .await
+        .expect("appended")
+        .id
+}
+
+/// One connection that stays on this machine: a loopback endpoint.
+fn local_connection() -> StoredConnection {
+    StoredConnection {
+        id: ConnectionId::from("local"),
+        endpoint: Some("http://127.0.0.1:11434".to_owned()),
+        ..connection()
+    }
+}
+
+/// The language slot, on the connection that stays here.
+fn local_assignment(model: &str) -> ene_host_kernel::models::StoredModelAssignment {
+    ene_host_kernel::models::StoredModelAssignment {
+        connection_id: ConnectionId::from("local"),
+        ..assignment("language", model)
+    }
+}
+
+/// What the companion saw, which may only be read on this machine.
+fn observation(text: &str) -> Stimulus {
+    Stimulus {
+        id: "obs-1".to_owned(),
+        kind: StimulusKind::PresenceObservation,
+        urgency: Urgency::Queue,
+        source_client_id: Some(ClientId::from(CLIENT)),
+        target_companion_id: Some(CompanionId::from(COMPANION)),
+        text: Some(text.to_owned()),
+        attachments: Vec::new(),
+        watch_ids: Vec::new(),
+        blob_ids: Vec::new(),
+        local_only: true,
+        metadata: BTreeMap::new(),
+    }
+}
+
+/// What one model call was shown, without its system layers.
+fn asked_of(request: &ene_plugin_abi::model::LanguageRequest) -> Vec<String> {
+    request
+        .messages
+        .iter()
+        .filter(|message| message_role(message) != "system")
+        .map(message_text)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_compaction_leaves_what_it_does_not_cover_in_every_later_turn() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+    let companion = CompanionId::from(COMPANION);
+    let mut ids = Vec::new();
+    for index in 0..6 {
+        ids.push(said(&harness.store, &format!("古い話 {index}")).await);
+    }
+    let covered = harness
+        .store
+        .message_seq(&ids[3])
+        .await
+        .expect("read")
+        .expect("saved");
+    harness
+        .store
+        .save_summary(&SummaryUpdate {
+            companion_id: companion.clone(),
+            up_to_message_id: ids[3].clone(),
+            up_to_message_seq: covered,
+            summary_text: "古い話をした".to_owned(),
+            updated_at: LATER.to_owned(),
+        })
+        .await
+        .expect("saved");
+
+    let mut later = Vec::new();
+    for index in 0..3 {
+        let text = format!("新しい話 {index}");
+        harness.exchange(&text).await;
+        later.push(text);
+        let asked = asked_of(&provider.requests().pop().expect("the dialogue call"));
+        for expected in ["古い話 4", "古い話 5"] {
+            assert_eq!(
+                asked.iter().filter(|text| text.contains(expected)).count(),
+                1,
+                "turn {index} reads {expected} once: {asked:?}"
+            );
+        }
+        assert!(
+            !asked.iter().any(|text| text.contains("古い話 3")),
+            "a message the summary covers is never read raw again: {asked:?}"
+        );
+        for expected in &later {
+            assert_eq!(
+                asked.iter().filter(|text| text.contains(expected)).count(),
+                1,
+                "turn {index} reads {expected} once: {asked:?}"
+            );
+        }
+    }
+}
+
+/// Waits until the model has been asked something whose latest input is
+/// `text`.
+async fn wait_for_input(provider: &FakePlugin, text: &str) {
+    for _ in 0..500 {
+        let asked = provider.requests().iter().any(|request| {
+            request
+                .messages
+                .last()
+                .is_some_and(|message| message_text(message).contains(text))
+        });
+        if asked {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the model was never asked {text}");
+}
+
+/// Waits until no turn of the companion is running any more.
+async fn wait_until_idle(harness: &mut Harness) {
+    for _ in 0..500 {
+        harness.waiting();
+        if harness.kernel.subscribe().active_turns.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("a turn never ended");
+}
+
+#[tokio::test]
+async fn sending_three_messages_quickly_keeps_every_one_in_the_prompt() {
+    let gates = Gates::new();
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+    // An earlier exchange, so turns are already recorded.
+    harness.exchange("おはよう").await;
+
+    provider.hold_dialogue(gates.clone());
+    harness.send("一つめ").await;
+    tokio::time::timeout(Duration::from_secs(10), gates.wait_started())
+        .await
+        .expect("the reply started");
+    // Two more arrive while the first is still being answered: the companion
+    // is told to answer the newest and may never take up the one between.
+    harness.send("二つめ").await;
+    harness.send("三つめ").await;
+    provider.release_dialogue();
+    gates.proceed().await;
+    wait_for_input(&provider, "三つめ").await;
+    wait_until_idle(&mut harness).await;
+    harness.send("四つめ").await;
+    wait_for_input(&provider, "四つめ").await;
+
+    let last = provider
+        .requests()
+        .into_iter()
+        .rfind(|request| {
+            request
+                .messages
+                .last()
+                .is_some_and(|message| message_text(message).contains("四つめ"))
+        })
+        .expect("the last call");
+    let asked = asked_of(&last);
+    for expected in ["一つめ", "二つめ", "三つめ", "四つめ"] {
+        assert_eq!(
+            asked.iter().filter(|text| text.contains(expected)).count(),
+            1,
+            "{expected} is asked once: {asked:?}"
+        );
+    }
+    let position = |needle: &str| {
+        asked
+            .iter()
+            .position(|text| text.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} is in the prompt: {asked:?}"))
+    };
+    assert!(position("一つめ") < position("二つめ"), "{asked:?}");
+    assert!(position("二つめ") < position("三つめ"), "{asked:?}");
+    assert!(position("三つめ") < position("四つめ"), "{asked:?}");
+}
+
+#[tokio::test]
+async fn a_local_only_observation_never_reaches_a_cloud_model() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
+        Step::Text(vec!["見えたよ"]),
+        Step::Text(vec!["うん"]),
+        Step::Text(vec!["大丈夫"]),
+    ]));
+    let mut harness = Harness::start(provider.clone()).await;
+    harness
+        .kernel
+        .put_connection(local_connection(), None, 0)
+        .await
+        .expect("the local connection is stored");
+    harness
+        .save_assignments(vec![local_assignment("local-model")])
+        .await;
+
+    let taken = harness
+        .kernel
+        .submit_stimulus(
+            &ClientId::from(CLIENT),
+            observation("エディタに保存していない変更がある"),
+        )
+        .await
+        .expect("the observation is accepted");
+    assert!(taken, "the companion took the observation up");
+    harness.turn_events().await;
+
+    // While the slot stays local, the observation is part of the prompt.
+    harness.exchange("見えた？").await;
+    let here = asked_of(&provider.requests().pop().expect("the local call"));
+    assert!(
+        here.iter()
+            .any(|text| text.contains("エディタに保存していない変更がある")),
+        "a local model reads what it observed: {here:?}"
+    );
+    assert!(
+        here.iter().any(|text| text.contains("見えたよ")),
+        "{here:?}"
+    );
+
+    // The person moves the language slot to a cloud connection.
+    harness
+        .save_assignments(vec![assignment("language", "test-model")])
+        .await;
+    harness.exchange("どう？").await;
+    let cloud = asked_of(&provider.requests().pop().expect("the cloud call"));
+    assert!(
+        !cloud
+            .iter()
+            .any(|text| text.contains("エディタに保存していない変更がある")),
+        "the observation stays on the machine: {cloud:?}"
+    );
+    assert!(
+        cloud.iter().any(|text| text.contains("見えたよ")),
+        "what the companion said about it is still its own words: {cloud:?}"
+    );
+}
+
+#[tokio::test]
+async fn another_companions_words_and_an_unanswered_message_still_reach_the_model() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+    harness.exchange("みんな元気？").await;
+    // Another companion answers in the room, and the person says one more thing
+    // that no turn ever takes up.
+    heard_from(&harness.store, "mio", "ぼくも元気だよ").await;
+    said(&harness.store, "ついでにこれも").await;
+    harness.exchange("それで？").await;
+
+    let asked = asked_of(&provider.requests().pop().expect("the last call"));
+    let position = |needle: &str| {
+        asked
+            .iter()
+            .position(|text| text.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} is in the prompt: {asked:?}"))
+    };
+    for expected in [
+        "みんな元気？",
+        "ぼくも元気だよ",
+        "ついでにこれも",
+        "それで？",
+    ] {
+        assert_eq!(
+            asked.iter().filter(|text| text.contains(expected)).count(),
+            1,
+            "{expected} is asked once: {asked:?}"
+        );
+    }
+    assert!(
+        position("みんな元気？") < position("ぼくも元気だよ"),
+        "{asked:?}"
+    );
+    assert!(
+        position("ぼくも元気だよ") < position("ついでにこれも"),
+        "{asked:?}"
+    );
+    assert!(
+        position("ついでにこれも") < position("それで？"),
+        "{asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_assignment_revision_refuses_the_whole_save() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let harness = Harness::start(provider).await;
+    // `Harness::start` stored `language` at revision 1. A screen still showing
+    // revision 0 must not overwrite it, and the other entry of the same
+    // request must not land either: one stale revision changes nothing.
+    let refused = harness
+        .kernel
+        .put_model_assignments(vec![
+            (assignment("language", "other-model"), 0),
+            (assignment("embedding", "embed-1"), 0),
+        ])
+        .await
+        .expect_err("a stale revision is refused");
+    assert_eq!(refused.reason, ErrorReason::ChangedElsewhere);
+    let kept = harness
+        .kernel
+        .list_model_assignments()
+        .await
+        .expect("assignments");
+    assert_eq!(kept.len(), 1, "nothing was written: {kept:?}");
+    assert_eq!(kept[0].model_id, "test-model");
+}
+
+#[tokio::test]
+async fn a_host_wide_save_keeps_a_companion_override_it_cannot_name() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let harness = Harness::start(provider).await;
+    // An override another scope stored, under the id a host-wide save never
+    // names.
+    let mut override_assignment = assignment("language", "companion-model");
+    override_assignment.companion_id = Some(CompanionId::from(COMPANION));
+    harness
+        .store
+        .put_record(
+            KIND_MODEL_ASSIGNMENT,
+            &override_assignment.key(),
+            0,
+            &override_assignment,
+            "2026-01-01T00:00:00Z",
+        )
+        .await
+        .expect("the override is stored");
+    harness
+        .save_assignments(vec![
+            assignment("language", "test-model"),
+            assignment("decision", "decider"),
+        ])
+        .await;
+    // The host-wide save names only `language`: the override stays, the
+    // host-wide `decision` slot it no longer names is deleted.
+    harness
+        .save_assignments(vec![assignment("language", "host-model")])
+        .await;
+    let kept = harness
+        .kernel
+        .list_model_assignments()
+        .await
+        .expect("assignments");
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(
+        kept.iter().any(|a| {
+            a.companion_id == Some(CompanionId::from(COMPANION)) && a.model_id == "companion-model"
+        }),
+        "the override survives: {kept:?}"
+    );
+    assert!(
+        kept.iter()
+            .any(|a| a.companion_id.is_none() && a.model_id == "host-model"),
+        "the host slot was saved: {kept:?}"
+    );
+    assert!(
+        kept.iter().all(|a| a.slot != "decision"),
+        "an unnamed host-wide slot is deleted: {kept:?}"
+    );
 }

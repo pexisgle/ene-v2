@@ -841,7 +841,6 @@ async fn a_dropped_user_message_never_becomes_a_turn() {
         .submit_stimulus(
             &ene_domain::id::ClientId::from(CLIENT),
             stimulus_of(StimulusKind::UserText, Urgency::Interrupt, "これを調べて"),
-            Vec::new(),
         )
         .await
         .expect("accepted");
@@ -875,11 +874,7 @@ async fn a_drop_stops_the_stimulus_before_the_head_sees_it() {
     );
     let dropped = harness
         .kernel
-        .submit_stimulus(
-            &ene_domain::id::ClientId::from(CLIENT),
-            stimulus,
-            Vec::new(),
-        )
+        .submit_stimulus(&ene_domain::id::ClientId::from(CLIENT), stimulus)
         .await
         .expect("accepted, then dropped");
     assert!(!dropped, "the hook dropped it");

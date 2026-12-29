@@ -10,28 +10,36 @@ use crate::{
     plugins::PluginRegistry,
 };
 use ene_domain::{
-    id::{CompanionId, ConnectionId, validate_slug},
+    id::{BlobId, CompanionId, ConnectionId, validate_slug},
     types::{EmbeddingPurpose, Modality, ModelPriority},
 };
 use ene_plugin_abi::{
     descriptor::ModelSlotDecl,
-    host::{BlobReader, HostPlugin, LanguageDeltaSink, ModelProvider, ProviderProbeResult},
+    host::{
+        BlobData, BlobReader, BoxFuture, HostPlugin, LanguageDeltaSink, ModelProvider,
+        ProviderProbeResult,
+    },
     model::{
         Effort, EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse, Message,
         ProviderConnectionConfig, ProviderError, ProviderErrorKind, ProviderModelInfo, SttRequest,
-        SttResponse, TokenUsage, ToolChoice, TtsRequest, TtsResponse,
+        SttResponse, TokenUsage, ToolChoice, TtsRequest, TtsResponse, UserContent,
+        blob_reference_id, image_media_type,
     },
 };
 use ene_store::{
     CoreStore,
     credentials::SecretStore,
+    records::RecordReplacement,
     usage::{UsageIncrement, UsageRow},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -53,6 +61,21 @@ pub const SLOT_SUMMARY: &str = "summary";
 /// The companion a host-wide call is counted under when no companion asked.
 pub fn host_companion() -> CompanionId {
     CompanionId::from("host")
+}
+
+/// The host's blob store as the kernel needs it: reading a reference, and
+/// keeping alive the blobs a companion's dialogue still names past their TTL.
+///
+/// Only [`Kernel`](crate::Kernel) holds one of these; plugins are handed the
+/// read-only [`BlobReader`] side.
+pub trait BlobKeeper: BlobReader {
+    /// Replaces the blobs kept for one companion: the set is exactly
+    /// `blob_ids`, so calling it twice with the same set changes nothing.
+    fn keep_for<'a>(
+        &'a self,
+        companion_id: &'a CompanionId,
+        blob_ids: BTreeSet<BlobId>,
+    ) -> BoxFuture<'a, anyhow::Result<()>>;
 }
 
 /// One provider connection as stored.
@@ -514,14 +537,22 @@ impl ModelRouter {
         let plugin = self.provider(&resolved.connection.adapter, Modality::Language)?;
         let provider = provider_of(&plugin, &resolved.connection.adapter)?;
         let connection = self.connection_config(&resolved.connection).await;
+        let mut messages = call.messages;
+        // The one place a reference becomes bytes: after the slot is known and
+        // right before the provider reads them, so no provider ever sees one.
+        self.with_image_bytes(&mut messages).await;
         let request = LanguageRequest {
             model: resolved.model_id.clone(),
-            messages: call.messages,
+            messages,
             tools: call.tools,
             tool_choice: call.tool_choice,
             output_schema: None,
             reasoning: call.reasoning,
-            max_tokens: call.max_tokens,
+            // A caller that names no ceiling gets one derived from the
+            // assignment, so the saved settings reach the call.
+            max_tokens: call
+                .max_tokens
+                .or_else(|| Some(reply_ceiling(&resolved.settings))),
             temperature: None,
             priority: call.priority,
             local_only: call.local_only,
@@ -659,6 +690,47 @@ impl ModelRouter {
         Ok(response)
     }
 
+    /// Replaces every blob reference in `messages` with the bytes the provider
+    /// reads, and a reference whose blob is gone with the text that says so: a
+    /// provider never sees a reference, and a lost image does not cost the call.
+    ///
+    /// Each blob is read once however many parts name it. Nothing here logs a
+    /// blob id beside what the message says.
+    async fn with_image_bytes(&self, messages: &mut [Message]) {
+        let mut read: BTreeMap<BlobId, Option<BlobData>> = BTreeMap::new();
+        for message in messages.iter_mut() {
+            let Message::User { content } = message else {
+                continue;
+            };
+            for part in content.iter_mut() {
+                let Some(blob_id) = blob_reference_id(part) else {
+                    continue;
+                };
+                if !read.contains_key(&blob_id) {
+                    let blob = match self.blobs.as_ref() {
+                        Some(blobs) => match blobs.read_blob(&blob_id).await {
+                            Ok(blob) => Some(blob),
+                            Err(error) => {
+                                tracing::debug!(%error, "an image this turn names is gone");
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    read.insert(blob_id.clone(), blob);
+                }
+                *part = match read.get(&blob_id) {
+                    Some(Some(blob)) => UserContent::image_raw(
+                        blob.bytes.clone(),
+                        image_media_type(&blob.media_type),
+                        None,
+                    ),
+                    _ => UserContent::text(EXPIRED_IMAGE),
+                };
+            }
+        }
+    }
+
     /// The models one connection offers.
     pub async fn list_models(
         &self,
@@ -758,6 +830,23 @@ impl ModelRouter {
             tracing::warn!(%error, slot = %resolved.slot, "the usage counter was not written");
         }
     }
+}
+
+/// What the model is told in place of an image the host no longer holds.
+const EXPIRED_IMAGE: &str = "（画像は期限切れのため、もう見られません）";
+
+/// The output ceiling of one reply when the caller names none: a quarter of
+/// the assignment's `context_length`, capped at 4096 tokens. A quarter keeps
+/// the answer well inside the window it must share with the prompt, and the
+/// cap keeps a huge window from turning into an unbounded reply. A missing or
+/// unusable `context_length` falls back to 32768.
+fn reply_ceiling(settings: &Map<String, Value>) -> u32 {
+    let context_length = match settings.get("context_length").and_then(Value::as_u64) {
+        Some(length) if length >= 4 => length,
+        _ => 32_768,
+    };
+    let context = u32::try_from(context_length).unwrap_or(u32::MAX);
+    (context / 4).min(4_096)
 }
 
 /// The provider contract of one plugin, refused as a missing provider when the
@@ -930,13 +1019,19 @@ pub async fn list_model_assignments(store: &CoreStore) -> KernelResult<Vec<Store
         .collect())
 }
 
-/// Replaces the assignments with exactly `assignments`.
+/// Replaces the assignments with exactly `assignments`, each paired with the
+/// revision it was edited from.
+///
+/// The whole set moves in one transaction, so one stale revision refuses the
+/// save as `changed_elsewhere` and changes nothing. A stored per-companion override is never named by
+/// this call — the settings route only ever saves host-wide slots — so it is
+/// kept rather than deleted as an edit the saver could not have seen.
 pub async fn put_model_assignments(
     store: &CoreStore,
-    assignments: &[StoredModelAssignment],
+    assignments: &[(StoredModelAssignment, u64)],
 ) -> KernelResult<()> {
     let connections = list_connections(store).await?;
-    for assignment in assignments {
+    for (assignment, _) in assignments {
         if assignment.slot.trim().is_empty() {
             return Err(KernelError::invalid("slot", "an assignment needs a slot"));
         }
@@ -956,35 +1051,23 @@ pub async fn put_model_assignments(
             )));
         }
     }
-    let existing = store
-        .list_records::<StoredModelAssignment>(KIND_MODEL_ASSIGNMENT)
+    let entries = assignments
+        .iter()
+        .map(|(assignment, revision)| RecordReplacement {
+            id: assignment.key(),
+            expected_revision: *revision,
+            value: assignment.clone(),
+        })
+        .collect();
+    store
+        .replace_records(KIND_MODEL_ASSIGNMENT, entries, &now_iso8601(), |_, body| {
+            // Only a host-wide row may be deleted unnamed; an override the
+            // save cannot name stays, and a row that does not decode is kept
+            // rather than guessed at.
+            serde_json::from_str::<StoredModelAssignment>(body)
+                .is_ok_and(|stored| stored.companion_id.is_none())
+        })
         .await?;
-    for record in &existing {
-        if !assignments
-            .iter()
-            .any(|assignment| assignment.key() == record.id)
-        {
-            store
-                .delete_record(KIND_MODEL_ASSIGNMENT, &record.id)
-                .await?;
-        }
-    }
-    let now = now_iso8601();
-    for assignment in assignments {
-        let revision = existing
-            .iter()
-            .find(|record| record.id == assignment.key())
-            .map_or(0, |record| record.revision);
-        store
-            .put_record(
-                KIND_MODEL_ASSIGNMENT,
-                &assignment.key(),
-                revision,
-                assignment,
-                &now,
-            )
-            .await?;
-    }
     Ok(())
 }
 

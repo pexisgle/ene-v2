@@ -183,6 +183,9 @@ async fn commit(
         updated_at: now_iso8601(),
     };
     report_commit(inner.store.save_summary(&update).await, companion_id);
+    // What the summary now covers is never replayed, so the blobs only those
+    // turns named are no longer kept.
+    crate::refresh_blobs(inner, companion_id).await;
 }
 
 /// Records what became of one commit, without ever failing the job.

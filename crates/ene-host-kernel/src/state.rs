@@ -540,6 +540,13 @@ impl CoreState {
             .collect()
     }
 
+    /// Whether one companion has a turn in flight right now.
+    pub fn has_active_turn(&self, companion_id: &CompanionId) -> bool {
+        self.active_turns
+            .values()
+            .any(|turn| &turn.state.companion_id == companion_id)
+    }
+
     /// The presence one companion is drawn on right now.
     fn holder(&self, companion_id: &CompanionId) -> Option<ClientId> {
         self.residency.get(companion_id)?.presence_client_id.clone()

@@ -332,15 +332,13 @@ impl CoreStore {
         let msg = msg.clone();
         let witness_ids = witnesses.to_vec();
         let inserted = witness_ids.clone();
-        let row = self
-            .write(move |connection| {
-                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let row = insert_message(&tx, &msg, &inserted)?;
-                tx.commit()?;
-                Ok(row)
-            })
-            .await?;
-        row.into_stored(witness_ids)
+        self.write(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row = append_stored_message(&tx, &msg, &inserted)?;
+            tx.commit()?;
+            Ok(row)
+        })
+        .await
     }
 
     /// Whether the person's words for one utterance are stored, so a resend of
@@ -548,6 +546,16 @@ impl CoreStore {
     }
 }
 
+/// Inserts one message with its witnesses, answering it as stored, for the
+/// callers that write it inside a transaction of their own.
+pub(crate) fn append_stored_message(
+    connection: &Connection,
+    msg: &NewMessage,
+    witnesses: &[CompanionId],
+) -> Result<StoredMessage> {
+    insert_message(connection, msg, witnesses)?.into_stored(witnesses.to_vec())
+}
+
 /// Inserts one message, its search tokens, and its witness rows.
 fn insert_message(
     connection: &Connection,
@@ -713,7 +721,7 @@ fn load_witnesses(
 
 /// Retracts one message when it is the companion's newest, and reports whether
 /// it did.
-fn retract_trailing_message(
+pub(crate) fn retract_trailing_message(
     connection: &Connection,
     companion_id: &CompanionId,
     message_id: &MessageId,
@@ -960,8 +968,7 @@ mod tests {
             .await
     }
 
-    /// A turn of `companion` with one input step and one response step whose
-    /// parts hold reasoning text.
+    /// A turn of `companion` whose response step holds reasoning text.
     async fn make_turn(store: &CoreStore, id: &str, companion: &str) -> Result<()> {
         store
             .create_turn(&NewTurn {
@@ -972,18 +979,11 @@ mod tests {
                 cause_text: None,
                 utterance_id: None,
                 client_id: None,
+                message: None,
+                local_only: false,
+                input_json: "[]".to_owned(),
                 state: "thinking".to_owned(),
                 started_at: NOW.to_owned(),
-            })
-            .await?;
-        store
-            .append_turn_step(&NewTurnStep {
-                turn_id: TurnId::from(id),
-                position: 0,
-                kind: TurnStepKind::Input,
-                parts_json: "[]".to_owned(),
-                connection_id: None,
-                model: None,
             })
             .await?;
         store

@@ -2,27 +2,34 @@
 //!
 //! A turn is a plan fixed before any IO, a prompt assembled from the four
 //! layers, a streamed reply split by [`ExpressionParser`], a bounded internal
-//! tool loop, and one stored message.
+//! tool loop, and one stored message. The turn is recorded before the prompt is
+//! built, so a restart can tell what was in flight and the history knows where
+//! the turn belongs ([history](crate::history)).
 //!
 //! `turn_steps` keeps only the stable part of a turn: the person's own input
 //! message, the model's `AssistantMessage` exactly as the provider produced it
 //! (reasoning, signatures, `native` items and `origin` included), and the tool
 //! results. This turn's `dynamic_tail` is never written back, so a past turn
 //! replays unchanged and a corrected old memory cannot linger inside it
-//! ([models](docs/design/models.md) 7-2). A failure before anything was heard
-//! retracts the person's trailing message so they can try again.
+//! ([models](docs/design/models.md) 7-2).
+//!
+//! Whatever the person was already shown is kept: a turn that is stopped,
+//! talked over or cut off by a failure saves the text that was on the screen,
+//! and the record says what it showed. Only a turn that never showed anything
+//! takes the person's words back so they can say them again.
 
 use crate::{
     KernelInner,
     clock::{now_in_timezone, now_iso8601},
     error::{KernelError, KernelResult},
+    history::{self, ProjectedHistory},
     models::{LanguageCall, ResolvedModel, SLOT_LANGUAGE},
     prompt::{DialoguePrompt, PresenceView, PromptContext, USER_NAME, build_dialogue_messages},
     settings,
 };
 use ene_domain::{
     expression::{ExpressionParser, ParsedChunk},
-    id::{ClientId, CompanionId, MessageId, PluginId, TurnId, UtteranceId},
+    id::{BlobId, ClientId, CompanionId, ConnectionId, MessageId, PluginId, TurnId, UtteranceId},
     safety::{CallScope, CallTarget, FrozenCall},
     speech::SpeechGuide,
     types::{
@@ -34,20 +41,22 @@ use ene_plugin_abi::{
     hooks::{AfterToolInput, ToolCallOutput, ToolOutcome},
     host::LanguageDeltaSink,
     model::{
-        AssistantContent, AssistantMessage, CallId, ChatImage, LanguageDelta, Message, ToolCall,
-        ToolChoice, ToolResult, ToolResultContent, UserContent,
+        AssistantContent, AssistantMessage, FinishReason, LanguageDelta, Message, ToolCall,
+        ToolChoice, ToolResult, ToolResultContent, UserContent, blob_reference,
     },
 };
 use ene_protocol::control::{TurnFailure, TurnPhase};
 use ene_store::{
     timeline::{NewMessage, StoredMessage},
-    turns::{NewTurn, NewTurnStep, TurnRecord, TurnStepKind, TurnStepRecord},
+    turns::{
+        NewTurn, NewTurnStep, TurnEnding, TurnMessage, TurnRecord, TurnStepKind, TurnStepRecord,
+    },
 };
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -55,12 +64,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// How much raw history one turn is shown when no turn was recorded yet.
+/// How many messages of the timeline one turn is shown at most.
 const HISTORY_MESSAGES: u32 = 40;
 /// How many tool round trips a turn may take before it must answer.
 const MAX_TOOL_ROUNDS: u32 = 8;
-/// The output ceiling of one reply.
-const MAX_TOKENS: u32 = 1024;
 /// The built-in past-conversation search the head always keeps.
 const SESSION_SEARCH: &str = "session_search";
 /// The plugin id the loop's own notes are labelled with.
@@ -78,8 +85,9 @@ pub(crate) struct TurnPlan {
     /// The latest input as the model reads it, after the hooks.
     pub text: String,
     pub local_only: bool,
-    /// The images of the stimulus, as their bytes.
-    pub images: Vec<ChatImage>,
+    /// The images of the stimulus, named by the blobs the model router reads
+    /// right before the call: the bytes are never recorded.
+    pub blob_ids: Vec<BlobId>,
     /// The stimulus kind that caused the turn, as the turn record keeps it.
     pub cause_kind: String,
     /// The heading the answer is shown under, when the cause has one.
@@ -102,28 +110,35 @@ pub(crate) struct TurnEnd {
     pub spoke: bool,
 }
 
-impl TurnEnd {
-    /// A turn that ended without answering.
-    fn stopped(spoke: bool) -> Self {
-        Self {
-            phase: TurnPhase::Stopped,
-            failure: None,
-            spoke,
-        }
+/// How a turn ended, before its record says so.
+enum Cut {
+    /// It answered in full, with the internal tools it ran.
+    Complete(Vec<ToolRun>),
+    /// The person stopped it, or something else cut it off.
+    Stopped,
+    /// It could not answer.
+    Failed(KernelError),
+}
+
+impl Cut {
+    fn completed(&self) -> bool {
+        matches!(self, Self::Complete(_))
     }
+}
+
+/// What a turn that reached the model still holds: the reply being written,
+/// and what it is shown as.
+struct Shown<'a> {
+    sink: Arc<TurnSink>,
+    prepared: &'a PreparedTurn,
 }
 
 /// What the prompt, the parser and the tools are built from.
 struct PreparedTurn {
     companion: ene_store::companions::StoredCompanion,
     summary: Option<String>,
-    timeline: Vec<StoredMessage>,
-    /// The recorded turns since the last compaction, replayed as they were
-    /// sent: their input, the model's own answers and the tool results.
-    replay: Vec<Message>,
-    /// The model this turn will speak with, so a recorded reply from another
-    /// one is replayed without its foreign provider items.
-    model: ResolvedModel,
+    /// The timeline with the recorded turns replayed in place.
+    history: ProjectedHistory,
     /// The IANA timezone the prompt shows "now" in.
     timezone: String,
     body: BodyCatalog,
@@ -145,6 +160,28 @@ struct StreamState {
     parser: ExpressionParser,
     display: String,
     emitted: bool,
+    /// How much of `display` the recorded model rounds already hold, so a reply
+    /// cut off inside a round adds only what it showed after the last one.
+    recorded: usize,
+    /// The last step position written; step 0 is the input, written with the
+    /// turn itself.
+    position: i64,
+    /// The connection and model of the last round answered, which the record of
+    /// a cut-off reply names.
+    round_model: Option<(ConnectionId, String)>,
+}
+
+impl StreamState {
+    fn new(parser: ExpressionParser) -> Self {
+        Self {
+            parser,
+            display: String::new(),
+            emitted: false,
+            recorded: 0,
+            position: 0,
+            round_model: None,
+        }
+    }
 }
 
 /// One internal tool call, kept for the stored message.
@@ -168,11 +205,6 @@ impl TurnContext<'_> {
     fn emitted(&self) -> bool {
         self.state.lock().emitted
     }
-
-    /// Whether this turn was stopped, so its reply must not be kept.
-    fn stopped(&self) -> bool {
-        self.cancel.is_cancelled()
-    }
 }
 
 /// Runs one dialogue turn to its end. The loop has already reported it as
@@ -184,24 +216,29 @@ pub(crate) async fn run_turn(
     cancel: CancellationToken,
 ) -> TurnEnd {
     let said = plan.said.take();
-    open_record(&inner, &plan, &turn_id).await;
+    let input = input_message(&plan.text, &plan.blob_ids);
+    // A turn that could not be recorded has no place in the history, so it
+    // fails like any other error instead of going on unrecorded.
+    if let Err(error) = open_record(&inner, &plan, &turn_id, said.as_deref(), &input).await {
+        return finish(inner, &plan, &turn_id, said, None, Cut::Failed(error)).await;
+    }
+    // The turn names its images now, and a long reply must not outlive them.
+    crate::refresh_blobs(&inner, &plan.companion_id).await;
 
-    let prepared = match prepare(&inner, &plan, said.as_deref(), &cancel).await {
+    let prepared = match prepare(&inner, &plan, &turn_id, said.as_deref(), &cancel).await {
         Ok(Some(prepared)) => prepared,
-        Ok(None) => return end_unsaved(&inner, &turn_id, false).await,
+        // The person's words were erased while this turn waited for them.
+        Ok(None) => return finish(inner, &plan, &turn_id, said, None, Cut::Stopped).await,
         Err(error) => {
-            return if cancel.is_cancelled() {
-                end_unsaved(&inner, &turn_id, false).await
+            let cut = if cancel.is_cancelled() {
+                Cut::Stopped
             } else {
-                fail(&inner, &plan, &turn_id, said, error, false).await
+                Cut::Failed(error)
             };
+            return finish(inner, &plan, &turn_id, said, None, cut).await;
         }
     };
-    let state = Arc::new(Mutex::new(StreamState {
-        parser: parser_for(&prepared),
-        display: String::new(),
-        emitted: false,
-    }));
+    let state = Arc::new(Mutex::new(StreamState::new(parser_for(&prepared))));
     let context = TurnContext {
         plan: &plan,
         prepared: &prepared,
@@ -209,17 +246,32 @@ pub(crate) async fn run_turn(
         turn_id: &turn_id,
         cancel: &cancel,
     };
-    inner.with_state(|state| state.set_turn_phase(&turn_id, TurnPhase::Speaking));
-
-    match stream_reply(&inner, &context, &cancel).await {
-        Ok(runs) => complete(inner, &context, runs).await,
-        Err(error) => ended(&inner, &context, said, error).await,
-    }
+    let (mut messages, sink) = open_stream(&inner, &context);
+    let cut = match stream_reply(&inner, &context, &mut messages, &sink).await {
+        // A stop that lands while the reply is being finished still settles it
+        // as a stop, with what it showed.
+        Ok(runs) if !cancel.is_cancelled() => Cut::Complete(runs),
+        Ok(_) => Cut::Stopped,
+        Err(_) if cancel.is_cancelled() => Cut::Stopped,
+        Err(error) => Cut::Failed(error),
+    };
+    let shown = Shown {
+        sink,
+        prepared: &prepared,
+    };
+    finish(inner, &plan, &turn_id, said, Some(shown), cut).await
 }
 
-/// Writes the turn's own row before anything else, so a restart can tell what
-/// was in flight.
-async fn open_record(inner: &Arc<KernelInner>, plan: &TurnPlan, turn_id: &TurnId) {
+/// Writes the turn's own row, with the input it was handed, before anything
+/// else: a restart can tell what was in flight, and the history knows where the
+/// turn belongs.
+async fn open_record(
+    inner: &Arc<KernelInner>,
+    plan: &TurnPlan,
+    turn_id: &TurnId,
+    said: Option<&StoredMessage>,
+    input: &Message,
+) -> KernelResult<()> {
     let turn = NewTurn {
         id: turn_id.clone(),
         companion_id: plan.companion_id.clone(),
@@ -228,26 +280,36 @@ async fn open_record(inner: &Arc<KernelInner>, plan: &TurnPlan, turn_id: &TurnId
         cause_text: Some(plan.text.clone()).filter(|text| !text.trim().is_empty()),
         utterance_id: Some(plan.utterance_id.clone()),
         client_id: Some(plan.client_id.clone()),
+        message: said.map(|said| TurnMessage {
+            id: said.id.clone(),
+            seq: said.seq,
+        }),
+        local_only: plan.local_only,
+        input_json: step_json(input),
         state: phase_word(TurnPhase::Thinking).to_owned(),
         started_at: now_iso8601(),
     };
-    if let Err(error) = inner.store.create_turn(&turn).await {
-        tracing::warn!(%error, companion = %plan.companion_id, "the turn was not recorded");
-    }
+    inner.store.create_turn(&turn).await?;
+    Ok(())
 }
 
-/// Closes the turn's row with what it became.
+/// Closes the turn's row with what it became, for a turn whose job never got to
+/// end it.
 pub(crate) async fn close_record(
     inner: &Arc<KernelInner>,
     turn_id: &TurnId,
     phase: TurnPhase,
     reason: Option<&str>,
 ) {
-    if let Err(error) = inner
-        .store
-        .finish_turn(turn_id, phase_word(phase), reason, &now_iso8601())
-        .await
-    {
+    let ending = TurnEnding {
+        turn_id: turn_id.clone(),
+        state: phase_word(phase).to_owned(),
+        failure_reason: reason.map(str::to_owned),
+        ended_at: now_iso8601(),
+        step: None,
+        reply: None,
+    };
+    if let Err(error) = inner.store.end_turn(&ending).await {
         tracing::warn!(%error, "the turn record was not closed");
     }
 }
@@ -266,12 +328,17 @@ fn phase_word(phase: TurnPhase) -> &'static str {
 /// a later turn, never the reply the person is waiting for.
 async fn record_step(
     inner: &Arc<KernelInner>,
+    state: &Mutex<StreamState>,
     turn_id: &TurnId,
-    position: i64,
     kind: TurnStepKind,
     parts_json: String,
     model: Option<&ResolvedModel>,
 ) {
+    let position = {
+        let mut state = state.lock();
+        state.position += 1;
+        state.position
+    };
     let step = NewTurnStep {
         turn_id: turn_id.clone(),
         position,
@@ -282,6 +349,11 @@ async fn record_step(
     };
     if let Err(error) = inner.store.append_turn_step(&step).await {
         tracing::warn!(%error, "a turn step was not recorded");
+        return;
+    }
+    if kind == TurnStepKind::Response {
+        let mut state = state.lock();
+        state.recorded = state.display.len();
     }
 }
 
@@ -295,6 +367,7 @@ fn step_json<T: Serialize + ?Sized>(value: &T) -> String {
 async fn prepare(
     inner: &Arc<KernelInner>,
     plan: &TurnPlan,
+    turn_id: &TurnId,
     said: Option<&StoredMessage>,
     cancel: &CancellationToken,
 ) -> KernelResult<Option<PreparedTurn>> {
@@ -320,7 +393,10 @@ async fn prepare(
     let summary = summary_record
         .as_ref()
         .map(|record| record.summary_text.clone());
-    let mut timeline = inner
+    let covered = summary_record
+        .as_ref()
+        .map(|record| record.up_to_message_seq);
+    let page = inner
         .store
         .list_history(
             Some(&plan.companion_id),
@@ -328,12 +404,15 @@ async fn prepare(
             None,
             HISTORY_MESSAGES,
         )
-        .await?
-        .messages;
-    if let Some(record) = &summary_record {
-        // What the summary covers is read once, in the summary.
-        timeline.retain(|message| message.seq > record.up_to_message_seq);
-    }
+        .await?;
+    let older_messages_missing = page.has_more
+        && page
+            .messages
+            .first()
+            .is_some_and(|first| covered.is_none_or(|up_to| first.seq > up_to));
+    // What the summary covers is read once, in the summary.
+    let mut timeline = page.messages;
+    timeline.retain(|message| covered.is_none_or(|up_to| message.seq > up_to));
     let model = inner
         .router
         .resolve_slot(
@@ -343,16 +422,25 @@ async fn prepare(
             plan.local_only,
         )
         .await?;
-    let turns = inner
+    // This turn has no place in its own history yet, and a turn that comes
+    // after the message being answered cannot be part of it.
+    let turns: Vec<(TurnRecord, Vec<TurnStepRecord>)> = inner
         .store
-        .list_turns_with_steps(
-            &plan.companion_id,
-            summary_record
-                .as_ref()
-                .map(|record| record.updated_at.as_str()),
-        )
-        .await?;
-    let replay = replay_messages(&turns, &model);
+        .list_turns_with_steps(&plan.companion_id, covered)
+        .await?
+        .into_iter()
+        .filter(|(turn, _)| {
+            &turn.id != turn_id && said.is_none_or(|said| turn.after_seq < said.seq)
+        })
+        .collect();
+    let history = history::project(
+        &plan.companion_id,
+        &timeline,
+        &turns,
+        covered,
+        older_messages_missing,
+        &model,
+    );
     let input = ene_plugin_abi::hooks::BeforeTurnInput {
         companion_id: plan.companion_id.clone(),
         is_work_session: false,
@@ -371,9 +459,7 @@ async fn prepare(
     Ok(Some(PreparedTurn {
         companion,
         summary,
-        timeline,
-        replay,
-        model,
+        history,
         timezone,
         body,
         speech: SpeechGuide::default(),
@@ -384,129 +470,6 @@ async fn prepare(
         static_prefixes,
         dynamic_tails,
     }))
-}
-
-/// The stable history of every turn since the last compaction, in the order it
-/// was sent: the person's input, the model's own answer, the tool results it
-/// asked for, and so on.
-///
-/// A failed turn is skipped: the message it was answering may have been taken
-/// back out of the timeline, so replaying its input would bring it back. Steps
-/// written by another connection or model keep their readable text but lose
-/// their `native` items, which only the provider that produced them may read.
-fn replay_messages(
-    turns: &[(TurnRecord, Vec<TurnStepRecord>)],
-    current: &ResolvedModel,
-) -> Vec<Message> {
-    let mut messages = Vec::new();
-    for (_, steps) in turns.iter().filter(|(turn, _)| turn.state != "failed") {
-        for step in steps {
-            let foreign = step.connection_id.as_ref() != Some(&current.connection.id)
-                || step.model.as_deref() != Some(current.model_id.as_str());
-            match step.kind {
-                TurnStepKind::Input | TurnStepKind::ToolResult => {
-                    let Ok(message) = serde_json::from_str::<Message>(&step.parts_json) else {
-                        continue;
-                    };
-                    messages.push(message);
-                }
-                TurnStepKind::Response => {
-                    let Ok(assistant) = serde_json::from_str::<AssistantMessage>(&step.parts_json)
-                    else {
-                        continue;
-                    };
-                    let assistant = if foreign {
-                        without_native(assistant)
-                    } else {
-                        assistant
-                    };
-                    if assistant.content.is_empty() {
-                        continue;
-                    }
-                    messages.push(Message::Assistant(assistant));
-                }
-            }
-        }
-    }
-    drop_dangling_tool_calls(&mut messages);
-    messages
-}
-
-/// The same answer without the provider items it was decoded from: what a
-/// different wire, provider or model may still read.
-fn without_native(assistant: AssistantMessage) -> AssistantMessage {
-    AssistantMessage::new(
-        assistant
-            .content
-            .into_iter()
-            .map(AssistantContent::into_canonical)
-            .collect(),
-    )
-    .with_origin(assistant.origin)
-    .with_stop(assistant.stop)
-}
-
-/// Removes tool calls that never got a result, and the messages left empty by
-/// it.
-///
-/// A round that hit the tool limit, or a turn the person stopped, may have
-/// recorded a call the head never ran. Sending it back would hand the provider a
-/// call with no answer, which several of them refuse outright.
-fn drop_dangling_tool_calls(messages: &mut Vec<Message>) {
-    let answered: BTreeSet<CallId> = messages
-        .iter()
-        .filter_map(tool_results)
-        .flatten()
-        .filter_map(UserContent::as_tool_result)
-        .map(|result| result.call.clone())
-        .collect();
-    for message in messages.iter_mut() {
-        let Message::Assistant(assistant) = message else {
-            continue;
-        };
-        let kept: Vec<AssistantContent> = assistant
-            .content
-            .iter()
-            .filter(|content| match content {
-                AssistantContent::ToolCall(call) => answered.contains(&call.id),
-                _ => true,
-            })
-            .cloned()
-            .collect();
-        *assistant = AssistantMessage::new(kept)
-            .with_origin(assistant.origin.clone())
-            .with_stop(assistant.stop.clone());
-    }
-    let asked: BTreeSet<CallId> = messages
-        .iter()
-        .filter_map(|message| match message {
-            Message::Assistant(assistant) => Some(assistant),
-            _ => None,
-        })
-        .flat_map(AssistantMessage::tool_calls)
-        .map(|call| call.id.clone())
-        .collect();
-    for message in messages.iter_mut() {
-        if let Message::User { content } = message {
-            content.retain(|part| match part {
-                UserContent::ToolResult(result) => asked.contains(&result.call),
-                _ => true,
-            });
-        }
-    }
-    messages.retain(|message| match message {
-        Message::System { .. } => true,
-        Message::User { content } => !content.is_empty(),
-        Message::Assistant(assistant) => !assistant.content.is_empty(),
-    });
-}
-
-/// Every tool result one message hands back, if it hands back any.
-fn tool_results(message: &Message) -> Option<&[UserContent]> {
-    match message {
-        Message::User { content } => Some(content),
-        _ => None,
-    }
 }
 
 /// The tools the head keeps: the built-in search and the approved pinned ones,
@@ -560,13 +523,8 @@ fn parser_for(prepared: &PreparedTurn) -> ExpressionParser {
     ExpressionParser::new(catalog, Some(prepared.speech.clone()), self_name)
 }
 
-fn dialogue_prompt<'a>(
-    plan: &'a TurnPlan,
-    prepared: &'a PreparedTurn,
-    now: &'a str,
-) -> DialoguePrompt<'a> {
+fn dialogue_prompt<'a>(prepared: &'a PreparedTurn, now: &'a str) -> DialoguePrompt<'a> {
     DialoguePrompt {
-        companion_id: &plan.companion_id,
         profile: &prepared.companion.profile,
         presence: PresenceView {
             body: &prepared.body,
@@ -576,8 +534,7 @@ fn dialogue_prompt<'a>(
         user_name: USER_NAME,
         now,
         summary: prepared.summary.as_deref(),
-        timeline: &prepared.timeline,
-        replay: &prepared.replay,
+        history: &prepared.history.messages,
     }
 }
 
@@ -595,6 +552,9 @@ struct TurnSink {
     turn_id: TurnId,
     audio_output: bool,
     seen_text: AtomicBool,
+    /// Whether the person has been shown anything yet, so the phase is told
+    /// once and before the frame that shows it.
+    speaking: AtomicBool,
 }
 
 impl LanguageDeltaSink for TurnSink {
@@ -612,6 +572,15 @@ impl LanguageDeltaSink for TurnSink {
 
 impl TurnSink {
     fn publish(&self, chunk: ParsedChunk) {
+        // Something is about to be shown, so the turn is talking rather than
+        // thinking: the phase frame goes first.
+        let shows =
+            !chunk.display.is_empty() || (!chunk.expressions.is_empty() && !self.audio_output);
+        if shows && !self.speaking.swap(true, Ordering::SeqCst) {
+            let turn_id = self.turn_id.clone();
+            self.inner
+                .with_state(|state| state.set_turn_phase(&turn_id, TurnPhase::Speaking));
+        }
         if !chunk.display.is_empty() {
             {
                 let mut state = self.state.lock();
@@ -643,13 +612,12 @@ impl TurnSink {
     }
 }
 
-/// Builds this turn's prompt, records the person's own message as the turn's
-/// input, and opens the sink its answer is streamed into.
+/// Builds this turn's prompt and opens the sink its answer is streamed into.
 ///
-/// Only the input message is recorded: this turn's `dynamic_tail` is for this
-/// turn alone and is never written back, so the past stays replayable
-/// unchanged ([models](docs/design/models.md) 7-2).
-async fn open_stream(
+/// Only the person's own input is recorded with the turn: this turn's
+/// `dynamic_tail` is for this turn alone and is never written back, so the past
+/// stays replayable unchanged ([models](docs/design/models.md) 7-2).
+fn open_stream(
     inner: &Arc<KernelInner>,
     context: &TurnContext<'_>,
 ) -> (Vec<Message>, Arc<TurnSink>) {
@@ -657,28 +625,18 @@ async fn open_stream(
     let prepared = context.prepared;
     let now = now_in_timezone(&prepared.timezone);
     let mut messages = build_dialogue_messages(
-        &dialogue_prompt(plan, prepared, &now),
+        &dialogue_prompt(prepared, &now),
         &prompt_context(prepared),
         &plan.text,
     );
-    append_images(&mut messages, &plan.images);
-    if let Some(latest) = messages.last() {
-        record_step(
-            inner,
-            context.turn_id,
-            0,
-            TurnStepKind::Input,
-            step_json(latest),
-            Some(&prepared.model),
-        )
-        .await;
-    }
+    append_images(&mut messages, &plan.blob_ids);
     let sink = Arc::new(TurnSink {
         inner: inner.clone(),
         state: context.state.clone(),
         turn_id: context.turn_id.clone(),
         audio_output: prepared.audio_output,
         seen_text: AtomicBool::new(false),
+        speaking: AtomicBool::new(false),
     });
     (messages, sink)
 }
@@ -687,19 +645,26 @@ async fn open_stream(
 async fn stream_reply(
     inner: &Arc<KernelInner>,
     context: &TurnContext<'_>,
-    cancel: &CancellationToken,
+    messages: &mut Vec<Message>,
+    sink: &Arc<TurnSink>,
 ) -> KernelResult<Vec<ToolRun>> {
     let plan = context.plan;
     let prepared = context.prepared;
-    let (mut messages, sink) = open_stream(inner, context).await;
+    let cancel = context.cancel;
+    // The router resolves the slot again on every call, so a history that was
+    // built for a local model stays on a local connection even when the
+    // assignment moves to a cloud one in the middle of the turn.
+    let local_only = plan.local_only || prepared.history.local_only;
     let mut runs = Vec::new();
     let mut retried = false;
-    let mut position = 0;
-    for round in 0..=MAX_TOOL_ROUNDS {
+    let mut round = 0;
+    // The reason the final answer ended with, carried out of the loop so a
+    // reply that never became visible can be told from a deliberate silence.
+    let final_reason = 'rounds: loop {
         // The tool list stays in place and only the choice changes, so the
         // prefix cache survives the last round.
         let final_round = round == MAX_TOOL_ROUNDS;
-        position += 1;
+        round += 1;
         let recalled = inner
             .router
             .language_with(
@@ -714,9 +679,9 @@ async fn stream_reply(
                         ToolChoice::Auto
                     },
                     reasoning: None,
-                    max_tokens: Some(MAX_TOKENS),
+                    max_tokens: None,
                     priority: ModelPriority::Interactive,
-                    local_only: plan.local_only,
+                    local_only,
                     sink: Some(sink.clone()),
                 },
                 cancel,
@@ -729,7 +694,7 @@ async fn stream_reply(
             // the same call is sent once more ([models](docs/design/models.md)
             // 7-2).
             Err(error) if !retried && error.reason == ErrorReason::UnsupportedInput => {
-                if !strip_native_history(&mut messages) {
+                if !strip_native_history(messages) {
                     return Err(error);
                 }
                 retried = true;
@@ -741,6 +706,10 @@ async fn stream_reply(
             }
             Err(error) => return Err(error),
         };
+        // From here the round is the turn's own, so a reply cut off inside it
+        // says which connection and model it was answering on.
+        context.state.lock().round_model =
+            Some((model.connection.id.clone(), model.model_id.clone()));
         if !sink.take_streamed() && !response.text().is_empty() {
             sink.on_delta(LanguageDelta::Text {
                 text: response.text(),
@@ -748,8 +717,8 @@ async fn stream_reply(
         }
         record_step(
             inner,
+            context.state,
             context.turn_id,
-            position,
             TurnStepKind::Response,
             step_json(&response.message),
             Some(&model),
@@ -757,7 +726,7 @@ async fn stream_reply(
         .await;
         let calls = response.tool_calls();
         if calls.is_empty() {
-            break;
+            break 'rounds response.finish_reason.clone();
         }
         if final_round {
             // The tools are already forbidden, so a call now is the model
@@ -767,11 +736,10 @@ async fn stream_reply(
                     "the model kept calling tools instead of answering",
                 ));
             }
-            break;
+            break 'rounds response.finish_reason.clone();
         }
         messages.push(Message::Assistant(response.message.clone()));
         for call in &calls {
-            position += 1;
             let output = run_tool(inner, context, call, cancel).await;
             runs.push(ToolRun {
                 name: call.function.name.as_str().to_owned(),
@@ -781,8 +749,8 @@ async fn stream_reply(
             let tool_message = tool_result_message(call, output);
             record_step(
                 inner,
+                context.state,
                 context.turn_id,
-                position,
                 TurnStepKind::ToolResult,
                 step_json(&tool_message),
                 Some(&model),
@@ -790,47 +758,40 @@ async fn stream_reply(
             .await;
             messages.push(tool_message);
         }
+    };
+    // A model that spent its whole output limit before one visible word
+    // answered nothing: fail the turn so the person's text comes back, rather
+    // than completing with no reply at all. A deliberate `[[silent]]` answer
+    // finishes normally and still completes.
+    if final_reason == Some(FinishReason::Length) && !context.emitted() {
+        return Err(KernelError::unavailable(
+            "the model used its whole output limit before answering",
+        ));
     }
-    sink.flush();
     Ok(runs)
+}
+
+/// The person's own input message, exactly as the model reads it: the text and
+/// the images of the stimulus, each image named by its blob. The turn records
+/// this one, so a later turn replays the question the way it was asked.
+fn input_message(text: &str, blob_ids: &[BlobId]) -> Message {
+    Message::User {
+        content: std::iter::once(UserContent::text(text))
+            .chain(blob_ids.iter().map(blob_reference))
+            .collect(),
+    }
 }
 
 /// Attaches the images of this stimulus to the latest input, which is the one
 /// message they belong to.
-fn append_images(messages: &mut [Message], images: &[ChatImage]) {
-    if images.is_empty() {
+fn append_images(messages: &mut [Message], blob_ids: &[BlobId]) {
+    if blob_ids.is_empty() {
         return;
     }
     let Some(Message::User { content }) = messages.last_mut() else {
         return;
     };
-    content.extend(images.iter().map(image_block));
-}
-
-/// One image as the model reads it.
-///
-/// `ene-plugin-abi` re-exports `rig-core`'s message types but not its media
-/// type vocabulary, so the declared type travels through the block's own JSON
-/// shape; a type this build cannot name leaves the bytes for the provider to
-/// sniff.
-fn image_block(image: &ChatImage) -> UserContent {
-    let media_type = match image.media_type.as_str() {
-        "image/jpeg" => Some("jpeg"),
-        "image/png" => Some("png"),
-        "image/gif" => Some("gif"),
-        "image/webp" => Some("webp"),
-        "image/heic" => Some("heic"),
-        "image/heif" => Some("heif"),
-        "image/svg+xml" => Some("svg"),
-        _ => None,
-    };
-    let block = json!({
-        "type": "image",
-        "data": { "type": "raw", "value": image.data },
-        "media_type": media_type,
-    });
-    serde_json::from_value(block)
-        .unwrap_or_else(|_| UserContent::image_raw(image.data.clone(), None, None))
+    content.extend(blob_ids.iter().map(blob_reference));
 }
 
 /// Removes the provider items from every replayed answer, and answers whether
@@ -999,59 +960,252 @@ async fn session_search(
         .join("\n"))
 }
 
-/// Saves the reply and lets compaction run behind it.
+/// Ends one turn: the text it showed, its record and its reply, in one place.
 ///
-/// A turn the person stopped while it was completing is closed as stopped
-/// without saving: the reply was never theirs to keep.
-async fn complete(
+/// Every end goes through here, whatever stopped the turn, so what the person
+/// already saw is kept. The record and the reply are written in one
+/// transaction: a turn that cannot close its record reports a failure rather
+/// than a completed reply nobody saved.
+async fn finish(
     inner: Arc<KernelInner>,
-    context: &TurnContext<'_>,
-    runs: Vec<ToolRun>,
+    plan: &TurnPlan,
+    turn_id: &TurnId,
+    said: Option<Arc<StoredMessage>>,
+    shown: Option<Shown<'_>>,
+    cut: Cut,
 ) -> TurnEnd {
-    if context.stopped() {
-        tracing::info!(
-            companion = %context.plan.companion_id,
-            "the reply was dropped because the turn was stopped while it was written"
-        );
-        return end_unsaved(&inner, context.turn_id, context.emitted()).await;
+    let completed = cut.completed();
+    // Only a normal finish shows what the parser still holds; a turn cut off in
+    // the middle of a word keeps exactly the text already on the screen.
+    if completed && let Some(shown) = &shown {
+        shown.sink.flush();
     }
-    keep_reply(&inner, context, runs).await;
-    crate::compact::spawn_if_needed(inner.clone(), context.plan.companion_id.clone());
-    close_record(&inner, context.turn_id, TurnPhase::Completed, None).await;
+    let (text, silent) = shown_text(&shown);
+    let spoke = !text.trim().is_empty();
+    // Whether this turn answers the person's own words, which the reply names.
+    let answering = said.is_some();
+    let retracted_text = retract_unanswered(&inner, plan, said, &cut, spoke).await;
+    let runs: &[ToolRun] = match &cut {
+        Cut::Complete(runs) => runs,
+        _ => &[],
+    };
+    let reply = match &shown {
+        Some(shown) if spoke && !silent => Some(new_reply(
+            &inner,
+            plan,
+            turn_id,
+            &Reply {
+                speaker_name: &shown.prepared.companion.profile.name,
+                text: &text,
+                interrupted: !completed,
+                answering,
+                runs,
+            },
+        )),
+        _ => None,
+    };
+    let step = match (&shown, completed) {
+        (Some(shown), false) => cutoff_step(turn_id, &shown.sink),
+        _ => None,
+    };
+    let (phase, failure) = write_end(
+        &inner,
+        plan,
+        turn_id,
+        Ending::of(&cut, retracted_text),
+        step,
+        reply,
+    )
+    .await;
+    if let Cut::Failed(error) = &cut {
+        tracing::warn!(reason = %error, companion = %plan.companion_id, "the turn failed");
+        if error.reason == ErrorReason::ContextOverflow {
+            // The answer did not fit the model, so the older history is folded
+            // now rather than waiting for the soft thresholds.
+            crate::compact::spawn_forced(inner.clone(), plan.companion_id.clone());
+        }
+    }
+    if phase == TurnPhase::Completed {
+        crate::compact::spawn_if_needed(inner.clone(), plan.companion_id.clone());
+    }
     TurnEnd {
-        phase: TurnPhase::Completed,
-        failure: None,
-        spoke: context.emitted(),
+        phase,
+        failure,
+        spoke,
     }
 }
 
-/// Stores what the turn said, and tells the clients, when there was anything.
-async fn keep_reply(inner: &Arc<KernelInner>, context: &TurnContext<'_>, runs: Vec<ToolRun>) {
-    let (text, silent) = {
-        let state = context.state.lock();
-        (state.display.clone(), state.parser.is_silent())
-    };
-    if !silent && !text.trim().is_empty() {
-        match save_reply(inner, context, &text, &runs).await {
-            Ok(message) => inner.with_state(|state| state.message_saved(&message)),
-            Err(error) => tracing::warn!(%error, "the reply was not saved"),
+/// What one reply showed so far, and whether it chose to be silent.
+fn shown_text(shown: &Option<Shown<'_>>) -> (String, bool) {
+    match shown {
+        Some(shown) => {
+            let state = shown.sink.state.lock();
+            (state.display.clone(), state.parser.is_silent())
+        }
+        None => (String::new(), false),
+    }
+}
+
+/// Takes the person's words back out of the timeline, when the turn never
+/// showed anything: they go back to the input box so they can be sent again.
+///
+/// Only the last turn that could answer them may do this. While another
+/// companion in the room may still answer, the words stay: sending them again
+/// would say them twice. A redelivered news turn already failed in front of the
+/// person once, so it takes nothing back either.
+async fn retract_unanswered(
+    inner: &Arc<KernelInner>,
+    plan: &TurnPlan,
+    said: Option<Arc<StoredMessage>>,
+    cut: &Cut,
+    spoke: bool,
+) -> Option<String> {
+    if !matches!(cut, Cut::Failed(_)) || spoke || plan.redelivery {
+        return None;
+    }
+    // The job holds the last handle on the words, so this only answers `Some`
+    // while no other turn can still answer them.
+    let said = said.and_then(Arc::into_inner)?;
+    let retracted = retract(inner, &said).await;
+    if retracted.is_some() {
+        // A message that was on the timeline is gone, so the epoch moved on.
+        inner.with_state(super::state::CoreState::message_retracted);
+    }
+    retracted
+}
+
+/// How one turn ends, as its record says.
+struct Ending {
+    phase: TurnPhase,
+    failure: Option<TurnFailure>,
+    reason: Option<String>,
+}
+
+impl Ending {
+    fn of(cut: &Cut, retracted_text: Option<String>) -> Self {
+        match cut {
+            Cut::Complete(_) => Self {
+                phase: TurnPhase::Completed,
+                failure: None,
+                reason: None,
+            },
+            Cut::Stopped => Self {
+                phase: TurnPhase::Stopped,
+                failure: None,
+                reason: None,
+            },
+            Cut::Failed(error) => Self {
+                phase: TurnPhase::Failed,
+                failure: Some(TurnFailure {
+                    reason: error.reason,
+                    retracted_text,
+                }),
+                reason: Some(error.message.clone()),
+            },
         }
     }
 }
 
-/// Ends a turn without saving anything, and closes its record as stopped.
-async fn end_unsaved(inner: &Arc<KernelInner>, turn_id: &TurnId, spoke: bool) -> TurnEnd {
-    close_record(inner, turn_id, TurnPhase::Stopped, None).await;
-    TurnEnd::stopped(spoke)
+/// Writes the end of one turn with what it leaves behind, and answers what the
+/// person is told about it.
+async fn write_end(
+    inner: &Arc<KernelInner>,
+    plan: &TurnPlan,
+    turn_id: &TurnId,
+    ending: Ending,
+    step: Option<NewTurnStep>,
+    reply: Option<(NewMessage, Vec<CompanionId>)>,
+) -> (TurnPhase, Option<TurnFailure>) {
+    let Ending {
+        phase,
+        failure,
+        reason,
+    } = ending;
+    let record = TurnEnding {
+        turn_id: turn_id.clone(),
+        state: phase_word(phase).to_owned(),
+        failure_reason: reason,
+        ended_at: now_iso8601(),
+        step,
+        reply,
+    };
+    match inner.store.end_turn(&record).await {
+        Ok(saved) => {
+            if let Some(message) = saved {
+                inner.with_state(|state| state.message_saved(&message));
+            }
+            (phase, failure)
+        }
+        Err(error) => {
+            // The reply was shown but not stored, so this is not a completed
+            // turn. The text itself never goes into the log.
+            tracing::warn!(
+                %error,
+                companion = %plan.companion_id,
+                "the end of the turn was not written"
+            );
+            if phase == TurnPhase::Completed {
+                (
+                    TurnPhase::Failed,
+                    Some(TurnFailure {
+                        reason: ErrorReason::Internal,
+                        retracted_text: None,
+                    }),
+                )
+            } else {
+                (phase, failure)
+            }
+        }
+    }
 }
 
-async fn save_reply(
+/// The step a turn cut off inside a model round appends: the part of what it
+/// showed that no recorded round holds yet, as a plain answer. Unfinished
+/// reasoning and tool calls are not recorded, so the record says exactly what
+/// the person heard.
+fn cutoff_step(turn_id: &TurnId, sink: &TurnSink) -> Option<NewTurnStep> {
+    let state = sink.state.lock();
+    let tail = state
+        .display
+        .get(state.recorded..)
+        .unwrap_or_default()
+        .to_owned();
+    if tail.trim().is_empty() {
+        return None;
+    }
+    let (connection_id, model) = match &state.round_model {
+        Some((connection_id, model)) => (Some(connection_id.clone()), Some(model.clone())),
+        None => (None, None),
+    };
+    Some(NewTurnStep {
+        turn_id: turn_id.clone(),
+        position: state.position + 1,
+        kind: TurnStepKind::Response,
+        parts_json: step_json(&AssistantMessage::new(vec![AssistantContent::text(tail)])),
+        connection_id,
+        model,
+    })
+}
+
+/// What one reply says, and how it was cut off.
+struct Reply<'a> {
+    speaker_name: &'a str,
+    text: &'a str,
+    /// The turn did not finish, so the text is all the person got.
+    interrupted: bool,
+    /// The turn answers the person's own words.
+    answering: bool,
+    /// The internal tools the turn ran.
+    runs: &'a [ToolRun],
+}
+
+/// The reply of one turn as it is stored, with everyone who witnessed it.
+fn new_reply(
     inner: &Arc<KernelInner>,
-    context: &TurnContext<'_>,
-    text: &str,
-    runs: &[ToolRun],
-) -> KernelResult<StoredMessage> {
-    let plan = context.plan;
+    plan: &TurnPlan,
+    turn_id: &TurnId,
+    reply: &Reply<'_>,
+) -> (NewMessage, Vec<CompanionId>) {
     // Everyone on the presence the companion is on now hears it, and so does
     // the companion itself, even when it answers a device it is not shown on.
     let witnesses = inner.with_state(|state| {
@@ -1065,9 +1219,11 @@ async fn save_reply(
         }
         witnesses
     });
-    let internal_tool_json = (!runs.is_empty()).then(|| {
+    let internal_tool_json = (!reply.runs.is_empty()).then(|| {
         json!(
-            runs.iter()
+            reply
+                .runs
+                .iter()
                 .map(|run| json!({
                     "name": run.name,
                     "arguments": run.arguments,
@@ -1077,79 +1233,32 @@ async fn save_reply(
         )
         .to_string()
     });
+    // Only a turn that answers the person's own words names their utterance
+    // and their device; one another stimulus woke carries neither.
+    let (origin_utterance_id, origin_client_id) = if reply.answering {
+        (
+            Some(plan.utterance_id.clone()),
+            Some(plan.client_id.clone()),
+        )
+    } else {
+        (None, None)
+    };
     let message = NewMessage {
         id: MessageId::new_uuid(),
         speaker_kind: SpeakerKind::Companion,
         companion_id: Some(plan.companion_id.clone()),
-        speaker_name: context.prepared.companion.profile.name.clone(),
-        turn_id: Some(context.turn_id.clone()),
-        origin_utterance_id: Some(plan.utterance_id.clone()),
-        origin_client_id: Some(plan.client_id.clone()),
+        speaker_name: reply.speaker_name.to_owned(),
+        turn_id: Some(turn_id.clone()),
+        origin_utterance_id,
+        origin_client_id,
         input: None,
-        text: text.to_owned(),
+        text: reply.text.to_owned(),
         attachments_json: "[]".to_owned(),
-        interrupted: false,
+        interrupted: reply.interrupted,
         internal_tool_json,
         created_at: now_iso8601(),
     };
-    Ok(inner.store.append_message(&message, &witnesses).await?)
-}
-
-/// Ends a turn that could not answer: stopped when it was cancelled, failed
-/// otherwise.
-async fn ended(
-    inner: &Arc<KernelInner>,
-    context: &TurnContext<'_>,
-    said: Option<Arc<StoredMessage>>,
-    error: KernelError,
-) -> TurnEnd {
-    let spoke = context.emitted();
-    if context.stopped() {
-        return end_unsaved(inner, context.turn_id, spoke).await;
-    }
-    fail(inner, context.plan, context.turn_id, said, error, spoke).await
-}
-
-/// Ends a turn that could not answer, retracting what nobody answered.
-async fn fail(
-    inner: &Arc<KernelInner>,
-    plan: &TurnPlan,
-    turn_id: &TurnId,
-    said: Option<Arc<StoredMessage>>,
-    error: KernelError,
-    spoke: bool,
-) -> TurnEnd {
-    if plan.redelivery {
-        // The person already saw this news fail once.
-        return end_unsaved(inner, turn_id, spoke).await;
-    }
-    let retracted_text = match said.filter(|_| !spoke).and_then(Arc::into_inner) {
-        // This was the last turn that could answer it, so the message is taken
-        // back and the client puts the text back in the input box. While
-        // another companion in the room may still answer, it stays: sending it
-        // again would say it twice.
-        Some(said) => retract(inner, &said).await,
-        None => None,
-    };
-    if retracted_text.is_some() {
-        // A message that was on the timeline is gone, so the epoch moved on.
-        inner.with_state(super::state::CoreState::message_retracted);
-    }
-    tracing::warn!(reason = %error, companion = %plan.companion_id, "the turn failed");
-    if error.reason == ErrorReason::ContextOverflow {
-        // The answer did not fit the model, so the older history is folded
-        // now rather than waiting for the soft thresholds.
-        crate::compact::spawn_forced(inner.clone(), plan.companion_id.clone());
-    }
-    close_record(inner, turn_id, TurnPhase::Failed, Some(&error.message)).await;
-    TurnEnd {
-        phase: TurnPhase::Failed,
-        failure: Some(TurnFailure {
-            reason: error.reason,
-            retracted_text,
-        }),
-        spoke,
-    }
+    (message, witnesses)
 }
 
 /// Takes an unanswered message back out of the timeline of everyone who

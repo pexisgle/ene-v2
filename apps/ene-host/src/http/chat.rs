@@ -126,11 +126,13 @@ pub(crate) async fn submit(
         local_only: input.local_only,
         metadata: BTreeMap::new(),
     };
-    let images = state.blobs.images(&stimulus.blob_ids, principal)?;
+    // The bytes stay in the blob store: this only says that this device may
+    // send them. The kernel reads them when the model is called.
+    state.blobs.check_readable(&stimulus.blob_ids, principal)?;
     let kernel = state.kernel.clone();
     let client_id = principal.client_id.clone();
     let submission =
-        tokio::spawn(async move { kernel.submit_stimulus(&client_id, stimulus, images).await })
+        tokio::spawn(async move { kernel.submit_stimulus(&client_id, stimulus).await })
             .await
             .map_err(|error| {
                 ApiError::internal(format!("the stimulus was not accepted: {error}"))

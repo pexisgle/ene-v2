@@ -318,7 +318,7 @@ async fn a_node_only_client_has_no_companion_to_speak_to() {
     };
     let refusal = harness
         .kernel
-        .submit_stimulus(&ClientId::from("sensor"), stimulus, Vec::new())
+        .submit_stimulus(&ClientId::from("sensor"), stimulus)
         .await
         .expect_err("a node may not put words in the person's mouth");
     assert_eq!(refusal.reason, ene_domain::types::ErrorReason::NotPresent);
@@ -403,7 +403,8 @@ async fn a_turn_records_what_was_sent_and_what_came_back() {
     );
 
     // The input step is the person's own message, and nothing else: the
-    // dynamic tail of the turn is never baked into the record.
+    // dynamic tail of the turn is never baked into the record. It is written
+    // with the turn, before any model is chosen.
     let sent = step_message(&steps[0].parts_json);
     assert_eq!(message_role(&sent), "user");
     assert!(message_text(&sent).contains("やあ"), "{sent:?}");
@@ -411,14 +412,8 @@ async fn a_turn_records_what_was_sent_and_what_came_back() {
         !message_text(&sent).contains("現在の日時"),
         "the transient dynamic tail is not persisted: {sent:?}"
     );
-    assert_eq!(
-        steps[0]
-            .connection_id
-            .as_ref()
-            .map(ene_domain::id::ConnectionId::as_str),
-        Some(CONNECTION)
-    );
-    assert_eq!(steps[0].model.as_deref(), Some("test-model"));
+    assert_eq!(steps[0].connection_id, None, "no model call made it yet");
+    assert_eq!(steps[0].model, None);
 
     let first = step_response(&steps[1].parts_json);
     assert_eq!(
@@ -490,10 +485,8 @@ async fn switching_the_model_strips_the_foreign_signature_but_keeps_the_reasonin
     let mut harness = Harness::start(provider.clone()).await;
     harness.exchange("おはよう").await;
     harness
-        .kernel
-        .put_model_assignments(vec![assignment("language", "another-model")])
-        .await
-        .expect("the language slot points at another model");
+        .save_assignments(vec![assignment("language", "another-model")])
+        .await;
     harness.exchange("今日はどう？").await;
 
     let switched = provider.requests().pop().expect("the switch was sent");
@@ -678,6 +671,28 @@ async fn a_restarted_host_closes_the_turn_it_left_open() {
         .put_companion(0, &companion(), "2026-01-01T00:00:00Z")
         .await
         .expect("the companion exists");
+    // The person's last sentence, which the running turn never answered.
+    let said = store
+        .append_message(
+            &NewMessage {
+                id: MessageId::new_uuid(),
+                speaker_kind: SpeakerKind::User,
+                companion_id: None,
+                speaker_name: "ユーザー".to_owned(),
+                turn_id: None,
+                origin_utterance_id: None,
+                origin_client_id: None,
+                input: None,
+                text: "途中だった".to_owned(),
+                attachments_json: "[]".to_owned(),
+                interrupted: false,
+                internal_tool_json: None,
+                created_at: "2026-01-01T00:00:00Z".to_owned(),
+            },
+            &[CompanionId::from(COMPANION)],
+        )
+        .await
+        .expect("a message is stored");
     let turn_id = ene_domain::id::TurnId::new_uuid();
     store
         .create_turn(&ene_store::turns::NewTurn {
@@ -688,6 +703,12 @@ async fn a_restarted_host_closes_the_turn_it_left_open() {
             cause_text: Some("途中だった".to_owned()),
             utterance_id: None,
             client_id: None,
+            message: Some(ene_store::turns::TurnMessage {
+                id: said.id.clone(),
+                seq: said.seq,
+            }),
+            local_only: false,
+            input_json: json!({ "role": "user" }).to_string(),
             state: "thinking".to_owned(),
             started_at: "2026-01-01T00:00:00Z".to_owned(),
         })
@@ -718,6 +739,15 @@ async fn a_restarted_host_closes_the_turn_it_left_open() {
         "no turn can still be in flight after a restart"
     );
     assert!(turns[0].0.ended_at.is_some());
+    let page = store
+        .list_history(Some(&CompanionId::from(COMPANION)), None, None, 10)
+        .await
+        .expect("history");
+    assert!(
+        page.messages.is_empty(),
+        "what the turn never answered goes back to the person: {:?}",
+        page.messages
+    );
 }
 
 #[tokio::test]
@@ -987,5 +1017,90 @@ async fn the_provider_reported_cost_reaches_the_usage_counters() {
     assert!(
         usage[0].cost_is_estimate,
         "an estimate is still known to be one"
+    );
+}
+
+#[tokio::test]
+async fn the_reply_ceiling_follows_the_assignments_context_length() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+
+    // No `context_length` saved: the default window gives a 4096 ceiling.
+    harness.exchange("やあ").await;
+    let first = provider.requests().pop().expect("the call was sent");
+    assert_eq!(first.max_tokens, Some(4096));
+
+    // A saved `context_length` of 8192 gives a quarter of it: 2048.
+    let mut with_context = assignment("language", "test-model");
+    with_context
+        .settings
+        .insert("context_length".to_owned(), json!(8192));
+    harness.save_assignments(vec![with_context]).await;
+    harness.exchange("またね").await;
+    let second = provider.requests().pop().expect("the call was sent");
+    assert_eq!(second.max_tokens, Some(2048));
+}
+
+#[tokio::test]
+async fn a_turn_that_runs_out_of_tokens_before_a_word_fails_and_gives_the_text_back() {
+    let provider =
+        Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![Step::OutOfTokens]));
+    let mut harness = Harness::start(provider).await;
+
+    let events = harness.exchange("これを調べて").await;
+
+    let (phase, failure) = ending(&events);
+    assert_eq!(phase, TurnPhase::Failed);
+    let failure = failure.expect("a failure says why");
+    assert_eq!(
+        failure.reason,
+        ene_domain::types::ErrorReason::Unavailable,
+        "{failure:?}"
+    );
+    assert_eq!(failure.retracted_text.as_deref(), Some("これを調べて"));
+
+    // The turn record says why, where a failure stays readable.
+    let turns = harness
+        .store
+        .list_turns_with_steps(&CompanionId::from(COMPANION), None)
+        .await
+        .expect("the turn records");
+    assert!(
+        turns.iter().any(|(turn, _)| turn
+            .failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("output limit"))),
+        "the turn record says the model ran out of tokens"
+    );
+}
+
+#[tokio::test]
+async fn a_deliberately_silent_answer_still_completes() {
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["[[silent]]"])]),
+    );
+    let mut harness = Harness::start(provider).await;
+
+    let events = harness.exchange("いる？").await;
+
+    let (phase, failure) = ending(&events);
+    assert_eq!(phase, TurnPhase::Completed);
+    assert!(
+        failure.is_none(),
+        "a silent answer is not a failure: {failure:?}"
+    );
+    assert!(
+        delta_text(&events).is_empty(),
+        "nothing was shown to the person"
+    );
+    let page = harness
+        .kernel
+        .list_history(Some(&CompanionId::from(COMPANION)), None, 10)
+        .await
+        .expect("history");
+    assert_eq!(
+        page.messages.len(),
+        1,
+        "only the person's message is kept, no reply was saved"
     );
 }

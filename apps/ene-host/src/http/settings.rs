@@ -16,7 +16,7 @@ use axum::{
     http::StatusCode,
 };
 use ene_domain::id::{ConnectionId, PluginId};
-use ene_host_kernel::models::{KIND_MODEL_ASSIGNMENT, StoredConnection, StoredModelAssignment};
+use ene_host_kernel::models::{StoredConnection, StoredModelAssignment};
 use ene_host_kernel::{PluginConfig, plugins::KIND_PLUGIN_STATE};
 use ene_protocol::control::ConnectionCheckView;
 use ene_protocol::http::{
@@ -114,33 +114,29 @@ pub async fn probe_connection(
 
 /// `PUT /v1/models/assignments`: replace every model assignment at once. Every
 /// entry names the revision it was edited from, so a stale screen cannot undo
-/// what another device saved.
+/// what another device saved; the kernel checks them all in one transaction.
 pub async fn put_model_assignments(
     State(state): State<Arc<HostState>>,
     Json(request): Json<PutModelAssignmentsRequest>,
 ) -> ApiResult<StatusCode> {
-    let mut assignments = Vec::with_capacity(request.assignments.len());
-    for entry in request.assignments {
-        let assignment = StoredModelAssignment {
-            slot: entry.slot,
-            companion_id: None,
-            connection_id: entry.connection_id,
-            model_id: entry.model,
-            settings: entry.settings.into_iter().collect(),
-        };
-        let revision = state
-            .store
-            .get_record::<serde_json::Value>(KIND_MODEL_ASSIGNMENT, &assignment.key())
-            .await?
-            .map_or(0, |record| record.revision);
-        if revision != entry.revision {
-            return Err(ApiError::changed_elsewhere(format!(
-                "the `{}` assignment is at revision {revision}, not {}",
-                assignment.slot, entry.revision
-            )));
-        }
-        assignments.push(assignment);
-    }
+    // The route only ever names host-wide assignments, so a stored
+    // per-companion override is kept by the kernel rather than deleted.
+    let assignments = request
+        .assignments
+        .into_iter()
+        .map(|entry| {
+            (
+                StoredModelAssignment {
+                    slot: entry.slot,
+                    companion_id: None,
+                    connection_id: entry.connection_id,
+                    model_id: entry.model,
+                    settings: entry.settings.into_iter().collect(),
+                },
+                entry.revision,
+            )
+        })
+        .collect();
     state.kernel.put_model_assignments(assignments).await?;
     state.announce(Area::Settings).await;
     Ok(StatusCode::NO_CONTENT)

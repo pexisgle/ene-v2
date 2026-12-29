@@ -16,6 +16,18 @@ pub struct VersionedRecord<T> {
     pub value: T,
 }
 
+/// One entry of [`CoreStore::replace_records`]: the id to write, the revision
+/// the write bases on (0 creates) and the value to store.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordReplacement<T> {
+    /// The id the value is stored under.
+    pub id: String,
+    /// The revision the value was read at; 0 means the record must not exist.
+    pub expected_revision: u64,
+    /// The value itself.
+    pub value: T,
+}
+
 /// The stored shape of one record row.
 struct RecordRow {
     id: String,
@@ -101,6 +113,68 @@ impl CoreStore {
             let revision = write_record(&tx, &kind, &id, expected_revision, &body_json, &now)?;
             tx.commit()?;
             Ok(revision)
+        })
+        .await
+    }
+
+    /// Replaces the records of one kind in a single immediate transaction.
+    ///
+    /// Every entry names the revision it bases on (0 creates). One stale entry
+    /// fails with [`StoreError::RevisionMismatch`] and rolls everything back. The
+    /// records of the kind no entry names are then deleted, but only the ones
+    /// `delete_unnamed` allows: the caller names just the records it manages, so
+    /// a row it cannot name — another scope's override, say — is kept instead of
+    /// being lost as an edit nobody saw.
+    pub async fn replace_records<T: Serialize + Sync>(
+        &self,
+        kind: &str,
+        entries: Vec<RecordReplacement<T>>,
+        now: &str,
+        delete_unnamed: impl Fn(&str, &str) -> bool + Send + 'static,
+    ) -> Result<()> {
+        let bodies = entries
+            .into_iter()
+            .map(|entry| {
+                Ok((
+                    entry.id,
+                    entry.expected_revision,
+                    serde_json::to_string(&entry.value)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let kind = kind.to_owned();
+        let now = now.to_owned();
+        self.write(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (id, expected, body) in &bodies {
+                write_record(&tx, &kind, id, *expected, body, &now)?;
+            }
+            let named: std::collections::BTreeSet<&str> =
+                bodies.iter().map(|(id, _, _)| id.as_str()).collect();
+            // The statement is dropped before the commit, which moves the
+            // transaction.
+            let stored = {
+                let mut statement =
+                    tx.prepare("SELECT id, body_json FROM records WHERE kind = ?1")?;
+                statement
+                    .query_map(params![kind], |row| {
+                        Ok((
+                            row.get::<_, String>("id")?,
+                            row.get::<_, String>("body_json")?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, body) in stored {
+                if !named.contains(id.as_str()) && delete_unnamed(&id, &body) {
+                    tx.execute(
+                        "DELETE FROM records WHERE kind = ?1 AND id = ?2",
+                        params![kind, id],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
         })
         .await
     }
@@ -275,6 +349,98 @@ mod tests {
         store.delete_record("prefs", "ene").await?;
         store.delete_record("prefs", "ene").await?;
         assert!(store.get_record::<Prefs>("prefs", "ene").await?.is_none());
+        Ok(())
+    }
+
+    fn replacement(id: &str, expected_revision: u64, volume: u32) -> RecordReplacement<Prefs> {
+        RecordReplacement {
+            id: id.to_owned(),
+            expected_revision,
+            value: Prefs { volume },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replace_with_one_stale_revision_changes_no_row() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        store
+            .put_record("prefs", "ene", 0, &Prefs { volume: 3 }, NOW)
+            .await?;
+        store
+            .put_record("prefs", "mine", 0, &Prefs { volume: 5 }, NOW)
+            .await?;
+        let stale = store
+            .replace_records(
+                "prefs",
+                vec![
+                    replacement("ene", 1, 4),
+                    replacement("mine", 7, 6),
+                    replacement("new", 0, 9),
+                ],
+                NOW,
+                |_, _| true,
+            )
+            .await;
+        assert!(matches!(
+            stale,
+            Err(StoreError::RevisionMismatch {
+                expected: 7,
+                actual: Some(1)
+            })
+        ));
+        // Nothing moved: not the stale row, not the good one, and the new row
+        // was never written.
+        for (id, volume) in [("ene", 3), ("mine", 5)] {
+            let stored = store
+                .get_record::<Prefs>("prefs", id)
+                .await?
+                .ok_or_else(|| other(anyhow::anyhow!("record missing")))?;
+            assert_eq!(stored.revision, 1, "{id}");
+            assert_eq!(stored.value, Prefs { volume }, "{id}");
+        }
+        assert!(store.get_record::<Prefs>("prefs", "new").await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_good_replace_writes_bumps_and_deletes_only_what_the_filter_allows() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        for (id, volume) in [("ene", 3), ("mine", 5), ("keep", 7)] {
+            store
+                .put_record("prefs", id, 0, &Prefs { volume }, NOW)
+                .await?;
+        }
+        store
+            .replace_records(
+                "prefs",
+                vec![replacement("ene", 1, 4), replacement("new", 0, 9)],
+                NOW,
+                // The caller manages every row but the one it cannot name.
+                |id, _| id != "keep",
+            )
+            .await?;
+        let written = store
+            .get_record::<Prefs>("prefs", "ene")
+            .await?
+            .ok_or_else(|| other(anyhow::anyhow!("record missing")))?;
+        assert_eq!(written.revision, 2);
+        assert_eq!(written.value, Prefs { volume: 4 });
+        let created = store
+            .get_record::<Prefs>("prefs", "new")
+            .await?
+            .ok_or_else(|| other(anyhow::anyhow!("record missing")))?;
+        assert_eq!(created.revision, 1);
+        assert_eq!(created.value, Prefs { volume: 9 });
+        assert!(
+            store.get_record::<Prefs>("prefs", "mine").await?.is_none(),
+            "an unnamed row the filter allows is deleted"
+        );
+        let kept = store
+            .get_record::<Prefs>("prefs", "keep")
+            .await?
+            .ok_or_else(|| other(anyhow::anyhow!("record missing")))?;
+        assert_eq!(kept.revision, 1, "a row the filter refuses stays untouched");
+        assert_eq!(kept.value, Prefs { volume: 7 });
         Ok(())
     }
 }

@@ -33,6 +33,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0003_japanese_fts_and_plugin_index",
         sql: include_str!("../migrations/0003_japanese_fts_and_plugin_index.sql"),
     },
+    Migration {
+        version: 4,
+        name: "0004_turn_order",
+        sql: include_str!("../migrations/0004_turn_order.sql"),
+    },
 ];
 
 /// The table the applied versions are kept in.
@@ -140,6 +145,75 @@ mod tests {
     #[test]
     fn a_legacy_ledger_is_adopted_before_migrating() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
+        legacy_database(&connection)?;
+        run(&mut connection)?;
+        assert_eq!(applied_versions(&connection)?, vec![1, 2, 3, 4]);
+        // The search index now stores the tokens of the Japanese tokenizer.
+        assert!(column_names(&connection, "messages_fts")?.contains(&"tokens".to_owned()));
+        // The plugin index arrived with the third migration.
+        assert!(table_exists(&connection, "plugin_index")?);
+        assert!(table_exists(&connection, "plugin_index_fts")?);
+        // The turn order arrived with the last one.
+        assert!(column_names(&connection, "turns")?.contains(&"after_seq".to_owned()));
+        // Running again applies nothing.
+        run(&mut connection)?;
+        assert_eq!(applied_versions(&connection)?.len(), 4);
+        Ok(())
+    }
+
+    /// An inbox row that used to keep a stimulus beside the bytes of its images
+    /// is rewritten to the stimulus alone, and a row of another kind is left as
+    /// it is.
+    #[test]
+    fn an_old_inbox_row_keeps_only_its_stimulus() -> Result<()> {
+        let mut connection = Connection::open_in_memory()?;
+        let stimulus = serde_json::json!({
+            "id": "m-1",
+            "kind": "user.text",
+            "urgency": "interrupt",
+            "text": "これ見て",
+            "blob_ids": ["b-1"],
+        });
+        // The old shape: the stimulus and the bytes of every image, as a list.
+        let old = serde_json::json!([
+            stimulus,
+            [{ "media_type": "image/png", "data": [1, 2, 3] }],
+        ])
+        .to_string();
+        legacy_database(&connection)?;
+        connection.execute(
+            "INSERT INTO inbox (id, companion_id, kind, payload_json, created_at)
+             VALUES ('m-1:ene', 'ene', 'stimulus', ?1, '2026-01-01T00:00:00Z'),
+                    ('w-1:ene', 'ene', 'work', ?1, '2026-01-01T00:00:00Z'),
+                    ('m-2:ene', 'ene', 'stimulus', '[]', '2026-01-01T00:00:00Z'),
+                    ('m-3:ene', 'ene', 'stimulus', 'not json', '2026-01-01T00:00:00Z')",
+            [&old],
+        )?;
+
+        run(&mut connection)?;
+
+        let rewritten = inbox_payload(&connection, "m-1:ene")?;
+        let decoded: ene_domain::safety::Stimulus = serde_json::from_str(&rewritten)?;
+        assert_eq!(decoded.text.as_deref(), Some("これ見て"));
+        assert_eq!(decoded.blob_ids, vec![ene_domain::id::BlobId::from("b-1")]);
+        assert!(
+            !rewritten.contains("[1,2,3]"),
+            "the image bytes are gone: {rewritten}"
+        );
+        assert_eq!(
+            inbox_payload(&connection, "w-1:ene")?,
+            old,
+            "another kind of row is not touched"
+        );
+        // A broken row must not keep the host from starting; the loop drops it.
+        assert_eq!(inbox_payload(&connection, "m-2:ene")?, "[]");
+        assert_eq!(inbox_payload(&connection, "m-3:ene")?, "not json");
+        Ok(())
+    }
+
+    /// The shape a database has just before the fourth migration: the tables
+    /// the earlier ones made, and nothing of that one yet.
+    fn legacy_database(connection: &Connection) -> Result<()> {
         connection.execute_batch(
             "CREATE TABLE _sqlx_migrations (
                  version INTEGER PRIMARY KEY,
@@ -148,19 +222,51 @@ mod tests {
              );
              INSERT INTO _sqlx_migrations (version, description, success) VALUES
                  (1, 'init', 1), (2, 'utterance_id', 1), (99, 'unknown', 1);
-             CREATE TABLE messages_fts (message_id TEXT, text TEXT);",
+             CREATE TABLE messages_fts (message_id TEXT, text TEXT);
+             CREATE TABLE turns (
+                 id TEXT PRIMARY KEY,
+                 companion_id TEXT NOT NULL,
+                 cause_kind TEXT NOT NULL,
+                 cause_label TEXT,
+                 cause_text TEXT,
+                 utterance_id TEXT,
+                 client_id TEXT,
+                 state TEXT NOT NULL,
+                 failure_reason TEXT,
+                 started_at TEXT NOT NULL,
+                 ended_at TEXT
+             ) STRICT;
+             CREATE INDEX turns_companion_started ON turns (companion_id, started_at);
+             CREATE TABLE turn_steps (
+                 turn_id TEXT NOT NULL,
+                 position INTEGER NOT NULL,
+                 kind TEXT NOT NULL,
+                 parts_json TEXT NOT NULL,
+                 connection_id TEXT,
+                 model TEXT,
+                 PRIMARY KEY (turn_id, position)
+             ) STRICT;
+             CREATE TABLE inbox (
+                 id TEXT PRIMARY KEY,
+                 companion_id TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 ttl_at TEXT,
+                 attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                 next_attempt_at TEXT,
+                 created_at TEXT NOT NULL
+             ) STRICT;",
         )?;
-        run(&mut connection)?;
-        assert_eq!(applied_versions(&connection)?, vec![1, 2, 3]);
-        // The search index now stores the tokens of the Japanese tokenizer.
-        assert!(column_names(&connection, "messages_fts")?.contains(&"tokens".to_owned()));
-        // The plugin index arrived with the last migration.
-        assert!(table_exists(&connection, "plugin_index")?);
-        assert!(table_exists(&connection, "plugin_index_fts")?);
-        // Running again applies nothing.
-        run(&mut connection)?;
-        assert_eq!(applied_versions(&connection)?.len(), 3);
         Ok(())
+    }
+
+    /// One inbox row's payload, as it is stored now.
+    fn inbox_payload(connection: &Connection, id: &str) -> Result<String> {
+        Ok(connection.query_row(
+            "SELECT payload_json FROM inbox WHERE id = ?1",
+            [id],
+            |row| row.get::<_, String>(0),
+        )?)
     }
 
     /// A fresh database runs every migration in order.

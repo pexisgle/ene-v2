@@ -10,7 +10,7 @@
 use ene_domain::{
     expression::Expression,
     id::{
-        ClientId, CompanionId, ConnectionId, MessageId, PluginId, TurnId, UtteranceId,
+        BlobId, ClientId, CompanionId, ConnectionId, MessageId, PluginId, TurnId, UtteranceId,
         WorkSessionId,
     },
     safety::{
@@ -22,9 +22,11 @@ use ene_domain::{
         WorkOrigin,
     },
 };
-use ene_host_kernel::models::{StoredConnection, StoredModelAssignment};
+use ene_host_kernel::models::{KIND_MODEL_ASSIGNMENT, StoredConnection, StoredModelAssignment};
 use ene_host_kernel::plugins::PluginRegistry;
-use ene_host_kernel::{ClientHello, Frame, Kernel, NodeDeclaration, PresenceDeclaration};
+use ene_host_kernel::{
+    BlobKeeper, ClientHello, Frame, Kernel, NodeDeclaration, PresenceDeclaration,
+};
 use ene_plugin_abi::{
     descriptor::{HookEvent, HookSubscription, ModelSlotDecl, PluginDescriptor, ProviderDecl},
     hooks::{
@@ -33,7 +35,7 @@ use ene_plugin_abi::{
         PromptContribution, ToolCallOutput,
     },
     host::{
-        BlobReader, BoxFuture, Extension, HostContext, HostPlugin, LanguageDeltaSink,
+        BlobData, BlobReader, BoxFuture, Extension, HostContext, HostPlugin, LanguageDeltaSink,
         ModelProvider, ProviderProbeResult,
     },
     model::{
@@ -49,7 +51,7 @@ use ene_protocol::control::{
 use ene_store::{CoreStore, companions::NewCompanion, credentials::SecretStore};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -89,9 +91,14 @@ pub enum Step {
     },
     /// Say something, then fail the call.
     BreakOff(&'static str),
+    /// Stream these pieces and then never answer, so a reply can be cut off in
+    /// the middle of a round.
+    Hang(Vec<&'static str>),
     /// Answer with exactly this turn, as a provider that keeps its own `origin`
     /// and provider items does.
     Answer(AssistantMessage),
+    /// Stop at the output-token limit without answering a word.
+    OutOfTokens,
     /// Fail the call.
     Fail(&'static str),
     /// Fail the call with a typed provider failure.
@@ -182,6 +189,7 @@ pub struct FakePlugin {
     pub embedding_models: Mutex<Vec<String>>,
     gates: Mutex<Option<Gates>>,
     dialogue_gates: Mutex<Option<Gates>>,
+    stimulus_gates: Mutex<Option<Gates>>,
 }
 
 impl FakePlugin {
@@ -216,6 +224,7 @@ impl FakePlugin {
             embedding_models: Mutex::new(Vec::new()),
             gates: Mutex::new(None),
             dialogue_gates: Mutex::new(None),
+            stimulus_gates: Mutex::new(None),
         }
     }
 
@@ -306,6 +315,17 @@ impl FakePlugin {
         *self.dialogue_gates.lock().expect("gates") = None;
     }
 
+    /// Holds the next `on_stimulus` hook until the test releases it, so a
+    /// submission can be caught while its hooks run.
+    pub fn hold_stimuli(&self, gates: Gates) {
+        *self.stimulus_gates.lock().expect("gates") = Some(gates);
+    }
+
+    /// Lets every later `on_stimulus` hook through without waiting.
+    pub fn release_stimuli(&self) {
+        *self.stimulus_gates.lock().expect("gates") = None;
+    }
+
     pub fn id(&self) -> PluginId {
         self.id.clone()
     }
@@ -366,10 +386,18 @@ impl FakePlugin {
     /// Holds a model call, so a race can be staged inside it.
     async fn gate(&self, summarising: bool) {
         let gates = if summarising {
-            self.gates.lock().expect("gates").clone()
+            &self.gates
         } else {
-            self.dialogue_gates.lock().expect("gates").clone()
+            &self.dialogue_gates
         };
+        self.hold(gates).await;
+    }
+
+    /// Holds one call at its gate, so a race can be staged inside it.
+    async fn hold(&self, gates: &Mutex<Option<Gates>>) {
+        // The guard goes before the wait, so the gate can be released while a
+        // call is held.
+        let gates = gates.lock().expect("gates").clone();
         if let Some(gates) = gates {
             gates.started.add_permits(1);
             gates
@@ -613,6 +641,9 @@ impl ModelProvider for FakePlugin {
                         "the stream broke off",
                     ))
                 }
+                // The stream stays open for ever: the turn is only ever cut
+                // off by the kernel, which drops this call.
+                Step::Hang(pieces) => hang(pieces, sink.as_ref()).await,
                 Step::Answer(message) => {
                     if let Some(sink) = &sink {
                         let text = message.text();
@@ -627,11 +658,33 @@ impl ModelProvider for FakePlugin {
                         raw_finish_reason: None,
                     })
                 }
+                Step::OutOfTokens => Ok(LanguageResponse {
+                    message: AssistantMessage::new(Vec::new()),
+                    usage,
+                    finish_reason: Some(FinishReason::Length),
+                    raw_finish_reason: Some("length".to_owned()),
+                }),
                 Step::Fail(reason) => Err(ProviderError::new(ProviderErrorKind::Other, reason)),
                 Step::FailWith(kind) => Err(ProviderError::new(kind, "the fixture refused")),
             }
         })
     }
+}
+
+/// Streams `pieces` and then never answers, so only the kernel can end the
+/// turn: it drops the call.
+async fn hang(
+    pieces: Vec<&'static str>,
+    sink: Option<&Arc<dyn LanguageDeltaSink>>,
+) -> Result<LanguageResponse, ProviderError> {
+    for piece in pieces {
+        if let Some(sink) = sink {
+            sink.on_delta(LanguageDelta::Text {
+                text: piece.to_owned(),
+            });
+        }
+    }
+    std::future::pending().await
 }
 
 /// One tool call as a provider returns it.
@@ -656,6 +709,7 @@ impl Extension for FakePlugin {
     ) -> BoxFuture<'_, anyhow::Result<OnStimulusOutput>> {
         Box::pin(async move {
             self.seen(HookEvent::OnStimulus)?;
+            self.hold(&self.stimulus_gates).await;
             self.seen_stimuli
                 .lock()
                 .expect("stimuli")
@@ -756,11 +810,82 @@ impl Extension for FakePlugin {
     }
 }
 
+/// The host's blob store for a test: bytes by id, and the set of blobs each
+/// companion keeps alive.
+///
+/// Nothing expires here: a blob a test forgets is the one that "expired", so a
+/// missing image is staged without waiting.
+#[derive(Debug, Default)]
+pub struct TestBlobs {
+    bytes: Mutex<BTreeMap<BlobId, BlobData>>,
+    kept: Mutex<BTreeMap<CompanionId, BTreeSet<BlobId>>>,
+}
+
+impl TestBlobs {
+    /// Stores one image and answers the id it got.
+    pub fn put(&self, media_type: &str, bytes: Vec<u8>) -> BlobId {
+        let blob_id = BlobId::new_uuid();
+        self.bytes.lock().expect("blobs").insert(
+            blob_id.clone(),
+            BlobData {
+                bytes,
+                media_type: media_type.to_owned(),
+            },
+        );
+        blob_id
+    }
+
+    /// Forgets one blob, as an expired one is gone.
+    pub fn forget(&self, blob_id: &BlobId) {
+        self.bytes.lock().expect("blobs").remove(blob_id);
+    }
+
+    /// The blobs one companion's dialogue keeps alive now.
+    pub fn kept(&self, companion_id: &CompanionId) -> BTreeSet<BlobId> {
+        self.kept
+            .lock()
+            .expect("kept")
+            .get(companion_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl BlobReader for TestBlobs {
+    fn read_blob<'a>(&'a self, blob_id: &'a BlobId) -> BoxFuture<'a, anyhow::Result<BlobData>> {
+        Box::pin(async move {
+            self.bytes
+                .lock()
+                .expect("blobs")
+                .get(blob_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("blob {blob_id} is gone"))
+        })
+    }
+}
+
+impl BlobKeeper for TestBlobs {
+    fn keep_for<'a>(
+        &'a self,
+        companion_id: &'a CompanionId,
+        blob_ids: BTreeSet<BlobId>,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            self.kept
+                .lock()
+                .expect("kept")
+                .insert(companion_id.clone(), blob_ids);
+            Ok(())
+        })
+    }
+}
+
 /// The whole kernel over an in-memory database, with one companion present.
 pub struct Harness {
     pub store: CoreStore,
     pub kernel: Kernel,
     pub plugins: Arc<PluginRegistry>,
+    pub blobs: Arc<TestBlobs>,
     frames: broadcast::Receiver<Frame>,
     pending: VecDeque<Frame>,
 }
@@ -780,9 +905,11 @@ impl Harness {
                 .await
                 .expect("plugin registry"),
         );
-        let kernel = Kernel::new(store.clone(), secrets, registry.clone())
-            .await
-            .expect("kernel");
+        let blobs = Arc::new(TestBlobs::default());
+        let kernel =
+            Kernel::with_blob_reader(store.clone(), secrets, registry.clone(), blobs.clone())
+                .await
+                .expect("kernel");
         for plugin in plugins {
             kernel
                 .register_plugin(plugin, true)
@@ -798,7 +925,7 @@ impl Harness {
             .await
             .expect("stores the connection");
         kernel
-            .put_model_assignments(vec![assignment("language", "test-model")])
+            .put_model_assignments(vec![(assignment("language", "test-model"), 0)])
             .await
             .expect("assigns the model");
         kernel.connect_client(hello()).await.expect("connects");
@@ -807,6 +934,7 @@ impl Harness {
             store,
             kernel,
             plugins: registry,
+            blobs,
             frames,
             pending: VecDeque::new(),
         }
@@ -821,9 +949,14 @@ impl Harness {
                 .await
                 .expect("plugin registry"),
         );
-        let kernel = Kernel::new(self.store.clone(), SecretStore::memory(), registry.clone())
-            .await
-            .expect("kernel");
+        let kernel = Kernel::with_blob_reader(
+            self.store.clone(),
+            SecretStore::memory(),
+            registry.clone(),
+            self.blobs.clone(),
+        )
+        .await
+        .expect("kernel");
         for plugin in plugins {
             kernel
                 .register_plugin(plugin, true)
@@ -837,6 +970,30 @@ impl Harness {
         self.kernel = kernel;
     }
 
+    /// Replaces the assignments based on the revisions stored now, for tests
+    /// that are not about a stale revision.
+    pub async fn save_assignments(&self, assignments: Vec<StoredModelAssignment>) {
+        let stored = self
+            .store
+            .list_records::<StoredModelAssignment>(KIND_MODEL_ASSIGNMENT)
+            .await
+            .expect("the stored assignments");
+        let entries = assignments
+            .into_iter()
+            .map(|assignment| {
+                let revision = stored
+                    .iter()
+                    .find(|record| record.id == assignment.key())
+                    .map_or(0, |record| record.revision);
+                (assignment, revision)
+            })
+            .collect();
+        self.kernel
+            .put_model_assignments(entries)
+            .await
+            .expect("the assignments are saved");
+    }
+
     /// Sends one typed message as the person and answers its utterance id.
     pub async fn send(&mut self, text: &str) -> String {
         let utterance_id = UtteranceId::new_uuid();
@@ -846,7 +1003,7 @@ impl Harness {
         };
         let took = self
             .kernel
-            .submit_stimulus(&ClientId::from(CLIENT), stimulus, Vec::new())
+            .submit_stimulus(&ClientId::from(CLIENT), stimulus)
             .await
             .expect("the stimulus is accepted");
         assert!(took, "the companion took the person's words up");
@@ -1057,6 +1214,27 @@ pub fn assignment(slot: &str, model: &str) -> StoredModelAssignment {
         connection_id: ConnectionId::from(CONNECTION),
         model_id: model.to_owned(),
         settings: serde_json::Map::new(),
+    }
+}
+
+/// One model assignment on a named connection.
+pub fn assignment_on(connection: &str, slot: &str, model: &str) -> StoredModelAssignment {
+    StoredModelAssignment {
+        connection_id: ConnectionId::from(connection),
+        ..assignment(slot, model)
+    }
+}
+
+/// A connection that stays on this machine, for a `local_only` call.
+pub fn local_connection() -> StoredConnection {
+    StoredConnection {
+        id: ConnectionId::from("here"),
+        adapter: "local".to_owned(),
+        label: "this machine".to_owned(),
+        endpoint: None,
+        secret_slot: None,
+        settings: serde_json::Map::new(),
+        is_local: true,
     }
 }
 

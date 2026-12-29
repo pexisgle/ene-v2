@@ -20,6 +20,7 @@ pub mod clock;
 mod compact;
 mod dialogue;
 pub mod error;
+mod history;
 pub mod models;
 pub mod plugins;
 pub mod prompt;
@@ -40,16 +41,16 @@ use crate::{
 };
 use ene_domain::{
     character::BundledCharacter,
-    id::{ClientId, CompanionId, ConnectionId, MessageId, PluginId, TurnId, UtteranceId},
+    id::{BlobId, ClientId, CompanionId, ConnectionId, MessageId, PluginId, TurnId, UtteranceId},
     safety::{
-        Answerer, ConversationTurn, FrozenCall, InteractionRequest, Stimulus, StimulusKind,
-        ToolApprovalContext,
+        Answerer, Attachment, ConversationTurn, FrozenCall, InteractionRequest, Stimulus,
+        StimulusKind, ToolApprovalContext,
     },
     types::{SpeakerKind, Urgency},
 };
 use ene_plugin_abi::{
     host::{BlobReader, HostContext, HostPlugin, ProviderProbeResult},
-    model::{ChatImage, ProviderModelInfo},
+    model::{Message, ProviderModelInfo, blob_reference_id},
 };
 use ene_protocol::{
     control::{ActiveTurnState, PresenceState, ServerControlMessage},
@@ -78,7 +79,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use error::{KernelError, KernelResult};
 pub use models::{
-    ModelCatalog, ResolvedModel, SlotRequest, is_slot_configured, resolve_model_slot,
+    BlobKeeper, ModelCatalog, ResolvedModel, SlotRequest, is_slot_configured, resolve_model_slot,
 };
 pub use plugins::{BeforeToolDecision, PluginHealth, PluginView};
 pub use prompt::{DialoguePrompt, PresenceView, PromptContext, build_dialogue_messages};
@@ -100,6 +101,9 @@ pub(crate) struct KernelInner {
     pub(crate) router: Arc<ModelRouter>,
     /// The mailbox of each companion's resident loop.
     pub(crate) loops: Mutex<BTreeMap<CompanionId, mpsc::UnboundedSender<Order>>>,
+    /// The host's blob store, when it has one: the turn that names a blob keeps
+    /// it alive until no history still replays it.
+    blobs: Option<Arc<dyn BlobKeeper>>,
     compacting: Mutex<BTreeSet<CompanionId>>,
     /// Counts every erase of conversation data, so a summary computed before one
     /// is thrown away instead of describing a history that no longer exists.
@@ -108,6 +112,9 @@ pub(crate) struct KernelInner {
     /// saved once, and while an erasure runs, so nothing is saved in the middle
     /// of it and two erasures never pause loops in opposite orders.
     accepting: tokio::sync::Mutex<()>,
+    /// Held while the kept blobs are recomputed, so the last write is always the
+    /// one that read the newest rows.
+    keeping: tokio::sync::Mutex<()>,
 }
 
 impl KernelInner {
@@ -202,12 +209,14 @@ impl Kernel {
         Self::build(store, secrets, plugins, None).await
     }
 
-    /// The same kernel, with the host's `BlobStore` behind it.
+    /// The same kernel, with the host's `BlobStore` behind it: a plugin reads an
+    /// image's bytes by id, and a turn keeps the blobs its history names past
+    /// their TTL.
     pub async fn with_blob_reader(
         store: CoreStore,
         secrets: SecretStore,
         plugins: Arc<PluginRegistry>,
-        blobs: Arc<dyn BlobReader>,
+        blobs: Arc<dyn BlobKeeper>,
     ) -> KernelResult<Self> {
         Self::build(store, secrets, plugins, Some(blobs)).await
     }
@@ -217,18 +226,22 @@ impl Kernel {
         store: CoreStore,
         secrets: SecretStore,
         plugins: Arc<PluginRegistry>,
-        blobs: Option<Arc<dyn BlobReader>>,
+        blobs: Option<Arc<dyn BlobKeeper>>,
     ) -> KernelResult<Self> {
+        // Plugins read a blob; only the kernel keeps one alive.
+        let reader: Option<Arc<dyn BlobReader>> = blobs
+            .as_ref()
+            .map(|blobs| Arc::clone(blobs) as Arc<dyn BlobReader>);
         let router = Arc::new(ModelRouter::new(
             store.clone(),
             secrets.clone(),
             plugins.clone(),
-            blobs.clone(),
+            reader.clone(),
         ));
         plugins.attach_host(Arc::new(KernelEnvironment {
             store: store.clone(),
             router: router.clone(),
-            blobs,
+            blobs: reader,
         }));
         let (frames, _) = broadcast::channel(state::FRAME_CAPACITY);
         let mut state = CoreState::new(frames);
@@ -245,8 +258,9 @@ impl Kernel {
             );
         }
         // After a restart no turn can still be in flight, so the ones the last
-        // run left open are closed as failed instead of hanging for ever.
-        match store.mark_running_turns_failed(&now_iso8601()).await {
+        // run left open are closed as failed instead of hanging for ever, and
+        // what they never answered goes back to the person.
+        match store.recover_running_turns(&now_iso8601()).await {
             Ok(0) => {}
             Ok(marked) => tracing::info!(marked, "turns of the previous run were closed"),
             Err(error) => tracing::warn!(%error, "the turns of the previous run stay open"),
@@ -258,9 +272,11 @@ impl Kernel {
             plugins,
             router,
             loops: Mutex::new(BTreeMap::new()),
+            blobs,
             compacting: Mutex::new(BTreeSet::new()),
             erase_generation: AtomicU64::new(0),
             accepting: tokio::sync::Mutex::new(()),
+            keeping: tokio::sync::Mutex::new(()),
         });
         for companion in companions {
             resident::spawn(&inner, companion.id);
@@ -482,12 +498,24 @@ impl Kernel {
     }
 
     /// Deletes a companion, its timeline and what only it remembered.
+    ///
+    /// A companion that is answering right now is refused: the reply it is
+    /// writing belongs to the timeline this would remove, so the person stops
+    /// it first.
     pub async fn delete_companion(
         &self,
         companion_id: &CompanionId,
         delete_shared_messages: bool,
     ) -> KernelResult<()> {
         let accepting = self.inner.accepting.lock().await;
+        if self
+            .inner
+            .with_state(|state| state.has_active_turn(companion_id))
+        {
+            return Err(KernelError::conflict(format!(
+                "{companion_id} is answering; stop the reply first"
+            )));
+        }
         let scope = if delete_shared_messages {
             None
         } else {
@@ -522,6 +550,7 @@ impl Kernel {
             .store
             .delete_companion(companion_id, delete_shared_messages, &now_iso8601())
             .await?;
+        refresh_blobs(&self.inner, companion_id).await;
         self.inner
             .with_state(|state| state.delete_companion(companion_id));
         // The sender goes too, and its loop ends with the channel.
@@ -581,10 +610,12 @@ impl Kernel {
         list_model_assignments(&self.inner.store).await
     }
 
-    /// Replaces the assignments with exactly these.
+    /// Replaces the assignments with exactly these, each with the revision it
+    /// was edited from; one stale revision refuses the whole save and changes
+    /// nothing.
     pub async fn put_model_assignments(
         &self,
-        assignments: Vec<StoredModelAssignment>,
+        assignments: Vec<(StoredModelAssignment, u64)>,
     ) -> KernelResult<()> {
         put_model_assignments(&self.inner.store, &assignments).await
     }
@@ -747,12 +778,12 @@ impl Kernel {
     /// hook, and counts as received once it is saved. Nothing else enters the
     /// history as their words, which could answer a confirmation.
     ///
-    /// `images` are the contents of the stimulus's blobs.
+    /// The images of the stimulus travel as its `blob_ids`: the plan names them
+    /// and the model router reads the bytes right before the call.
     pub async fn submit_stimulus(
         &self,
         client_id: &ClientId,
         mut stimulus: Stimulus,
-        images: Vec<ChatImage>,
     ) -> KernelResult<bool> {
         state::check_urgency(&stimulus)?;
         // Held while this one is accepted, so the same message sent twice at once
@@ -775,7 +806,33 @@ impl Kernel {
         {
             return Err(KernelError::not_found(format!("companion {missing}")));
         }
-        let said = if stimulus.kind == StimulusKind::UserText {
+        let person = stimulus.kind == StimulusKind::UserText;
+        // What the person says is numbered after the reply it cut off, so every
+        // loop settles its turn before the words are saved and then waits for
+        // the plan that answers them. Nothing here holds a loop while it waits
+        // for a lock, and no lock is held while it waits for a loop, so two
+        // submits, a hook, an erasure and a deletion never wait on each other.
+        // Dropping the senders below releases the loops on every other path.
+        let mut yielded = Vec::new();
+        if person {
+            for companion_id in &targets {
+                let (settled, settles) = oneshot::channel();
+                let (words, waits_for_words) = oneshot::channel();
+                if self.send_order(
+                    companion_id,
+                    Order::Yield {
+                        settled,
+                        words: waits_for_words,
+                    },
+                ) {
+                    yielded.push((companion_id.clone(), words, settles));
+                }
+            }
+            for (_, _, settles) in &mut yielded {
+                settles.await.ok();
+            }
+        }
+        let said = if person {
             Some(Arc::new(
                 self.save_user_words(client_id, &stimulus, &targets).await?,
             ))
@@ -783,6 +840,7 @@ impl Kernel {
             None
         };
         drop(accepting);
+        let takes_words = !yielded.is_empty();
         let cancel = CancellationToken::new();
         if self
             .inner
@@ -791,36 +849,46 @@ impl Kernel {
             .await
             == OnStimulusOutcome::Drop
         {
+            // The loops waiting for these words are let go by dropping their
+            // plans, and go on as if nothing had been said.
             return Ok(false);
         }
-        if stimulus.kind == StimulusKind::UserText {
-            // The person's words are answered whatever a client or a hook said.
-            stimulus.urgency = Urgency::Interrupt;
+        if person {
+            let record = StimulusRecord {
+                client_id,
+                stimulus: &stimulus,
+                said,
+            };
+            // Every plan is built before any is handed over: once the record
+            // lets go, the plan one loop runs is the last owner of the words, so
+            // a failed turn can still take them back.
+            let plans: Vec<(oneshot::Sender<TurnPlan>, TurnPlan)> = yielded
+                .into_iter()
+                .map(|(companion_id, words, _)| (words, record.plan(companion_id)))
+                .collect();
+            drop(record);
+            for (words, plan) in plans {
+                words.send(plan).ok();
+            }
+            return Ok(takes_words);
         }
-        let images = if stimulus.blob_ids.is_empty() {
-            Vec::new()
-        } else {
-            images
-        };
         let record = StimulusRecord {
             client_id,
             stimulus: &stimulus,
-            said: said.clone(),
+            said: None,
         };
         let plans: Vec<TurnPlan> = targets
             .into_iter()
-            .map(|companion_id| record.plan(companion_id, &images))
+            .map(|companion_id| record.plan(companion_id))
             .collect();
         // Only the plans a loop accepted may still answer, so this one lets go
         // before any of them is handed over.
         drop(record);
-        drop(said);
         let mut taken = false;
         for plan in plans {
             let companion_id = plan.companion_id.clone();
             if stimulus.urgency == Urgency::Queue {
-                self.enqueue_stimulus(&companion_id, &stimulus, &images)
-                    .await?;
+                self.enqueue_stimulus(&companion_id, &stimulus).await?;
                 if self.send_order(&companion_id, Order::Inbox) {
                     taken = true;
                 }
@@ -845,17 +913,15 @@ impl Kernel {
     }
 
     /// Writes one queued stimulus into the inbox its loop reads, before the
-    /// loop is nudged.
+    /// loop is nudged, and keeps the blobs it names alive while it waits.
     async fn enqueue_stimulus(
         &self,
         companion_id: &CompanionId,
         stimulus: &Stimulus,
-        images: &[ChatImage],
     ) -> KernelResult<()> {
-        let payload = serde_json::to_string(&(stimulus, images))
+        let payload = serde_json::to_string(stimulus)
             .map_err(|error| KernelError::internal(error.to_string()))?;
-        Ok(self
-            .inner
+        self.inner
             .store
             .enqueue_inbox_item(
                 &NewInboxItem {
@@ -867,7 +933,9 @@ impl Kernel {
                 },
                 &now_iso8601(),
             )
-            .await?)
+            .await?;
+        refresh_blobs(&self.inner, companion_id).await;
+        Ok(())
     }
 
     /// Writes what the person said into the timeline of everyone present, and
@@ -984,6 +1052,14 @@ impl Kernel {
             .store
             .erase_conversation_history(companion_id)
             .await?;
+        match companion_id {
+            Some(companion_id) => refresh_blobs(&self.inner, companion_id).await,
+            None => {
+                for companion_id in self.companions() {
+                    refresh_blobs(&self.inner, &companion_id).await;
+                }
+            }
+        }
         let unfinished = self
             .inner
             .plugins
@@ -1156,14 +1232,14 @@ struct StimulusRecord<'a> {
 }
 
 impl StimulusRecord<'_> {
-    fn plan(&self, companion_id: CompanionId, images: &[ChatImage]) -> TurnPlan {
+    fn plan(&self, companion_id: CompanionId) -> TurnPlan {
         TurnPlan {
             companion_id,
             client_id: self.client_id.clone(),
             utterance_id: UtteranceId::from(self.stimulus.id.clone()),
             said: self.said.clone(),
             text: stimulus_text(self.stimulus, None),
-            images: images.to_vec(),
+            blob_ids: self.stimulus.blob_ids.clone(),
             local_only: self.stimulus.local_only,
             cause_kind: stimulus_kind_name(self.stimulus.kind).to_owned(),
             cause_label: stimulus_label(self.stimulus),
@@ -1179,10 +1255,7 @@ impl StimulusRecord<'_> {
 pub(crate) fn stimulus_text(stimulus: &Stimulus, ago: Option<i64>) -> String {
     let mut text = stimulus.text.clone().unwrap_or_default();
     for file in &stimulus.attachments {
-        text.push_str(&format!(
-            "\n\n（添付ファイル: {}）\n{}",
-            file.name, file.content
-        ));
+        text.push_str(&attachment_text(file));
     }
     match (stimulus.kind, ago) {
         (StimulusKind::UserText, _) => text,
@@ -1193,11 +1266,78 @@ pub(crate) fn stimulus_text(stimulus: &Stimulus, ago: Option<i64>) -> String {
     }
 }
 
+/// One file as the model reads it, whether it came with a stimulus or with a
+/// message the prompt projects.
+pub(crate) fn attachment_text(file: &Attachment) -> String {
+    format!("\n\n（添付ファイル: {}）\n{}", file.name, file.content)
+}
+
 /// Lets the loops go again after an erasure.
 fn resume_loops(paused: Vec<oneshot::Sender<()>>) {
     for resume in paused {
         resume.send(()).ok();
     }
+}
+
+/// Recomputes the blobs kept alive for one companion from what is stored: the
+/// images its turns since the summary replay, and the ones the stimuli in its
+/// inbox still carry. After an erasure that is nothing.
+///
+/// An error keeps the previous set: a store that cannot be read must never cost
+/// the person an image they already sent.
+pub(crate) async fn refresh_blobs(inner: &Arc<KernelInner>, companion_id: &CompanionId) {
+    let Some(blobs) = inner.blobs.as_ref() else {
+        return;
+    };
+    let _keeping = inner.keeping.lock().await;
+    let kept = match blobs_to_keep(inner, companion_id).await {
+        Ok(kept) => kept,
+        Err(error) => {
+            tracing::warn!(%error, companion = %companion_id, "the blobs to keep were not recomputed");
+            return;
+        }
+    };
+    if let Err(error) = blobs.keep_for(companion_id, kept).await {
+        tracing::warn!(%error, companion = %companion_id, "the blobs to keep were not updated");
+    }
+}
+
+/// Every blob one companion's stored dialogue still names.
+async fn blobs_to_keep(
+    inner: &Arc<KernelInner>,
+    companion_id: &CompanionId,
+) -> KernelResult<BTreeSet<BlobId>> {
+    let covered = inner
+        .store
+        .get_summary(companion_id)
+        .await?
+        .map(|summary| summary.up_to_message_seq);
+    let turns = inner
+        .store
+        .list_turns_with_steps(companion_id, covered)
+        .await?;
+    let mut kept = BTreeSet::new();
+    // A failed turn is never replayed, so it keeps nothing.
+    for (_, steps) in turns.iter().filter(|(turn, _)| turn.state != "failed") {
+        for step in steps {
+            keep_step_references(&step.parts_json, &mut kept);
+        }
+    }
+    for row in inner.store.list_inbox(companion_id).await? {
+        // A row that cannot be read is dropped by the loop, so it keeps nothing.
+        if let Ok(stimulus) = serde_json::from_str::<Stimulus>(&row.payload_json) {
+            kept.extend(stimulus.blob_ids);
+        }
+    }
+    Ok(kept)
+}
+
+/// Adds the blobs one recorded step's message names.
+fn keep_step_references(parts_json: &str, kept: &mut BTreeSet<BlobId>) {
+    let Ok(Message::User { content }) = serde_json::from_str::<Message>(parts_json) else {
+        return;
+    };
+    kept.extend(content.iter().filter_map(blob_reference_id));
 }
 
 /// How the person's words arrived, when the stimulus declares it.

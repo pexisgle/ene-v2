@@ -91,18 +91,11 @@ async fn make_turn(store: &CoreStore, id: &str, companion: &str, reasoning: &str
             cause_text: None,
             utterance_id: None,
             client_id: None,
+            message: None,
+            local_only: false,
+            input_json: "[]".to_owned(),
             state: "thinking".to_owned(),
             started_at: NOW.to_owned(),
-        })
-        .await?;
-    store
-        .append_turn_step(&NewTurnStep {
-            turn_id: TurnId::from(id),
-            position: 0,
-            kind: TurnStepKind::Input,
-            parts_json: "[]".to_owned(),
-            connection_id: None,
-            model: None,
         })
         .await?;
     store

@@ -10,7 +10,7 @@ mod support;
 use ene_domain::{
     id::{ClientId, CompanionId, TurnId},
     safety::{Attachment, Stimulus, StimulusKind, StimulusPatch},
-    types::{ErrorReason, Urgency},
+    types::{ErrorReason, SpeakerKind, Urgency},
 };
 use ene_host_kernel::{Frame, Kernel};
 use ene_plugin_abi::{descriptor::HookEvent, hooks::OnStimulusOutput};
@@ -41,7 +41,7 @@ fn stimulus(kind: StimulusKind, urgency: Urgency, id: &str, text: &str) -> Stimu
 async fn submit(harness: &Harness, stimulus: Stimulus) -> bool {
     harness
         .kernel
-        .submit_stimulus(&ClientId::from(CLIENT), stimulus, Vec::new())
+        .submit_stimulus(&ClientId::from(CLIENT), stimulus)
         .await
         .expect("the stimulus is accepted")
 }
@@ -129,9 +129,16 @@ async fn a_second_message_ends_the_first_turn_before_the_second_starts() {
         "the interrupted turn stops instead of answering"
     );
     assert_ne!(second, first, "the second message got its own turn");
+    // The person's sentence is saved and numbered after the reply it cut off,
+    // so it opens the window the second turn then follows.
+    assert!(
+        matches!(&second_events[0].message, ServerControlMessage::ChatMessage(message)
+            if message.speaker_kind == SpeakerKind::User),
+        "the interrupted reply is settled before the words that cut it off: {second_events:#?}"
+    );
     assert_eq!(
         first_of(&second_events, &second),
-        0,
+        1,
         "the second turn starts after the first one is over: {second_events:#?}"
     );
     assert!(
@@ -337,7 +344,7 @@ async fn queued_news_waits_for_a_presence() {
     news.target_companion_id = Some(companion_id());
     harness
         .kernel
-        .submit_stimulus(&ClientId::from("sensor"), news, Vec::new())
+        .submit_stimulus(&ClientId::from("sensor"), news)
         .await
         .expect("accepted");
 

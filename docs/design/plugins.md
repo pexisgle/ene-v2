@@ -117,7 +117,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 
 - 受け取る種類を `kinds` に宣言します（例：`{ "event": "on_stimulus", "kinds": ["presence.observation", "node.event"], "critical": false }`）。宣言していない種類では呼ばないので、普段の返事は遅くなりません。
 - 捨ててよくない種類に `Drop` を返したときは、`Continue` として扱い、警告を記録します。
-- `Mutate` で書き換えた本文は、履歴・検索・モデルのすべてに使います。
+- `Mutate` で書き換えた本文は、そのターンでモデルへ渡す文に使います。利用者の発言は、履歴と検索には[原文のまま残します](core-concepts.md#連続タイムラインmessages--companion_timelineと同席モデル)。
 
 ### 3-2. コアが強制する安全不変条件
 

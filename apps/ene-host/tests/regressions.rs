@@ -9,6 +9,7 @@ use ene_client_sdk::control::{CONTROL_WS_PATH, ControlSession};
 use ene_client_sdk::voice::VOICE_WS_PATH;
 use ene_domain::id::{BlobId, ClientId, CompanionId, ConnectionId, PluginId, UtteranceId};
 use ene_domain::types::{ClientRole, ErrorReason, SpeakerKind};
+use ene_host_kernel::models::{KIND_MODEL_ASSIGNMENT, StoredModelAssignment};
 use ene_protocol::control::{
     ClientControlMessage, ClientUpdatePayload, HelloAuth, HelloPayload, ModelAssignmentEntry,
     ServerControlMessage, StateSnapshotPayload, TurnFailure, TurnPhase,
@@ -183,6 +184,58 @@ async fn a_stale_screen_cannot_undo_a_model_assignment() -> anyhow::Result<()> {
     }
     let kept = host.host.kernel.list_model_assignments().await?;
     ensure!(kept[0].model_id == "newer-model", "{kept:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_host_wide_save_keeps_a_companion_override_the_route_cannot_name() -> anyhow::Result<()> {
+    let model = MockModel::start().await?;
+    let host = TestHost::start().await?.with_language_model(&model).await?;
+    // An override stored under the id the route never names, as another scope
+    // would keep it.
+    let override_assignment = StoredModelAssignment {
+        slot: "language".to_owned(),
+        companion_id: Some(CompanionId::from(COMPANION)),
+        connection_id: ConnectionId::from("mock"),
+        model_id: "companion-model".to_owned(),
+        settings: Default::default(),
+    };
+    host.host
+        .store
+        .put_record(
+            KIND_MODEL_ASSIGNMENT,
+            &override_assignment.key(),
+            0,
+            &override_assignment,
+            "2026-01-01T00:00:00Z",
+        )
+        .await?;
+    // The route saves only the host-wide slot, at the revision the screen
+    // read after `with_language_model` stored it.
+    host.http
+        .put_model_assignments(&PutModelAssignmentsRequest {
+            assignments: vec![ModelAssignmentEntry {
+                slot: "language".to_owned(),
+                connection_id: ConnectionId::from("mock"),
+                model: "host-model".to_owned(),
+                settings: BTreeMap::new(),
+                revision: 1,
+            }],
+        })
+        .await?;
+    let kept = host.host.kernel.list_model_assignments().await?;
+    ensure!(kept.len() == 2, "{kept:?}");
+    ensure!(
+        kept.iter().any(|a| {
+            a.companion_id == Some(CompanionId::from(COMPANION)) && a.model_id == "companion-model"
+        }),
+        "the override survives the route: {kept:?}"
+    );
+    ensure!(
+        kept.iter()
+            .any(|a| a.companion_id.is_none() && a.model_id == "host-model"),
+        "the host-wide slot was saved: {kept:?}"
+    );
     Ok(())
 }
 

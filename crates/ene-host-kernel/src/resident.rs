@@ -19,7 +19,6 @@ use ene_domain::{
     safety::Stimulus,
     types::{ErrorReason, Urgency},
 };
-use ene_plugin_abi::model::ChatImage;
 use ene_protocol::control::{ActiveTurnState, TurnFailure, TurnPhase};
 use ene_store::work::InboxRecord;
 use jiff::{SignedDuration, Timestamp};
@@ -51,6 +50,15 @@ pub(crate) enum Order {
         urgency: Urgency,
         /// Answers `false` when the loop discarded it.
         accepted: oneshot::Sender<bool>,
+    },
+    /// The person's words are about to be saved: settle the running turn, say
+    /// when that is done, and then take the plan that answers them.
+    ///
+    /// The reply they cut off is written and numbered before their sentence,
+    /// which is why their words wait for `settled`.
+    Yield {
+        settled: oneshot::Sender<()>,
+        words: oneshot::Receiver<TurnPlan>,
     },
     /// A row was added to the SQLite inbox.
     Inbox,
@@ -190,6 +198,7 @@ impl Resident {
                 accepted,
             } => self.on_stimulus(&inner, plan, urgency, accepted).await,
             Order::Inbox => {}
+            Order::Yield { settled, words } => self.on_yield(settled, words).await,
             Order::Stop(target) => self.stop(&target),
             Order::Move { change, done } => {
                 done.send(self.apply_move(&inner, change).await).ok();
@@ -214,12 +223,47 @@ impl Resident {
             Urgency::DropIfBusy if self.busy(inner).await => false,
             // A `Queue` stimulus waits in the SQLite inbox instead.
             Urgency::DropIfBusy | Urgency::Interrupt | Urgency::Queue => {
+                // What was already waiting was woken by something other than the
+                // person, so it is kept as a note rather than dropped.
+                self.keep_waiting();
                 self.next = Some(plan);
                 self.interrupt();
                 true
             }
         };
         accepted.send(taken).ok();
+    }
+
+    /// Settles the running turn for the person's words, then takes them.
+    ///
+    /// The turn is cut off but not stopped by the person: `stopped` stays
+    /// false, so queued news is still handed over as it always was. Nothing
+    /// here waits on a lock the caller may hold while it waits on this loop, so
+    /// a submit, a pause and an erasure can never wait on each other.
+    async fn on_yield(&mut self, settled: oneshot::Sender<()>, words: oneshot::Receiver<TurnPlan>) {
+        if let Some(mut running) = self.running.take() {
+            running.cancel.cancel();
+            let joined = (&mut running.job).await;
+            self.end_turn(running, joined).await;
+        }
+        // The reply the person talked over is settled and numbered now, before
+        // the sentence that interrupted it is saved.
+        settled.send(()).ok();
+        let Ok(plan) = words.await else {
+            // The words were never saved, or a hook dropped them: go on as if
+            // nothing had been said.
+            return;
+        };
+        self.keep_waiting();
+        self.next = Some(plan);
+    }
+
+    /// Keeps a plan that was waiting for its turn as a note, so a plan another
+    /// stimulus woke does not vanish when the person starts talking.
+    fn keep_waiting(&mut self) {
+        if let Some(waiting) = self.next.take() {
+            self.push_note(waiting.text, waiting.local_only);
+        }
     }
 
     /// Stops the running turn, or the turn waiting to answer an utterance.
@@ -424,11 +468,11 @@ impl Resident {
             .clone()
             .or_else(|| self.on_presence(inner))?;
         let mut input = String::new();
-        let mut images = Vec::new();
+        let mut blob_ids = Vec::new();
         let mut carried = Vec::new();
         let mut redelivery = true;
         let mut cause = None;
-        for (row, stimulus, row_images) in ready {
+        for (row, stimulus) in ready {
             if stimulus.local_only != local_only {
                 continue;
             }
@@ -437,7 +481,7 @@ impl Resident {
                 .parse::<Timestamp>()
                 .map_or(0, |created| now.duration_since(created).as_mins().max(0));
             input.push_str(&stimulus_text(&stimulus, Some(minutes)));
-            images.extend(row_images);
+            blob_ids.extend(stimulus.blob_ids.iter().cloned());
             redelivery &= row.attempts > 0;
             cause.get_or_insert_with(|| {
                 (
@@ -458,7 +502,7 @@ impl Resident {
                 utterance_id: UtteranceId::new_uuid(),
                 said: None,
                 text: input,
-                images,
+                blob_ids,
                 local_only,
                 cause_kind,
                 cause_label,
@@ -476,7 +520,7 @@ impl Resident {
         inner: &Arc<KernelInner>,
         rows: Vec<InboxRecord>,
         now: Timestamp,
-    ) -> Vec<(InboxRecord, Stimulus, Vec<ChatImage>)> {
+    ) -> Vec<(InboxRecord, Stimulus)> {
         let mut ready = Vec::new();
         let mut earliest = None;
         for row in rows {
@@ -485,7 +529,7 @@ impl Resident {
                 .as_deref()
                 .is_some_and(|at| at.parse::<Timestamp>().is_ok_and(|at| at <= now));
             let news = if expired { None } else { read_news(&row) };
-            let Some((stimulus, images)) = news else {
+            let Some(stimulus) = news else {
                 if let Err(error) = inner.store.delete_inbox_item(&row.id).await {
                     tracing::warn!(%error, row = %row.id, "an inbox row was not dropped");
                 }
@@ -501,7 +545,7 @@ impl Resident {
                     let wait = at.duration_since(now);
                     earliest = Some(earliest.map_or(wait, |best: SignedDuration| best.min(wait)));
                 }
-                None => ready.push((row, stimulus, images)),
+                None => ready.push((row, stimulus)),
             }
         }
         self.due = earliest
@@ -587,8 +631,8 @@ async fn hold_rows(inner: &Arc<KernelInner>, rows: &[Carried]) {
 
 /// The stimulus one stored row carries, when it can be read at all. What could
 /// not be read came from a device, so it is never logged.
-fn read_news(row: &InboxRecord) -> Option<(Stimulus, Vec<ChatImage>)> {
-    match serde_json::from_str::<(Stimulus, Vec<ChatImage>)>(&row.payload_json) {
+fn read_news(row: &InboxRecord) -> Option<Stimulus> {
+    match serde_json::from_str::<Stimulus>(&row.payload_json) {
         Ok(news) => Some(news),
         Err(_) => {
             tracing::warn!(row = %row.id, "an inbox row could not be read");
