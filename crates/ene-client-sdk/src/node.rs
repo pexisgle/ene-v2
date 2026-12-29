@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use ene_domain::id::CallId;
 use ene_protocol::control::{
-    ClientControlMessage, NodeCallOutcome, NodeToolOutput, UnfinishedCall, UnfinishedCallState,
+    ClientControlMessage, NodeCallOutcome, NodeToolResult, UnfinishedCall, UnfinishedCallState,
 };
 
 /// How long a `call_id` is remembered and an undelivered result is kept:
@@ -39,8 +39,8 @@ pub struct NodeResultPayload {
     pub call_id: CallId,
     /// How the call ended.
     pub outcome: NodeCallOutcome,
-    /// The output the tool produced.
-    pub output: NodeToolOutput,
+    /// The MCP-compatible result the tool produced.
+    pub result: NodeToolResult,
 }
 
 impl NodeResultPayload {
@@ -49,7 +49,7 @@ impl NodeResultPayload {
         ClientControlMessage::NodeResult {
             call_id: self.call_id,
             outcome: self.outcome,
-            output: self.output,
+            result: self.result,
         }
     }
 }

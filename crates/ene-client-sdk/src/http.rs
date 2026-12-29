@@ -20,16 +20,19 @@ use ene_domain::id::{
 };
 use ene_protocol::control::{ConnectionCheckView, ErrorPayload, NodeState, WorkSessionSummary};
 use ene_protocol::http::{
-    BlobUploadResponse, ChatSendRequest, ClientSummary, CreatePairingRequest,
-    CreatePairingResponse, ErrorResponse, HealthResponse, HistoryEraseResponse, HistoryQuery,
-    HistoryResponse, InteractionAnswerRequest, PairingPollResponse, PluginActionRequest,
-    PluginActionResponse, PutCompanionRequest, PutConnectionRequest, PutModelAssignmentsRequest,
+    BackupRequest, BackupResponse, BlobUploadResponse, ChatSendRequest, ClientSummary,
+    CreatePairingRequest, CreatePairingResponse, ErrorResponse, HealthResponse,
+    HistoryEraseResponse, HistoryQuery, HistoryResponse, HostSettingsView,
+    InteractionAnswerRequest, PairingPollResponse, PluginActionRequest, PluginActionResponse,
+    PutCompanionRequest, PutConnectionRequest, PutHostSettingsRequest, PutModelAssignmentsRequest,
     PutPluginRequest, SetNodeEnabledRequest, StimulusRequest, UsageQuery, UsageResponse,
 };
 use reqwest::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use url::Url;
+
+pub use ene_protocol::http::derive_pairing_sas;
 
 /// The header `poll_pairing` authenticates with: the claim secret the
 /// pairing application handed out, kept out of the URL so it is not logged.
@@ -239,6 +242,11 @@ impl HostHttpClient {
     }
 
     /// `POST /v1/pairings`: apply for a token bound to a `client_id`.
+    ///
+    /// The request carries the device's `client_nonce`; the answer carries
+    /// the host's `server_nonce` and never the verification code itself.
+    /// Both sides derive the 6-digit SAS locally with
+    /// [`derive_pairing_sas`] and the person confirms the codes match.
     pub async fn create_pairing(
         &self,
         request: &CreatePairingRequest,
@@ -398,15 +406,37 @@ impl HostHttpClient {
             .await
     }
 
-    /// `POST /v1/interactions/{id}/answer`: answer a confirmation card.
+    /// `POST /v1/interactions/{id}/answer`: answer a confirmation card
+    /// (`escalate_to_user: false`).
     pub async fn answer_interaction(
         &self,
         interaction_id: &InteractionId,
         choice_id: &str,
     ) -> Result<(), SdkError> {
+        self.answer(interaction_id, choice_id, false).await
+    }
+
+    /// `POST /v1/interactions/{id}/answer`: escalate a confirmation card to
+    /// the person instead of resolving it (`escalate_to_user: true`), so the
+    /// `interaction.open` frame goes out to a presence UI.
+    pub async fn escalate_interaction(
+        &self,
+        interaction_id: &InteractionId,
+        choice_id: &str,
+    ) -> Result<(), SdkError> {
+        self.answer(interaction_id, choice_id, true).await
+    }
+
+    async fn answer(
+        &self,
+        interaction_id: &InteractionId,
+        choice_id: &str,
+        escalate_to_user: bool,
+    ) -> Result<(), SdkError> {
         let path = format!("v1/interactions/{interaction_id}/answer");
         let body = InteractionAnswerRequest {
             choice_id: choice_id.to_owned(),
+            escalate_to_user,
         };
         self.send_empty(self.request_json(Method::POST, &path, &body)?)
             .await
@@ -464,6 +494,30 @@ impl HostHttpClient {
     /// `GET /v1/usage`: the summed usage rows for a day range.
     pub async fn usage(&self, query: &UsageQuery) -> Result<UsageResponse, SdkError> {
         self.send(self.request(Method::GET, "v1/usage")?.query(query))
+            .await
+    }
+
+    /// `GET /v1/settings/host`: the host-wide settings, with the `revision`
+    /// optimistic locking expects on save.
+    pub async fn host_settings(&self) -> Result<HostSettingsView, SdkError> {
+        self.send(self.request(Method::GET, "v1/settings/host")?)
+            .await
+    }
+
+    /// `PUT /v1/settings/host`: save the host-wide settings. The `revision`
+    /// must match the current one or the host answers `409`.
+    pub async fn put_host_settings(
+        &self,
+        request: &PutHostSettingsRequest,
+    ) -> Result<(), SdkError> {
+        self.send_empty(self.request_json(Method::PUT, "v1/settings/host", request)?)
+            .await
+    }
+
+    /// `POST /v1/backup`: write an online snapshot of the state DB to
+    /// `request.path` (local authorization only).
+    pub async fn backup(&self, request: &BackupRequest) -> Result<BackupResponse, SdkError> {
+        self.send(self.request_json(Method::POST, "v1/backup", request)?)
             .await
     }
 

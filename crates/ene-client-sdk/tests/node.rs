@@ -7,17 +7,13 @@ use std::time::{Duration, Instant};
 
 use ene_client_sdk::node::{CALL_RETENTION, CallAction, CallTracker, NodeResultPayload};
 use ene_domain::id::CallId;
-use ene_protocol::control::{NodeCallOutcome, NodeToolOutput, UnfinishedCall, UnfinishedCallState};
+use ene_protocol::control::{NodeCallOutcome, NodeToolResult, UnfinishedCall, UnfinishedCallState};
 
 fn result(call_id: &str, text: &str) -> NodeResultPayload {
     NodeResultPayload {
         call_id: CallId::from(call_id),
         outcome: NodeCallOutcome::Completed,
-        output: NodeToolOutput {
-            text: text.to_owned(),
-            is_error: false,
-            blob_ids: Vec::new(),
-        },
+        result: NodeToolResult::text(text),
     }
 }
 
@@ -170,12 +166,13 @@ fn a_saved_result_converts_back_into_the_wire_message() {
     let ene_protocol::control::ClientControlMessage::NodeResult {
         call_id,
         outcome,
-        output,
+        result,
     } = payload.into_message()
     else {
         panic!("expected a node.result message");
     };
     assert_eq!(call_id, CallId::from("call_1"));
     assert_eq!(outcome, NodeCallOutcome::Completed);
-    assert_eq!(output.text, "done");
+    assert_eq!(result, NodeToolResult::text("done"));
+    assert_eq!(result.text_content(), "done");
 }

@@ -18,18 +18,22 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ene_client_sdk::control::{ControlConfig, ControlSession};
-use ene_client_sdk::http::{HostHttpClient, SdkError};
+use ene_client_sdk::http::{HostHttpClient, SdkError, derive_pairing_sas};
 use ene_client_sdk::voice::{VoiceFrame, VoiceSession};
-use ene_domain::id::{BlobId, ClientId, CompanionId, MessageId, UtteranceId};
+use ene_domain::id::{
+    BlobId, ClientId, CompanionId, InteractionId, MessageId, PluginId, UtteranceId,
+};
 use ene_domain::safety::{Attachment, StimulusKind};
-use ene_domain::types::{ErrorReason, SpeakerKind, Urgency};
+use ene_domain::types::{ClientRole, ErrorReason, SpeakerKind, Urgency};
 use ene_protocol::control::{
     ChatMessagePayload, ClientControlMessage, ClientUpdatePayload, ErrorPayload, HelloPayload,
     MessageCause, ReplyPayload, ServerControlMessage, StimulusInput, WelcomePayload,
 };
 use ene_protocol::envelope::RawEnvelope;
 use ene_protocol::http::{
-    ChatSendRequest, ErrorResponse, HealthResponse, HistoryQuery, HistoryResponse, StimulusRequest,
+    BackupRequest, BackupResponse, ChatSendRequest, CreatePairingRequest, CreatePairingResponse,
+    ErrorResponse, HealthResponse, HistoryQuery, HistoryResponse, HostSettingsView,
+    InteractionAnswerRequest, PluginActionRequest, PutHostSettingsRequest, StimulusRequest,
 };
 use ene_protocol::voice::{
     ClientVoiceMessage, ServerVoiceMessage, VoiceBinaryHeader, VoiceEndPayload, VoiceFormat,
@@ -394,6 +398,287 @@ async fn http_history_decodes_the_current_message_shape_and_410_cursor_gone() {
             assert_eq!(status, 410);
             assert_eq!(error.reason, ErrorReason::CursorGone);
             assert_eq!(error.message, "cursor no longer held; retake the snapshot");
+        }
+        other => panic!("expected SdkError::Http, got {other:?}"),
+    }
+}
+
+/// The host-side SAS the pairing handler derived, so the test can compare
+/// the code each side computes locally.
+type PairingSas = Arc<Mutex<Option<String>>>;
+
+/// `POST /v1/pairings`: answers with the server's half of the SAS material
+/// and derives the host-side SAS from the same material, locally.
+async fn pairing_handler(
+    State(host_sas): State<PairingSas>,
+    Json(request): Json<CreatePairingRequest>,
+) -> Response {
+    assert_eq!(request.client_nonce, "client-nonce-1");
+    assert_eq!(request.roles, vec![ClientRole::Presence]);
+    let response = CreatePairingResponse {
+        pairing_id: "pair_1".to_owned(),
+        server_nonce: "server-nonce-1".to_owned(),
+        secret: "claim-secret".to_owned(),
+        expires_at: "2026-01-01T00:10:00Z".to_owned(),
+    };
+    *host_sas.lock().expect("sas lock") = Some(derive_pairing_sas(
+        &response.pairing_id,
+        &response.server_nonce,
+        &request.client_nonce,
+        None,
+    ));
+    Json(response).into_response()
+}
+
+#[tokio::test]
+async fn http_pairing_derives_the_same_sas_on_both_sides() {
+    let host_sas: PairingSas = Arc::new(Mutex::new(None));
+    let router = Router::new()
+        .route("/v1/pairings", post(pairing_handler))
+        .with_state(host_sas.clone());
+    let host = TestHost::spawn(router).await;
+    // The pairing endpoint ignores the Bearer token.
+    let client = HostHttpClient::new(host.base_url.clone(), None);
+
+    let response = client
+        .create_pairing(&CreatePairingRequest {
+            client_id: ClientId::from("desk-01"),
+            label: "Test PC".to_owned(),
+            roles: vec![ClientRole::Presence],
+            client_nonce: "client-nonce-1".to_owned(),
+        })
+        .await
+        .expect("create pairing");
+    assert_eq!(response.pairing_id, "pair_1");
+    assert_eq!(response.server_nonce, "server-nonce-1");
+
+    // The verification code itself never crosses the wire.
+    let wire = serde_json::to_value(&response).expect("json");
+    assert!(wire.get("code").is_none());
+
+    // Both sides derive the same 6-digit SAS locally from the nonces.
+    let client_sas = derive_pairing_sas(
+        &response.pairing_id,
+        &response.server_nonce,
+        "client-nonce-1",
+        None,
+    );
+    let host_side = host_sas
+        .lock()
+        .expect("sas lock")
+        .clone()
+        .expect("the host derived its SAS");
+    assert_eq!(client_sas, host_side);
+    assert_eq!(client_sas.len(), 6);
+    assert!(client_sas.chars().all(|c| c.is_ascii_digit()));
+}
+
+/// The host-wide settings the test host holds, so GET and PUT round-trip.
+type SettingsStore = Arc<Mutex<HostSettingsView>>;
+
+async fn host_settings_get(State(settings): State<SettingsStore>, headers: HeaderMap) -> Response {
+    if !authorized(&headers) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            ErrorReason::Unauthorized,
+            "bad token",
+        );
+    }
+    Json(settings.lock().expect("settings lock").clone()).into_response()
+}
+
+async fn host_settings_put(
+    State(settings): State<SettingsStore>,
+    headers: HeaderMap,
+    Json(request): Json<PutHostSettingsRequest>,
+) -> Response {
+    if !authorized(&headers) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            ErrorReason::Unauthorized,
+            "bad token",
+        );
+    }
+    let mut guard = settings.lock().expect("settings lock");
+    if request.revision != guard.revision {
+        return error_response(
+            StatusCode::CONFLICT,
+            ErrorReason::ChangedElsewhere,
+            "setting revision mismatch",
+        );
+    }
+    *guard = HostSettingsView {
+        timezone: request.timezone.clone(),
+        lan_direct_enabled: request.lan_direct_enabled,
+        revision: request.revision + 1,
+    };
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn backup_handler(headers: HeaderMap, Json(request): Json<BackupRequest>) -> Response {
+    if !authorized(&headers) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            ErrorReason::Unauthorized,
+            "bad token",
+        );
+    }
+    Json(BackupResponse {
+        path: request.path.clone(),
+        bytes: 4096,
+    })
+    .into_response()
+}
+
+#[tokio::test]
+async fn http_host_settings_and_backup_round_trip() {
+    let settings: SettingsStore = Arc::new(Mutex::new(HostSettingsView {
+        timezone: "Asia/Tokyo".to_owned(),
+        lan_direct_enabled: false,
+        revision: 1,
+    }));
+    let router = Router::new()
+        .route(
+            "/v1/settings/host",
+            get(host_settings_get).put(host_settings_put),
+        )
+        .route("/v1/backup", post(backup_handler))
+        .with_state(settings);
+    let host = TestHost::spawn(router).await;
+    let client = HostHttpClient::new(host.base_url.clone(), Some(TOKEN.to_owned()));
+
+    let view = client.host_settings().await.expect("host settings");
+    assert_eq!(view.timezone, "Asia/Tokyo");
+    assert!(!view.lan_direct_enabled);
+    assert_eq!(view.revision, 1);
+
+    client
+        .put_host_settings(&PutHostSettingsRequest {
+            timezone: "Europe/Berlin".to_owned(),
+            lan_direct_enabled: true,
+            revision: view.revision,
+        })
+        .await
+        .expect("put host settings");
+    let updated = client
+        .host_settings()
+        .await
+        .expect("host settings after the put");
+    assert_eq!(updated.timezone, "Europe/Berlin");
+    assert!(updated.lan_direct_enabled);
+    assert_eq!(updated.revision, 2);
+
+    // A stale revision is a typed 409.
+    let error = client
+        .put_host_settings(&PutHostSettingsRequest {
+            timezone: "Asia/Tokyo".to_owned(),
+            lan_direct_enabled: false,
+            revision: 1,
+        })
+        .await
+        .expect_err("a stale revision conflicts");
+    assert!(matches!(error, SdkError::Http { status: 409, .. }));
+
+    let backup = client
+        .backup(&BackupRequest {
+            path: "C:/ene-backup/ene.db".to_owned(),
+        })
+        .await
+        .expect("backup");
+    assert_eq!(backup.path, "C:/ene-backup/ene.db");
+    assert_eq!(backup.bytes, 4096);
+}
+
+/// The `escalate_to_user` flags the answer endpoint received, in order.
+type AnswerFlags = Arc<Mutex<Vec<bool>>>;
+
+async fn interaction_answer_handler(
+    State(flags): State<AnswerFlags>,
+    headers: HeaderMap,
+    Path(interaction_id): Path<String>,
+    Json(request): Json<InteractionAnswerRequest>,
+) -> Response {
+    if !authorized(&headers) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            ErrorReason::Unauthorized,
+            "bad token",
+        );
+    }
+    assert_eq!(interaction_id, "int_1");
+    assert_eq!(request.choice_id, "allow_once");
+    flags
+        .lock()
+        .expect("flags lock")
+        .push(request.escalate_to_user);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[tokio::test]
+async fn http_interaction_answer_and_escalation_flags() {
+    let flags: AnswerFlags = Arc::new(Mutex::new(Vec::new()));
+    let router = Router::new()
+        .route(
+            "/v1/interactions/{id}/answer",
+            post(interaction_answer_handler),
+        )
+        .with_state(flags.clone());
+    let host = TestHost::spawn(router).await;
+    let client = HostHttpClient::new(host.base_url.clone(), Some(TOKEN.to_owned()));
+
+    client
+        .answer_interaction(&InteractionId::from("int_1"), "allow_once")
+        .await
+        .expect("answer interaction");
+    client
+        .escalate_interaction(&InteractionId::from("int_1"), "allow_once")
+        .await
+        .expect("escalate interaction");
+
+    assert_eq!(*flags.lock().expect("flags lock"), vec![false, true]);
+}
+
+/// A standard resource route whose capability-providing plugin is turned
+/// off: `409` with `reason: "plugin_disabled"`.
+async fn plugin_action_disabled_handler(headers: HeaderMap) -> Response {
+    if !authorized(&headers) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            ErrorReason::Unauthorized,
+            "bad token",
+        );
+    }
+    error_response(
+        StatusCode::CONFLICT,
+        ErrorReason::PluginDisabled,
+        "memory.v1 is turned off",
+    )
+}
+
+#[tokio::test]
+async fn http_plugin_disabled_conflict_decodes_as_typed_error() {
+    let router = Router::new().route(
+        "/v1/plugins/{id}/action",
+        post(plugin_action_disabled_handler),
+    );
+    let host = TestHost::spawn(router).await;
+    let client = HostHttpClient::new(host.base_url.clone(), Some(TOKEN.to_owned()));
+
+    let error = client
+        .plugin_action(
+            &PluginId::from("memory.v1"),
+            &PluginActionRequest {
+                action: "remember".to_owned(),
+                params: serde_json::json!({}),
+            },
+        )
+        .await
+        .expect_err("a disabled plugin answers 409");
+    match error {
+        SdkError::Http { status, error } => {
+            assert_eq!(status, 409);
+            assert_eq!(error.reason, ErrorReason::PluginDisabled);
+            assert_eq!(error.message, "memory.v1 is turned off");
         }
         other => panic!("expected SdkError::Http, got {other:?}"),
     }
