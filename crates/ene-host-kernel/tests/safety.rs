@@ -18,9 +18,10 @@ use ene_host_kernel::{
 };
 use ene_plugin_abi::{
     descriptor::HookEvent,
-    hooks::{BeforeToolOutput, OnStimulusOutput},
+    hooks::{BeforeToolOutput, EraseScope, OnStimulusOutput},
+    model::MessagePart,
 };
-use ene_store::{CoreStore, timeline::NewMessage};
+use ene_store::{CoreStore, plugin_kv::DATA_CLASS_CONVERSATION, timeline::NewMessage};
 use serde_json::{Map, json};
 use std::{collections::BTreeMap, sync::Arc};
 use support::*;
@@ -745,4 +746,350 @@ async fn stopping_a_turn_reports_itself_and_keeps_the_history() {
             .any(|event| matches!(event, KernelEvent::TurnState { .. })),
         "the turn reported its phases"
     );
+}
+
+/// Every tool result text the model was handed back.
+fn tool_results(provider: &FakePlugin) -> String {
+    provider
+        .requests()
+        .iter()
+        .flat_map(|request| request.messages.iter())
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::ToolResult { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn a_deny_blocks_a_pinned_tool_before_the_head_runs_it() {
+    let memory = Arc::new(FakePlugin::hook("a.memory").with_tools(vec![head_tool(
+        "memory",
+        false,
+        Risk::ReadOnly,
+        false,
+    )]));
+    let guard = Arc::new(
+        FakePlugin::hook("b.guard")
+            .registering_on(&[HookEvent::BeforeTool], false, 100)
+            .answering_before_tool(vec![BeforeToolOutput::Deny {
+                reason: "記憶の書き換えは確認が要ります".to_owned(),
+            }]),
+    );
+    let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
+        Step::Tool {
+            name: "memory",
+            arguments: json!({ "key": "favourite" }),
+        },
+        Step::Text(vec!["覚えておくね"]),
+    ]));
+    let mut harness = Harness::start_with(vec![provider.clone(), memory, guard]).await;
+
+    let events = harness.exchange("これを覚えて").await;
+
+    let results = tool_results(&provider);
+    assert!(
+        results.contains("記憶の書き換えは確認が要ります"),
+        "the head is told why its tool did not run: {results}"
+    );
+    assert!(
+        !results.contains("の結果"),
+        "a vetoed pinned tool never reaches the plugin: {results}"
+    );
+    assert_eq!(ending(&events).0, TurnPhase::Completed);
+}
+
+#[tokio::test]
+async fn a_tripped_critical_guard_blocks_a_pinned_tool() {
+    let memory = Arc::new(FakePlugin::hook("a.memory").with_tools(vec![head_tool(
+        "memory",
+        false,
+        Risk::ReadOnly,
+        false,
+    )]));
+    let guard =
+        Arc::new(FakePlugin::hook("b.guard").registering_on(&[HookEvent::BeforeTool], true, 100));
+    let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
+        Step::Tool {
+            name: "memory",
+            arguments: json!({ "key": "favourite" }),
+        },
+        Step::Text(vec!["今は覚えられないね"]),
+    ]));
+    let mut harness = Harness::start_with(vec![provider.clone(), memory, guard]).await;
+    harness
+        .plugins
+        .mark_tripped(&PluginId::from("b.guard"), "the breaker stopped it");
+
+    harness.exchange("これを覚えて").await;
+
+    let results = tool_results(&provider);
+    assert!(
+        results.contains("b.guard"),
+        "a guard that is down still refuses the call the head would make: {results}"
+    );
+    assert!(
+        !results.contains("の結果"),
+        "a pinned tool never runs while its critical guard is down: {results}"
+    );
+}
+
+#[tokio::test]
+async fn a_suspend_never_parks_the_head_on_a_pinned_tool() {
+    let memory = Arc::new(FakePlugin::hook("a.memory").with_tools(vec![head_tool(
+        "memory",
+        false,
+        Risk::Mutating,
+        false,
+    )]));
+    let guard = Arc::new(
+        FakePlugin::hook("b.guard")
+            .registering_on(&[HookEvent::BeforeTool], false, 100)
+            .answering_before_tool(vec![BeforeToolOutput::Suspend {
+                request: user_interaction(),
+            }]),
+    );
+    let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
+        Step::Tool {
+            name: "memory",
+            arguments: json!({ "key": "favourite" }),
+        },
+        Step::Text(vec!["確認が要るみたい"]),
+    ]));
+    let mut harness = Harness::start_with(vec![provider.clone(), memory, guard]).await;
+
+    let events = harness.exchange("これを覚えて").await;
+
+    let results = tool_results(&provider);
+    assert!(
+        results.contains("作業セッション"),
+        "the head is told where the confirmation belongs: {results}"
+    );
+    assert!(
+        !results.contains("の結果"),
+        "the head never waits on a confirmation inside a turn: {results}"
+    );
+    assert_eq!(
+        ending(&events).0,
+        TurnPhase::Completed,
+        "the turn still answers instead of parking"
+    );
+}
+
+#[tokio::test]
+async fn a_critical_stimulus_hook_that_is_down_withholds_an_observation() {
+    let watcher = Arc::new(FakePlugin::hook("ene.perception").registering_on(
+        &[HookEvent::OnStimulus],
+        true,
+        100,
+    ));
+    let registry = registry_of(vec![(watcher, true)]).await;
+    registry.mark_tripped(&PluginId::from("ene.perception"), "the breaker stopped it");
+
+    let mut observation = stimulus_of(
+        StimulusKind::PresenceObservation,
+        Urgency::Queue,
+        "エディタに保存していない変更がある",
+    );
+    assert_eq!(
+        registry
+            .run_on_stimulus(&mut observation, &CancellationToken::new())
+            .await,
+        OnStimulusOutcome::Drop,
+        "a privacy watcher that is down withholds what it protects"
+    );
+
+    let mut words = stimulus_of(StimulusKind::UserText, Urgency::Interrupt, "予定を入れて");
+    assert_eq!(
+        registry
+            .run_on_stimulus(&mut words, &CancellationToken::new())
+            .await,
+        OnStimulusOutcome::Continue,
+        "the person's own words are never dropped"
+    );
+}
+
+#[tokio::test]
+async fn a_critical_stimulus_hook_that_is_not_loaded_withholds_an_observation() {
+    let store = CoreStore::open_in_memory().await.expect("memory store");
+    {
+        let registry = Arc::new(PluginRegistry::load(store.clone()).await.expect("registry"));
+        registry
+            .register(
+                Arc::new(FakePlugin::hook("ene.perception").registering_on(
+                    &[HookEvent::OnStimulus],
+                    true,
+                    100,
+                )),
+                true,
+            )
+            .await
+            .expect("registered");
+    }
+
+    // A later run where the plugin failed to load: the saved declaration rules.
+    let registry = PluginRegistry::load(store).await.expect("registry");
+    let mut observation = stimulus_of(StimulusKind::PresenceObservation, Urgency::Queue, "画面");
+    assert_eq!(
+        registry
+            .run_on_stimulus(&mut observation, &CancellationToken::new())
+            .await,
+        OnStimulusOutcome::Drop,
+        "an enabled critical watcher that did not load still fails closed"
+    );
+
+    let mut words = stimulus_of(StimulusKind::UserText, Urgency::Interrupt, "予定を入れて");
+    assert_eq!(
+        registry
+            .run_on_stimulus(&mut words, &CancellationToken::new())
+            .await,
+        OnStimulusOutcome::Continue
+    );
+}
+
+/// One plugin that subscribes to the erase announcement, with its own KV data.
+async fn erasing_plugins() -> (Harness, Arc<FakePlugin>, Arc<FakePlugin>) {
+    let first = Arc::new(FakePlugin::hook("plugin.a").registering_on(
+        &[HookEvent::OnHistoryErased],
+        false,
+        100,
+    ));
+    let second = Arc::new(FakePlugin::hook("plugin.b").registering_on(
+        &[HookEvent::OnHistoryErased],
+        false,
+        100,
+    ));
+    let harness = Harness::start_with(vec![
+        Arc::new(FakePlugin::provider("fake", "fake")),
+        first.clone(),
+        second.clone(),
+    ])
+    .await;
+    for plugin in ["plugin.a", "plugin.b"] {
+        harness
+            .store
+            .kv_set(
+                &PluginId::from(plugin),
+                "profile",
+                DATA_CLASS_CONVERSATION,
+                json!({ "name": plugin }).to_string().as_str(),
+                "2026-01-01T00:00:00Z",
+            )
+            .await
+            .expect("the plugin keeps something");
+    }
+    (harness, first, second)
+}
+
+#[tokio::test]
+async fn erasing_one_plugins_data_never_notifies_another() {
+    let (harness, first, second) = erasing_plugins().await;
+
+    harness
+        .kernel
+        .erase_plugin_data(&PluginId::from("plugin.a"), None)
+        .await
+        .expect("the plugin's data is erased");
+
+    let seen = first.seen_erasures.lock().expect("erasures").clone();
+    assert_eq!(seen.len(), 1, "the plugin is told once");
+    assert_eq!(seen[0].scope, EraseScope::All);
+    assert_eq!(seen[0].companion_id, None);
+    assert!(
+        second.seen_erasures.lock().expect("erasures").is_empty(),
+        "resetting one plugin's data is not a reason to disturb the rest"
+    );
+    assert!(
+        harness
+            .store
+            .kv_get(&PluginId::from("plugin.a"), "profile")
+            .await
+            .expect("kv")
+            .is_none(),
+        "everything the plugin kept is gone"
+    );
+    assert!(
+        harness
+            .store
+            .kv_get(&PluginId::from("plugin.b"), "profile")
+            .await
+            .expect("kv")
+            .is_some(),
+        "the other plugin keeps its own data"
+    );
+}
+
+#[tokio::test]
+async fn erasing_one_companions_plugin_data_keeps_the_plugins_other_data() {
+    let (harness, first, second) = erasing_plugins().await;
+    let companion = CompanionId::from(COMPANION);
+
+    harness
+        .kernel
+        .erase_plugin_data(&PluginId::from("plugin.a"), Some(&companion))
+        .await
+        .expect("the companion's data is announced");
+
+    let seen = first.seen_erasures.lock().expect("erasures").clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].scope, EraseScope::Conversation);
+    assert_eq!(seen[0].companion_id.as_ref(), Some(&companion));
+    assert!(
+        second.seen_erasures.lock().expect("erasures").is_empty(),
+        "only the plugin whose data was reset is told"
+    );
+    assert!(
+        harness
+            .store
+            .kv_get(&PluginId::from("plugin.a"), "profile")
+            .await
+            .expect("kv")
+            .is_some(),
+        "one companion's erase never wipes what the other companions need"
+    );
+}
+
+#[tokio::test]
+async fn erasing_the_data_of_an_unknown_plugin_is_refused() {
+    let (harness, ..) = erasing_plugins().await;
+    let refusal = harness
+        .kernel
+        .erase_plugin_data(&PluginId::from("plugin.gone"), None)
+        .await
+        .expect_err("the host never heard of that plugin");
+    assert_eq!(refusal.reason, ene_domain::types::ErrorReason::NotFound);
+}
+
+#[tokio::test]
+async fn a_plugin_that_is_off_or_down_refuses_its_actions() {
+    let plugin = Arc::new(FakePlugin::hook("a.dashboard"));
+    let registry = registry_of(vec![(plugin, true)]).await;
+    let id = PluginId::from("a.dashboard");
+    registry
+        .invoke_action(&id, "refresh", json!({}))
+        .await
+        .expect("a healthy plugin answers its action");
+
+    registry
+        .configure(&id, Map::new(), false, Vec::new())
+        .await
+        .expect("the person turned it off");
+    let off = registry
+        .invoke_action(&id, "refresh", json!({}))
+        .await
+        .expect_err("a plugin that is off takes no action");
+    assert_eq!(off.reason, ene_domain::types::ErrorReason::Conflict);
+
+    registry
+        .configure(&id, Map::new(), true, Vec::new())
+        .await
+        .expect("the person turned it back on");
+    registry.mark_tripped(&id, "the breaker stopped it");
+    let down = registry
+        .invoke_action(&id, "refresh", json!({}))
+        .await
+        .expect_err("a tripped plugin takes no action");
+    assert_eq!(down.reason, ene_domain::types::ErrorReason::Unavailable);
 }

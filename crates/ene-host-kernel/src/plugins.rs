@@ -421,12 +421,25 @@ impl PluginRegistry {
     ///
     /// A hook is skipped when it declared `kinds` that do not cover this one, so
     /// ordinary replies never wait on a watcher that has nothing to say about
-    /// them.
+    /// them. A stimulus a plugin alone can drop is withheld while an enabled
+    /// `critical` `on_stimulus` hook cannot run, exactly as a failing critical
+    /// hook withholds it: a privacy watcher that is down, or that failed to
+    /// load, must not let what it protects through.
     pub async fn run_on_stimulus(
         &self,
         stimulus: &mut Stimulus,
         cancel: &CancellationToken,
     ) -> OnStimulusOutcome {
+        if stimulus.kind.can_drop()
+            && let Some(gap) = self.fail_closed(HookEvent::OnStimulus)
+        {
+            tracing::warn!(
+                gap,
+                kind = ?stimulus.kind,
+                "an enabled critical stimulus hook cannot run, so a droppable stimulus is withheld"
+            );
+            return OnStimulusOutcome::Drop;
+        }
         for run in self.subscribers(HookEvent::OnStimulus) {
             if !run.subscription.kinds.is_empty()
                 && !run.subscription.kinds.contains(&stimulus.kind)
@@ -568,6 +581,31 @@ impl PluginRegistry {
         failed
     }
 
+    /// Tells one plugin that its own data was erased, and no other: resetting
+    /// one plugin's data is not a reason to disturb the rest of the chain.
+    pub async fn run_on_history_erased_for(
+        &self,
+        plugin_id: &PluginId,
+        input: &OnHistoryErasedInput,
+        cancel: &CancellationToken,
+    ) -> Vec<PluginId> {
+        let mut failed = Vec::new();
+        for run in self
+            .subscribers(HookEvent::OnHistoryErased)
+            .into_iter()
+            .filter(|run| &run.plugin_id == plugin_id)
+        {
+            if let Err(error) = self
+                .run_hook(&run, HookInput::OnHistoryErased(input.clone()), cancel)
+                .await
+            {
+                tracing::warn!(%error, plugin = %run.plugin_id, "an on_history_erased hook failed");
+                failed.push(run.plugin_id);
+            }
+        }
+        failed
+    }
+
     /// Tells every plugin one companion was deleted, and answers the failures.
     pub async fn run_on_companion_deleted(
         &self,
@@ -621,19 +659,48 @@ impl PluginRegistry {
         }
     }
 
+    /// Whether the host knows a plugin at all, whether or not it loaded this run.
+    pub fn knows(&self, plugin_id: &PluginId) -> bool {
+        let known = self.persisted.read().contains_key(plugin_id);
+        known || self.loaded.read().contains_key(plugin_id)
+    }
+
     /// Runs one `POST /v1/plugins/{id}/action` action.
+    ///
+    /// Only a plugin the person left on, and that is answering, may be asked to
+    /// do anything: an action is never a way to talk to a plugin that is off or
+    /// whose breaker tripped.
     pub async fn invoke_action(
         &self,
         plugin_id: &PluginId,
         action: &str,
         params: Value,
     ) -> KernelResult<Value> {
-        let plugin = self
+        let enabled = self
+            .persisted
+            .read()
+            .get(plugin_id)
+            .map(|state| state.enabled)
+            .ok_or_else(|| KernelError::not_found(format!("plugin {plugin_id}")))?;
+        if !enabled {
+            return Err(KernelError::conflict(format!(
+                "{plugin_id} is turned off, so its actions are refused"
+            )));
+        }
+        let loaded = self
             .loaded
             .read()
             .get(plugin_id)
-            .map(|loaded| loaded.plugin.clone())
-            .ok_or_else(|| KernelError::not_found(format!("plugin {plugin_id}")))?;
+            .map(|loaded| (loaded.plugin.clone(), loaded.health.clone()))
+            .ok_or_else(|| {
+                KernelError::unavailable(format!("{plugin_id} is not loaded this run"))
+            })?;
+        let (plugin, health) = loaded;
+        if let PluginHealth::Tripped { reason } = health {
+            return Err(KernelError::unavailable(format!(
+                "{plugin_id} is down: {reason}"
+            )));
+        }
         plugin.invoke_action(action, params).await.map_err(|error| {
             KernelError::unavailable(format!("{plugin_id} refused `{action}`: {error}"))
         })

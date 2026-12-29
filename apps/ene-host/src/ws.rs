@@ -43,6 +43,7 @@ use ene_protocol::voice::{
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -215,6 +216,7 @@ async fn read_hello(
     state: &Arc<HostState>,
     bearer: Option<&str>,
 ) -> Result<Declaration, Refusal> {
+    let _handshake = begin_handshake(state)?;
     let envelope = next_envelope(socket, HELLO_TIMEOUT).await?;
     envelope.check_version().map_err(|error| {
         Refusal::of(
@@ -411,8 +413,18 @@ impl Session {
     }
 
     /// Lets the kernel and the registry know this device is gone.
+    ///
+    /// Only the session that still holds the registry entry disconnects the
+    /// device: a stale session that closes after a newer connection of the same
+    /// device reconnected must neither unregister nor disconnect that newer one.
     async fn depart(&mut self) {
-        self.state.connections.close(&self.principal.client_id);
+        if !self
+            .state
+            .connections
+            .close_session(&self.principal.client_id, &self.session_id)
+        {
+            return;
+        }
         if let Err(error) = self
             .state
             .kernel
@@ -447,7 +459,10 @@ impl Session {
             session_id: self.session_id.clone(),
             label: self.label.clone(),
             roles: self.roles.clone(),
-            presence: self.presence.as_ref().map(presence_declaration),
+            presence: self
+                .presence
+                .as_ref()
+                .map(|presence| presence_declaration(presence, self.watch_kinds.clone())),
             node: self.node.as_ref().map(|node| NodeDeclaration {
                 label: self.label.clone(),
                 enabled: true,
@@ -1103,20 +1118,43 @@ fn wire_failure(failure: &TurnFailure) -> WireFailure {
     }
 }
 
-/// The kernel declaration of one presence.
-fn presence_declaration(caps: &PresenceCaps) -> PresenceDeclaration {
+/// The kernel declaration of one presence, carrying the kinds it watches as
+/// well as its body capabilities.
+fn presence_declaration(caps: &PresenceCaps, watch_kinds: Vec<String>) -> PresenceDeclaration {
     PresenceDeclaration {
         audio_input: caps.audio.input,
         audio_output: caps.audio.output,
         interruptible: caps.audio.interruptible,
         approval_ui: caps.approval_ui,
         body: caps.body.clone().unwrap_or_default(),
-        watch_kinds: Vec::new(),
+        watch_kinds,
     }
 }
 
+/// Takes one of the bounded handshake permits, or refuses the socket when too
+/// many unauthenticated connections already wait for their `hello`.
+///
+/// The permit is dropped as soon as the handshake ends, either way.
+fn begin_handshake(state: &HostState) -> Result<OwnedSemaphorePermit, Refusal> {
+    state.handshakes.clone().try_acquire_owned().map_err(|_| {
+        Refusal::of(
+            CLOSE_UNAUTHORIZED,
+            ErrorReason::RateLimited,
+            format!(
+                "{} connections already wait for their `hello`",
+                crate::state::MAX_PENDING_HANDSHAKES
+            ),
+        )
+    })
+}
+
 /// Reads one envelope from the socket, skipping transport-level keepalives.
+///
+/// One deadline covers the whole wait, so a stream of Ping or Pong frames
+/// cannot stretch the handshake; and a frame over the Control WS bound is
+/// refused before it is parsed.
 async fn next_envelope(socket: &mut WebSocket, within: Duration) -> Result<RawEnvelope, Refusal> {
+    let deadline = tokio::time::Instant::now() + within;
     let silent = || {
         Refusal::of(
             CLOSE_TIMEOUT,
@@ -1125,11 +1163,18 @@ async fn next_envelope(socket: &mut WebSocket, within: Duration) -> Result<RawEn
         )
     };
     loop {
-        let message = tokio::time::timeout(within, socket.recv())
+        let message = tokio::time::timeout_at(deadline, socket.recv())
             .await
             .map_err(|_| silent())?;
         match message {
             Some(Ok(Message::Text(text))) => {
+                if text.len() > MAX_CONTROL_FRAME_BYTES {
+                    return Err(Refusal::of(
+                        CLOSE_MESSAGE_TOO_BIG,
+                        ErrorReason::InvalidInput,
+                        "the frame is larger than 1 MiB",
+                    ));
+                }
                 return serde_json::from_str(text.as_str()).map_err(|error| {
                     Refusal::of(
                         CLOSE_UNAUTHORIZED,
@@ -1302,6 +1347,7 @@ async fn read_voice_hello(
     state: &Arc<HostState>,
     bearer: Option<&str>,
 ) -> Result<VoiceHello, Refusal> {
+    let _handshake = begin_handshake(state)?;
     let envelope = next_envelope(socket, HELLO_TIMEOUT).await?;
     envelope.check_version().map_err(|error| {
         Refusal::of(
@@ -1416,6 +1462,26 @@ mod tests {
         assert_eq!(CLOSE_MESSAGE_TOO_BIG, 1009);
         assert_eq!(CLOSE_SERVICE_RESTART, 1012);
         assert_eq!(MAX_CONTROL_FRAME_BYTES, 1024 * 1024);
+    }
+
+    #[test]
+    fn a_presence_declaration_carries_the_kinds_it_watches() {
+        let caps = PresenceCaps {
+            audio: ene_protocol::control::PresenceAudioCaps {
+                input: false,
+                output: true,
+                interruptible: true,
+            },
+            approval_ui: true,
+            body: None,
+        };
+        let declaration = presence_declaration(&caps, vec!["window.focus".to_owned()]);
+        assert_eq!(
+            declaration.watch_kinds,
+            vec!["window.focus".to_owned()],
+            "the kinds a presence watches reach the kernel with its caps"
+        );
+        assert!(declaration.audio_output, "the audio caps still arrive");
     }
 
     #[test]

@@ -809,3 +809,202 @@ async fn a_failed_turn_only_takes_back_its_own_trailing_message() {
         "history behind the failed turn is never rewritten"
     );
 }
+
+#[tokio::test]
+async fn a_finished_turn_is_never_handed_over_again() {
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["おはよう"])]),
+    );
+    let mut harness = Harness::start(provider).await;
+    harness.exchange("おはよう").await;
+    harness
+        .kernel
+        .connect_client(phone_hello())
+        .await
+        .expect("the phone connects");
+
+    // The turn closes its row just after it broadcasts its last event, so the
+    // handoff is checked until the finished turn has left the core state too.
+    let mut handoff = None;
+    for _ in 0..100 {
+        let call = harness
+            .kernel
+            .call_companion_with_handoff(&ClientId::from("phone"), &CompanionId::from(COMPANION))
+            .await
+            .expect("the phone calls the companion");
+        handoff = call.handoff;
+        if handoff.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        handoff.is_none(),
+        "a turn that already finished is never handed over, so no old text is redrawn"
+    );
+}
+
+/// The summary committed for the test companion, once compaction settles.
+async fn committed_summary(harness: &Harness) -> ene_store::timeline::SummaryRecord {
+    for _ in 0..200 {
+        let summary = harness
+            .store
+            .get_summary(&CompanionId::from(COMPANION))
+            .await
+            .expect("the summary is readable");
+        if let Some(summary) = summary {
+            return summary;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("a compaction never committed a summary");
+}
+
+/// How many summary calls the model was asked for.
+fn summary_calls(provider: &FakePlugin) -> usize {
+    provider
+        .requests()
+        .iter()
+        .filter(|request| {
+            request
+                .messages
+                .first()
+                .is_some_and(|message| message.text_content().contains("要約にしてください"))
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn compaction_never_refolds_what_the_summary_already_covers() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+
+    // Twelve exchanges give twenty-four messages, past the soft threshold.
+    for index in 0..12 {
+        harness.exchange(&format!("message {index}")).await;
+    }
+    let first = committed_summary(&harness).await;
+    assert_eq!(summary_calls(&provider), 1, "one compaction ran");
+
+    // Two more exchanges put four fresh messages behind the summary: far below
+    // the threshold, so nothing already summarised may be folded again.
+    harness.exchange("もっと話すよ").await;
+    harness.exchange("まだ話すよ").await;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let again = committed_summary(&harness).await;
+    assert_eq!(
+        again.up_to_message_seq, first.up_to_message_seq,
+        "the summary stops at what it already covers instead of folding the whole history again"
+    );
+    assert_eq!(
+        summary_calls(&provider),
+        1,
+        "no second compaction re-summarises and re-sends the covered messages to on_compact"
+    );
+}
+
+#[tokio::test]
+async fn an_erase_while_a_turn_finishes_never_writes_the_reply() {
+    let gates = Gates::new();
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["消える前の返事"])]),
+    );
+    let mut harness = Harness::start(provider.clone()).await;
+    harness
+        .kernel
+        .put_companion(companion_named("other"), 0)
+        .await
+        .expect("a second companion exists");
+    provider.hold_dialogue(gates.clone());
+    harness.send("やあ").await;
+    tokio::time::timeout(Duration::from_secs(10), gates.wait_started())
+        .await
+        .expect("the reply started");
+
+    // The erase lands between the model answering and the reply being stored.
+    harness
+        .kernel
+        .erase_history(Some(&CompanionId::from("other")))
+        .await
+        .expect("the other history is erased");
+
+    gates.proceed().await;
+    let events = harness.turn_events().await;
+    assert_eq!(
+        ending(&events).0,
+        TurnPhase::Stopped,
+        "a reply computed before an erase is closed, not kept"
+    );
+    assert!(
+        messages(&events).is_empty(),
+        "nothing is written back into a conversation that was erased"
+    );
+    let page = harness
+        .kernel
+        .list_history(Some(&CompanionId::from(COMPANION)), None, 10)
+        .await
+        .expect("history");
+    assert_eq!(
+        page.messages.len(),
+        1,
+        "only the person's own message stays"
+    );
+}
+
+#[tokio::test]
+async fn a_quick_reply_that_fails_fast_does_not_stall_the_reply() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
+        Step::Fail("the quick model fell over"),
+        Step::Text(vec!["本題です"]),
+    ]));
+    let mut harness = Harness::start(provider.clone()).await;
+    harness
+        .kernel
+        .put_model_assignments(vec![
+            assignment("language", "test-model"),
+            assignment("dialogue.quick_reply", "test-model"),
+        ])
+        .await
+        .expect("the quick reply slot is assigned");
+
+    let started = std::time::Instant::now();
+    let events = harness.exchange("やあ").await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "a quick reply that fails before its first token never holds the main reply: {elapsed:?}"
+    );
+    assert_eq!(ending(&events).0, TurnPhase::Completed);
+    assert_eq!(
+        messages(&events)[0].text,
+        "本題です",
+        "the main reply answers at once instead of after the budget"
+    );
+}
+
+#[tokio::test]
+async fn the_provider_reported_cost_reaches_the_usage_counters() {
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake")
+            .reporting_cost(0.0125, true)
+            .with_script(vec![Step::Text(vec!["はい"])]),
+    );
+    let mut harness = Harness::start(provider).await;
+    harness.exchange("やあ").await;
+
+    let usage = harness.kernel.query_usage(None, None).await.expect("usage");
+    assert_eq!(usage.len(), 1);
+    assert_eq!(
+        usage[0].cost_usd,
+        Some(0.0125),
+        "the cost the provider reported is kept, not replaced with nothing"
+    );
+    assert!(
+        usage[0].cost_is_estimate,
+        "an estimate is still known to be one"
+    );
+}

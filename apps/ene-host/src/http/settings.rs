@@ -14,7 +14,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
-use ene_domain::id::{CompanionId, ConnectionId, PluginId};
+use ene_domain::id::{ConnectionId, PluginId};
 use ene_host_kernel::models::{StoredConnection, StoredModelAssignment};
 use ene_host_kernel::{PluginConfig, plugins::KIND_PLUGIN_STATE};
 use ene_protocol::control::ConnectionCheckView;
@@ -28,6 +28,9 @@ use std::sync::Arc;
 
 /// `PUT /v1/connections/{id}`: save a connection and its key in one request.
 /// The key moves to the secret store and never into the record.
+///
+/// An update that carries no `api_key` keeps the secret slot the connection
+/// already had, so changing a display name never strands the stored key.
 pub async fn put_connection(
     State(state): State<Arc<HostState>>,
     Path(connection_id): Path<ConnectionId>,
@@ -48,10 +51,12 @@ pub async fn put_connection(
         .get("endpoint")
         .and_then(|value| value.as_str())
         .map(str::to_owned);
-    let secret_slot = secret
-        .as_ref()
-        .map(|_| format!("connection.{connection_id}.api_key"));
-    let connection = StoredConnection {
+    let secret_slot = match (&secret, request.revision) {
+        (Some(_), _) => Some(secret_slot_of(&connection_id)),
+        (None, revision) if revision > 0 => stored_secret_slot(&state, &connection_id).await?,
+        (None, _) => None,
+    };
+    let mut connection = StoredConnection {
         id: connection_id,
         adapter,
         label: request.display_name.trim().to_owned(),
@@ -60,12 +65,34 @@ pub async fn put_connection(
         settings: settings.into_iter().collect(),
         is_local: false,
     };
+    connection.is_local = ene_host_kernel::models::is_local_connection(&connection);
     state
         .kernel
         .put_connection(connection, secret.as_deref(), request.revision)
         .await?;
     state.bump_host_version();
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The secret-store account a connection's API key lives under.
+fn secret_slot_of(connection_id: &ConnectionId) -> String {
+    format!("connection.{connection_id}.api_key")
+}
+
+/// The secret slot a stored connection already points at, so an update that
+/// carries no new key leaves the one on disk reachable.
+async fn stored_secret_slot(
+    state: &HostState,
+    connection_id: &ConnectionId,
+) -> ApiResult<Option<String>> {
+    let stored = state
+        .store
+        .get_record::<StoredConnection>(
+            ene_host_kernel::models::KIND_CONNECTION,
+            connection_id.as_str(),
+        )
+        .await?;
+    Ok(stored.and_then(|record| record.value.secret_slot))
 }
 
 /// `DELETE /v1/connections/{id}`: remove a connection and its secret.
@@ -205,14 +232,17 @@ pub async fn plugin_action(
 }
 
 /// `DELETE /v1/plugins/{id}/data`: erase what a plugin stored about the
-/// conversation, keeping its settings.
+/// conversation, keeping its settings. With `?companion_id=` only that
+/// companion's data is announced.
 pub async fn erase_plugin_data(
     State(state): State<Arc<HostState>>,
     Path(plugin_id): Path<PluginId>,
     Query(query): Query<CompanionQuery>,
 ) -> ApiResult<StatusCode> {
-    let _scoped: Option<&CompanionId> = query.companion_id.as_ref();
-    state.kernel.erase_plugin_data(&plugin_id).await?;
+    state
+        .kernel
+        .erase_plugin_data(&plugin_id, query.companion_id.as_ref())
+        .await?;
     state.bump_host_version();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -283,6 +313,7 @@ pub use crate::state::KIND_CONNECTION_CHECK;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ene_domain::id::CompanionId;
 
     #[test]
     fn a_usage_row_keeps_its_counters_and_its_cost_kind() {

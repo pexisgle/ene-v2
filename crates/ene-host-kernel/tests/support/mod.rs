@@ -119,6 +119,10 @@ pub struct FakePlugin {
     pub seen_calls: Mutex<Vec<FrozenCall>>,
     /// The stimuli an `on_stimulus` hook was shown.
     pub seen_stimuli: Mutex<Vec<Stimulus>>,
+    /// The erase announcements an `on_history_erased` hook was shown.
+    pub seen_erasures: Mutex<Vec<ene_plugin_abi::hooks::OnHistoryErasedInput>>,
+    /// The cost the provider reports in its `TokenUsage`, when it reports one.
+    cost: Option<(f64, bool)>,
     stimulus_replies: Mutex<VecDeque<OnStimulusOutput>>,
     before_tool_replies: Mutex<VecDeque<BeforeToolOutput>>,
     contributions: Mutex<VecDeque<PromptContribution>>,
@@ -140,6 +144,8 @@ impl FakePlugin {
             requests: Mutex::new(Vec::new()),
             seen_calls: Mutex::new(Vec::new()),
             seen_stimuli: Mutex::new(Vec::new()),
+            seen_erasures: Mutex::new(Vec::new()),
+            cost: None,
             stimulus_replies: Mutex::new(VecDeque::new()),
             before_tool_replies: Mutex::new(VecDeque::new()),
             contributions: Mutex::new(VecDeque::new()),
@@ -207,6 +213,12 @@ impl FakePlugin {
 
     pub fn failing_hooks(mut self) -> Self {
         self.fail_hooks = true;
+        self
+    }
+
+    /// Reports a per-call cost in the `TokenUsage` of every answer.
+    pub fn reporting_cost(mut self, cost_usd: f64, is_estimate: bool) -> Self {
+        self.cost = Some((cost_usd, is_estimate));
         self
     }
 
@@ -347,7 +359,10 @@ impl HostPlugin for FakePlugin {
                 HookInput::AfterTool(_) => Ok(HookOutput::AfterTool),
                 HookInput::OnCompact(_) => Ok(HookOutput::OnCompact),
                 HookInput::OnAction(_) => Ok(HookOutput::OnAction(json!({ "ok": true }))),
-                HookInput::OnHistoryErased(_) => Ok(HookOutput::OnHistoryErased),
+                HookInput::OnHistoryErased(input) => {
+                    self.seen_erasures.lock().expect("erasures").push(input);
+                    Ok(HookOutput::OnHistoryErased)
+                }
                 HookInput::OnCompanionDeleted(_) => Ok(HookOutput::OnCompanionDeleted),
             }
         })
@@ -421,8 +436,8 @@ impl HostPlugin for FakePlugin {
                 input_tokens: 21,
                 cached_input_tokens: 5,
                 output_tokens: 8,
-                cost_usd: None,
-                cost_is_estimate: false,
+                cost_usd: self.cost.map(|(cost, _)| cost),
+                cost_is_estimate: self.cost.is_some_and(|(_, estimate)| estimate),
             });
             match self.next_step() {
                 Step::Text(pieces) => {
@@ -632,8 +647,13 @@ pub fn profile() -> Profile {
 
 /// The companion one test needs.
 pub fn companion() -> NewCompanion {
+    companion_named(COMPANION)
+}
+
+/// One more companion, when a test needs two of them.
+pub fn companion_named(id: &str) -> NewCompanion {
     NewCompanion {
-        id: CompanionId::from(COMPANION),
+        id: CompanionId::from(id),
         avatar_sha256: None,
         profile: profile(),
         voices_json: "[]".to_owned(),

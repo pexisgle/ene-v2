@@ -13,25 +13,26 @@ use crate::{
     clock::now_iso8601,
     error::{KernelError, KernelResult},
     models::{LanguageCall, ResolvedModel, SLOT_LANGUAGE, SLOT_QUICK_REPLY},
+    plugins::BeforeToolDecision,
     prompt::{DialoguePrompt, PresenceView, PromptContext, build_dialogue_messages},
     state::{ActiveTurn, DeltaPhase, KernelEvent, TurnFailure, TurnPhase},
 };
 use ene_domain::{
     expression::{ExpressionParser, ParsedChunk},
-    id::{ClientId, CompanionId, MessageId, PluginId, TurnId, UtteranceId},
-    safety::{CallScope, CallTarget, FrozenCall},
+    id::{ClientId, CompanionId, MessageId, PluginId, TurnId, UtteranceId, WorkSessionId},
+    safety::{CallScope, CallTarget, FrozenCall, ToolApprovalContext},
     speech::SpeechGuide,
     types::{
         BodyCatalog, LocalizedText, Modality, ModelPriority, Risk, SpeakerKind, ToolDef,
-        ToolExposure,
+        ToolExposure, WorkOrigin,
     },
 };
 use ene_plugin_abi::{
     hooks::{AfterToolInput, ToolCallOutput},
     host::LanguageDeltaSink,
     model::{
-        ChatMessage, ChatRole, LanguageDelta, MessagePart, ModelToolCall, ReasoningDepth,
-        ToolChoice,
+        ChatMessage, ChatRole, LanguageDelta, LanguageResponse, MessagePart, ModelToolCall,
+        ReasoningDepth, ToolChoice,
     },
 };
 use ene_store::{
@@ -42,13 +43,16 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::sync::Semaphore;
+use tokio::{
+    sync::Semaphore,
+    task::{JoinError, JoinHandle},
+};
 use tokio_util::sync::CancellationToken;
 
 /// How much raw history one turn is shown when no turn was recorded yet.
@@ -101,6 +105,9 @@ struct PreparedTurn {
     /// labelled with a speaker name.
     shared_presence: bool,
     tools: Vec<ToolDef>,
+    /// The plugin that owns each `head_pinned` tool, fixed before the turn so a
+    /// tool call is frozen against the receiver the hooks will see.
+    pinned_owners: BTreeMap<String, PluginId>,
     static_prefixes: Vec<(PluginId, String)>,
     dynamic_tails: Vec<(PluginId, String)>,
 }
@@ -125,6 +132,11 @@ struct TurnContext<'a> {
     prepared: &'a PreparedTurn,
     state: &'a Arc<Mutex<StreamState>>,
     turn_id: &'a TurnId,
+    /// The token that stops this turn.
+    cancel: &'a CancellationToken,
+    /// The conversation generation this turn reads, so a reply computed over a
+    /// history that was erased meanwhile is never written back.
+    erase_generation: u64,
 }
 
 impl TurnContext<'_> {
@@ -134,6 +146,16 @@ impl TurnContext<'_> {
 
     fn spoken(&self) -> String {
         self.state.lock().display.clone()
+    }
+
+    /// Whether this turn was stopped, so its reply must not be kept.
+    fn stopped(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Whether an erase landed while this turn was answering.
+    fn erased_since_start(&self, inner: &KernelInner) -> bool {
+        inner.erase_generation() != self.erase_generation
     }
 }
 
@@ -145,6 +167,9 @@ pub(crate) async fn run_turn(
     cancel: CancellationToken,
 ) {
     open_record(&inner, &plan, &turn_id).await;
+    // The history this turn reads, so an erase that lands while it answers can
+    // be told apart from the store it would otherwise write into.
+    let erase_generation = inner.erase_generation();
     let presence_epoch = plan.presence_epoch;
     let started = inner.with_state(|state| {
         state.begin_turn(ActiveTurn {
@@ -176,6 +201,8 @@ pub(crate) async fn run_turn(
         prepared: &prepared,
         state: &state,
         turn_id: &turn_id,
+        cancel: &cancel,
+        erase_generation,
     };
 
     let quick_note = match quick_reply(&inner, &context, &cancel).await {
@@ -329,6 +356,7 @@ async fn prepare(
         recent_summary: summary.clone(),
     };
     let (static_prefixes, dynamic_tails) = inner.plugins.run_before_turn(&input, cancel).await;
+    let (tools, pinned_owners) = head_tools(inner);
     Ok(PreparedTurn {
         companion,
         summary,
@@ -339,7 +367,8 @@ async fn prepare(
         speech: SpeechGuide::default(),
         audio_output,
         shared_presence,
-        tools: head_tools(inner),
+        tools,
+        pinned_owners,
         static_prefixes,
         dynamic_tails,
     })
@@ -425,17 +454,16 @@ fn drop_dangling_tool_calls(messages: &mut Vec<ChatMessage>) {
     messages.retain(|message| !message.parts.is_empty());
 }
 
-/// The tools the head keeps: the built-in search and the approved pinned ones.
-fn head_tools(inner: &Arc<KernelInner>) -> Vec<ToolDef> {
+/// The tools the head keeps: the built-in search and the approved pinned ones,
+/// with the plugin that owns each pinned one.
+fn head_tools(inner: &Arc<KernelInner>) -> (Vec<ToolDef>, BTreeMap<String, PluginId>) {
     let mut tools = vec![session_search_tool()];
-    tools.extend(
-        inner
-            .plugins
-            .head_pinned_tools()
-            .into_iter()
-            .map(|(_, tool)| tool),
-    );
-    tools
+    let mut owners = BTreeMap::new();
+    for (plugin_id, tool) in inner.plugins.head_pinned_tools() {
+        owners.insert(tool.name.clone(), plugin_id);
+        tools.push(tool);
+    }
+    (tools, owners)
 }
 
 fn session_search_tool() -> ToolDef {
@@ -595,6 +623,91 @@ async fn quick_reply(
     inner.emit_all(phase);
 
     let first_text = Arc::new(Semaphore::new(0));
+    let (mut request, quick_cancel) = spawn_quick_reply(inner, context, first_text.clone());
+    // A call that settles on its own is never waited on: the person either heard
+    // it, or the main reply starts at once instead of holding the turn for the
+    // whole budget.
+    let start = quick_start(&first_text, &mut request, QUICK_REPLY_TTFT_MS).await;
+    let early = matches!(start, QuickStart::Settled(_)) && context.spoken().trim().is_empty();
+    let outcome = match start {
+        QuickStart::Settled(result) => result,
+        QuickStart::Spoke => request.await,
+        QuickStart::Expired => {
+            // The first token came too late: the QuickReply is skipped entirely.
+            quick_cancel.cancel();
+            request.abort();
+            if cancel.is_cancelled() {
+                return Err(KernelError::timeout(
+                    "the turn was stopped before the quick reply spoke",
+                ));
+            }
+            return Ok(None);
+        }
+    };
+    match outcome {
+        Ok(Ok(_)) => {}
+        // A QuickReply that failed before it spoke costs the person nothing but
+        // the silence it was meant to fill, so the main reply goes ahead.
+        Ok(Err(error)) if early || error.reason == ene_domain::types::ErrorReason::Timeout => {
+            return Ok(None);
+        }
+        Ok(Err(error)) => return Err(error),
+        Err(_) if early => return Ok(None),
+        Err(error) => {
+            return Err(KernelError::internal(format!(
+                "the quick reply was lost: {error}"
+            )));
+        }
+    }
+    if context.spoken().trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(QUICK_REPLY_HANDOFF.to_owned()))
+}
+
+/// Where a QuickReply got to before the main reply had to start.
+enum QuickStart {
+    /// Its first token reached the person.
+    Spoke,
+    /// The call ended by itself, before or after its first token.
+    Settled(QuickSettlement),
+    /// The budget ran out with nothing heard.
+    Expired,
+}
+
+/// The result of a QuickReply call that ended by itself.
+type QuickSettlement = Result<KernelResult<LanguageResponse>, JoinError>;
+
+/// Waits for the first token, the call settling, or the budget, whichever comes
+/// first: a call that answers with nothing must not hold the turn.
+async fn quick_start(
+    first_text: &Semaphore,
+    request: &mut JoinHandle<KernelResult<LanguageResponse>>,
+    budget_ms: u64,
+) -> QuickStart {
+    let budget = tokio::time::sleep(std::time::Duration::from_millis(budget_ms));
+    tokio::pin!(budget);
+    tokio::select! {
+        permit = first_text.acquire() => match permit {
+            Ok(_) => QuickStart::Spoke,
+            Err(_) => QuickStart::Expired,
+        },
+        result = request => QuickStart::Settled(result),
+        () = &mut budget => QuickStart::Expired,
+    }
+}
+
+/// Starts one QuickReply call, and answers the handle and the token that stops
+/// it.
+fn spawn_quick_reply(
+    inner: &Arc<KernelInner>,
+    context: &TurnContext<'_>,
+    first_text: Arc<Semaphore>,
+) -> (
+    JoinHandle<KernelResult<LanguageResponse>>,
+    CancellationToken,
+) {
+    let plan = context.plan;
     let sink = Arc::new(TurnSink {
         inner: inner.clone(),
         state: context.state.clone(),
@@ -602,7 +715,7 @@ async fn quick_reply(
         companion_id: plan.companion_id.clone(),
         phase: DeltaPhase::QuickReply,
         audio_output: context.prepared.audio_output,
-        first_text: Some(first_text.clone()),
+        first_text: Some(first_text),
         seen_text: AtomicBool::new(false),
     });
     let now = now_iso8601();
@@ -611,7 +724,7 @@ async fn quick_reply(
         &prompt_context(context.prepared, None),
         &plan.text,
     );
-    let quick_cancel = cancel.child_token();
+    let quick_cancel = context.cancel.child_token();
     let task_cancel = quick_cancel.clone();
     let router = inner.router.clone();
     let companion_id = plan.companion_id.clone();
@@ -635,34 +748,7 @@ async fn quick_reply(
             )
             .await
     });
-    let budget = tokio::time::sleep(std::time::Duration::from_millis(QUICK_REPLY_TTFT_MS));
-    tokio::pin!(budget);
-    let spoke = tokio::select! {
-        permit = first_text.acquire() => permit.is_ok(),
-        () = &mut budget => false,
-    };
-    if !spoke {
-        // The first token came too late: the QuickReply is skipped entirely.
-        quick_cancel.cancel();
-        request.abort();
-        return Ok(None);
-    }
-    match request.await {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) if error.reason == ene_domain::types::ErrorReason::Timeout => {
-            return Ok(None);
-        }
-        Ok(Err(error)) => return Err(error),
-        Err(error) => {
-            return Err(KernelError::internal(format!(
-                "the quick reply was lost: {error}"
-            )));
-        }
-    }
-    if context.spoken().trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(QUICK_REPLY_HANDOFF.to_owned()))
+    (request, quick_cancel)
 }
 
 /// Streams the reply, running internal tools until the model answers in words.
@@ -775,7 +861,12 @@ async fn stream_reply(
     Ok(runs)
 }
 
-/// Runs one internal tool call and audits it.
+/// Runs one internal tool call, screened by the safety pipeline, and audits it.
+///
+/// The call is frozen before anything runs, so the tool, arguments, scope and
+/// receiver the hooks approve are exactly what executes. A `head_pinned` tool
+/// never runs on its own: a `Deny` is final, and a `Suspend` cannot park the
+/// head, which keeps the dialogue unblocked.
 async fn run_tool(
     inner: &Arc<KernelInner>,
     context: &TurnContext<'_>,
@@ -786,41 +877,25 @@ async fn run_tool(
     let scope = CallScope::DialogueTurn {
         turn_id: context.turn_id.clone(),
     };
-    let pinned = context
-        .prepared
-        .tools
-        .iter()
-        .any(|tool| tool.name == call.name);
-    let (target, outcome) = if call.name == SESSION_SEARCH {
-        let output = match session_search(inner, context.plan, &call.arguments).await {
-            Ok(text) => ToolCallOutput {
-                text,
-                is_error: false,
-                blob_ids: Vec::new(),
-            },
-            Err(error) => failed(&error),
-        };
-        (CallTarget::Core, output)
-    } else if pinned {
-        match inner
-            .plugins
-            .call_tool(
-                &call.name,
-                call.arguments.clone(),
-                Some(scope.clone()),
-                cancel,
-            )
-            .await
-        {
-            Ok((plugin_id, output)) => (CallTarget::Plugin { plugin_id }, output),
-            Err(error) => (CallTarget::Core, failed(&error)),
-        }
-    } else {
-        let error =
-            KernelError::not_found(format!("`{}` is not a tool the head may call", call.name));
-        (CallTarget::Core, failed(&error))
+    let owner = context.prepared.pinned_owners.get(&call.name).cloned();
+    let target = match &owner {
+        Some(plugin_id) => CallTarget::Plugin {
+            plugin_id: plugin_id.clone(),
+        },
+        None => CallTarget::Core,
     };
     let frozen = FrozenCall::new(target, call.name.clone(), call.arguments.clone(), scope);
+    let outcome = match &owner {
+        Some(_) => {
+            let approval = dialogue_approval(context.plan);
+            pinned_call(inner, call, &frozen, &approval, cancel).await
+        }
+        None if call.name == SESSION_SEARCH => core_call(inner, context, call).await,
+        None => failed(&KernelError::not_found(format!(
+            "`{}` is not a tool the head may call",
+            call.name
+        ))),
+    };
     inner
         .plugins
         .run_after_tool(
@@ -834,6 +909,80 @@ async fn run_tool(
         )
         .await;
     outcome
+}
+
+/// The read-only context a `head_pinned` tool's hooks are shown. The head runs no
+/// work session, so the goal is what the person just asked for.
+fn dialogue_approval(plan: &TurnPlan) -> ToolApprovalContext {
+    ToolApprovalContext {
+        work_session_id: WorkSessionId::new_uuid(),
+        goal: plan.text.clone(),
+        origin: WorkOrigin::User,
+        recent_observation_text: None,
+        recent_blob_ids: Vec::new(),
+    }
+}
+
+/// Runs one `head_pinned` plugin tool only after the `before_tool` chain let it
+/// through, so the veto and fail-closed invariants also hold for the head.
+async fn pinned_call(
+    inner: &Arc<KernelInner>,
+    call: &ModelToolCall,
+    frozen: &FrozenCall,
+    approval: &ToolApprovalContext,
+    cancel: &CancellationToken,
+) -> ToolCallOutput {
+    match inner
+        .plugins
+        .run_before_tool(frozen, approval, cancel)
+        .await
+    {
+        BeforeToolDecision::Allow => {
+            match inner
+                .plugins
+                .call_tool(
+                    &call.name,
+                    call.arguments.clone(),
+                    Some(frozen.scope().clone()),
+                    cancel,
+                )
+                .await
+            {
+                Ok((_, output)) => output,
+                Err(error) => failed(&error),
+            }
+        }
+        BeforeToolDecision::Deny(reason) => ToolCallOutput {
+            text: reason,
+            is_error: true,
+            blob_ids: Vec::new(),
+        },
+        BeforeToolDecision::Suspend { .. } => ToolCallOutput {
+            text: format!(
+                "`{}` は人の確認が要るため、ここでは実行していません。確認は作業セッションで行ってください。",
+                frozen.tool_name()
+            ),
+            is_error: true,
+            blob_ids: Vec::new(),
+        },
+    }
+}
+
+/// Runs one of the kernel's own tools.
+async fn core_call(
+    inner: &Arc<KernelInner>,
+    context: &TurnContext<'_>,
+    call: &ModelToolCall,
+) -> ToolCallOutput {
+    let output = session_search(inner, context.plan, &call.arguments).await;
+    match output {
+        Ok(text) => ToolCallOutput {
+            text,
+            is_error: false,
+            blob_ids: Vec::new(),
+        },
+        Err(error) => failed(&error),
+    }
 }
 
 fn failed(error: &KernelError) -> ToolCallOutput {
@@ -875,7 +1024,15 @@ async fn session_search(
 }
 
 /// Saves the reply, tells the clients, and lets compaction run behind it.
+///
+/// A turn the person stopped, or one whose history was erased while it spoke,
+/// is closed as stopped without saving: the reply belongs to a conversation that
+/// is no longer there.
 async fn complete(inner: Arc<KernelInner>, context: &TurnContext<'_>, runs: Vec<ToolRun>) {
+    if context.erased_since_start(&inner) || context.stopped() {
+        close_unsaved(&inner, context).await;
+        return;
+    }
     let (text, silent) = {
         let state = context.state.lock();
         (state.display.clone(), state.parser.is_silent())
@@ -895,6 +1052,23 @@ async fn complete(inner: Arc<KernelInner>, context: &TurnContext<'_>, runs: Vec<
     close_record(&inner, context.turn_id, TurnPhase::Completed, None).await;
     inner.finish_turn(context.turn_id);
     crate::compact::spawn_if_needed(inner, context.plan.companion_id.clone());
+}
+
+/// Closes a turn whose reply must not be kept, without saving anything and
+/// without letting a compaction run over a history that is gone.
+async fn close_unsaved(inner: &Arc<KernelInner>, context: &TurnContext<'_>) {
+    tracing::info!(
+        companion = %context.plan.companion_id,
+        "the reply was dropped because the turn was stopped, or its history was erased while it was written"
+    );
+    inner.emit(KernelEvent::TurnState {
+        companion_id: context.plan.companion_id.clone(),
+        turn_id: context.turn_id.clone(),
+        phase: TurnPhase::Stopped,
+        failure: None,
+    });
+    close_record(inner, context.turn_id, TurnPhase::Stopped, None).await;
+    inner.finish_turn(context.turn_id);
 }
 
 async fn save_reply(

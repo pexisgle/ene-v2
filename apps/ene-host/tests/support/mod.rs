@@ -180,6 +180,8 @@ pub struct MockModel {
     pub base_url: String,
     /// Every request body the model received, in order.
     pub requests: Arc<Mutex<Vec<Value>>>,
+    /// The bearer token every `/v1/models` call carried, in order.
+    pub keys: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 /// The answer the mock model streams: one body expression tag, then the words.
@@ -213,6 +215,8 @@ impl MockModel {
     pub async fn start() -> anyhow::Result<Self> {
         let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
+        let keys: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_keys = keys.clone();
         let router = Router::new()
             .route(
                 "/v1/chat/completions",
@@ -233,17 +237,23 @@ impl MockModel {
                     }
                 }),
             )
-            .fallback(|uri: axum::http::Uri| async move {
-                if uri.path() == "/v1/models" {
-                    return (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        MODELS,
-                    )
-                        .into_response();
+            .fallback(move |uri: axum::http::Uri, headers: HeaderMap| {
+                let recorded_keys = recorded_keys.clone();
+                async move {
+                    if uri.path() == "/v1/models" {
+                        if let Ok(mut held) = recorded_keys.lock() {
+                            held.push(bearer_token(&headers));
+                        }
+                        return (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            MODELS,
+                        )
+                            .into_response();
+                    }
+                    eprintln!("the mock model was asked for {}", uri.path());
+                    StatusCode::NOT_FOUND.into_response()
                 }
-                eprintln!("the mock model was asked for {}", uri.path());
-                StatusCode::NOT_FOUND.into_response()
             });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -255,6 +265,7 @@ impl MockModel {
         Ok(Self {
             base_url: format!("http://{addr}"),
             requests,
+            keys,
         })
     }
 
@@ -262,6 +273,24 @@ impl MockModel {
     pub fn calls(&self) -> usize {
         self.requests.lock().map_or(0, |held| held.len())
     }
+
+    /// The bearer token the last `/v1/models` call carried, if any.
+    pub fn last_key(&self) -> Option<String> {
+        self.keys
+            .lock()
+            .ok()
+            .and_then(|held| held.last().cloned().flatten())
+    }
+}
+
+/// The bearer token an incoming request carried, without its scheme.
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::to_owned)
 }
 
 /// One frame a raw WebSocket client read.

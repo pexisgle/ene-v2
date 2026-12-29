@@ -79,11 +79,19 @@ pub async fn list_clients(
 
 /// `DELETE /v1/clients/{client_id}`: revoke a device's token. Revoking an
 /// unknown device is not an error.
+///
+/// A revoked device loses its open sockets at once: its Control WS is closed
+/// here and its Voice WS follows, so the token cannot outlive the revocation
+/// on a connection that is already open.
 pub async fn revoke_client(
     State(state): State<Arc<HostState>>,
     Path(client_id): Path<ClientId>,
 ) -> ApiResult<StatusCode> {
     state.auth.revoke_client(&client_id).await?;
+    state.connections.close(&client_id);
+    if let Err(error) = state.kernel.disconnect_client(&client_id).await {
+        tracing::debug!(%error, client = %client_id, "the revoked device was already gone");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

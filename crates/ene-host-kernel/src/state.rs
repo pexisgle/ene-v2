@@ -20,6 +20,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 /// How many resumed events the ring keeps before it asks for a snapshot.
 pub const EVENT_RING_CAPACITY: usize = 512;
+/// How many client messages are kept for a resend, so a host that runs for weeks
+/// never grows its memory with the messages it has already answered.
+pub const MAX_REMEMBERED_UTTERANCES: usize = 1_024;
 
 /// What one connected client declares about its `presence` role.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -270,7 +273,9 @@ pub struct CoreState {
     residency: BTreeMap<CompanionId, CompanionResidency>,
     voice_floor_client_id: Option<ClientId>,
     active_turns: BTreeMap<TurnId, ActiveTurn>,
-    utterances: BTreeMap<String, UtteranceId>,
+    /// The client message each utterance id answers, oldest first, so a resend
+    /// is recognised while the binding stays bounded.
+    utterances: VecDeque<(String, UtteranceId)>,
     event_seq: u64,
     event_ring: VecDeque<SequencedEvent>,
 }
@@ -285,7 +290,7 @@ impl CoreState {
             residency: BTreeMap::new(),
             voice_floor_client_id: None,
             active_turns: BTreeMap::new(),
-            utterances: BTreeMap::new(),
+            utterances: VecDeque::new(),
             event_seq: 0,
             event_ring: VecDeque::new(),
         }
@@ -636,15 +641,22 @@ impl CoreState {
     }
 
     /// Records which turn answers one client message, so a resend is accepted
-    /// once and the same utterance id comes back.
+    /// once and the same utterance id comes back. The oldest binding is dropped
+    /// once the queue is full: a resend that arrives after a thousand further
+    /// messages is a new utterance anyway.
     pub fn remember_utterance(&mut self, client_msg_id: &str, utterance_id: &UtteranceId) {
+        if self.utterances.len() == MAX_REMEMBERED_UTTERANCES {
+            self.utterances.pop_front();
+        }
         self.utterances
-            .insert(client_msg_id.to_owned(), utterance_id.clone());
+            .push_back((client_msg_id.to_owned(), utterance_id.clone()));
     }
 
     /// The utterance one client message already started.
     pub fn utterance(&self, client_msg_id: &str) -> Option<&UtteranceId> {
-        self.utterances.get(client_msg_id)
+        self.utterances
+            .iter()
+            .find_map(|(id, utterance_id)| (id == client_msg_id).then_some(utterance_id))
     }
 
     /// Registers a turn that is starting.
@@ -1242,5 +1254,29 @@ mod tests {
         state.remember_utterance("client-1", &utterance);
         assert_eq!(state.utterance("client-1"), Some(&utterance));
         assert_eq!(state.utterance("client-2"), None);
+    }
+
+    #[test]
+    fn the_client_message_index_stays_bounded() {
+        let mut state = CoreState::new("s");
+        for index in 0..MAX_REMEMBERED_UTTERANCES + 10 {
+            state.remember_utterance(&format!("client-{index}"), &UtteranceId::new_uuid());
+        }
+        assert_eq!(
+            state.utterances.len(),
+            MAX_REMEMBERED_UTTERANCES,
+            "a host that runs for weeks never grows this map without end"
+        );
+        assert_eq!(
+            state.utterance("client-0"),
+            None,
+            "the oldest binding is evicted first"
+        );
+        assert!(
+            state
+                .utterance(&format!("client-{}", MAX_REMEMBERED_UTTERANCES + 9))
+                .is_some(),
+            "the newest binding is always remembered"
+        );
     }
 }

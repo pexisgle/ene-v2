@@ -26,7 +26,7 @@ use ene_protocol::control::{
 };
 use ene_store::timeline::StoredMessage;
 use parking_lot::RwLock;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
@@ -34,6 +34,13 @@ use tokio_util::sync::CancellationToken;
 
 /// The `records` kind one connection check is kept under.
 pub const KIND_CONNECTION_CHECK: &str = "connection_check";
+
+/// How many sockets may sit in the `hello` handshake at once.
+pub const MAX_PENDING_HANDSHAKES: usize = 32;
+
+/// How many utterances the host remembers, so `POST /v1/utterances/{id}/stop`
+/// can still find the message that started an old one without growing forever.
+pub const MAX_REMEMBERED_UTTERANCES: usize = 1_024;
 
 /// One open Control WS session.
 #[derive(Clone, Debug)]
@@ -89,6 +96,25 @@ impl Connections {
         }
     }
 
+    /// Forgets one session only while it is still the one `session_id` names.
+    ///
+    /// A session that closes after a newer connection of the same device took
+    /// its place must neither remove nor cancel that newer one, so the caller is
+    /// told whether it is still the current holder.
+    pub fn close_session(&self, client_id: &ClientId, session_id: &str) -> bool {
+        let mut open = self.open.write();
+        let current = open
+            .get(client_id)
+            .is_some_and(|connection| connection.session_id == session_id);
+        if !current {
+            return false;
+        }
+        if let Some(connection) = open.remove(client_id) {
+            connection.closed.cancel();
+        }
+        true
+    }
+
     /// Every open session that holds the `presence` role, in device order.
     pub fn presences(&self) -> Vec<Connection> {
         self.open
@@ -141,6 +167,39 @@ pub struct TurnView {
     pub buffered_text: String,
 }
 
+/// The bounded memory of which client message started which utterance.
+///
+/// A long-running host would otherwise keep one entry per sentence ever sent,
+/// so the oldest goes as the newest arrives.
+#[derive(Debug, Default)]
+struct Utterances {
+    by_id: BTreeMap<UtteranceId, String>,
+    order: VecDeque<UtteranceId>,
+}
+
+impl Utterances {
+    /// The client message id one utterance came from, while it is remembered.
+    fn get(&self, utterance_id: &UtteranceId) -> Option<String> {
+        self.by_id.get(utterance_id).cloned()
+    }
+
+    /// Remembers one utterance, forgetting the oldest once the map is full.
+    fn insert(&mut self, utterance_id: UtteranceId, client_message_id: String) {
+        if self
+            .by_id
+            .insert(utterance_id.clone(), client_message_id)
+            .is_none()
+        {
+            self.order.push_back(utterance_id);
+        }
+        while self.order.len() > MAX_REMEMBERED_UTTERANCES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.by_id.remove(&oldest);
+            }
+        }
+    }
+}
+
 /// Everything the transport layer shares.
 #[derive(Debug)]
 pub struct HostState {
@@ -158,11 +217,14 @@ pub struct HostState {
     pub guard: HostGuard,
     /// The Control WS sessions.
     pub connections: Connections,
+    /// Bounds how many sockets may wait for their `hello` at once, so an
+    /// unauthenticated flood cannot hold one task and one socket each.
+    pub handshakes: Arc<tokio::sync::Semaphore>,
     /// Cancelled when the host stops serving, so every open socket closes with
     /// `1012` (`docs/api.md` 3-1, `CLOSE_SERVICE_RESTART`).
     pub shutdown: CancellationToken,
     version: AtomicU64,
-    utterances: RwLock<BTreeMap<UtteranceId, String>>,
+    utterances: RwLock<Utterances>,
     turns: RwLock<BTreeMap<TurnId, TurnView>>,
     residency: RwLock<BTreeMap<CompanionId, ClientId>>,
 }
@@ -185,9 +247,10 @@ impl HostState {
             store,
             guard,
             connections: Connections::default(),
+            handshakes: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES)),
             shutdown,
             version: AtomicU64::new(1),
-            utterances: RwLock::new(BTreeMap::new()),
+            utterances: RwLock::new(Utterances::default()),
             turns: RwLock::new(BTreeMap::new()),
             residency: RwLock::new(BTreeMap::new()),
         }
@@ -211,9 +274,9 @@ impl HostState {
             .insert(utterance_id.clone(), client_message_id.to_owned());
     }
 
-    /// The client message id one utterance came from.
+    /// The client message id one utterance came from, while it is remembered.
     pub fn client_message_of(&self, utterance_id: &UtteranceId) -> Option<String> {
-        self.utterances.read().get(utterance_id).cloned()
+        self.utterances.read().get(utterance_id)
     }
 
     /// The presence one companion is currently on, if any.
@@ -700,5 +763,62 @@ mod tests {
         assert!(closed.is_cancelled());
         assert!(connections.presences().is_empty());
         assert_eq!(connections.voice_floor(), None);
+    }
+
+    #[test]
+    fn a_stale_session_closing_leaves_the_newer_one_intact() {
+        let connections = Connections::default();
+        let desk = ClientId::from("desk");
+        let _replaced = connections.open(Connection {
+            client_id: desk.clone(),
+            label: "Desk".to_owned(),
+            roles: vec![ClientRole::Presence],
+            session_id: "sess_1".to_owned(),
+            audio_output: true,
+            closed: CancellationToken::new(),
+        });
+        let newer = connections.open(Connection {
+            client_id: desk.clone(),
+            label: "Desk".to_owned(),
+            roles: vec![ClientRole::Presence],
+            session_id: "sess_2".to_owned(),
+            audio_output: true,
+            closed: CancellationToken::new(),
+        });
+
+        assert!(
+            !connections.close_session(&desk, "sess_1"),
+            "the session that was replaced may not unregister the device"
+        );
+        assert!(!newer.is_cancelled(), "the newer session keeps its socket");
+        assert!(connections.linked(&desk, "sess_2").is_some());
+
+        assert!(connections.close_session(&desk, "sess_2"));
+        assert!(newer.is_cancelled());
+        assert!(connections.get(&desk).is_none());
+    }
+
+    #[test]
+    fn the_remembered_utterances_stay_bounded() {
+        let mut utterances = Utterances::default();
+        let first = UtteranceId::new_uuid();
+        utterances.insert(first.clone(), "client_msg_0".to_owned());
+        for index in 1..=MAX_REMEMBERED_UTTERANCES + 8 {
+            utterances.insert(UtteranceId::new_uuid(), format!("client_msg_{index}"));
+        }
+        assert_eq!(
+            utterances.by_id.len(),
+            MAX_REMEMBERED_UTTERANCES,
+            "the memory stops growing"
+        );
+        assert_eq!(
+            utterances.by_id.len(),
+            utterances.order.len(),
+            "the order and the map never drift apart"
+        );
+        assert!(
+            utterances.get(&first).is_none(),
+            "the oldest utterance is forgotten first"
+        );
     }
 }

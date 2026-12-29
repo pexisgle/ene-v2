@@ -33,6 +33,7 @@ use rig_core::providers::gemini::GeminiConfig;
 use rig_core::providers::openai::wire::{Auth, Dialect, DimensionsField, OPENROUTER, Quirks};
 use rig_core::providers::openai::{OpenAIConfig, Route};
 use rig_core::providers::registry::ProviderConfig;
+use rig_core::schemars::Schema;
 use rig_core::streaming::{Item, StreamEvent};
 use serde_json::Value;
 use std::sync::Arc;
@@ -414,7 +415,21 @@ fn completion_request(request: &LanguageRequest) -> Result<CompletionRequest> {
     completion.foreign_reasoning = true;
     completion.max_tokens = request.max_tokens.map(u64::from);
     completion.temperature = request.temperature.map(f64::from);
+    completion.output_schema = output_schema(request)?;
     Ok(completion)
+}
+
+/// The structured-output schema a language request asks for, as the schema
+/// Rig constrains the answer to. A value that is not a JSON Schema (an
+/// object or a boolean) fails the call with a clear error rather than
+/// reaching a provider.
+fn output_schema(request: &LanguageRequest) -> Result<Option<Schema>> {
+    request
+        .output_schema
+        .clone()
+        .map(Schema::try_from)
+        .transpose()
+        .map_err(|error| anyhow!("the output schema is not a valid JSON Schema: {error}"))
 }
 
 /// The portable effort a named reasoning level maps to, when Rig has one.
@@ -987,4 +1002,59 @@ fn strip_wav(bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
 /// The samples an answer carries: a WAV's own, or raw PCM at the wire rate.
 fn pcm_of(bytes: &[u8]) -> (Vec<u8>, u32) {
     strip_wav(bytes).unwrap_or_else(|| (bytes.to_vec(), RAW_PCM_RATE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ene_plugin_abi::model::default_model_priority;
+    use serde_json::json;
+
+    /// A minimal language request of `text` to the fixture model.
+    fn language_request(text: &str) -> LanguageRequest {
+        LanguageRequest {
+            model: "fixture".to_owned(),
+            messages: vec![ChatMessage::user(text)],
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            output_schema: None,
+            reasoning: ReasoningDepth::Default,
+            max_tokens: None,
+            temperature: None,
+            priority: default_model_priority(),
+            local_only: false,
+        }
+    }
+
+    /// The completion request carries the output schema when one is set,
+    /// and none when it is not.
+    #[test]
+    fn completion_request_forwards_the_output_schema() -> Result<()> {
+        let schema = json!({
+            "type": "object",
+            "properties": { "answer": { "type": "string" } },
+            "required": ["answer"],
+        });
+        let mut with_schema = language_request("hi");
+        with_schema.output_schema = Some(schema.clone());
+        let completion = completion_request(&with_schema)?;
+        assert_eq!(
+            completion.output_schema.as_ref().map(Schema::as_value),
+            Some(&schema)
+        );
+
+        let completion = completion_request(&language_request("hi"))?;
+        assert!(completion.output_schema.is_none());
+        Ok(())
+    }
+
+    /// A value that is not a JSON Schema fails the call with a clear
+    /// error instead of reaching a provider.
+    #[test]
+    fn completion_request_rejects_an_invalid_output_schema() {
+        let mut request = language_request("hi");
+        request.output_schema = Some(json!("not a schema"));
+        let error = completion_request(&request).expect_err("a string is not a schema");
+        assert!(error.to_string().contains("output schema"), "{error}");
+    }
 }

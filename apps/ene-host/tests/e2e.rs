@@ -684,6 +684,63 @@ async fn reconnecting_the_same_device_closes_the_older_socket_with_4004() -> any
 }
 
 #[tokio::test]
+async fn revoking_a_connected_device_closes_its_control_socket() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let token = pair_device(&host, "phone", vec![ClientRole::Presence]).await?;
+    let mut socket = RawWs::connect(host.addr(), "/v1/ws/control", Some(&token)).await?;
+    socket
+        .send_text(
+            "{\"v\":1,\"type\":\"hello\",\"payload\":{\"client_id\":\"phone\",\
+             \"label\":\"raw\",\"presence\":{}}}",
+        )
+        .await?;
+    socket
+        .wait_for(|frame| matches!(frame, RawFrame::Text(text) if text.contains("welcome")))
+        .await?;
+
+    host.http.revoke_client(&ClientId::from("phone")).await?;
+
+    let close = socket
+        .wait_for(|frame| matches!(frame, RawFrame::Close(_)))
+        .await?;
+    match close {
+        RawFrame::Close(code) => ensure!(
+            code == 4004,
+            "a revoked device's socket closes at once, not {code}"
+        ),
+        other => bail!("expected a close frame, got {other:?}"),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_oversized_hello_closes_with_1009() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let mut socket =
+        RawWs::connect(host.addr(), "/v1/ws/control", Some(&host.host.local_token)).await?;
+
+    // A handshake frame the Control WS bound refuses before parsing it.
+    let filler = "x".repeat(ene_protocol::envelope::MAX_CONTROL_FRAME_BYTES);
+    socket
+        .send_text(&format!(
+            "{{\"v\":1,\"type\":\"hello\",\"payload\":{{\"client_id\":\"{LOCAL_CLIENT}\",\
+             \"label\":\"raw\",\"filler\":\"{filler}\"}}}}"
+        ))
+        .await?;
+    let close = socket
+        .wait_for(|frame| matches!(frame, RawFrame::Close(_)))
+        .await?;
+    match close {
+        RawFrame::Close(code) => ensure!(
+            code == 1009,
+            "a `hello` over 1 MiB closes with 1009, not {code}"
+        ),
+        other => bail!("expected a close frame, got {other:?}"),
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_frame_over_one_mebibyte_closes_with_1009() -> anyhow::Result<()> {
     let host = TestHost::start().await?;
     let mut socket =

@@ -147,8 +147,12 @@ impl KernelInner {
         cancel
     }
 
+    /// Forgets a turn that ended, on the running map and in the core state, so a
+    /// companion called afterwards is never handed the text of a turn that is
+    /// already over.
     pub(crate) fn finish_turn(&self, turn_id: &TurnId) {
         self.turns.lock().remove(turn_id);
+        self.with_state(|state| state.end_turn(turn_id));
     }
 
     /// Stops every turn the filter accepts and answers how many were stopped.
@@ -503,12 +507,13 @@ impl Kernel {
         delete_shared_messages: bool,
     ) -> KernelResult<()> {
         self.stop_turn(companion_id).await;
+        // A turn still finishing, and a summary being written, must not write
+        // into the data that is about to go: the generation moves first.
+        self.inner.bump_erase_generation();
         self.inner
             .store
             .delete_companion(companion_id, delete_shared_messages, &now_iso8601())
             .await?;
-        // A summary being written for the companion just now must not be saved.
-        self.inner.bump_erase_generation();
         self.inner
             .with_state(|state| state.forget_companion(companion_id));
         let unfinished = self
@@ -626,19 +631,37 @@ impl Kernel {
             .await
     }
 
-    /// Erases one plugin's own data and tells the plugin.
-    pub async fn erase_plugin_data(&self, plugin_id: &PluginId) -> KernelResult<()> {
-        self.inner.plugins.erase_data(plugin_id).await?;
+    /// Erases one plugin's own data and tells that plugin about it.
+    ///
+    /// With no companion, everything the plugin kept goes and it is told so with
+    /// `EraseScope::All`. With one, only that companion's conversation data is
+    /// announced: the plugin's KV and data directory have no companion column,
+    /// so wiping them would erase the other companions' data too.
+    pub async fn erase_plugin_data(
+        &self,
+        plugin_id: &PluginId,
+        companion_id: Option<&CompanionId>,
+    ) -> KernelResult<()> {
+        if !self.inner.plugins.knows(plugin_id) {
+            return Err(KernelError::not_found(format!("plugin {plugin_id}")));
+        }
+        let input = match companion_id {
+            Some(companion_id) => ene_plugin_abi::hooks::OnHistoryErasedInput {
+                scope: ene_plugin_abi::hooks::EraseScope::Conversation,
+                companion_id: Some(companion_id.clone()),
+            },
+            None => {
+                self.inner.plugins.erase_data(plugin_id).await?;
+                ene_plugin_abi::hooks::OnHistoryErasedInput {
+                    scope: ene_plugin_abi::hooks::EraseScope::All,
+                    companion_id: None,
+                }
+            }
+        };
         let unfinished = self
             .inner
             .plugins
-            .run_on_history_erased(
-                &ene_plugin_abi::hooks::OnHistoryErasedInput {
-                    scope: ene_plugin_abi::hooks::EraseScope::All,
-                    companion_id: None,
-                },
-                &CancellationToken::new(),
-            )
+            .run_on_history_erased_for(plugin_id, &input, &CancellationToken::new())
             .await;
         if unfinished.is_empty() {
             Ok(())
@@ -770,13 +793,13 @@ impl Kernel {
                 self.inner.stop_turns(|_| true);
             }
         }
+        // A compaction already running, and a reply that is still finishing,
+        // must not write back the history that was just erased.
+        self.inner.bump_erase_generation();
         self.inner
             .store
             .erase_conversation_history(companion_id)
             .await?;
-        // A compaction already running must not write a summary of the history
-        // that was just erased.
-        self.inner.bump_erase_generation();
         let unfinished = self
             .inner
             .plugins

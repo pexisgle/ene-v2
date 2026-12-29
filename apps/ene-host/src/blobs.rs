@@ -270,8 +270,15 @@ impl AvatarStore {
 }
 
 /// Whether `value` is 64 lowercase hex digits.
+///
+/// The alphabet is spelled out rather than left to `is_ascii_hexdigit`, which
+/// also accepts `A`-`F`: a digest is only ever written by `put` in lowercase, so
+/// Windows and Linux must agree that `ABCD…` names nothing.
 fn is_hex_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[cfg(test)]
@@ -353,5 +360,21 @@ mod tests {
         assert!(store.get(&"0".repeat(64)).is_err());
         assert!(store.get("not-a-digest").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_digest_is_lowercase_hex_only() {
+        assert!(is_hex_digest(&"a".repeat(64)));
+        assert!(is_hex_digest(&"0123456789abcdef".repeat(4)));
+        assert!(
+            !is_hex_digest(&"A".repeat(64)),
+            "uppercase hex names no avatar on any platform"
+        );
+        assert!(
+            !is_hex_digest(&format!("{}A", "0".repeat(63))),
+            "one uppercase digit is enough to refuse the name"
+        );
+        assert!(!is_hex_digest(&"a".repeat(63)));
+        assert!(!is_hex_digest(&"a".repeat(65)));
     }
 }

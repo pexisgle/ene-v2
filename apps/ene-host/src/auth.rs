@@ -466,6 +466,10 @@ impl AuthStore {
     /// Cancels an application; cancelling one that is gone is not an error.
     pub async fn cancel_pairing(&self, pairing_id: &str) -> ApiResult<()> {
         self.approved.lock().remove(pairing_id);
+        // An approval started by another process (the CLI) parks its token in
+        // an owner-only file; a cancellation takes it back, so a cancelled
+        // pairing never leaves a usable token on disk.
+        let _parked = self.take_parked_token(pairing_id);
         let Some((record, revision)) = self.maybe_pairing(pairing_id).await? else {
             return Ok(());
         };
@@ -705,10 +709,9 @@ fn is_loopback_authority(host: &str) -> bool {
         _ => host,
     };
     let name = name.trim_start_matches('[').trim_end_matches(']');
-    matches!(
-        name,
-        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "[::1]"
-    )
+    // `0.0.0.0` is deliberately absent: a browser that resolves a name to it
+    // ("0.0.0.0 Day") would otherwise reach this host as if it were loopback.
+    matches!(name, "localhost" | "127.0.0.1" | "::1")
 }
 
 /// Whether an origin is this machine: a loopback name with any port.
@@ -850,6 +853,38 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_cancelled_pairing_takes_its_parked_token_back() -> ApiResult<()> {
+        let runtime = tempfile::tempdir().expect("a runtime folder");
+        let auth = AuthStore::with_token_dir(
+            CoreStore::open_in_memory().await.expect("store"),
+            runtime.path(),
+        );
+        let created = auth
+            .create_pairing(&CreatePairingRequest {
+                client_id: client("laptop"),
+                label: "Laptop".to_owned(),
+                roles: vec![ClientRole::Presence],
+            })
+            .await?;
+        auth.approve_pairing(&created.pairing_id).await?;
+        let parked = runtime
+            .path()
+            .join("pairings")
+            .join(format!("{}.token", created.pairing_id));
+        assert!(
+            parked.exists(),
+            "an approval parks the token the device collects once"
+        );
+
+        auth.cancel_pairing(&created.pairing_id).await?;
+        assert!(
+            !parked.exists(),
+            "a cancelled pairing leaves no token file on disk"
+        );
+        Ok(())
+    }
+
     #[test]
     fn the_guard_keeps_loopback_and_listed_hosts_and_echoes_no_wildcard() {
         let guard = HostGuard::new(
@@ -861,10 +896,18 @@ mod tests {
         assert!(guard.accepts_host("[::1]:5173"));
         assert!(guard.accepts_host("my-pc.tailnet.ts.net"));
         assert!(!guard.accepts_host("evil.example.com"));
+        assert!(
+            !guard.accepts_host("0.0.0.0:8080"),
+            "a wildcard bind is not a loopback name"
+        );
 
         assert!(guard.accepts_origin("http://localhost:5173"));
         assert!(guard.accepts_origin("https://app.example.com"));
         assert!(!guard.accepts_origin("https://evil.example.com"));
+        assert!(
+            !guard.accepts_origin("http://0.0.0.0:5173"),
+            "a wildcard address is not a loopback origin"
+        );
         assert_eq!(
             guard.cors_origin(Some("https://app.example.com")),
             Some("https://app.example.com")

@@ -307,6 +307,10 @@ struct Counts {
     output_tokens: u64,
     audio_seconds: f64,
     tts_characters: u64,
+    /// The cost the provider reported for the call, when it reported one.
+    cost_usd: Option<f64>,
+    /// Whether that cost is an estimate rather than a billed amount.
+    cost_is_estimate: bool,
     /// The provider returned no usage, so the call is counted as unknown
     /// rather than guessed.
     unknown: bool,
@@ -319,6 +323,8 @@ impl Counts {
                 input_tokens: usage.input_tokens,
                 cached_input_tokens: usage.cached_input_tokens,
                 output_tokens: usage.output_tokens,
+                cost_usd: usage.cost_usd,
+                cost_is_estimate: usage.cost_is_estimate,
                 unknown: false,
                 ..Self::default()
             },
@@ -722,8 +728,8 @@ impl ModelRouter {
             output_tokens: counts.output_tokens,
             audio_seconds: counts.audio_seconds,
             tts_characters: counts.tts_characters,
-            cost_usd: None,
-            cost_is_estimate: false,
+            cost_usd: counts.cost_usd,
+            cost_is_estimate: counts.cost_is_estimate,
         };
         if let Err(error) = self.store.record_usage(&increment).await {
             // A lost counter must never cost the person their reply.

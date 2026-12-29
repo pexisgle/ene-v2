@@ -20,7 +20,7 @@ use ene_host::{HostConfig, HostServer};
 use ene_protocol::control::ModelAssignmentEntry;
 use ene_protocol::http::{
     CreatePairingRequest, HistoryQuery, PairingStatus, PluginActionRequest, PutCompanionRequest,
-    PutModelAssignmentsRequest, PutPluginRequest,
+    PutConnectionRequest, PutModelAssignmentsRequest, PutPluginRequest,
 };
 use ene_store::credentials::SecretStore;
 use support::{COMPANION, LOCAL_CLIENT, MockModel, RawHttp, TestHost};
@@ -88,6 +88,148 @@ async fn blobs_avatars_and_companions_round_trip() -> anyhow::Result<()> {
         "the bundled companion is untouched"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn a_three_mebibyte_blob_and_avatar_pass_the_body_limit() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let raw = RawHttp::new(&host);
+
+    // Axum buffers a body up to 2 MiB by default; both stores document much
+    // more, so a bigger upload must reach them instead of a 413.
+    let three_mib = vec![0x5a_u8; 3 * 1024 * 1024];
+    let uploaded = host
+        .http
+        .upload_blob(three_mib.clone(), "video/mp4")
+        .await?;
+    ensure!(
+        host.http.download_blob(&uploaded.blob_id).await? == three_mib,
+        "a 3 MiB blob comes back as it went in"
+    );
+
+    let avatar = raw
+        .put_bytes("/v1/avatars", "model/gltf-binary", three_mib.clone())
+        .await?;
+    let sha256 = avatar["sha256"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("the avatar answer names its digest: {avatar}"))?
+        .to_owned();
+    ensure!(
+        raw.get_bytes(&format!("/v1/avatars/{sha256}")).await? == three_mib,
+        "a 3 MiB avatar comes back as it went in"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_blob_at_the_limit_is_stored_and_one_byte_more_is_refused() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let limit = ene_host::blobs::MAX_BLOB_BYTES;
+
+    let stored = host
+        .http
+        .upload_blob(vec![0x7f_u8; limit], "video/mp4")
+        .await?;
+    ensure!(
+        host.http.download_blob(&stored.blob_id).await?.len() == limit,
+        "exactly the documented maximum is stored"
+    );
+
+    let refused = reqwest::Client::new()
+        .post(format!("{}v1/blobs", host.host.base_url))
+        .bearer_auth(&host.host.local_token)
+        .header("content-type", "video/mp4")
+        .body(vec![0x7f_u8; limit + 1])
+        .send()
+        .await?;
+    ensure!(
+        refused.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+        "one byte over the maximum is refused: {}",
+        refused.status()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn updating_a_connection_without_a_key_keeps_its_secret() -> anyhow::Result<()> {
+    let model = MockModel::start().await?;
+    let host = TestHost::start().await?;
+    let connection_id = ConnectionId::from("mock");
+    let mut settings = std::collections::BTreeMap::new();
+    settings.insert("adapter".to_owned(), serde_json::json!("openai_compatible"));
+    settings.insert(
+        "endpoint".to_owned(),
+        serde_json::json!(format!("{}/v1", model.base_url)),
+    );
+    settings.insert("api_key".to_owned(), serde_json::json!("sk-kept-secret"));
+    host.http
+        .put_connection(
+            &connection_id,
+            &PutConnectionRequest {
+                display_name: "Mock provider".to_owned(),
+                provider: PluginId::from("ene.providers"),
+                settings: settings.clone(),
+                revision: 0,
+            },
+        )
+        .await?;
+    let stored = stored_connection(&host, &connection_id).await?;
+    let slot = stored
+        .secret_slot
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("the key is stored under a slot: {stored:?}"))?;
+    ensure!(
+        stored.is_local,
+        "a loopback endpoint is recorded as local: {stored:?}"
+    );
+
+    // A rename carries no `api_key`: the slot the key lives under must survive,
+    // or the stored key becomes unreachable.
+    let mut renamed = settings;
+    renamed.remove("api_key");
+    host.http
+        .put_connection(
+            &connection_id,
+            &PutConnectionRequest {
+                display_name: "Renamed provider".to_owned(),
+                provider: PluginId::from("ene.providers"),
+                settings: renamed,
+                revision: 1,
+            },
+        )
+        .await?;
+    let after = stored_connection(&host, &connection_id).await?;
+    ensure!(
+        after.label == "Renamed provider",
+        "the name was saved: {after:?}"
+    );
+    ensure!(
+        after.secret_slot.as_deref() == Some(slot.as_str()),
+        "the secret slot survives an update that carries no key: {after:?}"
+    );
+
+    let check = host.http.probe_connection(&connection_id).await?;
+    ensure!(check.ok, "the connection still answers: {check:?}");
+    ensure!(
+        model.last_key().as_deref() == Some("sk-kept-secret"),
+        "the probe still carries the key the person saved: {:?}",
+        model.last_key()
+    );
+    Ok(())
+}
+
+/// One stored connection as the kernel holds it.
+async fn stored_connection(
+    host: &TestHost,
+    connection_id: &ConnectionId,
+) -> anyhow::Result<ene_host_kernel::models::StoredConnection> {
+    host.host
+        .kernel
+        .list_connections()
+        .await?
+        .into_iter()
+        .find(|connection| &connection.id == connection_id)
+        .ok_or_else(|| anyhow::anyhow!("connection {connection_id} is stored"))
 }
 
 #[tokio::test]
@@ -195,6 +337,14 @@ async fn nodes_plugins_and_work_are_listed_and_switched() -> anyhow::Result<()> 
     );
     host.http
         .erase_plugin_data(&PluginId::from("ene.providers"), None)
+        .await?;
+    // The scoped form reaches the kernel with the companion, and only announces
+    // that companion's data instead of wiping the plugin's own store.
+    host.http
+        .erase_plugin_data(
+            &PluginId::from("ene.providers"),
+            Some(&CompanionId::from(COMPANION)),
+        )
         .await?;
     Ok(())
 }
@@ -484,6 +634,93 @@ async fn only_an_allowed_browser_origin_gets_cors_headers() -> anyhow::Result<()
         foreign_host.status() == reqwest::StatusCode::FORBIDDEN,
         "a request naming another host is refused: {}",
         foreign_host.status()
+    );
+    host.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_guard_refuses_a_split_origin_and_a_wildcard_authority() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let config = HostConfig::new(temp.path())
+        .with_secrets(SecretStore::memory())
+        .with_guard(Vec::new(), vec!["https://app.example.com".to_owned()]);
+    let host = HostServer::start(config).await?;
+    let base = host.base_url.as_str().to_owned();
+    let port = host.addr.port();
+    let client = reqwest::Client::new();
+
+    // A browser sends at most one `Origin`; two must not let the caller pick
+    // which one it is judged by.
+    let split = client
+        .get(format!("{base}v1/health"))
+        .header("origin", "https://app.example.com")
+        .header("origin", "https://evil.example.com")
+        .send()
+        .await?;
+    ensure!(
+        split.status() == reqwest::StatusCode::FORBIDDEN,
+        "two origins are refused: {}",
+        split.status()
+    );
+
+    // `0.0.0.0` is what a browser resolving a hostile name reaches this host
+    // as ("0.0.0.0 Day"), so it is neither a loopback name nor an origin.
+    let wildcard_host = client
+        .get(format!("{base}v1/health"))
+        .header("host", format!("0.0.0.0:{port}"))
+        .send()
+        .await?;
+    ensure!(
+        wildcard_host.status() == reqwest::StatusCode::FORBIDDEN,
+        "`Host: 0.0.0.0` is refused: {}",
+        wildcard_host.status()
+    );
+    let wildcard_origin = client
+        .get(format!("{base}v1/health"))
+        .header("origin", format!("http://0.0.0.0:{port}"))
+        .send()
+        .await?;
+    ensure!(
+        wildcard_origin.status() == reqwest::StatusCode::FORBIDDEN,
+        "`Origin: http://0.0.0.0` is refused: {}",
+        wildcard_origin.status()
+    );
+
+    // The `Host` rule runs before the preflight shortcut, so an `OPTIONS` for a
+    // foreign host is refused too.
+    let foreign_preflight = client
+        .request(reqwest::Method::OPTIONS, format!("{base}v1/clients"))
+        .header("origin", "https://app.example.com")
+        .header("host", "evil.example.com")
+        .header("access-control-request-method", "GET")
+        .send()
+        .await?;
+    ensure!(
+        foreign_preflight.status() == reqwest::StatusCode::FORBIDDEN,
+        "a preflight naming another host is refused: {}",
+        foreign_preflight.status()
+    );
+
+    let allowed = client
+        .request(reqwest::Method::OPTIONS, format!("{base}v1/clients"))
+        .header("origin", "https://app.example.com")
+        .header("access-control-request-method", "GET")
+        .send()
+        .await?;
+    ensure!(
+        allowed.status().is_success(),
+        "an allowed preflight succeeds: {}",
+        allowed.status()
+    );
+    let credentials = allowed
+        .headers()
+        .get("access-control-allow-credentials")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    ensure!(
+        credentials.as_deref() == Some("true"),
+        "a preflight carries the same credentials flag as a real answer: {credentials:?}"
     );
     host.stop().await;
     Ok(())

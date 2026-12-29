@@ -52,20 +52,39 @@ pub(crate) fn spawn_if_needed(inner: Arc<KernelInner>, companion_id: CompanionId
 }
 
 /// Whether the recent history passed either soft threshold.
+///
+/// Only what the summary does not already cover is counted: reading the whole
+/// page would re-trigger a compaction on every turn once a companion has enough
+/// messages, and fold the messages that are already summarised over and over.
 async fn needs_compaction(inner: &Arc<KernelInner>, companion_id: &CompanionId) -> bool {
-    let Ok(page) = inner
-        .store
-        .list_history(Some(companion_id), None, None, COMPACT_PAGE)
-        .await
-    else {
+    let Some(messages) = unsummarised(inner, companion_id).await else {
         return false;
     };
-    let characters: usize = page
-        .messages
+    let characters: usize = messages
         .iter()
         .map(|message| message.text.chars().count())
         .sum();
-    page.messages.len() >= SOFT_MESSAGES || characters >= SOFT_CHARS
+    messages.len() >= SOFT_MESSAGES || characters >= SOFT_CHARS
+}
+
+/// The messages the summary does not cover yet, oldest first.
+async fn unsummarised(
+    inner: &Arc<KernelInner>,
+    companion_id: &CompanionId,
+) -> Option<Vec<StoredMessage>> {
+    let after = inner
+        .store
+        .get_summary(companion_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|record| record.up_to_message_seq);
+    let page = inner
+        .store
+        .list_history(Some(companion_id), None, after, COMPACT_PAGE)
+        .await
+        .ok()?;
+    Some(page.messages)
 }
 
 /// Folds the older part of one companion's timeline into its summary.
@@ -106,18 +125,15 @@ struct FixedRange {
     up_to_message_seq: i64,
 }
 
-/// Fixes the older half of the timeline, or answers nothing when it is short.
+/// Fixes the older half of what the summary does not cover yet, or answers
+/// nothing when that part is short.
 async fn fixed_range(inner: &Arc<KernelInner>, companion_id: &CompanionId) -> Option<FixedRange> {
-    let page = inner
-        .store
-        .list_history(Some(companion_id), None, None, COMPACT_PAGE)
-        .await
-        .ok()?;
-    let keep = KEEP_RAW.min(page.messages.len());
-    if page.messages.len() <= keep + 1 {
+    let messages = unsummarised(inner, companion_id).await?;
+    let keep = KEEP_RAW.min(messages.len());
+    if messages.len() <= keep + 1 {
         return None;
     }
-    let older = &page.messages[..page.messages.len() - keep];
+    let older = &messages[..messages.len() - keep];
     let last = older.last()?;
     Some(FixedRange {
         erase_generation: inner.erase_generation(),

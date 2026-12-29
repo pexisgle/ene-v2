@@ -20,7 +20,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::HostState;
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -120,7 +120,13 @@ pub fn router(state: Arc<HostState>) -> Router {
         .route("/v1/ws/voice", get(crate::ws::voice));
 
     let both_roles = Router::new()
-        .route("/v1/blobs", post(media::upload_blob))
+        .route(
+            "/v1/blobs",
+            // Axum buffers a `Bytes` body up to 2 MiB by default, so the
+            // route states the store's own bound; `BlobStore::put` still
+            // refuses anything above it.
+            post(media::upload_blob).layer(DefaultBodyLimit::max(crate::blobs::MAX_BLOB_BYTES)),
+        )
         .route("/v1/blobs/{blob_id}", get(media::download_blob))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -157,7 +163,12 @@ fn presence_routes() -> Router<Arc<HostState>> {
             "/v1/companions/{companion_id}",
             delete(media::delete_companion),
         )
-        .route("/v1/avatars", put(media::put_avatar))
+        .route(
+            "/v1/avatars",
+            // A VRM model is much larger than a JSON body, so the route states
+            // the avatar store's own bound instead of Axum's 2 MiB default.
+            put(media::put_avatar).layer(DefaultBodyLimit::max(crate::blobs::MAX_AVATAR_BYTES)),
+        )
         .route("/v1/avatars/{sha256}", get(media::get_avatar))
         .route("/v1/chat/send", post(chat::send_chat))
         .route(
@@ -226,27 +237,28 @@ async fn not_found() -> Response {
 
 /// Enforces the `Host` and `Origin` rules and answers `OPTIONS` preflights with
 /// strict CORS headers. Nothing else runs before this.
+///
+/// The `Host` check runs before the `OPTIONS` shortcut, so a preflight is
+/// judged exactly as the call it stands in for. A request that carries more
+/// than one `Origin`, or one that is not UTF-8, is refused.
 async fn guard(State(state): State<Arc<HostState>>, request: Request, next: Next) -> Response {
     let guard = &state.guard;
     let path = request.uri().path().to_owned();
-    let origin = single_header(request.headers(), header::ORIGIN.as_str());
+    let origin = match origin_of(request.headers()) {
+        Ok(origin) => origin,
+        Err(message) => return ApiError::forbidden(message).into_response(),
+    };
+    let Some(authority) = authority_of(&request) else {
+        return ApiError::forbidden("the request named no host").into_response();
+    };
+    if !guard.accepts_host(&authority) {
+        return ApiError::forbidden(format!("{authority} is not this host")).into_response();
+    }
     if request.method() == Method::OPTIONS {
         return match guard.cors_origin(origin.as_deref()) {
             Some(origin) => preflight(origin),
             None => ApiError::forbidden("that origin may not call this host").into_response(),
         };
-    }
-    let authority = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-        .or_else(|| request.uri().authority().map(ToString::to_string));
-    let Some(authority) = authority else {
-        return ApiError::forbidden("the request named no host").into_response();
-    };
-    if !guard.accepts_host(&authority) {
-        return ApiError::forbidden(format!("{authority} is not this host")).into_response();
     }
     if let Some(origin) = &origin
         && !guard.accepts_origin(origin)
@@ -271,6 +283,35 @@ async fn guard(State(state): State<Arc<HostState>>, request: Request, next: Next
     response
 }
 
+/// The one `Origin` a request names, or `None` when it names none.
+///
+/// Two `Origin` headers, or one that is not UTF-8, is an error rather than a
+/// `None`: a browser never sends either, and collapsing them would let a caller
+/// choose which of its origins it is judged by.
+fn origin_of(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err("a request may carry only one `Origin` header");
+    }
+    let origin = value
+        .to_str()
+        .map_err(|_| "the `Origin` header is not UTF-8")?;
+    Ok(Some(origin.to_owned()))
+}
+
+/// The authority a request names: its `Host` header, or the HTTP/2 authority.
+fn authority_of(request: &Request) -> Option<String> {
+    request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| request.uri().authority().map(ToString::to_string))
+}
+
 /// The answer to a CORS preflight from an allowed origin.
 fn preflight(origin: &str) -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
@@ -279,6 +320,10 @@ fn preflight(origin: &str) -> Response {
     };
     let headers = response.headers_mut();
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        HeaderValue::from_static("true"),
+    );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
         HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
@@ -436,9 +481,49 @@ mod tests {
         assert_eq!(
             response
                 .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|value| value.to_str().ok()),
+            Some("true"),
+            "a preflight carries the same credentials flag as a real answer"
+        );
+        assert_eq!(
+            response
+                .headers()
                 .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
                 .and_then(|value| value.to_str().ok()),
             Some("authorization, content-type, x-pairing-secret")
+        );
+    }
+
+    #[test]
+    fn at_most_one_utf8_origin_is_accepted() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(origin_of(&headers), Ok(None));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://a.example.com"),
+        );
+        assert_eq!(
+            origin_of(&headers),
+            Ok(Some("https://a.example.com".to_owned()))
+        );
+        headers.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://b.example.com"),
+        );
+        assert!(
+            origin_of(&headers).is_err(),
+            "two origins are refused instead of collapsed into none"
+        );
+
+        let mut opaque = HeaderMap::new();
+        opaque.insert(
+            header::ORIGIN,
+            HeaderValue::from_bytes(b"\xff\xfe").expect("a header value"),
+        );
+        assert!(
+            origin_of(&opaque).is_err(),
+            "an origin that is not UTF-8 is refused, not ignored"
         );
     }
 }
