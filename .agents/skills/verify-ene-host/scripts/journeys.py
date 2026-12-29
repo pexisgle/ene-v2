@@ -243,6 +243,12 @@ def pairing(host, _endpoint):
         raise AssertionError("a revoked token worked again after the restart")
 
 
+def plugin_revision(host, plugin_id):
+    listed = host.call("GET", "/v1/plugins")
+    entry = next(one for one in listed["plugins"] if one["plugin_id"] == plugin_id)
+    return entry["revision"]
+
+
 def host_settings_and_resources(host, _endpoint):
     before = host.call("GET", "/v1/settings/host")
     expect(before["revision"] == 0, f"fresh host settings had revision {before['revision']}")
@@ -254,16 +260,78 @@ def host_settings_and_resources(host, _endpoint):
     saved = host.call("GET", "/v1/settings/host")
     expect(saved["timezone"] == "Asia/Tokyo" and saved["revision"] == 1,
            f"host settings did not save: {saved}")
+
+    listed = host.call("GET", "/v1/plugins")["plugins"]
+    for plugin_id in ("ene.providers", "ene.memory", "ene.approval",
+                      "ene.perception", "ene.host-tools"):
+        entry = next((one for one in listed if one["plugin_id"] == plugin_id), None)
+        expect(entry is not None and entry["enabled"] is True,
+               f"bundled plugin {plugin_id} is not enabled: {entry}")
+
+    expect("items" in host.call("GET", "/v1/memories"), "GET /v1/memories missing items")
+    expect("entries" in host.call("GET", "/v1/audit"), "GET /v1/audit missing entries")
+
+    mind_before = host.call("GET", f"/v1/mind/{COMPANION}")
+    expect(mind_before["revision"] == 0, f"fresh mind had revision {mind_before['revision']}")
+    mind_saved = host.call("PUT", f"/v1/mind/{COMPANION}", {
+        "emotion": "わくわく",
+        "relationship": "確認仲間",
+        "base_revision": 0,
+    })
+    expect(mind_saved["revision"] == 1 and mind_saved["emotion"] == "わくわく",
+           f"mind did not save: {mind_saved}")
     try:
-        host.call("GET", "/v1/memories")
+        host.call("PUT", f"/v1/mind/{COMPANION}", {"emotion": "stale", "base_revision": 0})
     except Refused as refused:
-        expect(refused.status == 409 and "plugin_disabled" in str(refused),
-               f"disabled memory route got {refused}")
+        expect(refused.status == 409, f"stale mind edit got HTTP {refused.status}")
     else:
-        raise AssertionError("disabled memory route succeeded")
+        raise AssertionError("stale mind edit succeeded")
+
+    host.call("PUT", "/v1/skills/verify-skill", {
+        "description": "確認手順",
+        "body": "# Verify\n\nstep 1",
+    })
+    skill_read = host.call("GET", "/v1/skills/verify-skill")
+    expect(skill_read["name"] == "verify-skill" and "step 1" in skill_read["body"],
+           f"saved skill did not read back: {skill_read}")
+
+    host.call("PUT", "/v1/schedules/verify-sched", {
+        "title": "確認スケジュール",
+        "run_at": "0 9 * * 1-5",
+        "text": "おはよう",
+    })
+    scheds = host.call("GET", "/v1/schedules")["entries"]
+    expect(any(one["id"] == "verify-sched" for one in scheds),
+           f"saved schedule missing: {scheds}")
+
+    # Disabling ene.memory turns off its resource routes with 409 plugin_disabled.
+    rev = plugin_revision(host, "ene.memory")
+    host.call("PUT", "/v1/plugins/ene.memory",
+              {"enabled": False, "settings": {}, "revision": rev})
+    for route in ("/v1/memories", "/v1/skills"):
+        try:
+            host.call("GET", route)
+        except Refused as refused:
+            expect(refused.status == 409 and "plugin_disabled" in str(refused),
+                   f"disabled {route} got {refused}")
+        else:
+            raise AssertionError(f"disabled {route} succeeded")
+    host.call("PUT", "/v1/plugins/ene.memory",
+              {"enabled": True, "settings": {}, "revision": rev + 1})
+    expect("items" in host.call("GET", "/v1/memories"),
+           "re-enabled memory route did not recover")
+
     yield
     kept = host.call("GET", "/v1/settings/host")
     expect(kept == saved, f"host settings changed over the restart: {kept}")
+    kept_mind = host.call("GET", f"/v1/mind/{COMPANION}")
+    expect(kept_mind["revision"] == 1 and kept_mind["relationship"] == "確認仲間",
+           f"mind changed over the restart: {kept_mind}")
+    kept_skill = host.call("GET", "/v1/skills/verify-skill")
+    expect(kept_skill["name"] == "verify-skill", f"skill lost over restart: {kept_skill}")
+    kept_scheds = host.call("GET", "/v1/schedules")["entries"]
+    expect(any(one["id"] == "verify-sched" for one in kept_scheds),
+           f"schedule lost over restart: {kept_scheds}")
 
 
 # In the order a new owner meets them: each starts from what the earlier ones left.

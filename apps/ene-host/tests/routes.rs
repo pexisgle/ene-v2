@@ -877,6 +877,7 @@ async fn turning_the_approval_plugin_off_takes_local_authorization() -> anyhow::
     let host = TestHost::start().await?;
     let token = support::pair_device(&host, "phone", vec![ClientRole::Presence]).await?;
     let approval = PluginId::from("ene.approval");
+    let raw = RawHttp::new(&host);
 
     // The guard answers before the revision is even looked at, so a paired
     // presence can neither bypass it nor use it to probe which plugins exist.
@@ -896,22 +897,40 @@ async fn turning_the_approval_plugin_off_takes_local_authorization() -> anyhow::
         "a paired phone turning ene.approval off",
     )?;
 
-    // The same body from this device reaches the plugin lookup instead.
-    expect_refusal(
-        host.http
-            .put_plugin(
-                &approval,
-                &PutPluginRequest {
-                    enabled: false,
-                    settings: BTreeMap::new(),
-                    revision: 0,
-                },
-            )
-            .await,
-        404,
-        ErrorReason::NotFound,
-        "this device turning off a plugin this host does not run",
-    )?;
+    // This device may: the bundled plugin is on from the first boot, and its
+    // audit page answers only while it runs.
+    ensure!(
+        raw.get_json("/v1/audit").await.is_ok(),
+        "the bundled approval plugin runs from the start"
+    );
+    support::disable_plugin(&host, "ene.approval").await?;
+    let disabled = raw.get("/v1/audit").await?;
+    ensure!(
+        disabled.status() == reqwest::StatusCode::CONFLICT,
+        "a page whose plugin is off answers 409: {}",
+        disabled.status()
+    );
+    let body: serde_json::Value = disabled.json().await?;
+    ensure!(
+        body["error"]["reason"] == "plugin_disabled",
+        "the refusal says why: {body}"
+    );
+
+    // Turning it back on restores the page.
+    host.http
+        .put_plugin(
+            &approval,
+            &PutPluginRequest {
+                enabled: true,
+                settings: BTreeMap::new(),
+                revision: support::plugin_revision(&host, "ene.approval").await?,
+            },
+        )
+        .await?;
+    ensure!(
+        raw.get_json("/v1/audit").await.is_ok(),
+        "the audit page answers again once the plugin is back on"
+    );
     Ok(())
 }
 
@@ -960,6 +979,11 @@ fn resource_routes() -> Vec<(&'static str, &'static str, Option<serde_json::Valu
 #[tokio::test]
 async fn standard_resource_routes_say_when_the_plugin_behind_them_is_off() -> anyhow::Result<()> {
     let host = TestHost::start().await?;
+    // Every page has a bundled plugin behind it from the first boot, so the
+    // person has to turn them off for the refusal to be what a client meets.
+    for plugin_id in ["ene.memory", "ene.approval", "ene.host-tools"] {
+        support::disable_plugin(&host, plugin_id).await?;
+    }
     let raw = RawHttp::new(&host);
     for (method, path, body) in resource_routes() {
         let answer = match &body {
@@ -983,6 +1007,9 @@ async fn standard_resource_routes_say_when_the_plugin_behind_them_is_off() -> an
 #[tokio::test]
 async fn standard_resource_routes_answer_the_plugin_result_when_it_is_on() -> anyhow::Result<()> {
     let host = TestHost::start_with(vec![Arc::new(MemoryActionSet)]).await?;
+    // The bundled memory plugin comes first in id order, so turning it off is
+    // what makes the test's own `memory.v1` provider the one a page reaches.
+    support::disable_plugin(&host, "ene.memory").await?;
     let raw = RawHttp::new(&host);
 
     let memories = raw.get_json("/v1/memories?limit=5").await?;
@@ -1051,6 +1078,8 @@ async fn standard_resource_routes_answer_the_plugin_result_when_it_is_on() -> an
 #[tokio::test]
 async fn a_typed_action_refusal_keeps_its_reason_over_http() -> anyhow::Result<()> {
     let host = TestHost::start_with(vec![Arc::new(MemoryActionSet)]).await?;
+    // The test's own `memory.v1` provider answers once the bundled one is off.
+    support::disable_plugin(&host, "ene.memory").await?;
     let raw = RawHttp::new(&host);
 
     // `ActionError::NotFound` is a 404, not one flat failure.

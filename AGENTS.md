@@ -10,12 +10,12 @@ Read README.md and the specifications under docs/ for the area you touch before 
 | Status | Frozen and no longer used | The host, with text conversation so far | Partly implemented by the new crates |
 | Trust it for | Nothing new | What is already built | Where ene is going |
 
-- Any other crate named in docs/ or under "Target design" below, such as `apps/ene-desktop` or `ene-plugin-memory`, does not exist yet. Do not look for it.
+- Any other crate named in docs/ or under "Target design" below, such as `apps/ene-desktop` or `ene-plugin-local-runtime`, does not exist yet. Do not look for it.
 - A difference between the code and docs/ is expected, in the new crates too. Do not rewrite one to match the other unless that is the task.
 
 The workspace today:
 
-- New: `apps/ene-host`, `crates/ene-domain`, `crates/ene-protocol`, `crates/ene-plugin-abi`, `crates/ene-store`, `crates/ene-host-kernel`, `crates/ene-plugin-providers` and `crates/ene-client-sdk`.
+- New: `apps/ene-host`, `crates/ene-domain`, `crates/ene-protocol`, `crates/ene-plugin-abi`, `crates/ene-store`, `crates/ene-host-kernel`, `crates/ene-plugin-providers`, `crates/ene-plugin-memory`, `crates/ene-plugin-approval`, `crates/ene-plugin-perception`, `crates/ene-plugin-host-tools` and `crates/ene-client-sdk`.
 - Legacy, outside the workspace: everything under `legacy/`, with its own plugins and packaging.
 - Carried over for the crates to come, and not used by the new host yet: `crates/ene-sidecar`, `crates/ene-workspace`, `crates/ene-platform-os`, `crates/ene-vrm-wgpu` and `host-plugins/web-search`.
 

@@ -4,10 +4,12 @@
 //! plugins, the bundled characters and the listener.
 //!
 //! [`HostServer::start`] is the one entry point the binary and the integration
-//! tests share. It wires the standard cloud provider plugin automatically (a
-//! sidecar or an external plugin can be added through `extra_plugins`), gives
-//! this device an owner-only token, and returns a [`RunningHost`] whose
-//! `base_url` and `local_token` a client can talk to at once.
+//! tests share. It wires the five built-in Host plugins automatically — the
+//! cloud providers, memory, approval, perception and the host tools — each of
+//! which the person can turn off or replace on its own; a sidecar or an external
+//! plugin can be added through `extra_plugins`. It gives this device an
+//! owner-only token and returns a [`RunningHost`] whose `base_url` and
+//! `local_token` a client can talk to at once.
 
 use crate::auth::HostGuard;
 use crate::blobs::BlobStore;
@@ -18,6 +20,10 @@ use ene_domain::types::ClientRole;
 use ene_host_kernel::Kernel;
 use ene_host_kernel::plugins::PluginRegistry;
 use ene_plugin_abi::host::HostPlugin;
+use ene_plugin_approval::ApprovalPlugin;
+use ene_plugin_host_tools::HostToolsPlugin;
+use ene_plugin_memory::MemoryPlugin;
+use ene_plugin_perception::PerceptionPlugin;
 use ene_plugin_providers::CloudProvidersPlugin;
 use ene_store::CoreStore;
 use ene_store::credentials::SecretStore;
@@ -255,14 +261,30 @@ async fn open_kernel(
     let registry = Arc::new(PluginRegistry::load(store.clone(), config.secrets.clone()).await?);
     let kernel =
         Kernel::with_blob_reader(store.clone(), config.secrets.clone(), registry, blobs).await?;
-    kernel
-        .register_plugin(Arc::new(CloudProvidersPlugin::new()), true)
-        .await?;
+    for plugin in built_in_plugins() {
+        kernel.register_plugin(plugin, true).await?;
+    }
     for plugin in &config.extra_plugins {
         kernel.register_plugin(plugin.clone(), false).await?;
     }
     seed_characters(&kernel, config.assets_dir.as_deref()).await?;
     Ok(kernel)
+}
+
+/// The plugins this host bundles: providers, memory, approval, perception and
+/// the host tools.
+///
+/// Each is registered as bundled, so the tools it pins to the dialogue head
+/// start approved, and each stays independently toggleable through
+/// `PUT /v1/plugins/{id}` ([plugins](docs/design/plugins.md) 2).
+fn built_in_plugins() -> Vec<Arc<dyn HostPlugin>> {
+    vec![
+        Arc::new(CloudProvidersPlugin::new()),
+        Arc::new(MemoryPlugin::new()),
+        Arc::new(ApprovalPlugin::new()),
+        Arc::new(PerceptionPlugin::new()),
+        Arc::new(HostToolsPlugin::new()),
+    ]
 }
 
 /// Creates the companion of every bundled character the store does not have.

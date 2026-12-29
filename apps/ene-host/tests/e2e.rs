@@ -674,6 +674,20 @@ async fn a_touch_more_urgent_than_its_kind_is_refused() -> anyhow::Result<()> {
 async fn a_node_event_cannot_claim_the_persons_words() -> anyhow::Result<()> {
     let model = MockModel::start().await?;
     let host = TestHost::start().await?.with_language_model(&model).await?;
+    // `ene.perception` is on from the first boot and turns a quiet-hour event
+    // into a note the loop only reads later. The event's own handling is what
+    // this test is about, so the pipeline is made independent of the hour it
+    // runs at: no quiet hours, and no triage call of its own.
+    support::put_plugin_settings(
+        &host,
+        "ene.perception",
+        std::collections::BTreeMap::from([
+            ("quiet_hours_start".to_owned(), serde_json::json!(0)),
+            ("quiet_hours_end".to_owned(), serde_json::json!(0)),
+            ("triage_enabled".to_owned(), serde_json::json!(false)),
+        ]),
+    )
+    .await?;
     let mut desk =
         ControlSession::connect(&host.control_config(LOCAL_CLIENT, &host.host.local_token)).await?;
     wait_for_snapshot(&mut desk).await?;

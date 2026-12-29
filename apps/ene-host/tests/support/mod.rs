@@ -27,6 +27,7 @@ use ene_plugin_abi::host::{BlobData, BoxFuture, Extension, HostContext, HostPlug
 use ene_protocol::control::{NodeCaps, PresenceAudioCaps, PresenceCaps};
 use ene_store::credentials::SecretStore;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -77,6 +78,24 @@ impl TestHost {
 
     /// The same host with the mock model saved as the language slot.
     pub async fn with_language_model(self, model: &MockModel) -> anyhow::Result<Self> {
+        assign_language_model(&self.http, &model.base_url).await?;
+        Ok(self)
+    }
+
+    /// The same host with `model` saved as the language and embedding slots.
+    ///
+    /// The embedding slot is what makes `ene.memory` recall through its whole
+    /// hybrid search instead of the full-text side alone.
+    pub async fn with_language_and_embedding_model(
+        self,
+        model: &ScriptedModel,
+    ) -> anyhow::Result<Self> {
+        assign_language_and_embedding_model(&self.http, &model.base_url).await?;
+        Ok(self)
+    }
+
+    /// The same host with `model` saved as the language slot alone.
+    pub async fn with_scripted_model(self, model: &ScriptedModel) -> anyhow::Result<Self> {
         assign_language_model(&self.http, &model.base_url).await?;
         Ok(self)
     }
@@ -387,6 +406,16 @@ pub fn assets_dir() -> PathBuf {
 
 /// Saves an OpenAI-compatible connection and assigns it to the `language` slot.
 pub async fn assign_language_model(http: &HostHttpClient, endpoint: &str) -> anyhow::Result<()> {
+    assign_slots(http, endpoint, &[("language", "mock-model")]).await
+}
+
+/// Saves an OpenAI-compatible connection and assigns it to `slots`, each
+/// `(slot, model)` pair.
+async fn assign_slots(
+    http: &HostHttpClient,
+    endpoint: &str,
+    slots: &[(&str, &str)],
+) -> anyhow::Result<()> {
     use ene_domain::id::{ConnectionId, PluginId};
     use ene_protocol::control::ModelAssignmentEntry;
     use ene_protocol::http::{PutConnectionRequest, PutModelAssignmentsRequest};
@@ -412,17 +441,293 @@ pub async fn assign_language_model(http: &HostHttpClient, endpoint: &str) -> any
     .await
     .map_err(|error| anyhow::anyhow!("the connection was refused: {error}"))?;
     http.put_model_assignments(&PutModelAssignmentsRequest {
-        assignments: vec![ModelAssignmentEntry {
-            slot: "language".to_owned(),
-            connection_id: ConnectionId::from("mock"),
-            model: "mock-model".to_owned(),
-            settings: BTreeMap::new(),
-            revision: 0,
-        }],
+        assignments: slots
+            .iter()
+            .map(|(slot, model)| ModelAssignmentEntry {
+                slot: (*slot).to_owned(),
+                connection_id: ConnectionId::from("mock"),
+                model: (*model).to_owned(),
+                settings: BTreeMap::new(),
+                revision: 0,
+            })
+            .collect(),
     })
     .await
     .map_err(|error| anyhow::anyhow!("the assignment was refused: {error}"))?;
     Ok(())
+}
+
+/// Saves an OpenAI-compatible connection and assigns it to the `language` and
+/// `embedding` slots, so memory recall runs its whole hybrid search.
+pub async fn assign_language_and_embedding_model(
+    http: &HostHttpClient,
+    endpoint: &str,
+) -> anyhow::Result<()> {
+    assign_slots(
+        http,
+        endpoint,
+        &[("language", "mock-model"), ("embedding", "mock-embed")],
+    )
+    .await
+}
+
+/// One answer a [`ScriptedModel`] streams for a chat completion call.
+#[derive(Clone, Debug)]
+pub enum Scripted {
+    /// An assistant sentence.
+    Text(String),
+    /// One assistant tool call, with its arguments as the JSON object the tool
+    /// receives.
+    ToolCall {
+        /// The id the tool result answers back.
+        id: String,
+        /// The tool the model calls.
+        name: String,
+        /// The arguments it calls it with.
+        arguments: Value,
+    },
+}
+
+impl Scripted {
+    /// A tool call of `name`, made under `id`.
+    pub fn tool_call(id: &str, name: &str, arguments: Value) -> Self {
+        Self::ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments,
+        }
+    }
+}
+
+/// A local OpenAI-compatible server that answers each chat call with the next
+/// scripted answer, and every embedding call with a deterministic vector.
+///
+/// Unlike [`MockModel`] it records every request body, so a test can read back
+/// the prompt a real turn sent, and it can answer a tool call the way a
+/// function-calling model does. Its embeddings are a bag of characters, so two
+/// texts that share characters are nearest neighbours: enough for the hybrid
+/// index to rank a memory as related to the words that ask for it.
+pub struct ScriptedModel {
+    /// The base URL a connection points at.
+    pub base_url: String,
+    /// Every chat completion body the model received, in order.
+    pub requests: Arc<Mutex<Vec<Value>>>,
+    /// Every embedding body the model received, in order.
+    pub embeddings: Arc<Mutex<Vec<Value>>>,
+    queue: Arc<Mutex<VecDeque<Scripted>>>,
+}
+
+impl ScriptedModel {
+    /// Starts the model on a free loopback port with `scripted` answers, in
+    /// order.
+    pub async fn start(scripted: Vec<Scripted>) -> anyhow::Result<Self> {
+        let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let embeddings: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_embeddings = embeddings.clone();
+        let queue: Arc<Mutex<VecDeque<Scripted>>> = Arc::new(Mutex::new(scripted.into()));
+        let script = queue.clone();
+        let router = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |body: Bytes| {
+                    let recorded = recorded.clone();
+                    let script = script.clone();
+                    async move {
+                        let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        if let Ok(mut held) = recorded.lock() {
+                            held.push(request);
+                        }
+                        let answer = script
+                            .lock()
+                            .ok()
+                            .and_then(|mut held| held.pop_front())
+                            .unwrap_or_else(|| Scripted::Text(DEFAULT_ANSWER.to_owned()));
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            stream_of(&answer),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v1/embeddings",
+                post(move |body: Bytes| {
+                    let recorded = recorded_embeddings.clone();
+                    async move {
+                        let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        if let Ok(mut held) = recorded.lock() {
+                            held.push(request.clone());
+                        }
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            embeddings_of(&request).to_string(),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .fallback(|uri: axum::http::Uri| async move {
+                if uri.path() == "/v1/models" {
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        MODELS,
+                    )
+                        .into_response();
+                }
+                eprintln!("the scripted model was asked for {}", uri.path());
+                StatusCode::NOT_FOUND.into_response()
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, router).await {
+                eprintln!("the scripted model stopped: {error}");
+            }
+        });
+        Ok(Self {
+            base_url: format!("http://{addr}"),
+            requests,
+            embeddings,
+            queue,
+        })
+    }
+
+    /// How many chat calls the plugin actually made.
+    pub fn calls(&self) -> usize {
+        self.requests.lock().map_or(0, |held| held.len())
+    }
+
+    /// The body of the last chat call, as the provider sent it.
+    pub fn last_request(&self) -> anyhow::Result<Value> {
+        self.requests
+            .lock()
+            .ok()
+            .and_then(|held| held.last().cloned())
+            .ok_or_else(|| anyhow::anyhow!("the model was never called"))
+    }
+
+    /// How many embedding calls the plugin actually made.
+    pub fn embedding_calls(&self) -> usize {
+        self.embeddings.lock().map_or(0, |held| held.len())
+    }
+}
+
+/// The answer a scripted model gives once its script ran out.
+const DEFAULT_ANSWER: &str = "はい。";
+
+/// One chunk of an OpenAI-compatible stream.
+fn chunk(delta: &Value, finish_reason: Option<&str>) -> String {
+    let payload = serde_json::json!({
+        "object": "chat.completion.chunk",
+        "id": "chatcmpl-scripted",
+        "model": "mock-model",
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+        }],
+    });
+    format!("data: {payload}\n\n")
+}
+
+/// The whole server-sent-event body one scripted answer streams.
+fn stream_of(answer: &Scripted) -> String {
+    let mut body = String::new();
+    match answer {
+        Scripted::Text(text) => {
+            body.push_str(&chunk(
+                &serde_json::json!({ "role": "assistant", "content": "" }),
+                None,
+            ));
+            body.push_str(&chunk(&serde_json::json!({ "content": text }), None));
+            body.push_str(&chunk(&serde_json::json!({}), Some("stop")));
+        }
+        Scripted::ToolCall {
+            id,
+            name,
+            arguments,
+        } => {
+            body.push_str(&chunk(
+                &serde_json::json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": arguments.to_string(),
+                        },
+                    }],
+                }),
+                None,
+            ));
+            body.push_str(&chunk(&serde_json::json!({}), Some("tool_calls")));
+        }
+    }
+    body.push_str(&format!(
+        "data: {}\n\n",
+        serde_json::json!({
+            "object": "chat.completion.chunk",
+            "id": "chatcmpl-scripted",
+            "model": "mock-model",
+            "choices": [],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19 },
+        })
+    ));
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+/// The width of the deterministic embedding a [`ScriptedModel`] answers with.
+const EMBEDDING_WIDTH: usize = 64;
+
+/// An OpenAI-compatible embeddings answer over a bag of characters: every
+/// character of the input counts in one bucket, so two texts that share
+/// characters point the same way and a totally different text does not.
+fn embeddings_of(request: &Value) -> Value {
+    let inputs = request
+        .get("input")
+        .and_then(Value::as_array)
+        .map_or_default(|inputs| {
+            inputs
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+    let data = inputs
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            serde_json::json!({
+                "object": "embedding",
+                "index": index,
+                "embedding": bag_of_characters(text),
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "object": "list",
+        "data": data,
+        "model": "mock-embed",
+        "usage": { "prompt_tokens": 1, "total_tokens": 1 },
+    })
+}
+
+/// A character-bag vector of `text`, of exactly [`EMBEDDING_WIDTH`] numbers.
+fn bag_of_characters(text: &str) -> Vec<f64> {
+    let mut vector = vec![0.0_f64; EMBEDDING_WIDTH];
+    for character in text.chars() {
+        let bucket = (character as usize) % EMBEDDING_WIDTH;
+        vector[bucket] += 1.0;
+    }
+    vector
 }
 
 /// A local OpenAI-compatible server that streams one Japanese answer.
@@ -1055,6 +1360,111 @@ pub async fn read_settings_frame(
             return Ok(SettingsFrame(envelope.payload));
         }
     }
+}
+
+/// The revision one plugin is saved at.
+///
+/// A bundled plugin is written down the first time the host registers it, so
+/// its revision is not necessarily `0`; every update is based on this one.
+pub async fn plugin_revision(host: &TestHost, plugin_id: &str) -> anyhow::Result<u64> {
+    let listed = RawHttp::new(host).get_json("/v1/plugins").await?;
+    let plugin = listed["plugins"]
+        .as_array()
+        .and_then(|plugins| {
+            plugins
+                .iter()
+                .find(|plugin| plugin["plugin_id"] == plugin_id)
+        })
+        .with_context(|| format!("{plugin_id} is listed: {listed}"))?;
+    plugin["revision"]
+        .as_u64()
+        .with_context(|| format!("{plugin_id} carries a revision: {plugin}"))
+}
+
+/// Saves `settings` for one plugin at the revision it already has.
+pub async fn put_plugin_settings(
+    host: &TestHost,
+    plugin_id: &str,
+    settings: std::collections::BTreeMap<String, Value>,
+) -> anyhow::Result<()> {
+    let revision = plugin_revision(host, plugin_id).await?;
+    host.http
+        .put_plugin(
+            &PluginId::from(plugin_id),
+            &ene_protocol::http::PutPluginRequest {
+                enabled: true,
+                settings,
+                revision,
+            },
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{plugin_id} was not configured: {error}"))
+}
+
+/// Turns one plugin off at the revision it already has.
+pub async fn disable_plugin(host: &TestHost, plugin_id: &str) -> anyhow::Result<()> {
+    let revision = plugin_revision(host, plugin_id).await?;
+    host.http
+        .put_plugin(
+            &PluginId::from(plugin_id),
+            &ene_protocol::http::PutPluginRequest {
+                enabled: false,
+                settings: std::collections::BTreeMap::new(),
+                revision,
+            },
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("turning {plugin_id} off was refused: {error}"))
+}
+
+/// One turn as the Control WS showed it: enough to know that it ended and
+/// whether it failed, for the tests that only need the turn to be over.
+#[derive(Debug, Default)]
+pub struct WatchedTurn {
+    /// Every streamed display delta, in order.
+    pub deltas: String,
+    /// Every phase the turn went through.
+    pub phases: Vec<ene_protocol::control::TurnPhase>,
+    /// Why the turn failed, when it did.
+    pub failure: Option<ene_protocol::control::TurnFailure>,
+}
+
+impl WatchedTurn {
+    /// Whether the turn reached a terminal phase.
+    pub fn ended(&self) -> bool {
+        self.phases.iter().any(|phase| {
+            matches!(
+                phase,
+                ene_protocol::control::TurnPhase::Completed
+                    | ene_protocol::control::TurnPhase::Stopped
+                    | ene_protocol::control::TurnPhase::Failed
+            )
+        })
+    }
+}
+
+/// Reads the Control WS until a turn reaches a terminal phase.
+pub async fn await_turn(
+    session: &mut ene_client_sdk::control::ControlSession,
+) -> anyhow::Result<WatchedTurn> {
+    use ene_protocol::control::ServerControlMessage;
+
+    let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
+    let mut turn = WatchedTurn::default();
+    while !turn.ended() {
+        let Some((_, message)) = next_envelope(session, deadline).await? else {
+            anyhow::bail!("the socket closed before the turn ended: {turn:?}");
+        };
+        match message {
+            ServerControlMessage::TurnDelta(delta) => turn.deltas.push_str(&delta.text),
+            ServerControlMessage::TurnState(state) => {
+                turn.failure = state.failure.clone().or(turn.failure.take());
+                turn.phases.push(state.phase);
+            }
+            _ => {}
+        }
+    }
+    Ok(turn)
 }
 
 /// One frame with its whole envelope, or `None` when the socket closed.

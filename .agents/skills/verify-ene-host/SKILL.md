@@ -28,7 +28,7 @@ journey and what it expected.
 | `conversation` | A message gets the reply `apricot`. Both are kept in the history, and the same words sent twice are taken once, also after the restart. A companion put to rest is not spoken to until it is called back. |
 | `profile` | A companion is renamed, and an edit based on an older revision is refused; kept over the restart. |
 | `pairing` | A new device applies with `client_nonce` (receiving `server_nonce` without `code`), the owner approves, the device collects its token once, uses it, is refused disabling `ene.approval` remotely, and is refused once revoked; the revocation is kept over the restart. |
-| `host_settings_and_resources` | Host settings (`timezone`) save with optimistic locking and survive a restart; standard resource routes like `/v1/memories` return `409 plugin_disabled` when no enabled plugin provides them. |
+| `host_settings_and_resources` | Host settings (`timezone`) save with optimistic locking and survive a restart; all five bundled plugins start enabled, `/v1/mind`, `/v1/skills`, `/v1/schedules`, `/v1/memories`, and `/v1/audit` work live and survive restart, and disabling a plugin causes its resource routes to return `409 plugin_disabled` until re-enabled. |
 
 When a change adds something a person can do, add its journey. A journey is a generator that
 yields where the host is restarted.
