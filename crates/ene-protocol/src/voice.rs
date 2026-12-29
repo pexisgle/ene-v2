@@ -6,7 +6,7 @@
 //! Only a presence with audio uses this socket; the header lets a client drop
 //! the chunks of an interrupted utterance by comparing headers alone.
 
-use crate::control::{ErrorPayload, HelloAuth, TurnStreamPhase};
+use crate::control::{ErrorPayload, HelloAuth};
 use crate::envelope::{RawEnvelope, envelope_of, message_from_envelope};
 use anyhow::ensure;
 use ene_domain::expression::Expression;
@@ -182,6 +182,19 @@ pub struct VoiceTranscriptPayload {
     pub is_final: bool,
 }
 
+/// One body expression to fire while a voice segment plays, with the
+/// position inside the segment's caption it synchronizes to
+/// (`docs/api.md` section 4): `0.0` at the caption's start, `1.0` at its
+/// end. Expressions tagged mid-sentence ride the same segment instead of
+/// cutting the TTS.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct VoiceExpression {
+    #[serde(flatten)]
+    pub expression: Expression,
+    #[serde(default)]
+    pub offset_ratio: f32,
+}
+
 /// The JSON frame sent just before a segment's binary chunks: the caption
 /// and the body expressions that fire when the segment's PCM starts playing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -190,12 +203,11 @@ pub struct VoiceSegmentStartPayload {
     pub segment_id: u32,
     pub companion_id: CompanionId,
     pub turn_id: TurnId,
-    pub phase: TurnStreamPhase,
     pub sample_rate: u32,
     pub format: VoiceFormat,
     pub caption: String,
     #[serde(default)]
-    pub expressions: Vec<Expression>,
+    pub expressions: Vec<VoiceExpression>,
 }
 
 /// Marks one output segment as fully sent.
@@ -450,14 +462,16 @@ mod tests {
             segment_id: 1,
             companion_id: CompanionId::from("ene"),
             turn_id: TurnId::from("turn_01J"),
-            phase: TurnStreamPhase::QuickReply,
             sample_rate: 24_000,
             format: VoiceFormat::PcmS16Le,
             caption: "えっ、本当！？".to_owned(),
-            expressions: vec![Expression {
-                kind: ExpressionKind::Expr,
-                name: "surprised".to_owned(),
-                params: BTreeMap::new(),
+            expressions: vec![VoiceExpression {
+                expression: Expression {
+                    kind: ExpressionKind::Expr,
+                    name: "surprised".to_owned(),
+                    params: BTreeMap::new(),
+                },
+                offset_ratio: 0.0,
             }],
         }
     }
@@ -476,16 +490,26 @@ mod tests {
                     "segment_id": 1,
                     "companion_id": "ene",
                     "turn_id": "turn_01J",
-                    "phase": "quick_reply",
                     "sample_rate": 24000,
                     "format": "pcm_s16le",
                     "caption": "えっ、本当！？",
                     "expressions": [
-                        { "kind": "expr", "name": "surprised", "params": {} }
+                        { "kind": "expr", "name": "surprised", "params": {}, "offset_ratio": 0.0 }
                     ]
                 }
             })
         );
+        // An expression without `offset_ratio` still decodes, defaulting to 0.0.
+        let mut value = serde_json::to_value(&envelope)?;
+        value["payload"]["expressions"][0]
+            .as_object_mut()
+            .expect("expression is an object")
+            .remove("offset_ratio");
+        let decoded = ServerVoiceMessage::from_envelope(serde_json::from_value(value)?)?;
+        let ServerVoiceMessage::VoiceSegmentStart(payload) = decoded else {
+            panic!("expected voice.segment_start");
+        };
+        assert_eq!(payload.expressions[0].offset_ratio, 0.0);
         Ok(())
     }
 

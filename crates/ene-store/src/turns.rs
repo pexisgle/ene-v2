@@ -7,8 +7,9 @@
 //! state vocabulary is the kernel's; the store only needs to know that a turn
 //! with no `ended_at` is still running, for restart recovery.
 
-use crate::db::{CoreStore, Result, StoreError, other};
+use crate::db::{CoreStore, Result, RowExt, StoreError, other};
 use ene_domain::id::{ClientId, CompanionId, ConnectionId, TurnId, UtteranceId};
+use rusqlite::{Connection, params};
 
 /// The kind of one turn step: what was sent to the model, what the model
 /// returned, or a tool result fed back in.
@@ -125,7 +126,7 @@ pub struct NewTurnStep {
     pub model: Option<String>,
 }
 
-#[derive(sqlx::FromRow)]
+/// The stored shape of one turn row.
 struct TurnRow {
     id: String,
     companion_id: String,
@@ -141,6 +142,22 @@ struct TurnRow {
 }
 
 impl TurnRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            companion_id: row.get("companion_id")?,
+            cause_kind: row.get("cause_kind")?,
+            cause_label: row.text("cause_label")?,
+            cause_text: row.text("cause_text")?,
+            utterance_id: row.text("utterance_id")?,
+            client_id: row.text("client_id")?,
+            state: row.get("state")?,
+            failure_reason: row.text("failure_reason")?,
+            started_at: row.get("started_at")?,
+            ended_at: row.text("ended_at")?,
+        })
+    }
+
     fn into_record(self) -> TurnRecord {
         TurnRecord {
             id: TurnId::from(self.id),
@@ -158,7 +175,7 @@ impl TurnRow {
     }
 }
 
-#[derive(sqlx::FromRow)]
+/// The stored shape of one turn step row.
 struct TurnStepRow {
     turn_id: String,
     position: i64,
@@ -169,6 +186,17 @@ struct TurnStepRow {
 }
 
 impl TurnStepRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            turn_id: row.get("turn_id")?,
+            position: row.get("position")?,
+            kind: row.get("kind")?,
+            parts_json: row.get("parts_json")?,
+            connection_id: row.text("connection_id")?,
+            model: row.text("model")?,
+        })
+    }
+
     fn into_record(self) -> Result<TurnStepRecord> {
         Ok(TurnStepRecord {
             turn_id: TurnId::from(self.turn_id),
@@ -184,23 +212,27 @@ impl TurnStepRow {
 impl CoreStore {
     /// Creates a turn. The companion must exist; the foreign key enforces it.
     pub async fn create_turn(&self, turn: &NewTurn) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO turns (id, companion_id, cause_kind, cause_label, cause_text,
-                 utterance_id, client_id, state, started_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )
-        .bind(turn.id.as_str())
-        .bind(turn.companion_id.as_str())
-        .bind(&turn.cause_kind)
-        .bind(&turn.cause_label)
-        .bind(&turn.cause_text)
-        .bind(turn.utterance_id.as_ref().map(UtteranceId::as_str))
-        .bind(turn.client_id.as_ref().map(ClientId::as_str))
-        .bind(&turn.state)
-        .bind(&turn.started_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let turn = turn.clone();
+        self.write(move |connection| {
+            connection.execute(
+                "INSERT INTO turns (id, companion_id, cause_kind, cause_label, cause_text,
+                     utterance_id, client_id, state, started_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    turn.id.as_str(),
+                    turn.companion_id.as_str(),
+                    turn.cause_kind,
+                    turn.cause_label,
+                    turn.cause_text,
+                    turn.utterance_id.as_ref().map(UtteranceId::as_str),
+                    turn.client_id.as_ref().map(ClientId::as_str),
+                    turn.state,
+                    turn.started_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Marks a turn finished with `state`, its `failure_reason` when it
@@ -212,38 +244,45 @@ impl CoreStore {
         failure_reason: Option<&str>,
         ended_at: &str,
     ) -> Result<()> {
-        let updated = sqlx::query(
-            "UPDATE turns SET state = ?2, failure_reason = ?3, ended_at = ?4 WHERE id = ?1",
-        )
-        .bind(turn_id.as_str())
-        .bind(state)
-        .bind(failure_reason)
-        .bind(ended_at)
-        .execute(&self.pool)
-        .await?;
-        if updated.rows_affected() == 0 {
-            return Err(StoreError::NotFound(format!("turn {}", turn_id.as_str())));
-        }
-        Ok(())
+        let id = turn_id.clone();
+        let state = state.to_owned();
+        let failure_reason = failure_reason.map(str::to_owned);
+        let ended_at = ended_at.to_owned();
+        self.write(move |connection| {
+            let updated = connection.execute(
+                "UPDATE turns SET state = ?2, failure_reason = ?3, ended_at = ?4 WHERE id = ?1",
+                params![id.as_str(), state, failure_reason, ended_at],
+            )?;
+            if updated == 0 {
+                return Err(StoreError::NotFound(format!("turn {}", id.as_str())));
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Appends one step to a turn. The turn must exist; the foreign key
     /// enforces it. Positions are chosen by the caller and must not repeat
     /// within the turn.
     pub async fn append_turn_step(&self, step: &NewTurnStep) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO turn_steps (turn_id, position, kind, parts_json, connection_id, model)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )
-        .bind(step.turn_id.as_str())
-        .bind(step.position)
-        .bind(step.kind.to_db())
-        .bind(&step.parts_json)
-        .bind(step.connection_id.as_ref().map(ConnectionId::as_str))
-        .bind(&step.model)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let step = step.clone();
+        self.write(move |connection| {
+            connection.execute(
+                "INSERT INTO turn_steps (turn_id, position, kind, parts_json, connection_id,
+                     model)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    step.turn_id.as_str(),
+                    step.position,
+                    step.kind.to_db(),
+                    step.parts_json,
+                    step.connection_id.as_ref().map(ConnectionId::as_str),
+                    step.model,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// A companion's turns, oldest first, each with its steps in position
@@ -254,57 +293,83 @@ impl CoreStore {
         companion_id: &CompanionId,
         since_started_at: Option<&str>,
     ) -> Result<Vec<(TurnRecord, Vec<TurnStepRecord>)>> {
-        let rows = match since_started_at {
-            Some(since) => {
-                sqlx::query_as::<_, TurnRow>(
-                    "SELECT * FROM turns WHERE companion_id = ?1 AND started_at > ?2
-                     ORDER BY started_at, id",
-                )
-                .bind(companion_id.as_str())
-                .bind(since)
-                .fetch_all(&self.pool)
-                .await?
-            }
-            None => {
-                sqlx::query_as::<_, TurnRow>(
-                    "SELECT * FROM turns WHERE companion_id = ?1 ORDER BY started_at, id",
-                )
-                .bind(companion_id.as_str())
-                .fetch_all(&self.pool)
-                .await?
-            }
-        };
-        let mut turns = Vec::with_capacity(rows.len());
-        for row in rows {
-            let turn = row.into_record();
-            let steps = sqlx::query_as::<_, TurnStepRow>(
-                "SELECT * FROM turn_steps WHERE turn_id = ?1 ORDER BY position",
-            )
-            .bind(turn.id.as_str())
-            .fetch_all(&self.pool)
-            .await?
-            .into_iter()
-            .map(TurnStepRow::into_record)
-            .collect::<Result<Vec<_>>>()?;
-            turns.push((turn, steps));
-        }
-        Ok(turns)
+        let companion = companion_id.clone();
+        let since = since_started_at.map(str::to_owned);
+        self.read(move |connection| load_turns(connection, &companion, since.as_deref()))
+            .await
     }
 
     /// Marks every turn still running (no `ended_at`) as failed, for restart
     /// recovery: after a host restart no turn can still be in flight.
     /// Returns how many turns were marked.
     pub async fn mark_running_turns_failed(&self, ended_at: &str) -> Result<u64> {
-        let marked = sqlx::query(
-            "UPDATE turns SET state = 'failed',
-               failure_reason = COALESCE(failure_reason, 'host restarted'), ended_at = ?1
-             WHERE ended_at IS NULL",
-        )
-        .bind(ended_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(marked.rows_affected())
+        let ended_at = ended_at.to_owned();
+        let marked = self
+            .write(move |connection| {
+                let marked = connection.execute(
+                    "UPDATE turns SET state = 'failed',
+                       failure_reason = COALESCE(failure_reason, 'host restarted'),
+                       ended_at = ?1
+                     WHERE ended_at IS NULL",
+                    params![ended_at],
+                )?;
+                Ok(marked as u64)
+            })
+            .await?;
+        Ok(marked)
     }
+}
+
+/// The turns of one companion, each with its steps.
+fn load_turns(
+    connection: &Connection,
+    companion_id: &CompanionId,
+    since: Option<&str>,
+) -> Result<Vec<(TurnRecord, Vec<TurnStepRecord>)>> {
+    let rows = match since {
+        Some(since) => {
+            let mut statement = connection.prepare(
+                "SELECT id, companion_id, cause_kind, cause_label, cause_text, utterance_id,
+                     client_id, state, failure_reason, started_at, ended_at
+                 FROM turns WHERE companion_id = ?1 AND started_at > ?2
+                 ORDER BY started_at, id",
+            )?;
+            statement
+                .query_map(params![companion_id.as_str(), since], TurnRow::from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        None => {
+            let mut statement = connection.prepare(
+                "SELECT id, companion_id, cause_kind, cause_label, cause_text, utterance_id,
+                     client_id, state, failure_reason, started_at, ended_at
+                 FROM turns WHERE companion_id = ?1 ORDER BY started_at, id",
+            )?;
+            statement
+                .query_map(params![companion_id.as_str()], TurnRow::from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+    };
+    let mut turns = Vec::with_capacity(rows.len());
+    for row in rows {
+        let turn = row.into_record();
+        let steps = load_steps(connection, &turn.id)?;
+        turns.push((turn, steps));
+    }
+    Ok(turns)
+}
+
+/// The steps of one turn, in position order.
+fn load_steps(connection: &Connection, turn_id: &TurnId) -> Result<Vec<TurnStepRecord>> {
+    let steps = {
+        let mut statement = connection.prepare(
+            "SELECT turn_id, position, kind, parts_json, connection_id, model
+             FROM turn_steps WHERE turn_id = ?1 ORDER BY position",
+        )?;
+        statement
+            .query_map(params![turn_id.as_str()], TurnStepRow::from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    steps.into_iter().map(TurnStepRow::into_record).collect()
 }
 
 #[cfg(test)]
@@ -512,8 +577,13 @@ mod tests {
             0
         );
         // The steps went with the turn through the foreign key cascade.
-        let orphaned = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM turn_steps")
-            .fetch_one(&store.pool)
+        let orphaned = store
+            .read(|connection| {
+                let count = connection.query_row("SELECT COUNT(*) FROM turn_steps", [], |row| {
+                    row.get::<_, i64>(0)
+                })?;
+                Ok(count)
+            })
             .await?;
         assert_eq!(orphaned, 0);
         Ok(())

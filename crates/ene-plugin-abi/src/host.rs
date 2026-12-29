@@ -1,9 +1,15 @@
 //! The host side of the contract: [`HostPlugin`] is what every built-in
-//! Rust plugin and every resident RPC plugin adapter implements, [`Extension`]
-//! is the hooks, tools and actions it offers, and [`HostContext`] is the
-//! callback surface the host hands a plugin. All are object-safe and async
-//! through [`BoxFuture`], so one kernel drives built-in and sidecar plugins
-//! identically.
+//! Rust plugin (`crates/ene-plugin-*`) implements, [`Extension`] is the hooks,
+//! tools and actions it offers, [`ModelProvider`] its model connections,
+//! [`WorkHarness`] how it carries out a work run, and [`HostContext`] the
+//! callback surface the host hands a plugin.
+//!
+//! Everything runs in the host's own process, so a plugin shares the host's
+//! single `rusqlite` store through [`HostContext`] (namespaced KV, the
+//! Japanese hybrid search index, a [`BlobReader`]) and speaks `rig-core`'s
+//! native model types: no DTO round trip loses a type, a signature or an
+//! image, and `cargo deny` keeps the kernel and the store out of the plugins.
+//! All traits are object-safe and async through [`BoxFuture`].
 
 use crate::descriptor::{DataClass, PluginDescriptor};
 use crate::hooks::{
@@ -16,7 +22,7 @@ use crate::model::{
     ProviderConnectionConfig, ProviderError, ProviderErrorKind, ProviderModelInfo, SttRequest,
     SttResponse, TtsRequest, TtsResponse,
 };
-use ene_domain::id::{CompanionId, MessageId, WorkRunId, WorkSessionId};
+use ene_domain::id::{BlobId, CompanionId, MessageId, WorkRunId, WorkSessionId};
 use ene_domain::safety::{CallScope, Stimulus};
 use ene_domain::types::{LocalizedText, ToolDef, WorkOrigin};
 use schemars::JsonSchema;
@@ -27,6 +33,83 @@ use std::sync::Arc;
 
 /// The boxed future every async method of this crate returns.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// One blob's bytes and media type, as a plugin reads them from the host's
+/// `BlobStore`. The bytes belong to the host: a plugin reads them, never
+/// rewrites them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobData {
+    pub bytes: Vec<u8>,
+    pub media_type: String,
+}
+
+/// The host's read handle on its `BlobStore`, so a plugin that needs an
+/// image's bytes asks for them by [`BlobId`] instead of being handed every
+/// byte of every message.
+///
+/// A blob the host no longer holds (an erased interaction, an expired
+/// observation) answers an error, not empty data.
+pub trait BlobReader: Send + Sync {
+    fn read_blob<'a>(&'a self, blob_id: &'a BlobId) -> BoxFuture<'a, anyhow::Result<BlobData>>;
+}
+
+/// One document of a plugin's own hybrid search index (`plugin_index`):
+/// namespaced by plugin id, and by the data class and companion it belongs
+/// to.
+///
+/// Leaving `data_class` out files the document as `conversation`, which a
+/// history erase removes: forgetting too much is chosen over keeping a
+/// conversation the person erased.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct IndexDocument {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_id: Option<CompanionId>,
+    #[serde(default)]
+    pub data_class: DataClass,
+    /// The searchable text: Japanese unigram and bigram FTS5 reads it, so a
+    /// one-character query still hits.
+    pub text: String,
+    #[serde(default)]
+    pub metadata: Value,
+    /// The embedding of `text`, when the plugin embedded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<Vec<f32>>,
+    /// The vector space `embedding` lives in: vectors of another space are
+    /// never compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_space_id: Option<String>,
+}
+
+/// One hybrid search over a plugin's own index: full-text, vector, or both,
+/// the two scores merged.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct IndexQuery {
+    /// Only this companion's documents; `None` also reads the shared ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_id: Option<CompanionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_space_id: Option<String>,
+    /// The most hits to return.
+    pub limit: usize,
+}
+
+/// One hit of [`HostContext::index_search`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct IndexHit {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_id: Option<CompanionId>,
+    pub text: String,
+    #[serde(default)]
+    pub metadata: Value,
+    /// How well the document answered the query, higher first.
+    pub score: f32,
+}
 
 /// One hit of a `host/history.search` call: read-only search over the
 /// companion's own timeline.
@@ -217,6 +300,43 @@ pub trait HostContext: Send + Sync {
     /// declared `stimulus_sources: true`.
     fn emit_stimulus(&self, stimulus: Stimulus) -> BoxFuture<'_, anyhow::Result<()>>;
 
+    /// Reads one blob of the host's `BlobStore` by id.
+    ///
+    /// Defaults to unsupported: a host without a blob store says so instead
+    /// of handing back empty bytes.
+    fn read_blob<'a>(&'a self, _blob_id: &'a BlobId) -> BoxFuture<'a, anyhow::Result<BlobData>> {
+        Box::pin(async { Err(unsupported("host/blob.read")) })
+    }
+
+    /// Writes one document into the plugin's own hybrid search index.
+    ///
+    /// Defaults to unsupported, so a plugin that only keeps keys in
+    /// [`HostContext::storage_set`] need not implement an index.
+    fn index_put<'a>(&'a self, _document: IndexDocument) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Err(unsupported("host/index.put")) })
+    }
+
+    /// Reads one document of the plugin's own index by id.
+    fn index_get<'a>(
+        &'a self,
+        _id: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Option<IndexDocument>>> {
+        Box::pin(async { Err(unsupported("host/index.get")) })
+    }
+
+    /// Deletes one document of the plugin's own index by id.
+    fn index_delete<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Err(unsupported("host/index.delete")) })
+    }
+
+    /// Searches the plugin's own index, full-text, vector, or both.
+    fn index_search<'a>(
+        &'a self,
+        _query: IndexQuery,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<IndexHit>>> {
+        Box::pin(async { Err(unsupported("host/index.search")) })
+    }
+
     /// The plugin's own data directory (`<state>/plugins-data/<id>/`), when
     /// the host gave the plugin one.
     fn data_dir(&self) -> Option<&Path>;
@@ -333,11 +453,16 @@ pub trait ModelProvider: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<ProviderModelInfo>, ProviderError>>;
 
     /// Runs one language call on one connection, streaming deltas to `sink`.
+    ///
+    /// A provider that reads images takes `blobs` to resolve the ones the
+    /// messages reference, and answers `unsupported_input` rather than
+    /// dropping an image its model cannot read.
     fn language(
         &self,
         _connection: &ProviderConnectionConfig,
         _request: LanguageRequest,
         _sink: Option<Arc<dyn LanguageDeltaSink>>,
+        _blobs: Option<Arc<dyn BlobReader>>,
     ) -> BoxFuture<'_, Result<LanguageResponse, ProviderError>> {
         Box::pin(async { Err(not_served("language calls")) })
     }
@@ -392,9 +517,9 @@ pub trait WorkHarness: Send + Sync {
     fn cancel(&self, run_id: &WorkRunId) -> BoxFuture<'_, anyhow::Result<()>>;
 }
 
-/// The single Host plugin contract. Built-in Rust plugins implement this
-/// directly; the resident RPC adapter implements it by speaking JSON-RPC
-/// over stdio, so the kernel cannot tell them apart.
+/// The single Host plugin contract. Every built-in plugin is one Rust crate
+/// that implements this directly, so the host wires it in one line and can
+/// turn it off or replace it without touching another plugin.
 ///
 /// Only [`HostPlugin::descriptor`] is required. The hooks, tools and actions
 /// come from [`HostPlugin::extension`], a model provider from
@@ -651,6 +776,7 @@ mod tests {
                     origin: WorkOrigin::User,
                     recent_observation_text: None,
                     recent_blob_ids: Vec::new(),
+                    recent_turns: Vec::new(),
                     answer: None,
                 },
             }))
@@ -741,9 +867,108 @@ mod tests {
         let collector = Collector(std::sync::Mutex::new(Vec::new()));
         collector.on_delta(LanguageDelta::Text {
             text: "hi".to_owned(),
-            provider_data: None,
         });
         let deltas = collector.0.lock().expect("lock holds");
         assert_eq!(deltas.len(), 1);
+    }
+
+    #[test]
+    fn blobs_and_the_hybrid_index_default_to_unsupported() {
+        let context: Arc<dyn HostContext> = Arc::new(StubContext);
+        assert!(
+            block_on(context.read_blob(&BlobId::new_uuid())).is_err(),
+            "a host without blobs says so instead of answering empty bytes"
+        );
+        let document = IndexDocument {
+            id: "memory-1".to_owned(),
+            companion_id: Some(CompanionId::from("ene")),
+            data_class: DataClass::Conversation,
+            text: "remember the walk".to_owned(),
+            metadata: serde_json::json!({"kind": "episode"}),
+            embedding: None,
+            embedding_space_id: None,
+        };
+        assert!(block_on(context.index_put(document)).is_err());
+        assert!(block_on(context.index_get("memory-1")).is_err());
+        assert!(block_on(context.index_delete("memory-1")).is_err());
+        assert!(block_on(context.index_search(IndexQuery::default())).is_err());
+    }
+
+    #[test]
+    fn index_document_and_query_roundtrip() -> anyhow::Result<()> {
+        let document = IndexDocument {
+            id: "memory-1".to_owned(),
+            companion_id: Some(CompanionId::from("ene")),
+            data_class: DataClass::Conversation,
+            text: "散歩の話".to_owned(),
+            metadata: serde_json::json!({"kind": "episode"}),
+            embedding: Some(vec![0.1, 0.2]),
+            embedding_space_id: Some("space-1".to_owned()),
+        };
+        let value = serde_json::to_value(&document)?;
+        assert_eq!(value["data_class"], serde_json::json!("conversation"));
+        assert_eq!(value["companion_id"], serde_json::json!("ene"));
+        assert_eq!(
+            serde_json::from_value::<IndexDocument>(value)?,
+            document,
+            "a document survives serde with its embedding and metadata"
+        );
+
+        let minimal: IndexDocument = serde_json::from_value(serde_json::json!({
+            "id": "memory-2",
+            "text": "bare"
+        }))?;
+        assert_eq!(minimal.data_class, DataClass::Conversation);
+        assert_eq!(minimal.metadata, Value::Null);
+        assert_eq!(minimal.companion_id, None);
+
+        let query = IndexQuery {
+            companion_id: Some(CompanionId::from("ene")),
+            text: Some("散歩".to_owned()),
+            embedding: None,
+            embedding_space_id: None,
+            limit: 5,
+        };
+        let value = serde_json::to_value(&query)?;
+        assert_eq!(value["limit"], serde_json::json!(5));
+        assert!(value.get("embedding").is_none());
+        assert_eq!(serde_json::from_value::<IndexQuery>(value)?, query);
+
+        let hit = IndexHit {
+            id: "memory-1".to_owned(),
+            companion_id: None,
+            text: "散歩の話".to_owned(),
+            metadata: Value::Null,
+            score: 0.75,
+        };
+        let value = serde_json::to_value(&hit)?;
+        assert_eq!(value["score"], serde_json::json!(0.75));
+        assert_eq!(serde_json::from_value::<IndexHit>(value)?, hit);
+        Ok(())
+    }
+
+    #[test]
+    fn a_blob_reads_as_its_bytes_and_media_type() -> anyhow::Result<()> {
+        struct OneBlob;
+
+        impl BlobReader for OneBlob {
+            fn read_blob<'a>(
+                &'a self,
+                _blob_id: &'a BlobId,
+            ) -> BoxFuture<'a, anyhow::Result<BlobData>> {
+                Box::pin(async {
+                    Ok(BlobData {
+                        bytes: vec![1, 2, 3],
+                        media_type: "image/png".to_owned(),
+                    })
+                })
+            }
+        }
+
+        let reader: Arc<dyn BlobReader> = Arc::new(OneBlob);
+        let blob = block_on(reader.read_blob(&BlobId::new_uuid()))?;
+        assert_eq!(blob.bytes, vec![1, 2, 3]);
+        assert_eq!(blob.media_type, "image/png");
+        Ok(())
     }
 }

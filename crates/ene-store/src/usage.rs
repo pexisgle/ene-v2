@@ -2,9 +2,10 @@
 //! day, slot, companion, connection, model and modality, so the store never
 //! has to know what a call was for.
 
-use crate::db::{CoreStore, Result, db_int, other};
+use crate::db::{CoreStore, Result, RowExt, db_int, other};
 use ene_domain::id::{CompanionId, ConnectionId};
 use ene_domain::types::Modality;
+use rusqlite::params;
 
 /// One increment of the usage counters, added onto the stored row.
 #[derive(Clone, Debug)]
@@ -76,7 +77,7 @@ pub struct UsageRow {
     pub cost_is_estimate: bool,
 }
 
-#[derive(sqlx::FromRow)]
+/// The stored shape of one usage row.
 struct UsageRowDb {
     day: String,
     slot: String,
@@ -96,6 +97,26 @@ struct UsageRowDb {
 }
 
 impl UsageRowDb {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            day: row.get("day")?,
+            slot: row.get("slot")?,
+            companion_id: row.get("companion_id")?,
+            connection_id: row.get("connection_id")?,
+            model_id: row.get("model_id")?,
+            modality: row.get("modality")?,
+            calls: row.count("calls")?,
+            unknown_calls: row.count("unknown_calls")?,
+            input_tokens: row.count("input_tokens")?,
+            cached_input_tokens: row.count("cached_input_tokens")?,
+            output_tokens: row.count("output_tokens")?,
+            audio_seconds: row.get("audio_seconds")?,
+            tts_characters: row.count("tts_characters")?,
+            cost_usd: row.get("cost_usd")?,
+            cost_is_estimate: row.get("cost_is_estimate")?,
+        })
+    }
+
     fn into_row(self) -> Result<UsageRow> {
         Ok(UsageRow {
             day: self.day,
@@ -142,45 +163,51 @@ impl CoreStore {
     /// without a cost leaves the stored cost alone, and any estimated side
     /// makes the sum an estimate.
     pub async fn record_usage(&self, inc: &UsageIncrement) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO model_usage (day, slot, companion_id, connection_id, model_id, modality,
-                 calls, unknown_calls, input_tokens, cached_input_tokens, output_tokens,
-                 audio_seconds, tts_characters, cost_usd, cost_is_estimate)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-             ON CONFLICT (day, slot, companion_id, connection_id, model_id, modality) DO UPDATE SET
-               calls = model_usage.calls + excluded.calls,
-               unknown_calls = model_usage.unknown_calls + excluded.unknown_calls,
-               input_tokens = model_usage.input_tokens + excluded.input_tokens,
-               cached_input_tokens = model_usage.cached_input_tokens + excluded.cached_input_tokens,
-               output_tokens = model_usage.output_tokens + excluded.output_tokens,
-               audio_seconds = model_usage.audio_seconds + excluded.audio_seconds,
-               tts_characters = model_usage.tts_characters + excluded.tts_characters,
-               cost_usd = CASE
-                 WHEN excluded.cost_usd IS NULL THEN model_usage.cost_usd
-                 WHEN model_usage.cost_usd IS NULL THEN excluded.cost_usd
-                 ELSE model_usage.cost_usd + excluded.cost_usd END,
-               cost_is_estimate = CASE
-                 WHEN excluded.cost_usd IS NULL THEN model_usage.cost_is_estimate
-                 ELSE MAX(model_usage.cost_is_estimate, excluded.cost_is_estimate) END",
-        )
-        .bind(&inc.day)
-        .bind(&inc.slot)
-        .bind(inc.companion_id.as_str())
-        .bind(inc.connection_id.as_str())
-        .bind(&inc.model_id)
-        .bind(modality_to_db(inc.modality))
-        .bind(db_int(inc.calls, "calls")?)
-        .bind(db_int(inc.unknown_calls, "unknown_calls")?)
-        .bind(db_int(inc.input_tokens, "input_tokens")?)
-        .bind(db_int(inc.cached_input_tokens, "cached_input_tokens")?)
-        .bind(db_int(inc.output_tokens, "output_tokens")?)
-        .bind(inc.audio_seconds)
-        .bind(db_int(inc.tts_characters, "tts_characters")?)
-        .bind(inc.cost_usd)
-        .bind(inc.cost_is_estimate)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let values = UsageRowWrite::new(inc)?;
+        self.write(move |connection| {
+            connection.execute(
+                "INSERT INTO model_usage (day, slot, companion_id, connection_id, model_id,
+                     modality, calls, unknown_calls, input_tokens, cached_input_tokens,
+                     output_tokens, audio_seconds, tts_characters, cost_usd, cost_is_estimate)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT (day, slot, companion_id, connection_id, model_id, modality)
+                 DO UPDATE SET
+                   calls = model_usage.calls + excluded.calls,
+                   unknown_calls = model_usage.unknown_calls + excluded.unknown_calls,
+                   input_tokens = model_usage.input_tokens + excluded.input_tokens,
+                   cached_input_tokens = model_usage.cached_input_tokens
+                     + excluded.cached_input_tokens,
+                   output_tokens = model_usage.output_tokens + excluded.output_tokens,
+                   audio_seconds = model_usage.audio_seconds + excluded.audio_seconds,
+                   tts_characters = model_usage.tts_characters + excluded.tts_characters,
+                   cost_usd = CASE
+                     WHEN excluded.cost_usd IS NULL THEN model_usage.cost_usd
+                     WHEN model_usage.cost_usd IS NULL THEN excluded.cost_usd
+                     ELSE model_usage.cost_usd + excluded.cost_usd END,
+                   cost_is_estimate = CASE
+                     WHEN excluded.cost_usd IS NULL THEN model_usage.cost_is_estimate
+                     ELSE MAX(model_usage.cost_is_estimate, excluded.cost_is_estimate) END",
+                params![
+                    values.day.as_str(),
+                    values.slot.as_str(),
+                    values.companion_id.as_str(),
+                    values.connection_id.as_str(),
+                    values.model_id.as_str(),
+                    values.modality,
+                    values.calls,
+                    values.unknown_calls,
+                    values.input_tokens,
+                    values.cached_input_tokens,
+                    values.output_tokens,
+                    values.audio_seconds,
+                    values.tts_characters,
+                    values.cost_usd,
+                    values.cost_is_estimate,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Every usage row in the day range, inclusive; unbounded when a bound is
@@ -190,16 +217,68 @@ impl CoreStore {
         from_day: Option<&str>,
         to_day: Option<&str>,
     ) -> Result<Vec<UsageRow>> {
-        let rows = sqlx::query_as::<_, UsageRowDb>(
-            "SELECT * FROM model_usage
-             WHERE (?1 IS NULL OR day >= ?1) AND (?2 IS NULL OR day <= ?2)
-             ORDER BY day, slot, companion_id, connection_id, model_id, modality",
-        )
-        .bind(from_day)
-        .bind(to_day)
-        .fetch_all(&self.pool)
-        .await?;
+        let from_day = from_day.map(str::to_owned);
+        let to_day = to_day.map(str::to_owned);
+        let rows = self
+            .read(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT day, slot, companion_id, connection_id, model_id, modality,
+                         calls, unknown_calls, input_tokens, cached_input_tokens,
+                         output_tokens, audio_seconds, tts_characters, cost_usd,
+                         cost_is_estimate
+                     FROM model_usage
+                     WHERE (?1 IS NULL OR day >= ?1) AND (?2 IS NULL OR day <= ?2)
+                     ORDER BY day, slot, companion_id, connection_id, model_id, modality",
+                )?;
+                let rows = statement
+                    .query_map(params![from_day, to_day], UsageRowDb::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
         rows.into_iter().map(UsageRowDb::into_row).collect()
+    }
+}
+
+/// One increment as the numbers the statement binds: the counters lifted to
+/// SQLite's signed integers, and the text kept alive for the call.
+struct UsageRowWrite {
+    day: String,
+    slot: String,
+    companion_id: String,
+    connection_id: String,
+    model_id: String,
+    modality: &'static str,
+    calls: i64,
+    unknown_calls: i64,
+    input_tokens: i64,
+    cached_input_tokens: i64,
+    output_tokens: i64,
+    audio_seconds: f64,
+    tts_characters: i64,
+    cost_usd: Option<f64>,
+    cost_is_estimate: bool,
+}
+
+impl UsageRowWrite {
+    fn new(inc: &UsageIncrement) -> Result<Self> {
+        Ok(Self {
+            day: inc.day.clone(),
+            slot: inc.slot.clone(),
+            companion_id: inc.companion_id.as_str().to_owned(),
+            connection_id: inc.connection_id.as_str().to_owned(),
+            model_id: inc.model_id.clone(),
+            modality: modality_to_db(inc.modality),
+            calls: db_int(inc.calls, "calls")?,
+            unknown_calls: db_int(inc.unknown_calls, "unknown_calls")?,
+            input_tokens: db_int(inc.input_tokens, "input_tokens")?,
+            cached_input_tokens: db_int(inc.cached_input_tokens, "cached_input_tokens")?,
+            output_tokens: db_int(inc.output_tokens, "output_tokens")?,
+            audio_seconds: inc.audio_seconds,
+            tts_characters: db_int(inc.tts_characters, "tts_characters")?,
+            cost_usd: inc.cost_usd,
+            cost_is_estimate: inc.cost_is_estimate,
+        })
     }
 }
 

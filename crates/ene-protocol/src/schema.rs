@@ -7,10 +7,11 @@
 use crate::control::{ClientControlMessage, ServerControlMessage};
 use crate::envelope::RawEnvelope;
 use crate::http::{
-    BlobUploadResponse, ChatSendRequest, ClientSummary, CreatePairingRequest,
-    CreatePairingResponse, ErrorResponse, HealthResponse, HistoryEraseResponse, HistoryQuery,
-    HistoryResponse, InteractionAnswerRequest, PairingPollResponse, PluginActionRequest,
-    PluginActionResponse, PutCompanionRequest, PutConnectionRequest, PutModelAssignmentsRequest,
+    BackupRequest, BackupResponse, BlobUploadResponse, ChatSendRequest, ClientSummary,
+    CreatePairingRequest, CreatePairingResponse, ErrorResponse, HealthResponse,
+    HistoryEraseResponse, HistoryQuery, HistoryResponse, HostSettingsView,
+    InteractionAnswerRequest, PairingPollResponse, PluginActionRequest, PluginActionResponse,
+    PutCompanionRequest, PutConnectionRequest, PutHostSettingsRequest, PutModelAssignmentsRequest,
     PutPluginRequest, SetNodeEnabledRequest, StimulusRequest, UsageQuery, UsageResponse,
 };
 use crate::voice::{ClientVoiceMessage, ServerVoiceMessage};
@@ -50,6 +51,22 @@ pub fn protocol_schemas() -> serde_json::Value {
     schemas.insert(
         "http.nodes.set_enabled_request".to_owned(),
         schema_of::<SetNodeEnabledRequest>(),
+    );
+    schemas.insert(
+        "http.settings.host_view".to_owned(),
+        schema_of::<HostSettingsView>(),
+    );
+    schemas.insert(
+        "http.settings.host_put_request".to_owned(),
+        schema_of::<PutHostSettingsRequest>(),
+    );
+    schemas.insert(
+        "http.backup.request".to_owned(),
+        schema_of::<BackupRequest>(),
+    );
+    schemas.insert(
+        "http.backup.response".to_owned(),
+        schema_of::<BackupResponse>(),
     );
     schemas.insert(
         "http.blobs.upload_response".to_owned(),
@@ -138,6 +155,10 @@ mod tests {
             "http.usage.response",
             "http.plugins.action_request",
             "http.history.erase_response",
+            "http.settings.host_view",
+            "http.settings.host_put_request",
+            "http.backup.request",
+            "http.backup.response",
         ] {
             let schema = object.get(key).unwrap_or_else(|| panic!("missing {key}"));
             assert!(schema.is_object(), "{key} is not a schema object");
@@ -148,9 +169,16 @@ mod tests {
     fn the_server_schema_names_the_new_shapes() {
         let schemas = protocol_schemas();
         let server = schemas["control.server"].to_string();
-        // TurnPhase::Yielded, InteractionDisplay::Badge, MessageInput::Typed.
-        for value in ["yielded", "badge", "typed"] {
+        // InteractionDisplay::Badge, MessageInput::Typed, TurnPhase::Thinking.
+        for value in ["badge", "typed", "thinking"] {
             assert!(server.contains(value), "control.server misses {value}");
+        }
+        // The dropped TurnPhase variants and TurnStreamPhase are gone.
+        for removed in ["yielded", "quick_reply"] {
+            assert!(
+                !server.contains(removed),
+                "control.server still carries {removed}"
+            );
         }
         // The uniform reply replaced the old stimulus.accepted frame.
         assert!(!server.contains("stimulus.accepted"));

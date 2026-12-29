@@ -3,9 +3,10 @@
 //! below are only the words the store itself needs for restart recovery;
 //! every other status is the kernel's business and passes through as text.
 
-use crate::db::{CoreStore, Result, StoreError, other};
+use crate::db::{CoreStore, Result, RowExt, StoreError, optional_query, other};
 use ene_domain::id::{CompanionId, InteractionId, PluginId, WorkRunId, WorkSessionId};
 use ene_domain::types::WorkOrigin;
+use rusqlite::{Connection, TransactionBehavior, params};
 
 /// The run status of a run the host is executing. After a restart every run
 /// still in this status is marked [`RUN_STATUS_UNKNOWN`]: the host cannot
@@ -131,7 +132,6 @@ pub struct RunOutcome {
 }
 
 /// The stored shape of a work session row.
-#[derive(sqlx::FromRow)]
 struct SessionRow {
     id: String,
     companion_id: String,
@@ -145,6 +145,20 @@ struct SessionRow {
 }
 
 impl SessionRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            companion_id: row.get("companion_id")?,
+            goal: row.get("goal")?,
+            origin: row.get("origin")?,
+            status: row.get("status")?,
+            harness_plugin_id: row.get("harness_plugin_id")?,
+            harness_state_json: row.text("harness_state_json")?,
+            created_at: row.get("created_at")?,
+            updated_at: row.get("updated_at")?,
+        })
+    }
+
     fn into_record(self) -> Result<WorkSessionRecord> {
         Ok(WorkSessionRecord {
             id: WorkSessionId::from(self.id),
@@ -160,7 +174,7 @@ impl SessionRow {
     }
 }
 
-#[derive(sqlx::FromRow)]
+/// The stored shape of a work run row.
 struct RunRow {
     id: String,
     session_id: String,
@@ -173,6 +187,19 @@ struct RunRow {
 }
 
 impl RunRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            session_id: row.get("session_id")?,
+            instruction: row.get("instruction")?,
+            status: row.get("status")?,
+            result_text: row.text("result_text")?,
+            checkpoint_json: row.text("checkpoint_json")?,
+            started_at: row.get("started_at")?,
+            finished_at: row.text("finished_at")?,
+        })
+    }
+
     fn into_record(self) -> WorkRunRecord {
         WorkRunRecord {
             id: WorkRunId::from(self.id),
@@ -187,7 +214,7 @@ impl RunRow {
     }
 }
 
-#[derive(sqlx::FromRow)]
+/// The stored shape of one interaction row.
 struct InteractionRow {
     id: String,
     companion_id: String,
@@ -202,6 +229,21 @@ struct InteractionRow {
 }
 
 impl InteractionRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            companion_id: row.get("companion_id")?,
+            session_id: row.text("session_id")?,
+            run_id: row.text("run_id")?,
+            plugin_id: row.get("plugin_id")?,
+            frozen_call_json: row.get("frozen_call_json")?,
+            request_json: row.get("request_json")?,
+            status: row.get("status")?,
+            created_at: row.get("created_at")?,
+            expires_at: row.text("expires_at")?,
+        })
+    }
+
     fn into_record(self) -> InteractionRecord {
         InteractionRecord {
             id: InteractionId::from(self.id),
@@ -218,7 +260,7 @@ impl InteractionRow {
     }
 }
 
-#[derive(sqlx::FromRow)]
+/// The stored shape of one inbox row.
 struct InboxRow {
     id: String,
     companion_id: String,
@@ -231,6 +273,19 @@ struct InboxRow {
 }
 
 impl InboxRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            companion_id: row.get("companion_id")?,
+            kind: row.get("kind")?,
+            payload_json: row.get("payload_json")?,
+            ttl_at: row.text("ttl_at")?,
+            attempts: row.count("attempts")?,
+            next_attempt_at: row.text("next_attempt_at")?,
+            created_at: row.get("created_at")?,
+        })
+    }
+
     fn into_record(self) -> InboxRecord {
         InboxRecord {
             id: self.id,
@@ -265,36 +320,47 @@ fn work_origin_from_db(value: &str) -> Result<WorkOrigin> {
 impl CoreStore {
     /// Inserts or replaces a work session row.
     pub async fn put_work_session(&self, session: &WorkSessionRecord) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO work_sessions (id, companion_id, goal, origin, status,
-                 harness_plugin_id, harness_state_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT (id) DO UPDATE SET
-               companion_id = excluded.companion_id, goal = excluded.goal,
-               origin = excluded.origin, status = excluded.status,
-               harness_plugin_id = excluded.harness_plugin_id,
-               harness_state_json = excluded.harness_state_json,
-               updated_at = excluded.updated_at",
-        )
-        .bind(session.id.as_str())
-        .bind(session.companion_id.as_str())
-        .bind(&session.goal)
-        .bind(work_origin_to_db(session.origin))
-        .bind(&session.status)
-        .bind(session.harness_plugin_id.as_str())
-        .bind(&session.harness_state_json)
-        .bind(&session.created_at)
-        .bind(&session.updated_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let session = session.clone();
+        self.write(move |connection| {
+            connection.execute(
+                "INSERT INTO work_sessions (id, companion_id, goal, origin, status,
+                     harness_plugin_id, harness_state_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT (id) DO UPDATE SET
+                   companion_id = excluded.companion_id, goal = excluded.goal,
+                   origin = excluded.origin, status = excluded.status,
+                   harness_plugin_id = excluded.harness_plugin_id,
+                   harness_state_json = excluded.harness_state_json,
+                   updated_at = excluded.updated_at",
+                params![
+                    session.id.as_str(),
+                    session.companion_id.as_str(),
+                    session.goal,
+                    work_origin_to_db(session.origin),
+                    session.status,
+                    session.harness_plugin_id.as_str(),
+                    session.harness_state_json,
+                    session.created_at,
+                    session.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// The work session stored under `id`, when present.
     pub async fn get_work_session(&self, id: &WorkSessionId) -> Result<Option<WorkSessionRecord>> {
-        let row = sqlx::query_as::<_, SessionRow>("SELECT * FROM work_sessions WHERE id = ?1")
-            .bind(id.as_str())
-            .fetch_optional(&self.pool)
+        let id = id.clone();
+        let row = self
+            .read(move |connection| {
+                optional_query(
+                    connection,
+                    SESSION_BY_ID,
+                    params![id.as_str()],
+                    SessionRow::from_row,
+                )
+            })
             .await?;
         row.map(SessionRow::into_record).transpose()
     }
@@ -304,75 +370,109 @@ impl CoreStore {
         &self,
         companion_id: Option<&CompanionId>,
     ) -> Result<Vec<WorkSessionRecord>> {
-        let rows = sqlx::query_as::<_, SessionRow>(
-            "SELECT * FROM work_sessions WHERE (?1 IS NULL OR companion_id = ?1) ORDER BY created_at",
-        )
-        .bind(companion_id.map(CompanionId::as_str))
-        .fetch_all(&self.pool)
-        .await?;
+        let companion = companion_id.map(|id| id.as_str().to_owned());
+        let rows = self
+            .read(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT id, companion_id, goal, origin, status, harness_plugin_id,
+                         harness_state_json, created_at, updated_at
+                     FROM work_sessions
+                     WHERE (?1 IS NULL OR companion_id = ?1) ORDER BY created_at",
+                )?;
+                let rows = statement
+                    .query_map(params![companion], SessionRow::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
         rows.into_iter().map(SessionRow::into_record).collect()
     }
 
     /// Deletes a work session; its runs go through the foreign key cascade.
     pub async fn delete_work_session(&self, id: &WorkSessionId) -> Result<()> {
-        sqlx::query("DELETE FROM work_sessions WHERE id = ?1")
-            .bind(id.as_str())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let id = id.clone();
+        self.write(move |connection| {
+            connection.execute(
+                "DELETE FROM work_sessions WHERE id = ?1",
+                params![id.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Inserts or replaces a work run row.
     pub async fn put_work_run(&self, run: &WorkRunRecord) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO work_runs (id, session_id, instruction, status, result_text,
-                 checkpoint_json, started_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT (id) DO UPDATE SET
-               instruction = excluded.instruction, status = excluded.status,
-               result_text = excluded.result_text, checkpoint_json = excluded.checkpoint_json,
-               finished_at = excluded.finished_at",
-        )
-        .bind(run.id.as_str())
-        .bind(run.session_id.as_str())
-        .bind(&run.instruction)
-        .bind(&run.status)
-        .bind(&run.result_text)
-        .bind(&run.checkpoint_json)
-        .bind(&run.started_at)
-        .bind(&run.finished_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let run = run.clone();
+        self.write(move |connection| {
+            connection.execute(
+                "INSERT INTO work_runs (id, session_id, instruction, status, result_text,
+                     checkpoint_json, started_at, finished_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (id) DO UPDATE SET
+                   instruction = excluded.instruction, status = excluded.status,
+                   result_text = excluded.result_text,
+                   checkpoint_json = excluded.checkpoint_json,
+                   finished_at = excluded.finished_at",
+                params![
+                    run.id.as_str(),
+                    run.session_id.as_str(),
+                    run.instruction,
+                    run.status,
+                    run.result_text,
+                    run.checkpoint_json,
+                    run.started_at,
+                    run.finished_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// The work run stored under `id`, when present.
     pub async fn get_work_run(&self, id: &WorkRunId) -> Result<Option<WorkRunRecord>> {
-        let row = sqlx::query_as::<_, RunRow>("SELECT * FROM work_runs WHERE id = ?1")
-            .bind(id.as_str())
-            .fetch_optional(&self.pool)
+        let id = id.clone();
+        let row = self
+            .read(move |connection| {
+                optional_query(
+                    connection,
+                    RUN_BY_ID,
+                    params![id.as_str()],
+                    RunRow::from_row,
+                )
+            })
             .await?;
         Ok(row.map(RunRow::into_record))
     }
 
     /// Every run of one session, oldest first.
     pub async fn list_work_runs(&self, session_id: &WorkSessionId) -> Result<Vec<WorkRunRecord>> {
-        let rows = sqlx::query_as::<_, RunRow>(
-            "SELECT * FROM work_runs WHERE session_id = ?1 ORDER BY started_at",
-        )
-        .bind(session_id.as_str())
-        .fetch_all(&self.pool)
-        .await?;
+        let session = session_id.clone();
+        let rows = self
+            .read(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT id, session_id, instruction, status, result_text, checkpoint_json,
+                         started_at, finished_at
+                     FROM work_runs WHERE session_id = ?1 ORDER BY started_at",
+                )?;
+                let rows = statement
+                    .query_map(params![session.as_str()], RunRow::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
         Ok(rows.into_iter().map(RunRow::into_record).collect())
     }
 
     /// Deletes a work run; deleting one that is gone succeeds.
     pub async fn delete_work_run(&self, id: &WorkRunId) -> Result<()> {
-        sqlx::query("DELETE FROM work_runs WHERE id = ?1")
-            .bind(id.as_str())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let id = id.clone();
+        self.write(move |connection| {
+            connection.execute("DELETE FROM work_runs WHERE id = ?1", params![id.as_str()])?;
+            Ok(())
+        })
+        .await
     }
 
     /// Finishes a run and enqueues its inbox item in one transaction, so a
@@ -385,25 +485,28 @@ impl CoreStore {
         item: &NewInboxItem,
         now: &str,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let finished = sqlx::query(
-            "UPDATE work_runs SET status = ?2, result_text = ?3, finished_at = ?4 WHERE id = ?1",
-        )
-        .bind(run_id.as_str())
-        .bind(&outcome.status)
-        .bind(&outcome.result_text)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        if finished.rows_affected() == 0 {
-            return Err(StoreError::NotFound(format!(
-                "work run {}",
-                run_id.as_str()
-            )));
-        }
-        enqueue_inbox(&mut tx, item, now).await?;
-        tx.commit().await?;
-        Ok(())
+        let run_id = run_id.clone();
+        let outcome = outcome.clone();
+        let item = item.clone();
+        let now = now.to_owned();
+        self.write(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let finished = tx.execute(
+                "UPDATE work_runs SET status = ?2, result_text = ?3, finished_at = ?4
+                 WHERE id = ?1",
+                params![run_id.as_str(), outcome.status, outcome.result_text, now],
+            )?;
+            if finished == 0 {
+                return Err(StoreError::NotFound(format!(
+                    "work run {}",
+                    run_id.as_str()
+                )));
+            }
+            enqueue_inbox(&tx, &item, &now)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     /// Marks every run still [`RUN_STATUS_RUNNING`] as [`RUN_STATUS_UNKNOWN`],
@@ -411,130 +514,185 @@ impl CoreStore {
     /// status and checkpoint so they can be resumed. Returns how many runs
     /// were marked.
     pub async fn mark_interrupted_runs_unknown(&self, now: &str) -> Result<u64> {
-        let marked =
-            sqlx::query("UPDATE work_runs SET status = ?2, finished_at = ?3 WHERE status = ?1")
-                .bind(RUN_STATUS_RUNNING)
-                .bind(RUN_STATUS_UNKNOWN)
-                .bind(now)
-                .execute(&self.pool)
-                .await?
-                .rows_affected();
-        Ok(marked)
+        let now = now.to_owned();
+        self.write(move |connection| {
+            let marked = connection.execute(
+                "UPDATE work_runs SET status = ?2, finished_at = ?3 WHERE status = ?1",
+                params![RUN_STATUS_RUNNING, RUN_STATUS_UNKNOWN, now],
+            )?;
+            Ok(marked as u64)
+        })
+        .await
     }
 
     /// Inserts or replaces an interaction row.
     pub async fn put_interaction(&self, interaction: &InteractionRecord) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO interactions (id, companion_id, session_id, run_id, plugin_id,
-                 frozen_call_json, request_json, status, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT (id) DO UPDATE SET
-               status = excluded.status, expires_at = excluded.expires_at,
-               request_json = excluded.request_json",
-        )
-        .bind(interaction.id.as_str())
-        .bind(interaction.companion_id.as_str())
-        .bind(interaction.session_id.as_ref().map(WorkSessionId::as_str))
-        .bind(interaction.run_id.as_ref().map(WorkRunId::as_str))
-        .bind(interaction.plugin_id.as_str())
-        .bind(&interaction.frozen_call_json)
-        .bind(&interaction.request_json)
-        .bind(&interaction.status)
-        .bind(&interaction.created_at)
-        .bind(&interaction.expires_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let interaction = interaction.clone();
+        self.write(move |connection| {
+            connection.execute(
+                "INSERT INTO interactions (id, companion_id, session_id, run_id, plugin_id,
+                     frozen_call_json, request_json, status, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT (id) DO UPDATE SET
+                   status = excluded.status, expires_at = excluded.expires_at,
+                   request_json = excluded.request_json",
+                params![
+                    interaction.id.as_str(),
+                    interaction.companion_id.as_str(),
+                    interaction.session_id.as_ref().map(WorkSessionId::as_str),
+                    interaction.run_id.as_ref().map(WorkRunId::as_str),
+                    interaction.plugin_id.as_str(),
+                    interaction.frozen_call_json,
+                    interaction.request_json,
+                    interaction.status,
+                    interaction.created_at,
+                    interaction.expires_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// The interaction stored under `id`, when present.
     pub async fn get_interaction(&self, id: &InteractionId) -> Result<Option<InteractionRecord>> {
-        let row = sqlx::query_as::<_, InteractionRow>("SELECT * FROM interactions WHERE id = ?1")
-            .bind(id.as_str())
-            .fetch_optional(&self.pool)
+        let id = id.clone();
+        let row = self
+            .read(move |connection| {
+                optional_query(
+                    connection,
+                    INTERACTION_BY_ID,
+                    params![id.as_str()],
+                    InteractionRow::from_row,
+                )
+            })
             .await?;
         Ok(row.map(InteractionRow::into_record))
     }
 
     /// Every interaction still waiting for an answer, oldest first.
     pub async fn list_pending_interactions(&self) -> Result<Vec<InteractionRecord>> {
-        let rows = sqlx::query_as::<_, InteractionRow>(
-            "SELECT * FROM interactions WHERE status = ?1 ORDER BY created_at",
-        )
-        .bind(INTERACTION_STATUS_PENDING)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = self
+            .read(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT id, companion_id, session_id, run_id, plugin_id, frozen_call_json,
+                         request_json, status, created_at, expires_at
+                     FROM interactions WHERE status = ?1 ORDER BY created_at",
+                )?;
+                let rows = statement
+                    .query_map(
+                        params![INTERACTION_STATUS_PENDING],
+                        InteractionRow::from_row,
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
         Ok(rows.into_iter().map(InteractionRow::into_record).collect())
     }
 
     /// Deletes an interaction; deleting one that is gone succeeds.
     pub async fn delete_interaction(&self, id: &InteractionId) -> Result<()> {
-        sqlx::query("DELETE FROM interactions WHERE id = ?1")
-            .bind(id.as_str())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let id = id.clone();
+        self.write(move |connection| {
+            connection.execute(
+                "DELETE FROM interactions WHERE id = ?1",
+                params![id.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Enqueues one inbox item; an item with the same id is not duplicated.
     pub async fn enqueue_inbox_item(&self, item: &NewInboxItem, now: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        enqueue_inbox(&mut tx, item, now).await?;
-        tx.commit().await?;
-        Ok(())
+        let item = item.clone();
+        let now = now.to_owned();
+        self.write(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            enqueue_inbox(&tx, &item, &now)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     /// Every inbox item of one companion, oldest first.
     pub async fn list_inbox(&self, companion_id: &CompanionId) -> Result<Vec<InboxRecord>> {
-        let rows = sqlx::query_as::<_, InboxRow>(
-            "SELECT * FROM inbox WHERE companion_id = ?1 ORDER BY created_at",
-        )
-        .bind(companion_id.as_str())
-        .fetch_all(&self.pool)
-        .await?;
+        let companion = companion_id.clone();
+        let rows = self
+            .read(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT id, companion_id, kind, payload_json, ttl_at, attempts,
+                         next_attempt_at, created_at
+                     FROM inbox WHERE companion_id = ?1 ORDER BY created_at",
+                )?;
+                let rows = statement
+                    .query_map(params![companion.as_str()], InboxRow::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
         Ok(rows.into_iter().map(InboxRow::into_record).collect())
     }
 
     /// Counts one attempt and holds the item back until `next_attempt_at`, so a
     /// delivery that never started is tried again instead of being lost.
     pub async fn defer_inbox_item(&self, id: &str, next_attempt_at: &str) -> Result<()> {
-        sqlx::query("UPDATE inbox SET attempts = attempts + 1, next_attempt_at = ?2 WHERE id = ?1")
-            .bind(id)
-            .bind(next_attempt_at)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let id = id.to_owned();
+        let next_attempt_at = next_attempt_at.to_owned();
+        self.write(move |connection| {
+            connection.execute(
+                "UPDATE inbox SET attempts = attempts + 1, next_attempt_at = ?2 WHERE id = ?1",
+                params![id, next_attempt_at],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Deletes an inbox item; deleting one that is gone succeeds.
     pub async fn delete_inbox_item(&self, id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM inbox WHERE id = ?1")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let id = id.to_owned();
+        self.write(move |connection| {
+            connection.execute("DELETE FROM inbox WHERE id = ?1", params![id])?;
+            Ok(())
+        })
+        .await
     }
 }
 
+/// The one session lookup the store answers by id.
+const SESSION_BY_ID: &str = "SELECT id, companion_id, goal, origin, status, harness_plugin_id,
+        harness_state_json, created_at, updated_at
+    FROM work_sessions WHERE id = ?1";
+
+/// The one run lookup the store answers by id.
+const RUN_BY_ID: &str = "SELECT id, session_id, instruction, status, result_text,
+        checkpoint_json, started_at, finished_at
+    FROM work_runs WHERE id = ?1";
+
+/// The one interaction lookup the store answers by id.
+const INTERACTION_BY_ID: &str = "SELECT id, companion_id, session_id, run_id, plugin_id,
+        frozen_call_json, request_json, status, created_at, expires_at
+    FROM interactions WHERE id = ?1";
+
 /// The insert one enqueue shares with the atomic finish.
-async fn enqueue_inbox(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    item: &NewInboxItem,
-    now: &str,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO inbox (id, companion_id, kind, payload_json, ttl_at, attempts, next_attempt_at, created_at)
+fn enqueue_inbox(connection: &Connection, item: &NewInboxItem, now: &str) -> Result<()> {
+    connection.execute(
+        "INSERT INTO inbox (id, companion_id, kind, payload_json, ttl_at, attempts,
+             next_attempt_at, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, ?6)
          ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(&item.id)
-    .bind(item.companion_id.as_str())
-    .bind(&item.kind)
-    .bind(&item.payload_json)
-    .bind(&item.ttl_at)
-    .bind(now)
-    .execute(&mut **tx)
-    .await?;
+        params![
+            item.id,
+            item.companion_id.as_str(),
+            item.kind,
+            item.payload_json,
+            item.ttl_at,
+            now,
+        ],
+    )?;
     Ok(())
 }
 

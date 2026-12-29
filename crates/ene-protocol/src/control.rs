@@ -140,13 +140,71 @@ pub enum NodeCallOutcome {
     Cancelled,
 }
 
-/// The output a node returns for a tool call.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct NodeToolOutput {
-    pub text: String,
+/// One content item of a node tool result, MCP `CallToolResult`-compatible
+/// (`docs/api.md` section 3-7): plain text, or a blob the node registered
+/// through `POST /v1/blobs` beforehand.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NodeResultContent {
+    Text {
+        text: String,
+    },
+    Blob {
+        blob_id: BlobId,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+}
+
+/// The result a node returns for a tool call, MCP `CallToolResult`-compatible
+/// (`docs/api.md` section 3-7).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeToolResult {
+    #[serde(default)]
+    pub content: Vec<NodeResultContent>,
+    #[serde(rename = "isError", default)]
     pub is_error: bool,
-    pub blob_ids: Vec<BlobId>,
+}
+
+impl NodeToolResult {
+    /// A completed result whose content is one text item.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            content: vec![NodeResultContent::Text { text: text.into() }],
+            is_error: false,
+        }
+    }
+
+    /// A failed result whose content is one text item.
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            content: vec![NodeResultContent::Text { text: text.into() }],
+            is_error: true,
+        }
+    }
+
+    /// The text items joined with newlines, in order.
+    pub fn text_content(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|item| match item {
+                NodeResultContent::Text { text } => Some(text.as_str()),
+                NodeResultContent::Blob { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The ids of the blob items, in order.
+    pub fn blob_ids(&self) -> Vec<BlobId> {
+        self.content
+            .iter()
+            .filter_map(|item| match item {
+                NodeResultContent::Text { .. } => None,
+                NodeResultContent::Blob { blob_id, .. } => Some(blob_id.clone()),
+            })
+            .collect()
+    }
 }
 
 /// Every frame a client can send on the Control WS.
@@ -163,7 +221,7 @@ pub enum ClientControlMessage {
     NodeResult {
         call_id: CallId,
         outcome: NodeCallOutcome,
-        output: NodeToolOutput,
+        result: NodeToolResult,
     },
     #[serde(rename = "ping")]
     Ping,
@@ -299,14 +357,11 @@ pub struct UnreadNotice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnPhase {
-    QuickReply,
     Thinking,
     Speaking,
     Completed,
     Stopped,
     Failed,
-    /// Another companion took the floor; nothing is kept in history.
-    Yielded,
 }
 
 /// Why a turn failed, and the text that was retracted with it.
@@ -461,14 +516,6 @@ pub struct StateSettingsPayload {
     pub presets: Vec<ModelPresetView>,
 }
 
-/// The phase of a streamed turn segment: the quick reply or the main reply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnStreamPhase {
-    QuickReply,
-    Main,
-}
-
 /// A turn's phase change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TurnStatePayload {
@@ -490,7 +537,6 @@ pub struct TurnDeltaPayload {
     pub turn_id: TurnId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_utterance_id: Option<UtteranceId>,
-    pub phase: TurnStreamPhase,
     #[serde(default)]
     pub text: String,
     #[serde(default)]
@@ -565,12 +611,14 @@ pub struct ChatMessagePayload {
     pub created_at: String,
 }
 
-/// A tool call the host sends to a node.
+/// A tool call the host sends to a node (`docs/api.md` section 3-7): the
+/// `name` and `arguments` are MCP `CallToolRequestParam`-compatible.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeInvokePayload {
     pub call_id: CallId,
     pub companion_id: CompanionId,
-    pub tool: String,
+    #[serde(alias = "tool")]
+    pub name: String,
     pub arguments: serde_json::Value,
     #[serde(default)]
     pub readable_blob_ids: Vec<BlobId>,
@@ -742,6 +790,7 @@ mod tests {
                     }),
                     exposure: ene_domain::types::ToolExposure::Work,
                     risk: Risk::ReadOnly,
+                    annotations: None,
                     command: false,
                     external_io: false,
                     timeout_ms: None,
@@ -830,11 +879,7 @@ mod tests {
             &ClientControlMessage::NodeResult {
                 call_id: CallId::from("call_01J"),
                 outcome: NodeCallOutcome::Completed,
-                output: NodeToolOutput {
-                    text: "done".to_owned(),
-                    is_error: false,
-                    blob_ids: Vec::new(),
-                },
+                result: NodeToolResult::text("done"),
             },
             "node.result",
         )?;
@@ -870,6 +915,102 @@ mod tests {
                 }
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn node_invoke_and_result_match_the_mcp_shape() -> anyhow::Result<()> {
+        // Host -> Node: `name` (MCP `CallToolRequestParam`), with `tool`
+        // still accepted as an alias when decoding.
+        let invoke = ServerControlMessage::NodeInvoke(NodeInvokePayload {
+            call_id: CallId::from("call_01J"),
+            companion_id: CompanionId::from("ene"),
+            name: "workspace.edit".to_owned(),
+            arguments: json!({ "path": "a.txt" }),
+            readable_blob_ids: Vec::new(),
+            timeout_ms: Some(180_000),
+        });
+        let envelope = invoke.to_envelope(None)?;
+        assert_eq!(
+            serde_json::to_value(&envelope)?,
+            json!({
+                "v": 1,
+                "type": "node.invoke",
+                "payload": {
+                    "call_id": "call_01J",
+                    "companion_id": "ene",
+                    "name": "workspace.edit",
+                    "arguments": { "path": "a.txt" },
+                    "readable_blob_ids": [],
+                    "timeout_ms": 180000
+                }
+            })
+        );
+        let mut aliased = serde_json::to_value(&envelope)?;
+        aliased["payload"]
+            .as_object_mut()
+            .expect("payload is an object")
+            .insert("tool".to_owned(), json!("workspace.edit"));
+        aliased["payload"]
+            .as_object_mut()
+            .expect("payload is an object")
+            .remove("name");
+        let decoded = ServerControlMessage::from_envelope(serde_json::from_value(aliased)?)?;
+        assert_eq!(decoded, invoke);
+
+        // Node -> Host: MCP `CallToolResult` content items and `isError`.
+        let result = NodeToolResult {
+            content: vec![
+                NodeResultContent::Text {
+                    text: "done".to_owned(),
+                },
+                NodeResultContent::Blob {
+                    blob_id: BlobId::from("blob_1"),
+                    mime_type: "image/png".to_owned(),
+                },
+            ],
+            is_error: false,
+        };
+        assert_eq!(result.text_content(), "done");
+        assert_eq!(result.blob_ids(), vec![BlobId::from("blob_1")]);
+        assert!(!result.is_error);
+        let message = ClientControlMessage::NodeResult {
+            call_id: CallId::from("call_01J"),
+            outcome: NodeCallOutcome::Completed,
+            result: result.clone(),
+        };
+        let envelope = message.to_envelope(None)?;
+        assert_eq!(
+            serde_json::to_value(&envelope)?,
+            json!({
+                "v": 1,
+                "type": "node.result",
+                "payload": {
+                    "call_id": "call_01J",
+                    "outcome": "completed",
+                    "result": {
+                        "content": [
+                            { "type": "text", "text": "done" },
+                            { "type": "blob", "blob_id": "blob_1", "mimeType": "image/png" }
+                        ],
+                        "isError": false
+                    }
+                }
+            })
+        );
+        let decoded = ClientControlMessage::from_envelope(serde_json::from_value(
+            serde_json::to_value(&envelope)?,
+        )?)?;
+        assert_eq!(decoded, message);
+
+        // The convenience constructors and helpers.
+        let ok = NodeToolResult::text("fine");
+        assert_eq!(ok.text_content(), "fine");
+        assert_eq!(ok.blob_ids(), Vec::new());
+        assert!(!ok.is_error);
+        let err = NodeToolResult::error("boom");
+        assert_eq!(err.text_content(), "boom");
+        assert!(err.is_error);
         Ok(())
     }
 
@@ -1112,11 +1253,10 @@ mod tests {
 
     #[test]
     fn server_stream_frames_round_trip() -> anyhow::Result<()> {
-        let ids = |phase: TurnStreamPhase| TurnDeltaPayload {
+        let delta = TurnDeltaPayload {
             companion_id: CompanionId::from("ene"),
             turn_id: TurnId::from("turn_01J"),
             origin_utterance_id: Some(UtteranceId::from("utt_01J")),
-            phase,
             text: "えっ、本当！？".to_owned(),
             cleared: false,
         };
@@ -1131,10 +1271,7 @@ mod tests {
             }),
             "turn.state",
         )?;
-        round_trip_server(
-            &ServerControlMessage::TurnDelta(ids(TurnStreamPhase::QuickReply)),
-            "turn.delta",
-        )?;
+        round_trip_server(&ServerControlMessage::TurnDelta(delta), "turn.delta")?;
         round_trip_server(
             &ServerControlMessage::TurnExpression(TurnExpressionPayload {
                 companion_id: CompanionId::from("ene"),
@@ -1189,7 +1326,7 @@ mod tests {
             &ServerControlMessage::NodeInvoke(NodeInvokePayload {
                 call_id: CallId::from("call_01J"),
                 companion_id: CompanionId::from("ene"),
-                tool: "workspace.edit".to_owned(),
+                name: "workspace.edit".to_owned(),
                 arguments: json!({ "path": "a.txt" }),
                 readable_blob_ids: Vec::new(),
                 timeout_ms: Some(180_000),
@@ -1265,15 +1402,13 @@ mod tests {
     }
 
     #[test]
-    fn turn_phase_names_the_doc_kinds_including_yielded() -> anyhow::Result<()> {
+    fn turn_phase_names_the_doc_kinds() -> anyhow::Result<()> {
         for (phase, name) in [
-            (TurnPhase::QuickReply, "quick_reply"),
             (TurnPhase::Thinking, "thinking"),
             (TurnPhase::Speaking, "speaking"),
             (TurnPhase::Completed, "completed"),
             (TurnPhase::Stopped, "stopped"),
             (TurnPhase::Failed, "failed"),
-            (TurnPhase::Yielded, "yielded"),
         ] {
             assert_eq!(serde_json::to_value(phase)?, json!(name));
             let parsed: TurnPhase = serde_json::from_value(json!(name))?;

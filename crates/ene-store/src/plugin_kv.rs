@@ -4,6 +4,7 @@
 
 use crate::db::{CoreStore, Result, escape_like};
 use ene_domain::id::PluginId;
+use rusqlite::params;
 
 /// The data class of plugin data derived from conversations: erased by a
 /// history erasure.
@@ -26,7 +27,7 @@ pub struct KvEntry {
     pub updated_at: String,
 }
 
-#[derive(sqlx::FromRow)]
+/// The stored shape of one key-value row.
 struct KvRow {
     plugin_id: String,
     key: String,
@@ -36,6 +37,16 @@ struct KvRow {
 }
 
 impl KvRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            plugin_id: row.get("plugin_id")?,
+            key: row.get("key")?,
+            data_class: row.get("data_class")?,
+            value_json: row.get("value_json")?,
+            updated_at: row.get("updated_at")?,
+        })
+    }
+
     fn into_entry(self) -> KvEntry {
         KvEntry {
             plugin_id: PluginId::from(self.plugin_id),
@@ -50,12 +61,19 @@ impl KvRow {
 impl CoreStore {
     /// The value stored under `key` for `plugin_id`, when present.
     pub async fn kv_get(&self, plugin_id: &PluginId, key: &str) -> Result<Option<KvEntry>> {
-        let row =
-            sqlx::query_as::<_, KvRow>("SELECT * FROM plugin_kv WHERE plugin_id = ?1 AND key = ?2")
-                .bind(plugin_id.as_str())
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await?;
+        let plugin = plugin_id.clone();
+        let key = key.to_owned();
+        let row = self
+            .read(move |connection| {
+                crate::db::optional_query(
+                    connection,
+                    "SELECT plugin_id, key, data_class, value_json, updated_at
+                     FROM plugin_kv WHERE plugin_id = ?1 AND key = ?2",
+                    params![plugin.as_str(), key],
+                    KvRow::from_row,
+                )
+            })
+            .await?;
         Ok(row.map(KvRow::into_entry))
     }
 
@@ -68,32 +86,38 @@ impl CoreStore {
         value_json: &str,
         now: &str,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO plugin_kv (plugin_id, key, data_class, value_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (plugin_id, key) DO UPDATE SET
-               data_class = excluded.data_class,
-               value_json = excluded.value_json,
-               updated_at = excluded.updated_at",
-        )
-        .bind(plugin_id.as_str())
-        .bind(key)
-        .bind(data_class)
-        .bind(value_json)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let plugin = plugin_id.clone();
+        let key = key.to_owned();
+        let data_class = data_class.to_owned();
+        let value_json = value_json.to_owned();
+        let now = now.to_owned();
+        self.write(move |connection| {
+            connection.execute(
+                "INSERT INTO plugin_kv (plugin_id, key, data_class, value_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (plugin_id, key) DO UPDATE SET
+                   data_class = excluded.data_class,
+                   value_json = excluded.value_json,
+                   updated_at = excluded.updated_at",
+                params![plugin.as_str(), key, data_class, value_json, now],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Forgets one key; forgetting a missing key succeeds.
     pub async fn kv_delete(&self, plugin_id: &PluginId, key: &str) -> Result<()> {
-        sqlx::query("DELETE FROM plugin_kv WHERE plugin_id = ?1 AND key = ?2")
-            .bind(plugin_id.as_str())
-            .bind(key)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let plugin = plugin_id.clone();
+        let key = key.to_owned();
+        self.write(move |connection| {
+            connection.execute(
+                "DELETE FROM plugin_kv WHERE plugin_id = ?1 AND key = ?2",
+                params![plugin.as_str(), key],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Every key of `plugin_id` starting with `prefix` (all of them when
@@ -103,16 +127,22 @@ impl CoreStore {
         plugin_id: &PluginId,
         prefix: Option<&str>,
     ) -> Result<Vec<KvEntry>> {
+        let plugin = plugin_id.clone();
         let pattern = prefix.map(|prefix| format!("{}%", escape_like(prefix)));
-        let rows = sqlx::query_as::<_, KvRow>(
-            "SELECT * FROM plugin_kv
-             WHERE plugin_id = ?1 AND (?2 IS NULL OR key LIKE ?2 ESCAPE '\\')
-             ORDER BY key",
-        )
-        .bind(plugin_id.as_str())
-        .bind(&pattern)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = self
+            .read(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT plugin_id, key, data_class, value_json, updated_at
+                     FROM plugin_kv
+                     WHERE plugin_id = ?1 AND (?2 IS NULL OR key LIKE ?2 ESCAPE '\\')
+                     ORDER BY key",
+                )?;
+                let rows = statement
+                    .query_map(params![plugin.as_str(), pattern], KvRow::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
         Ok(rows.into_iter().map(KvRow::into_entry).collect())
     }
 
@@ -124,25 +154,29 @@ impl CoreStore {
         plugin_id: &PluginId,
         conversation_only: bool,
     ) -> Result<u64> {
-        let erased = if conversation_only {
-            sqlx::query("DELETE FROM plugin_kv WHERE plugin_id = ?1 AND data_class = ?2")
-                .bind(plugin_id.as_str())
-                .bind(DATA_CLASS_CONVERSATION)
-                .execute(&self.pool)
-                .await?
-        } else {
-            sqlx::query("DELETE FROM plugin_kv WHERE plugin_id = ?1")
-                .bind(plugin_id.as_str())
-                .execute(&self.pool)
-                .await?
-        };
-        Ok(erased.rows_affected())
+        let plugin = plugin_id.clone();
+        self.write(move |connection| {
+            let erased = if conversation_only {
+                connection.execute(
+                    "DELETE FROM plugin_kv WHERE plugin_id = ?1 AND data_class = ?2",
+                    params![plugin.as_str(), DATA_CLASS_CONVERSATION],
+                )?
+            } else {
+                connection.execute(
+                    "DELETE FROM plugin_kv WHERE plugin_id = ?1",
+                    params![plugin.as_str()],
+                )?
+            };
+            Ok(erased as u64)
+        })
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::other;
 
     const NOW: &str = "2026-01-01T00:00:00Z";
 
@@ -168,7 +202,7 @@ mod tests {
         let entry = store
             .kv_get(&plugin, "mind/current")
             .await?
-            .ok_or_else(|| crate::db::other(anyhow::anyhow!("entry missing")))?;
+            .ok_or_else(|| other(anyhow::anyhow!("entry missing")))?;
         assert_eq!(entry.value_json, "\"calm\"");
         assert_eq!(entry.data_class, DATA_CLASS_CONVERSATION);
         assert_eq!(store.kv_list(&plugin, None).await?.len(), 3);

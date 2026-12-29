@@ -15,3 +15,5 @@ pub mod envelope;
 pub mod http;
 pub mod schema;
 pub mod voice;
+
+pub use http::derive_pairing_sas;

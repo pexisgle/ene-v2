@@ -1,10 +1,10 @@
 //! The companions table: who a companion is, where it is present, and what
 //! deleting it takes with it.
 
-use crate::db::{CoreStore, Result, StoreError, db_int, other, safe_sql};
+use crate::db::{CoreStore, Result, RowExt, StoreError, db_int, optional_query, other};
 use ene_domain::id::{ClientId, CompanionId};
 use ene_domain::types::Profile;
-use sqlx::SqlitePool;
+use rusqlite::{Connection, TransactionBehavior, params, params_from_iter};
 
 /// One companion as stored: its profile and its presence.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,7 +47,7 @@ pub struct NewCompanion {
     pub voices_json: String,
 }
 
-#[derive(sqlx::FromRow)]
+/// The stored shape of one companion row.
 struct CompanionRow {
     id: String,
     revision: u64,
@@ -63,6 +63,22 @@ struct CompanionRow {
 }
 
 impl CompanionRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            revision: row.count("revision")?,
+            avatar_sha256: row.text("avatar_sha256")?,
+            profile_json: row.get("profile_json")?,
+            voices_json: row.get("voices_json")?,
+            presence_client_id: row.text("presence_client_id")?,
+            presence_epoch: row.count("presence_epoch")?,
+            dismissed: row.get("dismissed")?,
+            quiet_until: row.text("quiet_until")?,
+            created_at: row.get("created_at")?,
+            updated_at: row.get("updated_at")?,
+        })
+    }
+
     fn into_stored(self) -> Result<StoredCompanion> {
         Ok(StoredCompanion {
             id: CompanionId::from(self.id),
@@ -80,20 +96,39 @@ impl CompanionRow {
     }
 }
 
+/// The columns of one companion row, in the order [`CompanionRow`] reads them.
+const COMPANION_COLUMNS: &str = "id, revision, avatar_sha256, profile_json, voices_json,
+    presence_client_id, presence_epoch, dismissed, quiet_until, created_at, updated_at";
+
 impl CoreStore {
     /// The companion stored under `id`, when present.
     pub async fn get_companion(&self, id: &CompanionId) -> Result<Option<StoredCompanion>> {
-        let row = sqlx::query_as::<_, CompanionRow>("SELECT * FROM companions WHERE id = ?1")
-            .bind(id.as_str())
-            .fetch_optional(&self.pool)
+        let id = id.clone();
+        let row = self
+            .read(move |connection| {
+                let sql = format!("SELECT {COMPANION_COLUMNS} FROM companions WHERE id = ?1");
+                optional_query(
+                    connection,
+                    &sql,
+                    params![id.as_str()],
+                    CompanionRow::from_row,
+                )
+            })
             .await?;
         row.map(CompanionRow::into_stored).transpose()
     }
 
     /// Every companion, in id order.
     pub async fn list_companions(&self) -> Result<Vec<StoredCompanion>> {
-        let rows = sqlx::query_as::<_, CompanionRow>("SELECT * FROM companions ORDER BY id")
-            .fetch_all(&self.pool)
+        let rows = self
+            .read(|connection| {
+                let sql = format!("SELECT {COMPANION_COLUMNS} FROM companions ORDER BY id");
+                let mut statement = connection.prepare(&sql)?;
+                let rows = statement
+                    .query_map([], CompanionRow::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
             .await?;
         rows.into_iter().map(CompanionRow::into_stored).collect()
     }
@@ -109,49 +144,15 @@ impl CoreStore {
         now: &str,
     ) -> Result<u64> {
         let profile_json = serde_json::to_string(&new.profile)?;
-        if expected_revision == 0 {
-            let inserted = sqlx::query(
-                "INSERT INTO companions (id, revision, avatar_sha256, profile_json, voices_json, created_at, updated_at)
-                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?5)
-                 ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(new.id.as_str())
-            .bind(&new.avatar_sha256)
-            .bind(&profile_json)
-            .bind(&new.voices_json)
-            .bind(now)
-            .execute(&self.pool)
-            .await?;
-            if inserted.rows_affected() == 1 {
-                return Ok(1);
-            }
-            let actual = stored_revision(&self.pool, new.id.as_str()).await?;
-            return Err(StoreError::RevisionMismatch {
-                expected: 0,
-                actual,
-            });
-        }
-        let updated = sqlx::query(
-            "UPDATE companions SET revision = revision + 1, avatar_sha256 = ?2, profile_json = ?3,
-               voices_json = ?4, updated_at = ?5
-             WHERE id = ?1 AND revision = ?6",
-        )
-        .bind(new.id.as_str())
-        .bind(&new.avatar_sha256)
-        .bind(&profile_json)
-        .bind(&new.voices_json)
-        .bind(now)
-        .bind(db_int(expected_revision, "revision")?)
-        .execute(&self.pool)
-        .await?;
-        if updated.rows_affected() == 1 {
-            return Ok(expected_revision + 1);
-        }
-        let actual = stored_revision(&self.pool, new.id.as_str()).await?;
-        Err(StoreError::RevisionMismatch {
-            expected: expected_revision,
-            actual,
+        let new = new.clone();
+        let now = now.to_owned();
+        self.write(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let revision = write_companion(&tx, expected_revision, &new, &profile_json, &now)?;
+            tx.commit()?;
+            Ok(revision)
         })
+        .await
     }
 
     /// Moves the companion's presence to `client_id` (or to nowhere), sets
@@ -164,19 +165,24 @@ impl CoreStore {
         dismissed: bool,
         now: &str,
     ) -> Result<u64> {
-        let epoch = sqlx::query_scalar::<_, u64>(
-            "UPDATE companions SET presence_client_id = ?2, dismissed = ?3,
-               presence_epoch = presence_epoch + 1, updated_at = ?4
-             WHERE id = ?1 RETURNING presence_epoch",
-        )
-        .bind(companion_id.as_str())
-        .bind(client_id.map(ClientId::as_str))
-        .bind(dismissed)
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| StoreError::NotFound(format!("companion {}", companion_id.as_str())))?;
-        Ok(epoch)
+        let id = companion_id.clone();
+        let client = client_id.map(|client| client.as_str().to_owned());
+        let now = now.to_owned();
+        self.write(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let epoch = optional_query(
+                &tx,
+                "UPDATE companions SET presence_client_id = ?2, dismissed = ?3,
+                   presence_epoch = presence_epoch + 1, updated_at = ?4
+                 WHERE id = ?1 RETURNING presence_epoch",
+                params![id.as_str(), client, dismissed, now],
+                |row| row.count("presence_epoch"),
+            )?
+            .ok_or_else(|| StoreError::NotFound(format!("companion {}", id.as_str())))?;
+            tx.commit()?;
+            Ok(epoch)
+        })
+        .await
     }
 
     /// Sets when the companion stops being proactive, or clears it with
@@ -187,118 +193,171 @@ impl CoreStore {
         quiet_until: Option<&str>,
         now: &str,
     ) -> Result<()> {
-        let updated =
-            sqlx::query("UPDATE companions SET quiet_until = ?2, updated_at = ?3 WHERE id = ?1")
-                .bind(companion_id.as_str())
-                .bind(quiet_until)
-                .bind(now)
-                .execute(&self.pool)
-                .await?;
-        if updated.rows_affected() == 0 {
-            return Err(StoreError::NotFound(format!(
-                "companion {}",
-                companion_id.as_str()
-            )));
-        }
-        Ok(())
+        let id = companion_id.clone();
+        let quiet_until = quiet_until.map(str::to_owned);
+        let now = now.to_owned();
+        self.write(move |connection| {
+            let updated = connection.execute(
+                "UPDATE companions SET quiet_until = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id.as_str(), quiet_until, now],
+            )?;
+            if updated == 0 {
+                return Err(StoreError::NotFound(format!("companion {}", id.as_str())));
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Deletes a companion and the messages only it witnessed.
     ///
     /// The companion's timeline rows, summary and turns go with the row
-    /// through the foreign key cascades, and its work, confirmations and inbox
-    /// rows explicitly. A message no other companion's timeline references any
-    /// more leaves the master log and the search index with it. When
-    /// `delete_shared_messages` is set, the messages this companion authored
-    /// additionally leave every other timeline and the master log; the
-    /// companions whose timelines lose them have their stale summaries deleted,
-    /// exactly as if their history had been erased.
+    /// through the foreign key cascades, and its work, confirmations, inbox
+    /// rows and conversation-class index rows explicitly. A message no other
+    /// companion's timeline references any more leaves the master log and the
+    /// search index with it. When `delete_shared_messages` is set, the messages
+    /// this companion authored additionally leave every other timeline and the
+    /// master log; the companions whose timelines lose them have their stale
+    /// summaries deleted, exactly as if their history had been erased.
     pub async fn delete_companion(
         &self,
         companion_id: &CompanionId,
         delete_shared_messages: bool,
         now: &str,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let id = companion_id.as_str();
-        if delete_shared_messages {
-            remove_authored_messages(&mut tx, id, now).await?;
-        }
-        remove_exclusive_messages(&mut tx, id).await?;
-        sqlx::query("DELETE FROM companions WHERE id = ?1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        // These keep a companion id without a foreign key, so nothing else
-        // removes them: a deleted companion must leave no work, confirmation or
-        // inbox row behind.
-        for table in ["work_sessions", "interactions", "inbox"] {
-            sqlx::query(safe_sql(&format!(
-                "DELETE FROM {table} WHERE companion_id = ?1"
-            )))
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
+        let companion = companion_id.clone();
+        let now = now.to_owned();
+        self.write(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let id = companion.as_str();
+            if delete_shared_messages {
+                remove_authored_messages(&tx, id, &now)?;
+            }
+            remove_exclusive_messages(&tx, id)?;
+            tx.execute("DELETE FROM companions WHERE id = ?1", params![id])?;
+            // These keep a companion id without a foreign key, so nothing else
+            // removes them: a deleted companion must leave no work, confirmation
+            // or inbox row behind.
+            for table in ["work_sessions", "interactions", "inbox"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE companion_id = ?1"),
+                    params![id],
+                )?;
+            }
+            crate::plugin_index::erase_conversation_rows(&tx, Some(&companion))?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+        self.vectors().clear();
         self.flush_erasure().await
     }
 }
 
+/// Writes one companion, either creating it at revision 1 or moving the
+/// revision it is based on, and returns the revision it now has.
+fn write_companion(
+    connection: &Connection,
+    expected_revision: u64,
+    new: &NewCompanion,
+    profile_json: &str,
+    now: &str,
+) -> Result<u64> {
+    if expected_revision == 0 {
+        let inserted = connection.execute(
+            "INSERT INTO companions (id, revision, avatar_sha256, profile_json, voices_json,
+                 created_at, updated_at)
+             VALUES (?1, 1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT (id) DO NOTHING",
+            params![
+                new.id.as_str(),
+                new.avatar_sha256,
+                profile_json,
+                new.voices_json,
+                now,
+            ],
+        )?;
+        if inserted == 1 {
+            return Ok(1);
+        }
+        return Err(StoreError::RevisionMismatch {
+            expected: 0,
+            actual: stored_revision(connection, new.id.as_str())?,
+        });
+    }
+    let updated = connection.execute(
+        "UPDATE companions SET revision = revision + 1, avatar_sha256 = ?2, profile_json = ?3,
+           voices_json = ?4, updated_at = ?5
+         WHERE id = ?1 AND revision = ?6",
+        params![
+            new.id.as_str(),
+            new.avatar_sha256,
+            profile_json,
+            new.voices_json,
+            now,
+            db_int(expected_revision, "revision")?,
+        ],
+    )?;
+    if updated == 1 {
+        return Ok(expected_revision + 1);
+    }
+    Err(StoreError::RevisionMismatch {
+        expected: expected_revision,
+        actual: stored_revision(connection, new.id.as_str())?,
+    })
+}
+
 /// The revision a companion is stored at now, when it exists.
-async fn stored_revision(pool: &SqlitePool, id: &str) -> Result<Option<u64>> {
-    Ok(
-        sqlx::query_scalar::<_, u64>("SELECT revision FROM companions WHERE id = ?1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?,
+fn stored_revision(connection: &Connection, id: &str) -> Result<Option<u64>> {
+    optional_query(
+        connection,
+        "SELECT revision FROM companions WHERE id = ?1",
+        params![id],
+        |row| row.count("revision"),
     )
 }
 
 /// Removes the messages `author_id` authored from every timeline and the
 /// master log, and deletes the stale summary of every other companion whose
 /// timeline loses one.
-async fn remove_authored_messages(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    author_id: &str,
-    now: &str,
-) -> Result<()> {
-    let affected: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT ct.companion_id FROM companion_timeline ct
-         JOIN messages m ON m.id = ct.message_id
-         WHERE m.companion_id = ?1 AND ct.companion_id <> ?1",
-    )
-    .bind(author_id)
-    .fetch_all(&mut **tx)
-    .await?;
+fn remove_authored_messages(connection: &Connection, author_id: &str, now: &str) -> Result<()> {
+    let affected: Vec<String> = {
+        let mut statement = connection.prepare(
+            "SELECT DISTINCT ct.companion_id FROM companion_timeline ct
+             JOIN messages m ON m.id = ct.message_id
+             WHERE m.companion_id = ?1 AND ct.companion_id <> ?1",
+        )?;
+        statement
+            .query_map(params![author_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
     if !affected.is_empty() {
-        // The touch statement already uses ?1 (updated_at), so its `IN` list
+        // The touch statement already binds the moment at ?1, so its `IN` list
         // starts at ?2; the summaries statement numbers from ?1.
         let touch_list = crate::db::placeholders_from(2, affected.len());
         let summaries_list = crate::db::placeholders_from(1, affected.len());
-        let mut touch = sqlx::query(safe_sql(&format!(
-            "UPDATE companions SET updated_at = ?1 WHERE id IN ({touch_list})"
-        )))
-        .bind(now);
-        let mut summaries = sqlx::query(safe_sql(&format!(
-            "DELETE FROM companion_summaries WHERE companion_id IN ({summaries_list})"
-        )));
-        for companion in &affected {
-            touch = touch.bind(companion);
-            summaries = summaries.bind(companion);
-        }
-        touch.execute(&mut **tx).await?;
-        summaries.execute(&mut **tx).await?;
+        let mut touched: Vec<String> = Vec::with_capacity(affected.len() + 1);
+        touched.push(now.to_owned());
+        touched.extend(affected.iter().cloned());
+        connection.execute(
+            &format!("UPDATE companions SET updated_at = ?1 WHERE id IN ({touch_list})"),
+            params_from_iter(touched),
+        )?;
+        connection.execute(
+            &format!("DELETE FROM companion_summaries WHERE companion_id IN ({summaries_list})"),
+            params_from_iter(affected.iter().cloned()),
+        )?;
     }
-    sqlx::query("DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE companion_id = ?1)")
-        .bind(author_id)
-        .execute(&mut **tx)
-        .await?;
+    connection.execute(
+        "DELETE FROM messages_fts
+         WHERE message_id IN (SELECT id FROM messages WHERE companion_id = ?1)",
+        params![author_id],
+    )?;
     // The timeline rows go through the foreign key cascade.
-    sqlx::query("DELETE FROM messages WHERE companion_id = ?1")
-        .bind(author_id)
-        .execute(&mut **tx)
-        .await?;
+    connection.execute(
+        "DELETE FROM messages WHERE companion_id = ?1",
+        params![author_id],
+    )?;
     Ok(())
 }
 
@@ -311,22 +370,15 @@ const EXCLUSIVE_MESSAGES: &str = "SELECT message_id FROM companion_timeline
 
 /// Removes the messages only `companion_id` witnessed from the master log
 /// and the search index.
-async fn remove_exclusive_messages(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    companion_id: &str,
-) -> Result<()> {
-    sqlx::query(safe_sql(&format!(
-        "DELETE FROM messages_fts WHERE message_id IN ({EXCLUSIVE_MESSAGES})"
-    )))
-    .bind(companion_id)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query(safe_sql(&format!(
-        "DELETE FROM messages WHERE id IN ({EXCLUSIVE_MESSAGES})"
-    )))
-    .bind(companion_id)
-    .execute(&mut **tx)
-    .await?;
+fn remove_exclusive_messages(connection: &Connection, companion_id: &str) -> Result<()> {
+    connection.execute(
+        &format!("DELETE FROM messages_fts WHERE message_id IN ({EXCLUSIVE_MESSAGES})"),
+        params![companion_id],
+    )?;
+    connection.execute(
+        &format!("DELETE FROM messages WHERE id IN ({EXCLUSIVE_MESSAGES})"),
+        params![companion_id],
+    )?;
     Ok(())
 }
 
@@ -336,6 +388,8 @@ mod tests {
     use crate::timeline::{NewMessage, SummaryUpdate};
     use ene_domain::id::MessageId;
     use ene_domain::types::SpeakerKind;
+
+    const NOW: &str = "2026-01-01T00:00:00Z";
 
     fn profile(name: &str) -> Profile {
         Profile {
@@ -358,16 +412,41 @@ mod tests {
         }
     }
 
+    /// Appends one message witnessed by the given companions.
+    async fn say(
+        store: &CoreStore,
+        text: &str,
+        witnesses: &[&str],
+    ) -> Result<crate::timeline::StoredMessage> {
+        let witnesses: Vec<CompanionId> = witnesses.iter().map(|w| CompanionId::from(*w)).collect();
+        store
+            .append_message(
+                &NewMessage {
+                    id: MessageId::new_uuid(),
+                    speaker_kind: SpeakerKind::User,
+                    companion_id: None,
+                    speaker_name: "user".to_owned(),
+                    turn_id: None,
+                    origin_utterance_id: None,
+                    origin_client_id: None,
+                    input: None,
+                    text: text.to_owned(),
+                    attachments_json: "[]".to_owned(),
+                    interrupted: false,
+                    internal_tool_json: None,
+                    created_at: NOW.to_owned(),
+                },
+                &witnesses,
+            )
+            .await
+    }
+
     #[tokio::test]
     async fn a_companion_roundtrips_and_locks_optimistically() -> Result<()> {
         let store = CoreStore::open_in_memory().await?;
-        let revision = store
-            .put_companion(0, &new_companion("ene"), "2026-01-01T00:00:00Z")
-            .await?;
+        let revision = store.put_companion(0, &new_companion("ene"), NOW).await?;
         assert_eq!(revision, 1);
-        let clash = store
-            .put_companion(0, &new_companion("ene"), "2026-01-01T00:00:00Z")
-            .await;
+        let clash = store.put_companion(0, &new_companion("ene"), NOW).await;
         assert!(matches!(
             clash,
             Err(StoreError::RevisionMismatch {
@@ -375,9 +454,7 @@ mod tests {
                 actual: Some(1)
             })
         ));
-        let stale = store
-            .put_companion(5, &new_companion("ene"), "2026-01-01T00:00:00Z")
-            .await;
+        let stale = store.put_companion(5, &new_companion("ene"), NOW).await;
         assert!(matches!(
             stale,
             Err(StoreError::RevisionMismatch {
@@ -399,9 +476,7 @@ mod tests {
     #[tokio::test]
     async fn presence_handoff_counts_epochs() -> Result<()> {
         let store = CoreStore::open_in_memory().await?;
-        store
-            .put_companion(0, &new_companion("ene"), "2026-01-01T00:00:00Z")
-            .await?;
+        store.put_companion(0, &new_companion("ene"), NOW).await?;
         let client = ClientId::from("desktop");
         let epoch = store
             .set_companion_presence(
@@ -451,47 +526,18 @@ mod tests {
         Ok(())
     }
 
-    /// Appends one user message witnessed by the given companions.
-    async fn say(
-        store: &CoreStore,
-        text: &str,
-        witnesses: &[&str],
-    ) -> Result<crate::timeline::StoredMessage> {
-        let witnesses: Vec<CompanionId> = witnesses.iter().map(|w| CompanionId::from(*w)).collect();
-        store
-            .append_message(
-                &NewMessage {
-                    id: MessageId::new_uuid(),
-                    speaker_kind: SpeakerKind::User,
-                    companion_id: None,
-                    speaker_name: "user".to_owned(),
-                    turn_id: None,
-                    origin_utterance_id: None,
-                    origin_client_id: None,
-                    input: None,
-                    text: text.to_owned(),
-                    attachments_json: "[]".to_owned(),
-                    interrupted: false,
-                    internal_tool_json: None,
-                    created_at: "2026-01-01T00:00:00Z".to_owned(),
-                },
-                &witnesses,
-            )
-            .await
-    }
-
     #[tokio::test]
     async fn deleting_a_companion_takes_only_its_exclusive_messages() -> Result<()> {
         let store = CoreStore::open_in_memory().await?;
         for companion in ["ene", "mio"] {
             store
-                .put_companion(0, &new_companion(companion), "2026-01-01T00:00:00Z")
+                .put_companion(0, &new_companion(companion), NOW)
                 .await?;
         }
         let shared = say(&store, "shared text", &["ene", "mio"]).await?;
         let exclusive = say(&store, "ene only text", &["ene"]).await?;
         store
-            .delete_companion(&CompanionId::from("ene"), false, "2026-01-01T00:00:05Z")
+            .delete_companion(&CompanionId::from("ene"), false, NOW)
             .await?;
         assert!(
             store
@@ -518,29 +564,39 @@ mod tests {
         let store = CoreStore::open_in_memory().await?;
         for companion in ["ene", "mio"] {
             store
-                .put_companion(0, &new_companion(companion), "2026-01-01T00:00:00Z")
+                .put_companion(0, &new_companion(companion), NOW)
                 .await?;
-            for statement in [
+            let owner = companion.to_owned();
+            let statements = [
                 "INSERT INTO work_sessions VALUES (?1, ?1, 'g', 'user', 'idle', 'h', NULL, 't', 't')",
                 "INSERT INTO work_runs VALUES (?1, ?1, 'i', 'done', NULL, NULL, 't', NULL)",
-                "INSERT INTO interactions VALUES (?1, ?1, NULL, NULL, 'p', '{}', '{}', 'pending', 't', NULL)",
+                "INSERT INTO interactions VALUES (?1, ?1, NULL, NULL, 'p', '{}', '{}', 'pending', 't',
+                    NULL)",
                 "INSERT INTO inbox VALUES (?1, ?1, 'k', '{}', NULL, 0, NULL, 't')",
-            ] {
-                sqlx::query(statement)
-                    .bind(companion)
-                    .execute(&store.pool)
-                    .await?;
-            }
+            ];
+            store
+                .write(move |connection| {
+                    for statement in statements {
+                        connection.execute(statement, params![owner])?;
+                    }
+                    Ok(())
+                })
+                .await?;
         }
         store
-            .delete_companion(&CompanionId::from("ene"), false, "2026-01-01T00:00:05Z")
+            .delete_companion(&CompanionId::from("ene"), false, NOW)
             .await?;
         for table in ["work_sessions", "work_runs", "interactions", "inbox"] {
-            let left: Vec<String> =
-                sqlx::query_scalar(safe_sql(&format!("SELECT id FROM {table}")))
-                    .fetch_all(&store.pool)
-                    .await?;
-            assert_eq!(left, ["mio"], "{table}");
+            let left: Vec<String> = store
+                .read(move |connection| {
+                    let mut statement = connection.prepare(&format!("SELECT id FROM {table}"))?;
+                    let ids = statement
+                        .query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(ids)
+                })
+                .await?;
+            assert_eq!(left, vec!["mio".to_owned()], "{table}");
         }
         Ok(())
     }
@@ -548,12 +604,8 @@ mod tests {
     #[tokio::test]
     async fn deleting_shared_messages_leaves_other_timelines() -> Result<()> {
         let store = CoreStore::open_in_memory().await?;
-        store
-            .put_companion(0, &new_companion("ene"), "2026-01-01T00:00:00Z")
-            .await?;
-        store
-            .put_companion(0, &new_companion("mio"), "2026-01-01T00:00:00Z")
-            .await?;
+        store.put_companion(0, &new_companion("ene"), NOW).await?;
+        store.put_companion(0, &new_companion("mio"), NOW).await?;
         // A message authored by ene, witnessed by both companions.
         let authored = store
             .append_message(
@@ -570,7 +622,7 @@ mod tests {
                     attachments_json: "[]".to_owned(),
                     interrupted: false,
                     internal_tool_json: None,
-                    created_at: "2026-01-01T00:00:00Z".to_owned(),
+                    created_at: NOW.to_owned(),
                 },
                 &[CompanionId::from("ene"), CompanionId::from("mio")],
             )
@@ -583,11 +635,11 @@ mod tests {
                 up_to_message_id: authored.id.clone(),
                 up_to_message_seq: authored.seq,
                 summary_text: "mio summary".to_owned(),
-                updated_at: "2026-01-01T00:00:04Z".to_owned(),
+                updated_at: NOW.to_owned(),
             })
             .await?;
         store
-            .delete_companion(&CompanionId::from("ene"), true, "2026-01-01T00:00:05Z")
+            .delete_companion(&CompanionId::from("ene"), true, NOW)
             .await?;
         // The authored message left the master log and mio's timeline.
         assert!(

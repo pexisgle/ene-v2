@@ -6,11 +6,13 @@
 //! turn's trailing message) or by erasure; there is no forgetting flag on
 //! the message itself.
 
-use crate::db::{CoreStore, Result, StoreError, escape_like, other, placeholders_from, safe_sql};
+use crate::db::{CoreStore, Result, RowExt, StoreError, optional_query, other, placeholders_from};
+use crate::japanese::{tokenize_for_index, tokenize_for_query};
+use crate::plugin_index;
 use crate::plugin_kv::DATA_CLASS_CONVERSATION;
 use ene_domain::id::{ClientId, CompanionId, MessageId, TurnId, UtteranceId};
 use ene_domain::types::SpeakerKind;
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use rusqlite::{Connection, TransactionBehavior, params, params_from_iter};
 use std::collections::HashMap;
 
 /// One message to append to the master log.
@@ -140,7 +142,7 @@ pub struct HistorySearchHit {
     pub created_at: String,
 }
 
-#[derive(sqlx::FromRow)]
+/// The stored shape of one message row.
 struct MessageRow {
     seq: i64,
     id: String,
@@ -159,6 +161,25 @@ struct MessageRow {
 }
 
 impl MessageRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            seq: row.get("seq")?,
+            id: row.get("id")?,
+            speaker_kind: row.get("speaker_kind")?,
+            companion_id: row.text("companion_id")?,
+            speaker_name: row.get("speaker_name")?,
+            turn_id: row.text("turn_id")?,
+            origin_utterance_id: row.text("origin_utterance_id")?,
+            origin_client_id: row.text("origin_client_id")?,
+            input: row.text("input")?,
+            text: row.get("text")?,
+            attachments_json: row.get("attachments_json")?,
+            interrupted: row.get("interrupted")?,
+            internal_tool_json: row.text("internal_tool_json")?,
+            created_at: row.get("created_at")?,
+        })
+    }
+
     fn into_stored(self, witnesses: Vec<CompanionId>) -> Result<StoredMessage> {
         Ok(StoredMessage {
             seq: self.seq,
@@ -180,7 +201,7 @@ impl MessageRow {
     }
 }
 
-#[derive(sqlx::FromRow)]
+/// The stored shape of one search hit.
 struct SearchRow {
     seq: i64,
     id: String,
@@ -190,6 +211,16 @@ struct SearchRow {
 }
 
 impl SearchRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            seq: row.get("seq")?,
+            id: row.get("id")?,
+            speaker_name: row.get("speaker_name")?,
+            text: row.get("text")?,
+            created_at: row.get("created_at")?,
+        })
+    }
+
     fn into_hit(self) -> HistorySearchHit {
         HistorySearchHit {
             seq: self.seq,
@@ -201,7 +232,7 @@ impl SearchRow {
     }
 }
 
-#[derive(sqlx::FromRow)]
+/// The stored shape of one summary row.
 struct SummaryRow {
     companion_id: String,
     up_to_message_id: String,
@@ -211,6 +242,16 @@ struct SummaryRow {
 }
 
 impl SummaryRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            companion_id: row.get("companion_id")?,
+            up_to_message_id: row.get("up_to_message_id")?,
+            up_to_message_seq: row.get("up_to_message_seq")?,
+            summary_text: row.get("summary_text")?,
+            updated_at: row.get("updated_at")?,
+        })
+    }
+
     fn into_record(self) -> SummaryRecord {
         SummaryRecord {
             companion_id: CompanionId::from(self.companion_id),
@@ -221,6 +262,46 @@ impl SummaryRow {
         }
     }
 }
+
+/// Every column of one message row, under its `m` alias, so each page query
+/// and the insert read the same one.
+const MESSAGE_COLUMNS: &str = "m.seq, m.id, m.speaker_kind, m.companion_id, m.speaker_name,
+    m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, m.text,
+    m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at";
+
+/// One page of a companion's timeline, reading forward from `?2`.
+const TIMELINE_FORWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id,
+        m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, m.text,
+        m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at
+    FROM companion_timeline ct JOIN messages m ON m.id = ct.message_id
+    WHERE ct.companion_id = ?1 AND m.seq > ?2 ORDER BY m.seq ASC LIMIT ?3";
+
+/// One page of a companion's timeline, reading backward from `?2`.
+const TIMELINE_BACKWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id,
+        m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, m.text,
+        m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at
+    FROM companion_timeline ct JOIN messages m ON m.id = ct.message_id
+    WHERE ct.companion_id = ?1 AND m.seq < ?2 ORDER BY m.seq DESC LIMIT ?3";
+
+/// One page of the master log, reading forward from `?1`.
+const MASTER_FORWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id,
+        m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, m.text,
+        m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at
+    FROM messages m WHERE m.seq > ?1 ORDER BY m.seq ASC LIMIT ?2";
+
+/// One page of the master log, reading backward from `?1`.
+const MASTER_BACKWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id,
+        m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, m.text,
+        m.attachments_json, m.interrupted, m.internal_tool_json, m.created_at
+    FROM messages m WHERE m.seq < ?1 ORDER BY m.seq DESC LIMIT ?2";
+
+/// The full-text search over one companion's timeline, newest first.
+const SEARCH_TIMELINE: &str = "SELECT m.seq, m.id, m.speaker_name, m.text, m.created_at
+    FROM messages_fts
+    JOIN messages m ON m.id = messages_fts.message_id
+    JOIN companion_timeline ct ON ct.message_id = m.id AND ct.companion_id = ?1
+    WHERE messages_fts MATCH ?2
+    ORDER BY m.seq DESC LIMIT ?3";
 
 fn speaker_kind_to_db(kind: SpeakerKind) -> &'static str {
     match kind {
@@ -248,70 +329,52 @@ impl CoreStore {
         msg: &NewMessage,
         witnesses: &[CompanionId],
     ) -> Result<StoredMessage> {
-        let mut tx = self.pool.begin().await?;
-        let row = sqlx::query_as::<_, MessageRow>(
-            "INSERT INTO messages (id, speaker_kind, companion_id, speaker_name, turn_id,
-                 origin_utterance_id, origin_client_id, input, text, attachments_json,
-                 interrupted, internal_tool_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-             RETURNING *",
-        )
-        .bind(msg.id.as_str())
-        .bind(speaker_kind_to_db(msg.speaker_kind))
-        .bind(msg.companion_id.as_ref().map(CompanionId::as_str))
-        .bind(&msg.speaker_name)
-        .bind(msg.turn_id.as_ref().map(TurnId::as_str))
-        .bind(msg.origin_utterance_id.as_ref().map(UtteranceId::as_str))
-        .bind(msg.origin_client_id.as_ref().map(ClientId::as_str))
-        .bind(&msg.input)
-        .bind(&msg.text)
-        .bind(&msg.attachments_json)
-        .bind(msg.interrupted)
-        .bind(&msg.internal_tool_json)
-        .bind(&msg.created_at)
-        .fetch_one(&mut *tx)
-        .await?;
-        sqlx::query("INSERT INTO messages_fts (message_id, text) VALUES (?1, ?2)")
-            .bind(msg.id.as_str())
-            .bind(&msg.text)
-            .execute(&mut *tx)
+        let msg = msg.clone();
+        let witness_ids = witnesses.to_vec();
+        let inserted = witness_ids.clone();
+        let row = self
+            .write(move |connection| {
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let row = insert_message(&tx, &msg, &inserted)?;
+                tx.commit()?;
+                Ok(row)
+            })
             .await?;
-        for witness in witnesses {
-            sqlx::query(
-                "INSERT INTO companion_timeline (companion_id, message_id, message_seq, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )
-            .bind(witness.as_str())
-            .bind(msg.id.as_str())
-            .bind(row.seq)
-            .bind(&msg.created_at)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        row.into_stored(witnesses.to_vec())
+        row.into_stored(witness_ids)
     }
 
     /// Whether the person's words for one utterance are stored, so a resend of
     /// the same sentence is accepted without running again.
     pub async fn has_user_utterance(&self, utterance_id: &UtteranceId) -> Result<bool> {
-        let found = sqlx::query_scalar::<_, i64>(
-            "SELECT seq FROM messages WHERE origin_utterance_id = ?1 AND speaker_kind = 'user'
-             LIMIT 1",
-        )
-        .bind(utterance_id.as_str())
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(found.is_some())
+        let id = utterance_id.as_str().to_owned();
+        let found = self
+            .read(move |connection| {
+                let seq = optional_query(
+                    connection,
+                    "SELECT seq FROM messages
+                     WHERE origin_utterance_id = ?1 AND speaker_kind = 'user' LIMIT 1",
+                    params![id],
+                    |row| row.get::<_, i64>("seq"),
+                )?;
+                Ok(seq.is_some())
+            })
+            .await?;
+        Ok(found)
     }
 
     /// The stored sequence position of one message id, when it exists.
     pub async fn message_seq(&self, message_id: &MessageId) -> Result<Option<i64>> {
-        let seq = sqlx::query_scalar::<_, i64>("SELECT seq FROM messages WHERE id = ?1")
-            .bind(message_id.as_str())
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(seq)
+        let id = message_id.clone();
+        self.read(move |connection| {
+            let seq = optional_query(
+                connection,
+                "SELECT seq FROM messages WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get::<_, i64>("seq"),
+            )?;
+            Ok(seq)
+        })
+        .await
     }
 
     /// One page of a companion's timeline, or of the user-view master log
@@ -333,105 +396,21 @@ impl CoreStore {
         let forward = after_seq.is_some();
         // A backward page without `before_seq` starts past the newest message.
         let seq = after_seq.or(before_seq).unwrap_or(i64::MAX);
-        let rows = self
-            .page_rows(companion_id, seq, forward, limit + 1)
-            .await?;
-        let latest_message_id = self.latest_message_id(companion_id).await?;
-        finish_page(&self.pool, rows, limit, forward, latest_message_id).await
-    }
-
-    /// The rows of one page, `limit` included, in the read direction.
-    async fn page_rows(
-        &self,
-        companion_id: Option<&CompanionId>,
-        seq: i64,
-        forward: bool,
-        limit: i64,
-    ) -> Result<Vec<MessageRow>> {
-        const TIMELINE_FORWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id, \
-             m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, \
-             m.text, m.attachments_json, m.interrupted, \
-             m.internal_tool_json, m.created_at
-             FROM companion_timeline ct JOIN messages m ON m.id = ct.message_id
-             WHERE ct.companion_id = ?1 AND m.seq > ?2 ORDER BY m.seq ASC LIMIT ?3";
-        const TIMELINE_BACKWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id, \
-             m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, \
-             m.text, m.attachments_json, m.interrupted, \
-             m.internal_tool_json, m.created_at
-             FROM companion_timeline ct JOIN messages m ON m.id = ct.message_id
-             WHERE ct.companion_id = ?1 AND m.seq < ?2 ORDER BY m.seq DESC LIMIT ?3";
-        const MASTER_FORWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id, \
-             m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, \
-             m.text, m.attachments_json, m.interrupted, \
-             m.internal_tool_json, m.created_at
-             FROM messages m WHERE m.seq > ?1 ORDER BY m.seq ASC LIMIT ?2";
-        const MASTER_BACKWARD: &str = "SELECT m.seq, m.id, m.speaker_kind, m.companion_id, \
-             m.speaker_name, m.turn_id, m.origin_utterance_id, m.origin_client_id, m.input, \
-             m.text, m.attachments_json, m.interrupted, \
-             m.internal_tool_json, m.created_at
-             FROM messages m WHERE m.seq < ?1 ORDER BY m.seq DESC LIMIT ?2";
-        let rows = match (companion_id, forward) {
-            (Some(id), true) => {
-                sqlx::query_as::<_, MessageRow>(TIMELINE_FORWARD)
-                    .bind(id.as_str())
-                    .bind(seq)
-                    .bind(limit)
-                    .fetch_all(&self.pool)
-                    .await?
-            }
-            (Some(id), false) => {
-                sqlx::query_as::<_, MessageRow>(TIMELINE_BACKWARD)
-                    .bind(id.as_str())
-                    .bind(seq)
-                    .bind(limit)
-                    .fetch_all(&self.pool)
-                    .await?
-            }
-            (None, true) => {
-                sqlx::query_as::<_, MessageRow>(MASTER_FORWARD)
-                    .bind(seq)
-                    .bind(limit)
-                    .fetch_all(&self.pool)
-                    .await?
-            }
-            (None, false) => {
-                sqlx::query_as::<_, MessageRow>(MASTER_BACKWARD)
-                    .bind(seq)
-                    .bind(limit)
-                    .fetch_all(&self.pool)
-                    .await?
-            }
-        };
-        Ok(rows)
-    }
-
-    /// The newest message id of the filtered log, when it has any message.
-    async fn latest_message_id(
-        &self,
-        companion_id: Option<&CompanionId>,
-    ) -> Result<Option<MessageId>> {
-        let id = match companion_id {
-            Some(id) => sqlx::query_scalar::<_, String>(
-                "SELECT m.id FROM companion_timeline ct JOIN messages m ON m.id = ct.message_id \
-                     WHERE ct.companion_id = ?1 ORDER BY m.seq DESC LIMIT 1",
-            )
-            .bind(id.as_str())
-            .fetch_optional(&self.pool)
-            .await?,
-            None => {
-                sqlx::query_scalar::<_, String>("SELECT id FROM messages ORDER BY seq DESC LIMIT 1")
-                    .fetch_optional(&self.pool)
-                    .await?
-            }
-        };
-        Ok(id.map(MessageId::from))
+        let companion = companion_id.cloned();
+        self.read(move |connection| {
+            let rows = page_rows(connection, companion.as_ref(), seq, forward, limit + 1)?;
+            let latest = latest_message_id(connection, companion.as_ref())?;
+            finish_page(connection, rows, limit, forward, latest)
+        })
+        .await
     }
 
     /// Full-text search over one companion's timeline, newest first.
     ///
-    /// Only rows still present in `companion_timeline` join. The trigram
-    /// index needs at least three characters, so shorter queries fall back
-    /// to a `LIKE` substring match.
+    /// The index and the query both use the Japanese unigram/bigram
+    /// tokenization, so one- and two-character Japanese words match. Only rows
+    /// still present in `companion_timeline` join, and the hit carries the
+    /// original `messages.text`.
     pub async fn search_companion_history(
         &self,
         companion_id: &CompanionId,
@@ -439,69 +418,38 @@ impl CoreStore {
         limit: u32,
     ) -> Result<Vec<HistorySearchHit>> {
         let limit = i64::from(limit.clamp(1, 100));
-        if query.chars().count() >= 3 {
-            self.search_fts(companion_id, query, limit).await
-        } else {
-            self.search_like(companion_id, query, limit).await
-        }
-    }
-
-    /// The trigram index path: a quoted phrase is a substring match.
-    async fn search_fts(
-        &self,
-        companion_id: &CompanionId,
-        query: &str,
-        limit: i64,
-    ) -> Result<Vec<HistorySearchHit>> {
-        let phrase = format!("\"{}\"", query.replace('"', "\"\""));
-        let rows = sqlx::query_as::<_, SearchRow>(
-            "SELECT m.seq, m.id, m.speaker_name, m.text, m.created_at
-             FROM messages_fts
-             JOIN messages m ON m.id = messages_fts.message_id
-             JOIN companion_timeline ct ON ct.message_id = m.id AND ct.companion_id = ?1
-             WHERE messages_fts MATCH ?2
-             ORDER BY m.seq DESC LIMIT ?3",
-        )
-        .bind(companion_id.as_str())
-        .bind(&phrase)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(SearchRow::into_hit).collect())
-    }
-
-    /// The `LIKE` fallback for queries too short for the trigram index.
-    async fn search_like(
-        &self,
-        companion_id: &CompanionId,
-        query: &str,
-        limit: i64,
-    ) -> Result<Vec<HistorySearchHit>> {
-        let pattern = format!("%{}%", escape_like(query));
-        let rows = sqlx::query_as::<_, SearchRow>(
-            "SELECT m.seq, m.id, m.speaker_name, m.text, m.created_at
-             FROM messages m
-             JOIN companion_timeline ct ON ct.message_id = m.id AND ct.companion_id = ?1
-             WHERE m.text LIKE ?2 ESCAPE '\\'
-             ORDER BY m.seq DESC LIMIT ?3",
-        )
-        .bind(companion_id.as_str())
-        .bind(&pattern)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(SearchRow::into_hit).collect())
+        let Some(tokens) = tokenize_for_query(query) else {
+            return Ok(Vec::new());
+        };
+        let companion = companion_id.clone();
+        self.read(move |connection| {
+            let mut statement = connection.prepare(SEARCH_TIMELINE)?;
+            let rows = statement
+                .query_map(
+                    params![companion.as_str(), tokens, limit],
+                    SearchRow::from_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows.into_iter().map(SearchRow::into_hit).collect())
+        })
+        .await
     }
 
     /// The summary one companion's history is currently folded into.
     pub async fn get_summary(&self, companion_id: &CompanionId) -> Result<Option<SummaryRecord>> {
-        let row = sqlx::query_as::<_, SummaryRow>(
-            "SELECT companion_id, up_to_message_id, up_to_message_seq,
-                 summary_text, updated_at FROM companion_summaries WHERE companion_id = ?1",
-        )
-        .bind(companion_id.as_str())
-        .fetch_optional(&self.pool)
-        .await?;
+        let companion = companion_id.clone();
+        let row = self
+            .read(move |connection| {
+                optional_query(
+                    connection,
+                    "SELECT companion_id, up_to_message_id, up_to_message_seq, summary_text,
+                         updated_at
+                     FROM companion_summaries WHERE companion_id = ?1",
+                    params![companion.as_str()],
+                    SummaryRow::from_row,
+                )
+            })
+            .await?;
         Ok(row.map(SummaryRow::into_record))
     }
 
@@ -511,31 +459,36 @@ impl CoreStore {
     /// `delete_companion` cancel a computed summary by removing the
     /// companion's data, so no generation check is needed here.
     pub async fn save_summary(&self, update: &SummaryUpdate) -> Result<()> {
-        let saved = sqlx::query(
-            "INSERT INTO companion_summaries
-                 (companion_id, up_to_message_id, up_to_message_seq, summary_text, updated_at)
-             SELECT ?1, ?2, ?3, ?4, ?5
-             WHERE EXISTS (SELECT 1 FROM companions WHERE id = ?1)
-             ON CONFLICT (companion_id) DO UPDATE SET
-               up_to_message_id = excluded.up_to_message_id,
-               up_to_message_seq = excluded.up_to_message_seq,
-               summary_text = excluded.summary_text,
-               updated_at = excluded.updated_at",
-        )
-        .bind(update.companion_id.as_str())
-        .bind(update.up_to_message_id.as_str())
-        .bind(update.up_to_message_seq)
-        .bind(&update.summary_text)
-        .bind(&update.updated_at)
-        .execute(&self.pool)
-        .await?;
-        if saved.rows_affected() == 0 {
-            return Err(StoreError::NotFound(format!(
-                "companion {}",
-                update.companion_id.as_str()
-            )));
-        }
-        Ok(())
+        let update = update.clone();
+        self.write(move |connection| {
+            let saved = connection.execute(
+                "INSERT INTO companion_summaries
+                     (companion_id, up_to_message_id, up_to_message_seq, summary_text,
+                      updated_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5
+                 WHERE EXISTS (SELECT 1 FROM companions WHERE id = ?1)
+                 ON CONFLICT (companion_id) DO UPDATE SET
+                   up_to_message_id = excluded.up_to_message_id,
+                   up_to_message_seq = excluded.up_to_message_seq,
+                   summary_text = excluded.summary_text,
+                   updated_at = excluded.updated_at",
+                params![
+                    update.companion_id.as_str(),
+                    update.up_to_message_id.as_str(),
+                    update.up_to_message_seq,
+                    update.summary_text,
+                    update.updated_at,
+                ],
+            )?;
+            if saved == 0 {
+                return Err(StoreError::NotFound(format!(
+                    "companion {}",
+                    update.companion_id.as_str()
+                )));
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Retracts a failed turn's trailing message: deletes `message_id` from
@@ -552,78 +505,155 @@ impl CoreStore {
         companion_id: &CompanionId,
         message_id: &MessageId,
     ) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
-        let id = companion_id.as_str();
-        let mid = message_id.as_str();
-        let trailing = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS (
-                 SELECT 1 FROM companion_timeline ct
-                 WHERE ct.companion_id = ?1 AND ct.message_id = ?2
-                   AND NOT EXISTS (SELECT 1 FROM companion_timeline newer
-                       WHERE newer.companion_id = ?1 AND newer.message_seq > ct.message_seq))",
-        )
-        .bind(id)
-        .bind(mid)
-        .fetch_one(&mut *tx)
-        .await?;
-        if trailing == 0 {
-            tx.rollback().await?;
-            return Ok(false);
-        }
-        sqlx::query("DELETE FROM companion_timeline WHERE companion_id = ?1 AND message_id = ?2")
-            .bind(id)
-            .bind(mid)
-            .execute(&mut *tx)
-            .await?;
-        let shared = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS (SELECT 1 FROM companion_timeline WHERE message_id = ?1)",
-        )
-        .bind(mid)
-        .fetch_one(&mut *tx)
-        .await?;
-        if shared == 0 {
-            sqlx::query("DELETE FROM messages_fts WHERE message_id = ?1")
-                .bind(mid)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM messages WHERE id = ?1")
-                .bind(mid)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
-        Ok(true)
+        let companion = companion_id.clone();
+        let message = message_id.clone();
+        self.write(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let retracted = retract_trailing_message(&tx, &companion, &message)?;
+            tx.commit()?;
+            Ok(retracted)
+        })
+        .await
     }
 
     /// Erases conversation data and flushes the WAL, so the erased text
     /// leaves the filesystem too.
     ///
     /// With `companion_id` set, only that companion's timelines, summary,
-    /// turns (with their steps), work sessions, interactions and inbox go,
-    /// plus the messages no other companion references any more. With `None`,
-    /// all conversation data goes, including every plugin's
-    /// `conversation`-class KV rows. `settings`-class KV rows, `records`,
-    /// `companions` and `model_usage` are kept either way. Plugin KV has no
-    /// companion column, so a single-companion erasure leaves plugin KV to
-    /// the plugins' own erasure hooks.
+    /// turns (with their steps), work sessions, interactions, inbox and
+    /// conversation-class index rows go, plus the messages no other companion
+    /// references any more. With `None`, all conversation data goes, including
+    /// every plugin's `conversation`-class KV and index rows.
+    /// `settings`-class rows, `records`, `companions` and `model_usage` are
+    /// kept either way. Plugin KV has no companion column, so a
+    /// single-companion erasure leaves it to the plugins' own erasure hooks.
     pub async fn erase_conversation_history(
         &self,
         companion_id: Option<&CompanionId>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        match companion_id {
-            Some(id) => erase_one_companion(&mut tx, id).await?,
-            None => erase_all_conversations(&mut tx).await?,
-        }
-        tx.commit().await?;
+        let companion = companion_id.cloned();
+        self.write(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            match companion.as_ref() {
+                Some(id) => erase_one_companion(&tx, id)?,
+                None => erase_all_conversations(&tx)?,
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+        // No cached vector may outlive the rows it was read from.
+        self.vectors().clear();
         self.flush_erasure().await
     }
 }
 
+/// Inserts one message, its search tokens, and its witness rows.
+fn insert_message(
+    connection: &Connection,
+    msg: &NewMessage,
+    witnesses: &[CompanionId],
+) -> Result<MessageRow> {
+    connection.execute(
+        "INSERT INTO messages (id, speaker_kind, companion_id, speaker_name, turn_id,
+             origin_utterance_id, origin_client_id, input, text, attachments_json,
+             interrupted, internal_tool_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            msg.id.as_str(),
+            speaker_kind_to_db(msg.speaker_kind),
+            msg.companion_id.as_ref().map(CompanionId::as_str),
+            msg.speaker_name,
+            msg.turn_id.as_ref().map(TurnId::as_str),
+            msg.origin_utterance_id.as_ref().map(UtteranceId::as_str),
+            msg.origin_client_id.as_ref().map(ClientId::as_str),
+            msg.input,
+            msg.text,
+            msg.attachments_json,
+            msg.interrupted,
+            msg.internal_tool_json,
+            msg.created_at,
+        ],
+    )?;
+    connection.execute(
+        "INSERT INTO messages_fts (message_id, tokens) VALUES (?1, ?2)",
+        params![msg.id.as_str(), tokenize_for_index(&msg.text)],
+    )?;
+    let row = optional_query(
+        connection,
+        &format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.id = ?1"),
+        params![msg.id.as_str()],
+        MessageRow::from_row,
+    )?
+    .ok_or_else(|| {
+        other(anyhow::anyhow!(
+            "message {} was not stored",
+            msg.id.as_str()
+        ))
+    })?;
+    for witness in witnesses {
+        connection.execute(
+            "INSERT INTO companion_timeline (companion_id, message_id, message_seq, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![witness.as_str(), msg.id.as_str(), row.seq, msg.created_at],
+        )?;
+    }
+    Ok(row)
+}
+
+/// The rows of one page, `limit` included, in the read direction.
+fn page_rows(
+    connection: &Connection,
+    companion_id: Option<&CompanionId>,
+    seq: i64,
+    forward: bool,
+    limit: i64,
+) -> Result<Vec<MessageRow>> {
+    let (sql, companion) = match (companion_id, forward) {
+        (Some(id), true) => (TIMELINE_FORWARD, Some(id.as_str())),
+        (Some(id), false) => (TIMELINE_BACKWARD, Some(id.as_str())),
+        (None, true) => (MASTER_FORWARD, None),
+        (None, false) => (MASTER_BACKWARD, None),
+    };
+    let mut statement = connection.prepare(sql)?;
+    let rows = match companion {
+        Some(companion) => statement
+            .query_map(params![companion, seq, limit], MessageRow::from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        None => statement
+            .query_map(params![seq, limit], MessageRow::from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    };
+    Ok(rows)
+}
+
+/// The newest message id of the filtered log, when it has any message.
+fn latest_message_id(
+    connection: &Connection,
+    companion_id: Option<&CompanionId>,
+) -> Result<Option<MessageId>> {
+    let id = match companion_id {
+        Some(id) => optional_query(
+            connection,
+            "SELECT m.id FROM companion_timeline ct JOIN messages m ON m.id = ct.message_id
+             WHERE ct.companion_id = ?1 ORDER BY m.seq DESC LIMIT 1",
+            params![id.as_str()],
+            |row| row.get::<_, String>("id"),
+        )?,
+        None => optional_query(
+            connection,
+            "SELECT id FROM messages ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get::<_, String>("id"),
+        )?,
+    };
+    Ok(id.map(MessageId::from))
+}
+
 /// Turns raw page rows into a page: applies the limit, restores oldest-first
 /// order, and loads each message's witnesses.
-async fn finish_page(
-    pool: &SqlitePool,
+fn finish_page(
+    connection: &Connection,
     mut rows: Vec<MessageRow>,
     limit: i64,
     forward: bool,
@@ -634,7 +664,7 @@ async fn finish_page(
     if !forward {
         rows.reverse();
     }
-    let witnesses = load_witnesses(pool, &rows).await?;
+    let witnesses = load_witnesses(connection, &rows)?;
     let messages = rows
         .into_iter()
         .map(|row| {
@@ -650,8 +680,8 @@ async fn finish_page(
 }
 
 /// The witnesses of the given messages, one query for the whole page.
-async fn load_witnesses(
-    pool: &SqlitePool,
+fn load_witnesses(
+    connection: &Connection,
     rows: &[MessageRow],
 ) -> Result<HashMap<String, Vec<CompanionId>>> {
     let mut witnesses: HashMap<String, Vec<CompanionId>> = HashMap::new();
@@ -663,11 +693,16 @@ async fn load_witnesses(
          WHERE message_id IN ({}) ORDER BY companion_id",
         placeholders_from(1, rows.len())
     );
-    let mut query = sqlx::query_as::<_, (String, String)>(safe_sql(&sql));
-    for row in rows {
-        query = query.bind(&row.id);
-    }
-    for (message_id, companion_id) in query.fetch_all(pool).await? {
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    let pairs = {
+        let mut statement = connection.prepare(&sql)?;
+        statement
+            .query_map(params_from_iter(ids), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (message_id, companion_id) in pairs {
         witnesses
             .entry(message_id)
             .or_default()
@@ -676,9 +711,53 @@ async fn load_witnesses(
     Ok(witnesses)
 }
 
+/// Retracts one message when it is the companion's newest, and reports whether
+/// it did.
+fn retract_trailing_message(
+    connection: &Connection,
+    companion_id: &CompanionId,
+    message_id: &MessageId,
+) -> Result<bool> {
+    let id = companion_id.as_str();
+    let mid = message_id.as_str();
+    let trailing = optional_query(
+        connection,
+        "SELECT EXISTS (
+             SELECT 1 FROM companion_timeline ct
+             WHERE ct.companion_id = ?1 AND ct.message_id = ?2
+               AND NOT EXISTS (SELECT 1 FROM companion_timeline newer
+                   WHERE newer.companion_id = ?1 AND newer.message_seq > ct.message_seq))",
+        params![id, mid],
+        |row| row.get::<_, i64>(0),
+    )?
+    .unwrap_or_default();
+    if trailing == 0 {
+        return Ok(false);
+    }
+    connection.execute(
+        "DELETE FROM companion_timeline WHERE companion_id = ?1 AND message_id = ?2",
+        params![id, mid],
+    )?;
+    let shared = optional_query(
+        connection,
+        "SELECT EXISTS (SELECT 1 FROM companion_timeline WHERE message_id = ?1)",
+        params![mid],
+        |row| row.get::<_, i64>(0),
+    )?
+    .unwrap_or_default();
+    if shared == 0 {
+        connection.execute(
+            "DELETE FROM messages_fts WHERE message_id = ?1",
+            params![mid],
+        )?;
+        connection.execute("DELETE FROM messages WHERE id = ?1", params![mid])?;
+    }
+    Ok(true)
+}
+
 /// Erases every companion's conversation data, keeping settings, records,
 /// companions and usage.
-async fn erase_all_conversations(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
+fn erase_all_conversations(connection: &Connection) -> Result<()> {
     // `messages` takes every timeline row through the foreign key cascade;
     // `turns` takes its steps; `work_sessions` takes its runs.
     for table in [
@@ -691,14 +770,13 @@ async fn erase_all_conversations(tx: &mut Transaction<'_, Sqlite>) -> Result<()>
         "inbox",
     ] {
         // The table names are this crate's own constants, never user data.
-        sqlx::query(safe_sql(&format!("DELETE FROM {table}")))
-            .execute(&mut **tx)
-            .await?;
+        connection.execute(&format!("DELETE FROM {table}"), [])?;
     }
-    sqlx::query("DELETE FROM plugin_kv WHERE data_class = ?1")
-        .bind(DATA_CLASS_CONVERSATION)
-        .execute(&mut **tx)
-        .await?;
+    connection.execute(
+        "DELETE FROM plugin_kv WHERE data_class = ?1",
+        params![DATA_CLASS_CONVERSATION],
+    )?;
+    plugin_index::erase_conversation_rows(connection, None)?;
     Ok(())
 }
 
@@ -713,23 +791,16 @@ const MINES_MESSAGES: &str = "SELECT m.id FROM messages m WHERE (
 
 /// Erases one companion's conversation data, keeping everything other
 /// companions still reference.
-async fn erase_one_companion(
-    tx: &mut Transaction<'_, Sqlite>,
-    companion_id: &CompanionId,
-) -> Result<()> {
+fn erase_one_companion(connection: &Connection, companion_id: &CompanionId) -> Result<()> {
     let id = companion_id.as_str();
-    sqlx::query(safe_sql(&format!(
-        "DELETE FROM messages_fts WHERE message_id IN ({MINES_MESSAGES})"
-    )))
-    .bind(id)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query(safe_sql(&format!(
-        "DELETE FROM messages WHERE id IN ({MINES_MESSAGES})"
-    )))
-    .bind(id)
-    .execute(&mut **tx)
-    .await?;
+    connection.execute(
+        &format!("DELETE FROM messages_fts WHERE message_id IN ({MINES_MESSAGES})"),
+        params![id],
+    )?;
+    connection.execute(
+        &format!("DELETE FROM messages WHERE id IN ({MINES_MESSAGES})"),
+        params![id],
+    )?;
     for table in [
         "companion_timeline",
         "companion_summaries",
@@ -739,20 +810,58 @@ async fn erase_one_companion(
         "inbox",
     ] {
         // The table names are this crate's own constants, never user data.
-        sqlx::query(safe_sql(&format!(
-            "DELETE FROM {table} WHERE companion_id = ?1"
-        )))
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
+        connection.execute(
+            &format!("DELETE FROM {table} WHERE companion_id = ?1"),
+            params![id],
+        )?;
     }
+    plugin_index::erase_conversation_rows(connection, Some(companion_id))?;
     Ok(())
+}
+
+/// Rewrites the message search index from the stored text when it does not
+/// cover every message, e.g. after the tokenizer changed or a migration
+/// recreated the index table.
+pub(crate) fn rebuild_message_index_if_needed(connection: &mut Connection) -> Result<()> {
+    let messages = count_rows(connection, "messages")?;
+    let indexed = count_rows(connection, "messages_fts")?;
+    if messages == indexed {
+        return Ok(());
+    }
+    tracing::info!(messages, indexed, "rebuilding the message search index");
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM messages_fts", [])?;
+    let stored = {
+        let mut statement = tx.prepare("SELECT id, text FROM messages ORDER BY seq")?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, text) in stored {
+        tx.execute(
+            "INSERT INTO messages_fts (message_id, tokens) VALUES (?1, ?2)",
+            params![id, tokenize_for_index(&text)],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// How many rows one of this crate's own tables holds.
+fn count_rows(connection: &Connection, table: &str) -> Result<i64> {
+    let count = connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    Ok(count)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::companions::NewCompanion;
+    use crate::plugin_index::PluginIndexDoc;
     use crate::plugin_kv::{DATA_CLASS_CONVERSATION, DATA_CLASS_SETTINGS};
     use crate::turns::{NewTurn, NewTurnStep, TurnStepKind};
     use crate::usage::UsageIncrement;
@@ -760,7 +869,7 @@ mod tests {
         INTERACTION_STATUS_PENDING, InteractionRecord, NewInboxItem, RUN_STATUS_RUNNING,
         RunOutcome, WorkRunRecord, WorkSessionRecord,
     };
-    use ene_domain::id::{ConnectionId, InteractionId, PluginId, TurnId, WorkRunId, WorkSessionId};
+    use ene_domain::id::{ConnectionId, InteractionId, PluginId, WorkRunId, WorkSessionId};
     use ene_domain::types::{Modality, Profile, WorkOrigin};
 
     const NOW: &str = "2026-01-01T00:00:00Z";
@@ -957,30 +1066,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_roundtrips_with_every_column() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        make_companion(&store, "ene").await?;
+        let mut msg = message("こんにちは", Some("ene"));
+        msg.turn_id = Some(TurnId::from("t1"));
+        msg.origin_utterance_id = Some(UtteranceId::from("u1"));
+        msg.origin_client_id = Some(ClientId::from("desktop"));
+        msg.input = Some("voice".to_owned());
+        msg.attachments_json = "[{\"blob\":\"b1\"}]".to_owned();
+        msg.interrupted = true;
+        msg.internal_tool_json = Some("{\"tool\":\"shell\"}".to_owned());
+        let stored = store
+            .append_message(&msg, &[CompanionId::from("ene")])
+            .await?;
+        assert_eq!(stored.text, "こんにちは");
+        assert_eq!(stored.input.as_deref(), Some("voice"));
+        assert_eq!(stored.attachments_json, "[{\"blob\":\"b1\"}]");
+        assert!(stored.interrupted);
+        assert_eq!(stored.turn_id, Some(TurnId::from("t1")));
+        assert_eq!(stored.origin_utterance_id, Some(UtteranceId::from("u1")));
+        assert_eq!(stored.origin_client_id, Some(ClientId::from("desktop")));
+        assert_eq!(
+            stored.internal_tool_json.as_deref(),
+            Some("{\"tool\":\"shell\"}")
+        );
+        assert_eq!(store.message_seq(&stored.id).await?, Some(stored.seq));
+        // Only the person's own utterance makes an utterance id known.
+        assert!(!store.has_user_utterance(&UtteranceId::from("u1")).await?);
+        let mut user = message("予定を確認した", None);
+        user.origin_utterance_id = Some(UtteranceId::from("u1"));
+        store
+            .append_message(&user, &[CompanionId::from("ene")])
+            .await?;
+        assert!(store.has_user_utterance(&UtteranceId::from("u1")).await?);
+        assert!(!store.has_user_utterance(&UtteranceId::from("u2")).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn search_finds_text_only_within_a_companions_timeline() -> Result<()> {
         let store = CoreStore::open_in_memory().await?;
         make_companion(&store, "ene").await?;
         make_companion(&store, "mio").await?;
         let hidden = say(&store, "the secret plan is hidden", &["ene"]).await?;
         say(&store, "an ordinary message", &["ene", "mio"]).await?;
-        say(&store, "こんにちは世界", &["ene"]).await?;
+        let japanese = say(&store, "明日の予定を確認した", &["ene"]).await?;
 
-        // Trigram search matches substrings of three characters and more.
+        // A whole English word matches, in any case.
         let hits = store
             .search_companion_history(&CompanionId::from("ene"), "secret plan", 10)
             .await?;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, hidden.id);
+        assert_eq!(hits[0].text, "the secret plan is hidden");
+        assert_eq!(
+            store
+                .search_companion_history(&CompanionId::from("ene"), "SECRET", 10)
+                .await?
+                .len(),
+            1
+        );
+        // One- and two-character Japanese words are indexed, so they match.
+        for query in ["猫", "予定", "明日", "予定を確"] {
+            let expected = if query == "猫" { 0 } else { 1 };
+            assert_eq!(
+                store
+                    .search_companion_history(&CompanionId::from("ene"), query, 10)
+                    .await?
+                    .len(),
+                expected,
+                "query {query}"
+            );
+        }
         let hits = store
-            .search_companion_history(&CompanionId::from("ene"), "んにち", 10)
+            .search_companion_history(&CompanionId::from("ene"), "予定", 10)
             .await?;
-        assert_eq!(hits.len(), 1);
-        // Shorter queries fall back to LIKE.
-        let hits = store
-            .search_companion_history(&CompanionId::from("ene"), "se", 10)
-            .await?;
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].id, hidden.id);
+        assert_eq!(hits[0].id, japanese.id);
+        // A query with nothing to look for finds nothing.
+        assert_eq!(
+            store
+                .search_companion_history(&CompanionId::from("ene"), " 、。", 10)
+                .await?
+                .len(),
+            0
+        );
         // Search never leaves the companion's own timeline.
         assert_eq!(
             store
@@ -1150,8 +1320,9 @@ mod tests {
     }
 
     /// The fixture both erasure tests share: two companions, a shared and an
-    /// exclusive message, a turn with reasoning steps each, plugin KV of both
-    /// classes, a record, usage, and one of every work row.
+    /// exclusive message, a turn with reasoning steps each, plugin KV and
+    /// plugin index rows of both classes, a record, usage, and one of every
+    /// work row.
     async fn erasure_fixture(store: &CoreStore) -> Result<PluginId> {
         make_companion(store, "ene").await?;
         make_companion(store, "mio").await?;
@@ -1165,6 +1336,29 @@ mod tests {
             .await?;
         store
             .kv_set(&plugin, "volume", DATA_CLASS_SETTINGS, "3", NOW)
+            .await?;
+        store
+            .put_plugin_index(
+                &plugin,
+                &PluginIndexDoc::new("memory-1", "ene secret text")
+                    .of_companion(&CompanionId::from("ene")),
+                NOW,
+            )
+            .await?;
+        store
+            .put_plugin_index(
+                &plugin,
+                &PluginIndexDoc::new("shared-1", "shared secret text")
+                    .of_companion(&CompanionId::from("mio")),
+                NOW,
+            )
+            .await?;
+        store
+            .put_plugin_index(
+                &plugin,
+                &PluginIndexDoc::new("setting", "3").as_setting(),
+                NOW,
+            )
             .await?;
         store
             .put_record("policy", "one", 0, &"keep me", NOW)
@@ -1222,7 +1416,7 @@ mod tests {
     #[tokio::test]
     async fn erasing_one_companion_keeps_what_others_reference() -> Result<()> {
         let store = CoreStore::open_in_memory().await?;
-        erasure_fixture(&store).await?;
+        let plugin = erasure_fixture(&store).await?;
         store
             .erase_conversation_history(Some(&CompanionId::from("ene")))
             .await?;
@@ -1278,6 +1472,10 @@ mod tests {
                 .len(),
             0
         );
+        // The erased companion's index rows go, and its settings stay.
+        assert!(store.get_plugin_index(&plugin, "memory-1").await?.is_none());
+        assert!(store.get_plugin_index(&plugin, "shared-1").await?.is_some());
+        assert!(store.get_plugin_index(&plugin, "setting").await?.is_some());
         Ok(())
     }
 
@@ -1310,10 +1508,23 @@ mod tests {
                 .len(),
             0
         );
-        // Conversation-class KV goes; settings, records, companions and
-        // usage are kept.
+        // Conversation-class KV and index rows go; settings, records,
+        // companions and usage are kept.
         assert!(store.kv_get(&plugin, "mind").await?.is_none());
         assert!(store.kv_get(&plugin, "volume").await?.is_some());
+        assert!(store.get_plugin_index(&plugin, "memory-1").await?.is_none());
+        assert!(store.get_plugin_index(&plugin, "shared-1").await?.is_none());
+        assert!(store.get_plugin_index(&plugin, "setting").await?.is_some());
+        assert_eq!(
+            store
+                .search_plugin_index(
+                    &plugin,
+                    &crate::plugin_index::PluginIndexQuery::full_text("secret", 10)
+                )
+                .await?
+                .len(),
+            0
+        );
         assert!(store.get_record::<String>("policy", "one").await?.is_some());
         assert_eq!(store.list_companions().await?.len(), 2);
         assert_eq!(store.query_usage(None, None).await?.len(), 1);

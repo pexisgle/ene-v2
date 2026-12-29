@@ -1,0 +1,186 @@
+//! The ordered SQL migrations of the core database.
+//!
+//! Each migration is one file under `migrations/`, applied once in its own
+//! `BEGIN IMMEDIATE ... COMMIT` transaction and recorded in `_ene_migrations`,
+//! so a database that is opened again only runs what it is still missing.
+
+use crate::db::{Result, other};
+use rusqlite::{Connection, TransactionBehavior};
+
+/// One migration: the version it is recorded under, its file name for
+/// diagnostics, and its SQL.
+struct Migration {
+    version: i64,
+    name: &'static str,
+    sql: &'static str,
+}
+
+/// Every migration, oldest first. A new file is added at the end; an applied
+/// one is never edited.
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_init",
+        sql: include_str!("../migrations/0001_init.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "0002_utterance_id",
+        sql: include_str!("../migrations/0002_utterance_id.sql"),
+    },
+    Migration {
+        version: 3,
+        name: "0003_japanese_fts_and_plugin_index",
+        sql: include_str!("../migrations/0003_japanese_fts_and_plugin_index.sql"),
+    },
+];
+
+/// The table the applied versions are kept in.
+const LEDGER: &str = "CREATE TABLE IF NOT EXISTS _ene_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+) STRICT";
+
+/// The ledger of the earlier `sqlx`-managed migrations, which a database
+/// created before this store managed its own schema still carries.
+const LEGACY_LEDGER: &str = "_sqlx_migrations";
+
+/// Applies every migration the database does not have yet, oldest first.
+pub(crate) fn run(connection: &mut Connection) -> Result<()> {
+    connection.execute_batch(LEDGER)?;
+    adopt_legacy_ledger(connection)?;
+    let applied = applied_versions(connection)?;
+    for migration in MIGRATIONS {
+        if !applied.contains(&migration.version) {
+            apply(connection, migration)?;
+        }
+    }
+    Ok(())
+}
+
+/// Takes over the versions the earlier migration ledger recorded, so a
+/// database created before this store managed its own schema is migrated once
+/// and not again. Versions this store does not know are ignored.
+fn adopt_legacy_ledger(connection: &Connection) -> Result<()> {
+    if !applied_versions(connection)?.is_empty() || !table_exists(connection, LEGACY_LEDGER)? {
+        return Ok(());
+    }
+    let versions = {
+        let mut statement =
+            connection.prepare("SELECT version FROM _sqlx_migrations WHERE success = 1")?;
+        statement
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for version in versions {
+        if MIGRATIONS.iter().any(|known| known.version == version) {
+            connection.execute(
+                "INSERT OR IGNORE INTO _ene_migrations (version, applied_at)
+                 VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                [version],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the database has a table of that name.
+fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
+    let found = connection.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [name],
+        |row| row.get::<_, i64>(0),
+    );
+    match found {
+        Ok(_) => Ok(true),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The versions this database already has.
+fn applied_versions(connection: &Connection) -> Result<Vec<i64>> {
+    let mut statement = connection.prepare("SELECT version FROM _ene_migrations")?;
+    let versions = statement
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(versions)
+}
+
+/// Runs one migration and records it, both inside one transaction.
+fn apply(connection: &mut Connection, migration: &Migration) -> Result<()> {
+    let outcome = apply_in_transaction(connection, migration);
+    if let Err(error) = &outcome {
+        tracing::error!(migration = migration.name, %error, "migration failed");
+    }
+    outcome
+}
+
+/// The body of [`apply`], so a failure is logged with its migration name.
+fn apply_in_transaction(connection: &mut Connection, migration: &Migration) -> Result<()> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(migration.sql).map_err(|error| {
+        other(anyhow::Error::new(error).context(format!("migration {} failed", migration.name)))
+    })?;
+    tx.execute(
+        "INSERT INTO _ene_migrations (version, applied_at)
+         VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        [migration.version],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A database carrying the earlier `sqlx` ledger is migrated once more,
+    /// from where that ledger left off.
+    #[test]
+    fn a_legacy_ledger_is_adopted_before_migrating() -> Result<()> {
+        let mut connection = Connection::open_in_memory()?;
+        connection.execute_batch(
+            "CREATE TABLE _sqlx_migrations (
+                 version INTEGER PRIMARY KEY,
+                 description TEXT NOT NULL,
+                 success INTEGER NOT NULL
+             );
+             INSERT INTO _sqlx_migrations (version, description, success) VALUES
+                 (1, 'init', 1), (2, 'utterance_id', 1), (99, 'unknown', 1);
+             CREATE TABLE messages_fts (message_id TEXT, text TEXT);",
+        )?;
+        run(&mut connection)?;
+        assert_eq!(applied_versions(&connection)?, vec![1, 2, 3]);
+        // The search index now stores the tokens of the Japanese tokenizer.
+        assert!(column_names(&connection, "messages_fts")?.contains(&"tokens".to_owned()));
+        // The plugin index arrived with the last migration.
+        assert!(table_exists(&connection, "plugin_index")?);
+        assert!(table_exists(&connection, "plugin_index_fts")?);
+        // Running again applies nothing.
+        run(&mut connection)?;
+        assert_eq!(applied_versions(&connection)?.len(), 3);
+        Ok(())
+    }
+
+    /// A fresh database runs every migration in order.
+    #[test]
+    fn a_fresh_database_runs_every_migration() -> Result<()> {
+        let mut connection = Connection::open_in_memory()?;
+        run(&mut connection)?;
+        assert_eq!(
+            applied_versions(&connection)?,
+            MIGRATIONS.iter().map(|m| m.version).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    /// The columns of one table, through the `table_info` pragma function.
+    fn column_names(connection: &Connection, table: &str) -> Result<Vec<String>> {
+        let mut statement = connection.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        let names = statement
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(names)
+    }
+}
