@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
-//! A mock `HostContext`: in-memory KV storage, recorded stimuli and one fixed
-//! IANA timezone, so a test reads exactly what the plugin wrote.
+//! A mock `HostContext`: in-memory KV storage, recorded stimuli, one fixed IANA
+//! timezone and a hook the test decides the fate of each emitted stimulus with,
+//! so a test reads exactly what the plugin wrote and can act as the person at
+//! the instant a firing happens.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,12 +23,28 @@ use ene_plugin_host_tools::HostToolsPlugin;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
 
+/// What the host does with one emitted stimulus before it records it: `Err`
+/// makes the host refuse the stimulus as a missing companion would, and the hook
+/// may edit the store first, as the person would at that instant.
+pub(crate) type EmitOutcome = dyn Fn(&Stimulus) -> anyhow::Result<()> + Send + Sync;
+
 /// An in-memory host: KV storage, emitted stimuli and one IANA timezone.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct MockHost {
     kv: Mutex<BTreeMap<String, (Value, DataClass)>>,
     stimuli: Mutex<Vec<Stimulus>>,
     timezone: Mutex<String>,
+    emit_outcome: Mutex<Option<Arc<EmitOutcome>>>,
+}
+
+impl std::fmt::Debug for MockHost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MockHost")
+            .field("keys", &self.kv.lock().len())
+            .field("stimuli", &self.stimuli.lock().len())
+            .finish()
+    }
 }
 
 impl MockHost {
@@ -53,23 +71,51 @@ impl MockHost {
         self.kv.lock().get(key).map(|(_, class)| *class)
     }
 
+    /// Writes `value` under `key` as settings-class data, as a person's own
+    /// settings screen would.
+    pub(crate) fn put(&self, key: &str, value: Value) {
+        self.kv
+            .lock()
+            .insert(key.to_owned(), (value, DataClass::Settings));
+    }
+
+    /// Forgets `key`, as a person deleting the record would.
+    pub(crate) fn remove(&self, key: &str) {
+        self.kv.lock().remove(key);
+    }
+
+    /// Every key stored, sorted.
+    pub(crate) fn keys(&self) -> Vec<String> {
+        self.kv.lock().keys().cloned().collect()
+    }
+
     /// Every stimulus emitted so far.
     pub(crate) fn emitted(&self) -> Vec<Stimulus> {
         self.stimuli.lock().clone()
     }
+
+    /// Decides each emitted stimulus' fate until it is replaced.
+    pub(crate) fn on_emit(
+        &self,
+        outcome: impl Fn(&Stimulus) -> anyhow::Result<()> + Send + Sync + 'static,
+    ) {
+        *self.emit_outcome.lock() = Some(Arc::new(outcome));
+    }
+
+    /// Refuses every emitted stimulus with `message`, as a missing companion
+    /// does.
+    pub(crate) fn refuse_emit(&self, message: &str) {
+        let message = message.to_owned();
+        self.on_emit(move |_| Err(anyhow::anyhow!("{message}")));
+    }
+
+    /// Records every emitted stimulus again.
+    pub(crate) fn accept_emit(&self) {
+        *self.emit_outcome.lock() = None;
+    }
 }
 
 impl HostContext for MockHost {
-    fn storage_compare_and_set(
-        &self,
-        _key: &str,
-        _expected: Option<Value>,
-        _new: Option<Value>,
-        _data_class: DataClass,
-    ) -> BoxFuture<'_, anyhow::Result<bool>> {
-        Box::pin(async { Err(anyhow::anyhow!("this plugin compares and sets nothing yet")) })
-    }
-
     fn storage_get(&self, key: &str) -> BoxFuture<'_, anyhow::Result<Option<Value>>> {
         let value = self.stored(key);
         Box::pin(async move { Ok(value) })
@@ -95,6 +141,35 @@ impl HostContext for MockHost {
         Box::pin(async move {
             kv.lock().remove(&key);
             Ok(())
+        })
+    }
+
+    /// Writes only when the stored value is still `expected`, under one lock,
+    /// so a test sees the same atomic compare and set the host offers.
+    fn storage_compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<Value>,
+        new: Option<Value>,
+        data_class: DataClass,
+    ) -> BoxFuture<'_, anyhow::Result<bool>> {
+        let key = key.to_owned();
+        let kv = &self.kv;
+        Box::pin(async move {
+            let mut kv = kv.lock();
+            let held = kv.get(&key).map(|(value, _)| value.clone());
+            if held != expected {
+                return Ok(false);
+            }
+            match new {
+                Some(value) => {
+                    kv.insert(key, (value, data_class));
+                }
+                None => {
+                    kv.remove(&key);
+                }
+            }
+            Ok(true)
         })
     }
 
@@ -141,8 +216,14 @@ impl HostContext for MockHost {
     }
 
     fn emit_stimulus(&self, stimulus: Stimulus) -> BoxFuture<'_, anyhow::Result<()>> {
+        let outcome = self.emit_outcome.lock().clone();
+        let accepted = match &outcome {
+            Some(outcome) => outcome(&stimulus),
+            None => Ok(()),
+        };
         let stimuli = &self.stimuli;
         Box::pin(async move {
+            accepted?;
             stimuli.lock().push(stimulus);
             Ok(())
         })
@@ -158,10 +239,31 @@ impl HostContext for MockHost {
     }
 }
 
-/// A plugin initialized on `host`, with a tick far too slow to fire during a
-/// test: only the deterministic `check_due_at` moves its schedules.
+/// A plugin initialized on `host` with its ticker off: only the deterministic
+/// `check_due_at` moves its schedules, so a test reads exactly what it asked
+/// for.
 pub(crate) async fn initialized_plugin(host: &Arc<MockHost>) -> anyhow::Result<HostToolsPlugin> {
-    let plugin = HostToolsPlugin::with_tick_interval(Duration::from_secs(3600));
+    let plugin = HostToolsPlugin::detached();
     plugin.initialize(host.context(), Map::new()).await?;
     Ok(plugin)
+}
+
+/// A plugin initialized on `host` with its ticker running.
+pub(crate) async fn ticking_plugin(host: &Arc<MockHost>) -> anyhow::Result<HostToolsPlugin> {
+    let plugin = HostToolsPlugin::new();
+    plugin.initialize(host.context(), Map::new()).await?;
+    Ok(plugin)
+}
+
+/// Waits until `condition` holds or `deadline` passes, so a test never sleeps a
+/// fixed time.
+pub(crate) async fn wait_for(condition: impl Fn() -> bool, deadline: Duration) -> bool {
+    let start = std::time::Instant::now();
+    while !condition() {
+        if start.elapsed() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    true
 }

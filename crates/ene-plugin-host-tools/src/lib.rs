@@ -6,6 +6,10 @@
 //! the background ticker that turns a due schedule into a `schedule.due`
 //! stimulus.
 //!
+//! The ticker sleeps until the earliest due or retry time and is woken by every
+//! save and delete, with a safety re-check of at most [`SAFETY_RECHECK`] so a
+//! clock change or a machine that was suspended is noticed.
+//!
 //! The crate depends only on `ene-plugin-abi`, `ene-domain` and general
 //! ecosystem crates — never on the kernel, the store or another plugin, so
 //! the person can turn it off or replace it without touching anything else
@@ -13,21 +17,20 @@
 
 pub mod schedule;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ene_domain::id::PluginId;
-use ene_domain::settings::{SettingField, SettingType};
 use ene_domain::types::{LocalizedText, Risk, ToolDef, ToolExposure};
 use ene_plugin_abi::actions::{SCHEDULE_V1, schedule_actions};
-use ene_plugin_abi::descriptor::PluginDescriptor;
-use ene_plugin_abi::hooks::ToolCallOutput;
-use ene_plugin_abi::host::{BoxFuture, Extension, HostContext, HostPlugin, PluginToolCall};
+use ene_plugin_abi::descriptor::{HookEvent, HookSubscription, PluginDescriptor};
+use ene_plugin_abi::hooks::{OnCompanionDeletedInput, ToolCallOutput};
+use ene_plugin_abi::host::{
+    BoxFuture, Extension, HostContext, HostPlugin, HostSlot, PluginToolCall,
+};
 use jiff::Timestamp;
-use parking_lot::RwLock;
 use serde_json::{Map, Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -37,8 +40,13 @@ pub const PLUGIN_ID: &str = "ene.host-tools";
 /// The name of the head-pinned schedule tool.
 pub const SCHEDULE_TOOL: &str = "schedule";
 
-/// The default ticker interval: how often due schedules are checked.
-pub const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(15);
+/// The longest the ticker sleeps without looking again, so a clock change or a
+/// suspended machine is noticed instead of a due schedule waiting for hours.
+pub const SAFETY_RECHECK: Duration = Duration::from_secs(10 * 60);
+
+/// The shortest the ticker sleeps, so a record it could not finish does not
+/// spin the loop.
+const MIN_TICK: Duration = Duration::from_millis(250);
 
 /// The ticker task running while the plugin is initialized.
 #[derive(Debug)]
@@ -47,26 +55,27 @@ struct TickerTask {
     join: JoinHandle<()>,
 }
 
-/// The host context the plugin was initialized with, while it still is.
-#[derive(Default)]
-struct ContextSlot(RwLock<Option<Arc<dyn HostContext>>>);
+/// The clock the ticker reads: the system time in the host, a test's own in a
+/// deterministic test.
+#[derive(Clone)]
+struct Clock(Arc<dyn Fn() -> Timestamp + Send + Sync>);
 
-impl std::fmt::Debug for ContextSlot {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_tuple("ContextSlot")
-            .field(&self.0.read().is_some())
-            .finish()
+impl Clock {
+    /// The current instant.
+    fn now(&self) -> Timestamp {
+        (self.0)()
     }
 }
 
-/// The tick interval, defaulting to [`DEFAULT_TICK_INTERVAL`].
-#[derive(Debug)]
-struct TickInterval(Duration);
-
-impl Default for TickInterval {
+impl Default for Clock {
     fn default() -> Self {
-        Self(DEFAULT_TICK_INTERVAL)
+        Self(Arc::new(Timestamp::now))
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Clock")
     }
 }
 
@@ -74,64 +83,87 @@ impl Default for TickInterval {
 ///
 /// The ticker lives behind an async mutex so `initialize` and `shutdown`
 /// serialize: two concurrent initializes can never leave two tickers firing
-/// the same schedules.
-#[derive(Debug, Default)]
+/// the same schedules. The create gate serializes the `schedule` tool's count
+/// check and save, so two concurrent self-schedules cannot exceed the limit.
+#[derive(Debug)]
 pub struct HostToolsPlugin {
-    tick_interval: TickInterval,
-    context: ContextSlot,
+    context: HostSlot,
     ticker: Mutex<Option<TickerTask>>,
+    /// Wakes the ticker after a save or delete, so a new firing is picked up
+    /// without waiting for the safety re-check.
+    wake: Arc<Notify>,
+    /// Serializes the self-schedule count check with the save it guards.
+    create_gate: Mutex<()>,
+    clock: Clock,
+    /// Whether `initialize` starts the ticker.
+    ticker_enabled: bool,
+}
+
+impl Default for HostToolsPlugin {
+    fn default() -> Self {
+        Self {
+            context: HostSlot::new(),
+            ticker: Mutex::new(None),
+            wake: Arc::new(Notify::new()),
+            create_gate: Mutex::new(()),
+            clock: Clock::default(),
+            ticker_enabled: true,
+        }
+    }
 }
 
 impl HostToolsPlugin {
-    /// A plugin with the default 15-second tick.
+    /// The plugin the host registers: one ticker reading the system clock.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// A plugin whose ticker fires every `interval`: fast, deterministic
-    /// tests.
-    pub fn with_tick_interval(interval: Duration) -> Self {
+    /// The same plugin without its ticker, for a test that reads the store
+    /// itself and for an embedder that drives the due pass with
+    /// [`Self::check_due_at`].
+    pub fn detached() -> Self {
         Self {
-            tick_interval: TickInterval(interval),
+            ticker_enabled: false,
             ..Self::default()
         }
     }
 
-    /// The host context, when the plugin is initialized.
-    fn context(&self) -> anyhow::Result<Arc<dyn HostContext>> {
-        self.context
-            .0
-            .read()
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("{PLUGIN_ID} is not initialized"))
+    /// The same plugin reading `clock` instead of the system time, so a test
+    /// can move time forward without waiting for it.
+    pub fn with_clock(clock: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
+        Self {
+            clock: Clock(Arc::new(clock)),
+            ..Self::default()
+        }
     }
 
     /// Fires every schedule due by `now`: the deterministic-clock entry the
     /// ticker and the tests share.
     pub async fn check_due_at(&self, now: Timestamp) -> anyhow::Result<usize> {
-        let context = self.context()?;
+        let context = self.context.get()?;
         schedule::check_due_at(&context, now).await
     }
 
     /// Stores the context and spawns the ticker, cancelling any previous one
     /// first. The whole replacement is serialized, so a second caller waits
     /// and then replaces the ticker instead of leaving two running.
-    async fn start_ticker(
-        &self,
-        context: Arc<dyn HostContext>,
-        settings: &Map<String, Value>,
-    ) -> anyhow::Result<()> {
-        let interval = settings_interval(settings).unwrap_or(self.tick_interval.0);
-        let interval = if interval.is_zero() {
-            DEFAULT_TICK_INTERVAL
-        } else {
-            interval
-        };
+    ///
+    /// The ticker's first pass is a full due check, which also resumes a firing
+    /// a crash left in flight.
+    async fn start_ticker(&self, context: Arc<dyn HostContext>) -> anyhow::Result<()> {
         let mut ticker = self.ticker.lock().await;
         stop_locked(&mut ticker, &self.context).await;
-        *self.context.0.write() = Some(context.clone());
+        self.context.set(context.clone());
+        if !self.ticker_enabled {
+            return Ok(());
+        }
         let cancel = CancellationToken::new();
-        let join = spawn_ticker(context, interval, cancel.clone());
+        let join = spawn_ticker(
+            context,
+            self.wake.clone(),
+            self.clock.clone(),
+            cancel.clone(),
+        );
         *ticker = Some(TickerTask { cancel, join });
         Ok(())
     }
@@ -143,70 +175,61 @@ impl HostToolsPlugin {
     }
 }
 
-/// Cancels the ticker held, waits for it to exit and clears the context it
+/// Cancels the ticker held, waits for it to exit and lets go of the context it
 /// ran with.
-async fn stop_locked(ticker: &mut Option<TickerTask>, context: &ContextSlot) {
-    let Some(task) = ticker.take() else {
-        return;
-    };
-    task.cancel.cancel();
-    if let Err(error) = task.join.await
-        && !error.is_cancelled()
-    {
-        tracing::warn!(%error, "the schedule ticker did not exit cleanly");
+async fn stop_locked(ticker: &mut Option<TickerTask>, context: &HostSlot) {
+    if let Some(task) = ticker.take() {
+        task.cancel.cancel();
+        if let Err(error) = task.join.await
+            && !error.is_cancelled()
+        {
+            tracing::warn!(%error, "the schedule ticker did not exit cleanly");
+        }
     }
-    *context.0.write() = None;
+    context.clear();
 }
 
-/// The `poll_interval_seconds` setting as a duration, when it is a positive
-/// number of seconds.
-fn settings_interval(settings: &Map<String, Value>) -> Option<Duration> {
-    let seconds = settings.get("poll_interval_seconds")?.as_f64()?;
-    if seconds <= 0.0 {
-        return None;
-    }
-    Duration::try_from_secs_f64(seconds).ok()
-}
-
-/// Spawns the cancellable ticker that fires due schedules every `interval`.
-/// The first tick waits one interval, so initializing never fires a schedule
-/// behind the caller's back.
+/// Spawns the cancellable ticker: it fires what is due, then sleeps until the
+/// earliest due or retry time — never longer than [`SAFETY_RECHECK`] and never
+/// less than [`MIN_TICK`] — and wakes at once when a save or delete says the
+/// records moved.
 fn spawn_ticker(
     context: Arc<dyn HostContext>,
-    interval: Duration,
+    wake: Arc<Notify>,
+    clock: Clock,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let start = tokio::time::Instant::now() + interval;
-        let mut ticker = tokio::time::interval_at(start, interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            match schedule::check_due_at(&context, clock.now()).await {
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "the schedule tick failed"),
+            }
+            let sleep = match schedule::next_wake_in(&context, clock.now()).await {
+                Ok(Some(remaining)) => remaining.clamp(MIN_TICK, SAFETY_RECHECK),
+                Ok(None) => SAFETY_RECHECK,
+                Err(error) => {
+                    tracing::warn!(%error, "the schedule tick could not read its next waking");
+                    SAFETY_RECHECK
+                }
+            };
             tokio::select! {
                 () = cancel.cancelled() => break,
-                _ = ticker.tick() => {
-                    if let Err(error) = schedule::check_due_at(&context, Timestamp::now()).await {
-                        tracing::warn!(%error, "the schedule tick failed");
-                    }
-                }
+                () = tokio::time::sleep(sleep) => {}
+                () = wake.notified() => {}
             }
         }
     })
 }
 
 /// The descriptor the host registers: the `schedule.v1` action set, the
-/// head-pinned `schedule` tool and the poll interval setting.
+/// head-pinned `schedule` tool and the one hook a deleted companion needs.
 fn descriptor() -> PluginDescriptor {
     let mut descriptor = PluginDescriptor::new(
         PluginId::from(PLUGIN_ID),
-        LocalizedText::ByLocale(BTreeMap::from([
-            ("en".to_owned(), "Host tools".to_owned()),
-            ("ja".to_owned(), "ホストツール".to_owned()),
-        ])),
+        LocalizedText::ja_en("ホストツール", "Host tools"),
         env!("CARGO_PKG_VERSION"),
-        LocalizedText::ByLocale(BTreeMap::from([
-            ("en".to_owned(), "Schedules and host-side tools".to_owned()),
-            ("ja".to_owned(), "予定とホスト側ツール".to_owned()),
-        ])),
+        LocalizedText::ja_en("予定とホスト側ツール", "Schedules and host-side tools"),
     );
     descriptor.stores_conversation_data = false;
     descriptor.stimulus_sources = true;
@@ -218,29 +241,37 @@ fn descriptor() -> PluginDescriptor {
             schedule_actions::DELETE.to_owned(),
         ],
     );
+    descriptor.hooks.push(HookSubscription {
+        event: HookEvent::OnCompanionDeleted,
+        kinds: Vec::new(),
+        // A schedule that outlived its companion only fires into nothing, so
+        // this hook never needs to block a turn.
+        critical: false,
+        priority: 100,
+        timeout_ms: 10_000,
+    });
     descriptor.tools.push(schedule_tool());
-    descriptor.settings.push(poll_interval_setting());
     descriptor
 }
 
 /// The head-pinned `schedule` tool: the dialogue head keeps it pinned to
-/// manage the calling companion's own schedules without blocking the turn.
+/// manage the calling companion's schedules without blocking the turn.
 ///
-/// Every schedule it creates is the companion's self-schedule, so the tool
-/// takes one ISO 8601 instant in the future, within 24 hours, and at most
-/// three active ones per companion. Repeating, longer or larger schedules are
-/// the person's own, set through the `schedule.v1` action set.
+/// A schedule the person asked for in the conversation is theirs, so it may
+/// repeat, lie further ahead and be any number. One the companion makes on its
+/// own is a self-schedule: one-shot, within 24 hours, and at most three active
+/// per companion.
 fn schedule_tool() -> ToolDef {
     ToolDef {
         name: SCHEDULE_TOOL.to_owned(),
-        title: LocalizedText::ByLocale(BTreeMap::from([
-            ("en".to_owned(), "Schedule".to_owned()),
-            ("ja".to_owned(), "予定".to_owned()),
-        ])),
-        description: "List, create or delete the calling companion's own schedules. \
-            `run_at` is one ISO 8601 instant in the future, at most 24 hours ahead: \
-            this tool never creates a repeating cron, and at most 3 of its schedules \
-            may be active at once. The person's own settings keep the repeating ones."
+        title: LocalizedText::ja_en("予定", "Schedule"),
+        description: "List, create or cancel schedules. `run_at` takes one ISO 8601 instant \
+            or a 5-field cron expression, read in the host timezone. A schedule the person \
+            asked for is theirs: it may repeat, lie further ahead and be any number, and it \
+            is not marked as the companion's own. One the companion makes on its own is a \
+            self-schedule: one-shot, within 24 hours, and at most 3 active per companion. \
+            A self-made turn cancels only the companion's own self-schedules; the person's \
+            turn cancels any schedule of that companion."
             .to_owned(),
         input_schema: json!({
             "type": "object",
@@ -257,7 +288,7 @@ fn schedule_tool() -> ToolDef {
                 "title": { "type": "string" },
                 "run_at": {
                     "type": "string",
-                    "description": "One ISO 8601 instant in the future, within 24 hours."
+                    "description": "One ISO 8601 instant or a 5-field cron expression in the host timezone. A self-schedule takes one instant within 24 hours."
                 },
                 "text": {
                     "type": "string",
@@ -266,7 +297,7 @@ fn schedule_tool() -> ToolDef {
                 "ttl_seconds": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "How long a missed firing stays deliverable."
+                    "description": "How long a missed firing stays deliverable. A self-schedule allows at most 24 hours."
                 }
             },
             "required": ["action"]
@@ -282,28 +313,6 @@ fn schedule_tool() -> ToolDef {
     }
 }
 
-/// The `poll_interval_seconds` setting: how often the ticker checks for due
-/// schedules.
-fn poll_interval_setting() -> SettingField {
-    SettingField {
-        key: "poll_interval_seconds".to_owned(),
-        label: LocalizedText::ByLocale(BTreeMap::from([
-            (
-                "en".to_owned(),
-                "Schedule poll interval (seconds)".to_owned(),
-            ),
-            ("ja".to_owned(), "予定の確認間隔（秒）".to_owned()),
-        ])),
-        description: None,
-        kind: SettingType::Number,
-        required: false,
-        choices: Vec::new(),
-        default_value: Some(json!(15)),
-        fields: Vec::new(),
-        item_fields: Vec::new(),
-    }
-}
-
 impl HostPlugin for HostToolsPlugin {
     fn descriptor(&self) -> PluginDescriptor {
         descriptor()
@@ -316,9 +325,9 @@ impl HostPlugin for HostToolsPlugin {
     fn initialize(
         &self,
         context: Arc<dyn HostContext>,
-        settings: Map<String, Value>,
+        _settings: Map<String, Value>,
     ) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move { self.start_ticker(context, &settings).await })
+        Box::pin(async move { self.start_ticker(context).await })
     }
 
     fn shutdown(&self) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -330,19 +339,52 @@ impl HostPlugin for HostToolsPlugin {
 }
 
 impl Extension for HostToolsPlugin {
+    /// Deletes every schedule bound to the deleted companion, a claimed firing
+    /// included, so nothing is ever delivered to a companion that is gone.
+    fn on_companion_deleted(
+        &self,
+        input: OnCompanionDeletedInput,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            // A deleted companion is not a reason to fail the deletion itself.
+            let Ok(context) = self.context.get() else {
+                return Ok(());
+            };
+            let deleted = schedule::delete_for_companion(&context, &input.companion_id).await?;
+            if deleted > 0 {
+                self.wake.notify_one();
+            }
+            Ok(())
+        })
+    }
+
     fn call_tool(&self, call: PluginToolCall) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
         Box::pin(async move {
-            let context = self.context()?;
-            schedule::handle_tool_call(&context, &call).await
+            let context = self.context.get()?;
+            let changes = call
+                .arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|action| action == "create" || action == "delete");
+            let output = schedule::handle_tool_call(&context, &call, &self.create_gate).await?;
+            if changes {
+                self.wake.notify_one();
+            }
+            Ok(output)
         })
     }
 
     fn invoke_action(&self, action: &str, params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
-        let context = self.context();
+        let context = self.context.get();
         let action = action.to_owned();
+        let changes = action == schedule_actions::SAVE || action == schedule_actions::DELETE;
         Box::pin(async move {
             let context = context?;
-            schedule::invoke_action(&context, &action, params).await
+            let value = schedule::invoke_action(&context, &action, params).await?;
+            if changes {
+                self.wake.notify_one();
+            }
+            Ok(value)
         })
     }
 }

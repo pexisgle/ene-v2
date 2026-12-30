@@ -288,6 +288,7 @@ async fn schedules_crud_and_disable_behavior() -> anyhow::Result<()> {
                 "title": "朝会",
                 "run_at": "0 9 * * 1-5",
                 "text": "朝会の時間です",
+                "companion_id": "ene",
             }),
         )
         .await?;
@@ -300,11 +301,16 @@ async fn schedules_crud_and_disable_behavior() -> anyhow::Result<()> {
     ensure!(saved["id"] == "standup", "{saved}");
     ensure!(saved["run_at"] == "0 9 * * 1-5", "{saved}");
     ensure!(saved["enabled"] == true, "a saved schedule runs: {saved}");
+    ensure!(
+        saved["companion_id"] == "ene",
+        "the companion the route names binds the schedule: {saved}"
+    );
 
     let listed = raw.get_json("/v1/schedules").await?;
     let entry = item_of(&listed, "entries", "standup")?;
     ensure!(entry["id"] == "standup", "{entry}");
     ensure!(entry["title"] == "朝会", "{entry}");
+    ensure!(entry["companion_id"] == "ene", "{entry}");
 
     let removed = raw.delete("/v1/schedules/standup").await?;
     ensure!(

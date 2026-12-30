@@ -209,19 +209,30 @@ async fn a_local_datetime_is_interpreted_in_the_host_timezone() -> anyhow::Resul
 #[tokio::test]
 async fn a_cron_without_an_upcoming_occurrence_is_rejected() -> anyhow::Result<()> {
     let host = MockHost::with_timezone("UTC");
-    let error = schedule::save_schedule(
-        &host.context(),
-        new_schedule("impossible", "0 0 30 2 *"),
-        ts("2026-01-15T12:00:00Z")?,
-    )
-    .await
-    .expect_err("February 30 never comes");
+    // February 30 never comes, and a wall clock a timezone skips never fires
+    // either: both are refused while saving, not stored.
+    for run_at in ["0 0 30 2 *", "0 0 31 2 *"] {
+        let error = schedule::save_schedule(
+            &host.context(),
+            new_schedule("impossible", run_at),
+            ts("2026-01-15T12:00:00Z")?,
+        )
+        .await
+        .expect_err("an impossible date must be refused");
+        match error.downcast_ref::<ActionError>() {
+            Some(ActionError::InvalidInput { field, message }) => {
+                assert_eq!(field.as_deref(), Some("run_at"));
+                assert!(
+                    message.contains("never fires"),
+                    "the message says why: {message}"
+                );
+            }
+            other => return Err(anyhow::anyhow!("unexpected error: {other:?}")),
+        }
+    }
     assert!(
-        matches!(
-            error.downcast_ref::<ActionError>(),
-            Some(ActionError::InvalidInput { field, .. }) if field.as_deref() == Some("run_at")
-        ),
-        "{error}"
+        host.stored("schedule/impossible").is_none(),
+        "a schedule that never fires is never stored"
     );
     Ok(())
 }
@@ -382,6 +393,53 @@ async fn list_sorts_by_the_instant_created_at_names() -> anyhow::Result<()> {
         ids,
         ["whole", "half", "late"],
         "a sub-second instant sorts after the plain one it is later than"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn saving_a_schedule_binds_the_companion_the_settings_screen_names() -> anyhow::Result<()> {
+    let host = MockHost::with_timezone("UTC");
+    let plugin = initialized_plugin(&host).await?;
+    let extension = extension_of(&plugin)?;
+
+    let saved = extension
+        .invoke_action(
+            "schedule.save",
+            json!({
+                "id": "siesta",
+                "title": "昼寝",
+                "run_at": "0 14 * * *",
+                "text": "そろそろ休もう",
+                "enabled": true,
+                "companion_id": "ene"
+            }),
+        )
+        .await?;
+    assert_eq!(saved["companion_id"], json!("ene"), "{saved}");
+    assert_eq!(
+        saved["run_at"],
+        json!("0 14 * * *"),
+        "a repeating cron is the person's to set"
+    );
+
+    // A later save that names nobody keeps the binding the record holds.
+    let resaved = extension
+        .invoke_action(
+            "schedule.save",
+            json!({
+                "id": "siesta",
+                "title": "昼寝",
+                "run_at": "0 15 * * *",
+                "text": "そろそろ休もう",
+                "enabled": true
+            }),
+        )
+        .await?;
+    assert_eq!(
+        resaved["companion_id"],
+        json!("ene"),
+        "an absent companion_id keeps the stored binding: {resaved}"
     );
     Ok(())
 }
