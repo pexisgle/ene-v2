@@ -321,7 +321,11 @@ impl CoreStore {
         &self.inner.vectors
     }
 
-    /// Truncates the WAL so erased rows leave the filesystem too.
+    /// Rewrites the search indexes and truncates the WAL, so erased rows leave
+    /// the filesystem too.
+    ///
+    /// FTS5 only marks a deleted row and keeps its words in the old segments
+    /// until they are merged, which `optimize` does at once.
     ///
     /// A checkpoint can fail while a reader still holds a frame of the log, so
     /// it is retried rather than dropped: a silent failure would leave the
@@ -330,6 +334,16 @@ impl CoreStore {
         if self.inner.state_dir.is_none() {
             return Ok(());
         }
+        self.write_tx(|tx| {
+            for table in ["messages_fts", "plugin_index_fts"] {
+                tx.execute(
+                    &format!("INSERT INTO {table} ({table}) VALUES ('optimize')"),
+                    [],
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
         for attempt in 0..ERASURE_ATTEMPTS {
             let busy = self.write(checkpoint_wal).await?;
             if busy == 0 {

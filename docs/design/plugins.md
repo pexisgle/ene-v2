@@ -210,7 +210,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 3. 専用データディレクトリ（`<state>/plugins-data/<plugin_id>/`）：人間がエディタで直接開ける `SKILL.md` ファイル群や、ローカル推論プラグイン（`ene-plugin-local-runtime`）がダウンロードするエンジン・GGUF モデルファイルなど、実ファイル配置が必要な用途に使います。
 4. 秘密情報（`type: "secret"`）：`SettingField` で `secret` と宣言された項目はホストのキーチェーン（Windows では `ME` 整合性保護された状態フォルダー内の DPAPI 暗号化ファイル）へ隔離保存され、設定一覧 API には「設定済みかどうか」しか返しません。外部子プロセス（MCP サーバーや単発 Hook）へは起動時の `env` のみで渡し、コマンドライン引数への展開は禁止します。
 5. 原子的かつ確実な物理消去（`DELETE /v1/plugins/{id}/data` / `POST /v1/history/erase` / `on_companion_deleted`）：
-   - すべての DB データ（コア履歴・`plugin_kv`・`plugin_index`）が単一の `rusqlite` DB 上で `plugin_id` と `data_class` を持って管理されているため、履歴全消去（`POST /v1/history/erase`）やプラグインデータ初期化（`DELETE /v1/plugins/{id}/data`）は、**プラグインが有効か無効かにかかわらず 1 つの `BEGIN IMMEDIATE ... COMMIT` トランザクションで 100% 原子的に一括消去**され、続けて `PRAGMA wal_checkpoint(TRUNCATE)` と該当ファイル領域の削除およびメモリキャッシュ破棄を行います。
+   - すべての DB データ（コア履歴・`plugin_kv`・`plugin_index`）が単一の `rusqlite` DB 上で `plugin_id` と `data_class` を持って管理されているため、履歴全消去（`POST /v1/history/erase`）やプラグインデータ初期化（`DELETE /v1/plugins/{id}/data`）は、**プラグインが有効か無効かにかかわらず 1 つの `BEGIN IMMEDIATE ... COMMIT` トランザクションで 100% 原子的に一括消去**され、続けて全文検索の索引の作り直し（FTS5 の `optimize`。行を消しただけでは索引に単語が残る）、`PRAGMA wal_checkpoint(TRUNCATE)` と該当ファイル領域の削除およびメモリキャッシュ破棄を行います。
    - 会話データを持たないプラグイン（ローカル推論など）はマニフェストで `stores_conversation_data: false` を宣言し、履歴全消去時のファイル走査対象から外れます。プラグイン自体をアンインストールするときは専用データディレクトリも削除します。
 
 ---

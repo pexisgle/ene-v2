@@ -20,8 +20,8 @@
 //! each other. Both search indexes use the Japanese unigram/bigram tokenization
 //! of [`japanese`], so one- and two-character words match.
 //!
-//! Erasure is physical: deleted rows are zeroed (`secure_delete`), the
-//! write-ahead log is checkpointed away
+//! Erasure is physical: deleted rows are zeroed (`secure_delete`), the search
+//! indexes are rewritten and the write-ahead log is checkpointed away
 //! ([`db::CoreStore::flush_erasure`]), and the cached embeddings of the erased
 //! rows are dropped in the same call.
 

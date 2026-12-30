@@ -112,6 +112,12 @@ async fn erasure_removes_the_text_from_the_disk() -> TestResult {
             "{what} is still on disk after the checkpoint"
         );
     }
+    // The search tables keep lowercased words rather than the text as written.
+    assert!(contains_text(&before, "swordfish"));
+    assert!(
+        !contains_text(&after, "swordfish"),
+        "a search table still holds an erased word"
+    );
     assert_eq!(store.kv_get(&plugin(), "mind").await?, None);
     assert_eq!(
         store
@@ -204,6 +210,7 @@ async fn erasing_one_companion_removes_its_text_from_the_disk() -> TestResult {
             "{what} is still on disk after the checkpoint"
         );
     }
+    assert!(!contains_text(&after, "swordfish"));
     for (companion, left) in [("ene", 0), ("mio", 1)] {
         assert_eq!(
             store.list_inbox(&CompanionId::from(companion)).await?.len(),
@@ -249,5 +256,33 @@ async fn erasing_one_companion_removes_its_text_from_the_disk() -> TestResult {
         .ok_or("the other companion's memory must survive")?;
     assert_eq!(kept.text, MIO_MEMORY);
     assert!(contains_text(&after, MIO_MEMORY));
+    Ok(())
+}
+
+#[tokio::test]
+async fn erasing_one_plugins_data_removes_its_text_from_the_disk() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let store = CoreStore::open(state.path()).await?;
+    add_companion(&store, "ene").await?;
+    store
+        .put_plugin_index(&plugin(), &memory("memory-1", INDEX_SECRET, "ene"), NOW)
+        .await?;
+    store
+        .kv_set(
+            &plugin(),
+            "mind",
+            DATA_CLASS_CONVERSATION,
+            &format!("\"{SECRET}\""),
+            NOW,
+        )
+        .await?;
+
+    store.erase_plugin_kv(&plugin(), false).await?;
+    store.erase_plugin_index(&plugin(), true).await?;
+
+    let after = database_bytes(state.path())?;
+    for text in [SECRET, INDEX_SECRET, "swordfish"] {
+        assert!(!contains_text(&after, text), "{text} is still on disk");
+    }
     Ok(())
 }

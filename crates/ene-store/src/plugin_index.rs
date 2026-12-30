@@ -285,7 +285,7 @@ impl CoreStore {
         })
         .await?;
         self.vectors().forget(Some(plugin_id));
-        Ok(())
+        self.flush_erasure().await
     }
 
     /// Searches one plugin's index, best hit first.
