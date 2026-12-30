@@ -15,8 +15,11 @@
 //! - A model that does not answer is never a refusal. A timeout, a
 //!   connection error, an unassigned slot or an answer that is not the JSON
 //!   asked for all degrade to a confirmation: the person for a call that
-//!   reaches outside or cannot be undone, the companion otherwise
-//!   ([plugins](docs/design/plugins.md) 3-5).
+//!   reaches outside, cannot be undone, or that nobody asked for, the
+//!   companion otherwise ([plugins](docs/design/plugins.md) 3-5).
+//! - The answer has to be the JSON object asked for, and nothing around it
+//!   but an optional markdown fence, so prose that wraps an echoed argument
+//!   never reads as a verdict.
 //!
 //! This module also classifies MCP tools into the three risk tiers and
 //! caches the answer by schema digest, which is what a server with the
@@ -33,7 +36,7 @@ use ene_plugin_abi::model::{Effort, LanguageRequest, Message, ToolChoice};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::rules::{CallShape, Settings, ask_with};
+use crate::rules::{CallShape, READ_WORDS, Settings, WRITE_WORDS, ask_with, words_of};
 use crate::{ApprovalPlugin, DECISION_SLOT, localized};
 
 /// The KV prefix one classified MCP tool is cached under.
@@ -65,6 +68,11 @@ Answer with one JSON object and nothing else:
 - deny: the call would break the person's own rules or destroy something.
 ";
 
+/// The words that make a tool reach outside the machine or destroy for good.
+const EXTERNAL_WORDS: [&str; 10] = [
+    "send", "publish", "upload", "post", "pay", "purchase", "delete", "remove", "trash", "transfer",
+];
+
 /// How much an MCP tool may do, in the three tiers the design uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,23 +102,27 @@ impl ToolClass {
         }
     }
 
-    /// The most this class allows without a card.
+    /// The tier a tool looks like from its name and its description, before a
+    /// model has read its schema.
+    ///
+    /// Every word is matched whole, and what a tool may send or change is read
+    /// before what it may read, so `retarget_audience`,
+    /// `get_and_overwrite_issue` and `playlist_append` are never taken for a
+    /// read: a substring like `get` in the middle of a name says nothing about
+    /// what the call does.
     fn guess(tool: &str, description: &str) -> Self {
-        let text = format!("{tool} {description}").to_lowercase();
-        if [
-            "send", "publish", "upload", "post", "pay", "purchase", "delete", "remove",
-        ]
-        .iter()
-        .any(|word| text.contains(word))
-        {
+        let words: Vec<String> = words_of(tool)
+            .into_iter()
+            .chain(words_of(description))
+            .collect();
+        let names = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
+        if names(&EXTERNAL_WORDS) {
             return Self::External;
         }
-        if [
-            "read", "list", "search", "get", "status", "inspect", "describe", "fetch",
-        ]
-        .iter()
-        .any(|word| text.contains(word))
-        {
+        if names(&WRITE_WORDS) {
+            return Self::Mutating;
+        }
+        if names(&READ_WORDS) {
             return Self::ReadOnly;
         }
         Self::Mutating
@@ -162,7 +174,8 @@ fn or_default<'a>(text: &'a str, default: &'a str) -> &'a str {
 }
 
 /// The answer that never refuses on the model's behalf: a confirmation of the
-/// person for a call that reaches outside, of the companion otherwise.
+/// person for a call that reaches outside or that nobody asked for, of the
+/// companion otherwise.
 fn fallback(shape: &CallShape, external: bool) -> BeforeToolVerdict {
     let answerer = if external {
         Answerer::User
@@ -179,6 +192,37 @@ fn fallback(shape: &CallShape, external: bool) -> BeforeToolVerdict {
     )
 }
 
+/// The JSON Schema the decision answer has to match.
+fn verdict_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "verdict": {
+                "type": "string",
+                "enum": ["allow", "ask_companion", "ask_user", "deny"],
+            },
+            "reason": { "type": "string" },
+        },
+        "required": ["verdict"],
+        "additionalProperties": false,
+    })
+}
+
+/// The JSON Schema the classification answer has to match.
+fn class_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "class": {
+                "type": "string",
+                "enum": ["read_only", "mutating", "external"],
+            },
+        },
+        "required": ["class"],
+        "additionalProperties": false,
+    })
+}
+
 /// Classifies one MCP tool into the three tiers, cached in the plugin's own
 /// KV by schema digest ([work](docs/design/work.md) 3-2).
 ///
@@ -192,13 +236,14 @@ pub async fn classify_mcp_tool(
     tool: &str,
     schema: &Value,
 ) -> ToolClass {
-    let key = class_key(server, tool, schema);
+    let bare = bare_mcp_tool(server, tool);
+    let key = class_key(server, bare, schema);
     if let Ok(Some(value)) = context.storage_get(&key).await
         && let Some(class) = saved_class(&value)
     {
         return class;
     }
-    let class = classify_with_model(context, server, tool, schema).await;
+    let class = classify_with_model(context, server, bare, schema).await;
     let value = serde_json::json!({ "class": class });
     if let Err(error) = context.storage_set(&key, value, DataClass::Settings).await {
         tracing::warn!(%error, "an MCP tool class could not be cached");
@@ -228,7 +273,7 @@ async fn classify_with_model(
         crate::audit::scrub(&clip(description, CLIP)),
         clip(&crate::audit::scrub(&schema.to_string()), CLIP_ARGUMENTS),
     );
-    let Some(answer) = ask(context, CLASSIFY_TIMEOUT_MS, &prompt).await else {
+    let Some(answer) = ask(context, CLASSIFY_TIMEOUT_MS, &prompt, class_schema()).await else {
         return ToolClass::guess(tool, description);
     };
     parse_class(&answer).unwrap_or_else(|| ToolClass::guess(tool, description))
@@ -239,12 +284,23 @@ fn saved_class(value: &Value) -> Option<ToolClass> {
     ToolClass::parse(value.get("class")?.as_str()?)
 }
 
-/// The class an answer names, read out of whatever prose surrounds the JSON.
+/// The class an answer names, read out of the one JSON object it is.
 fn parse_class(text: &str) -> Option<ToolClass> {
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
-    let object: Value = serde_json::from_str(text.get(start..=end)?).ok()?;
+    let object: Value = parse_json_object(text)?;
     ToolClass::parse(object.get("class")?.as_str()?)
+}
+
+/// The name a tool has inside its server: `mcp_github__create_issue` is
+/// `create_issue` on `github`, which is the name the cache and the classifier
+/// both use, so the class the plugin loaded is the class it looks up.
+pub(crate) fn bare_mcp_tool<'a>(server: &str, tool: &'a str) -> &'a str {
+    let prefix = format!("mcp_{server}__");
+    tool.strip_prefix(prefix.as_str()).unwrap_or(tool)
+}
+
+/// The key one classified tool is cached and looked up under.
+fn class_entry_key(server: &str, tool: &str) -> String {
+    format!("{server}/{}", bare_mcp_tool(server, tool))
 }
 
 /// The cache key of one tool: its server, its name and the digest of its
@@ -284,7 +340,14 @@ pub(crate) async fn decide(
         return fallback(&shape, external);
     };
     let prompt = prompt_for(input, settings);
-    let Some(answer) = ask(context.as_ref(), settings.decision_timeout_ms, &prompt).await else {
+    let Some(answer) = ask(
+        context.as_ref(),
+        settings.decision_timeout_ms,
+        &prompt,
+        verdict_schema(),
+    )
+    .await
+    else {
         return fallback(&shape, external);
     };
     match parse_verdict(&answer) {
@@ -296,15 +359,21 @@ pub(crate) async fn decide(
     }
 }
 
-/// One model call, cut short at `timeout_ms`. `None` means no usable answer,
-/// whatever the reason: this stage never fails a call.
-async fn ask(context: &dyn HostContext, timeout_ms: u64, prompt: &str) -> Option<String> {
+/// One model call, cut short at `timeout_ms`, asking for an answer that must
+/// match `schema`. `None` means no usable answer, whatever the reason: this
+/// stage never fails a call.
+async fn ask(
+    context: &dyn HostContext,
+    timeout_ms: u64,
+    prompt: &str,
+    schema: Value,
+) -> Option<String> {
     let request = LanguageRequest {
         model: DECISION_SLOT.to_owned(),
         messages: vec![Message::user(prompt)],
         tools: Vec::new(),
         tool_choice: ToolChoice::default(),
-        output_schema: None,
+        output_schema: Some(schema),
         reasoning: Some(Effort::Low),
         max_tokens: Some(MAX_ANSWER_TOKENS),
         temperature: Some(0.0),
@@ -326,12 +395,31 @@ async fn ask(context: &dyn HostContext, timeout_ms: u64, prompt: &str) -> Option
     }
 }
 
-/// The verdict an answer names, read out of whatever prose surrounds the JSON.
+/// The verdict an answer names, read out of the one JSON object it is.
+///
+/// The whole answer has to be that object, after an optional markdown fence
+/// is taken off. Prose that happens to wrap a `{…}` the model echoed from the
+/// arguments is not a verdict, so it falls back to a confirmation instead of
+/// letting the call through.
 fn parse_verdict(text: &str) -> Option<ModelVerdict> {
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
-    let slice = text.get(start..=end)?;
-    serde_json::from_str(slice).ok()
+    parse_json_object(text)
+}
+
+/// One JSON object, and nothing around it but an optional markdown fence.
+fn parse_json_object<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+    serde_json::from_str(strip_code_fence(text.trim())).ok()
+}
+
+/// The answer with the markdown fence a model may wrap it in taken off.
+fn strip_code_fence(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("```") else {
+        return text;
+    };
+    let body = rest
+        .split_once('\n')
+        .map_or(rest, |(_, body)| body)
+        .trim_end();
+    body.strip_suffix("```").unwrap_or(body).trim()
 }
 
 /// The whole question one call is screened with.
@@ -415,17 +503,31 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 impl ApprovalPlugin {
-    /// The tier this plugin has already met a tool as, or a guess from its
-    /// name, so the static stage stays free of model calls.
+    /// The tier this plugin has already met a tool as.
+    ///
+    /// Only a classification it read or made counts: a guess from a tool's
+    /// name is never enough to let a call through on its own. Only a call
+    /// whose tool name carries the server reaches a classification either, so
+    /// a server an argument merely mentions borrows nothing — not even a
+    /// `Mutating` that would stand in for the `External` its own name spells.
+    pub(crate) fn cached_class(&self, shape: &CallShape) -> Option<ToolClass> {
+        if !shape.names_its_server() {
+            return None;
+        }
+        self.classes
+            .read()
+            .get(&class_entry_key(&shape.server, &shape.tool))
+            .copied()
+    }
+
+    /// The tier this plugin judges a call by, guessing from its name when it
+    /// has never classified the tool, so a call that looks like it reaches
+    /// outside is still asked of the person.
     pub(crate) fn class_of(&self, shape: &CallShape) -> ToolClass {
         if shape.server.is_empty() {
             return ToolClass::Mutating;
         }
-        let key = format!("{}/{}", shape.server, shape.tool);
-        self.classes
-            .read()
-            .get(&key)
-            .copied()
+        self.cached_class(shape)
             .unwrap_or_else(|| ToolClass::guess(&shape.tool, ""))
     }
 
@@ -457,7 +559,7 @@ impl ApprovalPlugin {
             };
             self.classes
                 .write()
-                .insert(format!("{server}/{tool}"), class);
+                .insert(class_entry_key(server, tool), class);
         }
     }
 }
@@ -511,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn a_guessed_tier_reads_the_name_and_the_description() {
+    fn a_guessed_tier_reads_whole_words_of_the_name() {
         assert_eq!(ToolClass::guess("list_issues", ""), ToolClass::ReadOnly);
         assert_eq!(ToolClass::guess("send_email", ""), ToolClass::External);
         assert_eq!(ToolClass::guess("create_issue", ""), ToolClass::Mutating);
@@ -522,18 +624,97 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_is_read_out_of_prose() {
-        let verdict = parse_verdict("Here you go: {\"verdict\": \"allow\"} — done")
-            .expect("an embedded object is read");
+    fn a_changing_word_beats_a_reading_one_in_the_same_name() {
+        for tool in [
+            "retarget_audience",
+            "get_and_overwrite_issue",
+            "playlist_append",
+            "list_and_delete_pages",
+        ] {
+            assert_ne!(
+                ToolClass::guess(tool, ""),
+                ToolClass::ReadOnly,
+                "{tool} is not a read"
+            );
+        }
+        assert_eq!(
+            ToolClass::guess("mcp_spotify__playlist_append", ""),
+            ToolClass::Mutating
+        );
+        assert_eq!(
+            ToolClass::guess("mcp_shopify__retarget_audience", ""),
+            ToolClass::Mutating
+        );
+    }
+
+    #[test]
+    fn an_answer_has_to_be_the_json_object_asked_for() {
+        let verdict = parse_verdict("{\"verdict\": \"allow\"}").expect("a bare object is read");
         assert_eq!(verdict.verdict, "allow");
         assert_eq!(verdict.reason, "");
+
+        let fenced = parse_verdict("```json\n{\"verdict\": \"deny\", \"reason\": \"no\"}\n```")
+            .expect("a fenced object is read");
+        assert_eq!(fenced.verdict, "deny");
+        assert_eq!(fenced.reason, "no");
+
+        assert!(
+            parse_verdict("Here you go: {\"verdict\": \"allow\"} — done").is_none(),
+            "prose around an object is not a verdict"
+        );
+        assert!(
+            parse_verdict("The call is fine {\"path\": \"/home/u/ene/a.txt\"}").is_none(),
+            "an echoed argument object is not a verdict"
+        );
         assert!(parse_verdict("no object here").is_none());
         assert!(parse_verdict("{\"verdict\": ").is_none());
+
         assert_eq!(
             parse_class("{\"class\": \"external\"}"),
             Some(ToolClass::External)
         );
+        assert_eq!(
+            parse_class("```\n{\"class\": \"read_only\"}\n```"),
+            Some(ToolClass::ReadOnly)
+        );
+        assert_eq!(parse_class("the class is {\"class\": \"external\"}"), None);
         assert_eq!(parse_class("{}"), None);
+    }
+
+    #[test]
+    fn a_tool_name_is_read_inside_its_server() {
+        assert_eq!(
+            bare_mcp_tool("github", "mcp_github__create_issue"),
+            "create_issue"
+        );
+        assert_eq!(bare_mcp_tool("github", "create_issue"), "create_issue");
+        assert_eq!(
+            bare_mcp_tool("notes", "mcp_other__create_issue"),
+            "mcp_other__create_issue",
+            "another server's tool keeps its name"
+        );
+        assert_eq!(
+            class_entry_key("github", "mcp_github__list_issues"),
+            "github/list_issues"
+        );
+        assert_eq!(
+            class_entry_key("github", "list_issues"),
+            "github/list_issues"
+        );
+    }
+
+    #[test]
+    fn a_decision_asks_for_the_verdict_shape() {
+        let schema = verdict_schema();
+        let verdicts = schema
+            .get("properties")
+            .and_then(|properties| properties.get("verdict"))
+            .and_then(|verdict| verdict.get("enum"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(verdicts.len(), 4, "{schema}");
+        assert_eq!(class_schema()["required"], serde_json::json!(["class"]));
     }
 
     #[test]

@@ -371,3 +371,89 @@ fn entry_json(tool: &str) -> Value {
         "risk": "read_only"
     })
 }
+
+#[tokio::test]
+async fn every_shape_of_key_is_scrubbed_from_the_log() {
+    let host = Arc::new(MockHost::new());
+    let plugin = start(host.clone(), json!({})).await;
+
+    after(
+        &plugin,
+        finished(
+            "shell",
+            ToolOutcome::Succeeded,
+            Some(r#"wrote {"api_key": "abc123secret"}"#),
+        ),
+    )
+    .await;
+    after(
+        &plugin,
+        finished(
+            "shell",
+            ToolOutcome::Succeeded,
+            Some(
+                "used sk-proj-abc.def/ghi and AKIAIOSFODNN7EXAMPLE and ghp_abcdefghij \
+                 and github_pat_abcdefghij and xoxb-abcdefghij \
+                 and AIzaSyA1234567890abcdef and sk_live_abcdefgh",
+            ),
+        ),
+    )
+    .await;
+
+    let page = list(&plugin, json!({})).await;
+    let reasons: Vec<String> = page
+        .entries
+        .iter()
+        .filter_map(|entry| entry.reason.clone())
+        .collect();
+    let joined = reasons.join(" | ");
+    for secret in [
+        "abc123secret",
+        "abc.def/ghi",
+        "IOSFODNN7EXAMPLE",
+        "ghp_abcdefghij",
+        "github_pat_abcdefghij",
+        "xoxb-abcdefghij",
+        "AIzaSyA1234567890abcdef",
+        "sk_live_abcdefgh",
+        "abcdefgh",
+    ] {
+        assert!(!joined.contains(secret), "{secret} stayed in {joined}");
+    }
+    assert!(
+        joined.contains(r#""api_key": "[redacted]""#),
+        "the key of the JSON member stays, its value does not: {joined}"
+    );
+    assert!(joined.contains("sk-[redacted]"), "{joined}");
+    assert!(joined.contains("AKIA[redacted]"), "{joined}");
+}
+
+#[tokio::test]
+async fn the_age_cap_is_swept_even_when_the_log_is_small() {
+    let host = Arc::new(MockHost::new());
+    let plugin = start(host.clone(), json!({})).await;
+
+    // The first write counts the log, and it is small.
+    after(&plugin, finished("shell", ToolOutcome::Succeeded, None)).await;
+
+    let old_millis = Timestamp::now().as_millisecond() - 91 * 24 * 60 * 60 * 1_000;
+    let old_key = format!("audit/{old_millis:020}_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b");
+    host.seed(&old_key, entry_json("ancient"));
+
+    // An ordinary write lists nothing, so the sweep waits for its turn.
+    after(&plugin, finished("shell", ToolOutcome::Succeeded, None)).await;
+    assert!(
+        host.get(&old_key).is_some(),
+        "an ordinary audit write costs no storage listing"
+    );
+
+    for _ in 0..62 {
+        after(&plugin, finished("shell", ToolOutcome::Succeeded, None)).await;
+    }
+
+    assert!(
+        host.get(&old_key).is_none(),
+        "the sweep by age ran at write 64"
+    );
+    assert_eq!(host.count("audit/"), 64, "only the expired entry went");
+}

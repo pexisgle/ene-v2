@@ -25,8 +25,9 @@ use ene_plugin_abi::descriptor::PluginDescriptor;
 use ene_plugin_abi::hooks::ToolCallOutput;
 use ene_plugin_abi::host::{BoxFuture, Extension, HostContext, HostPlugin, PluginToolCall};
 use jiff::Timestamp;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use serde_json::{Map, Value, json};
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -70,6 +71,10 @@ impl Default for TickInterval {
 }
 
 /// The built-in host tools plugin: schedules and their ticker.
+///
+/// The ticker lives behind an async mutex so `initialize` and `shutdown`
+/// serialize: two concurrent initializes can never leave two tickers firing
+/// the same schedules.
 #[derive(Debug, Default)]
 pub struct HostToolsPlugin {
     tick_interval: TickInterval,
@@ -108,39 +113,49 @@ impl HostToolsPlugin {
         schedule::check_due_at(&context, now).await
     }
 
-    /// Stores the context and spawns the ticker, cancelling any previous one.
+    /// Stores the context and spawns the ticker, cancelling any previous one
+    /// first. The whole replacement is serialized, so a second caller waits
+    /// and then replaces the ticker instead of leaving two running.
     async fn start_ticker(
         &self,
         context: Arc<dyn HostContext>,
         settings: &Map<String, Value>,
     ) -> anyhow::Result<()> {
-        self.stop_ticker().await;
-        *self.context.0.write() = Some(context.clone());
         let interval = settings_interval(settings).unwrap_or(self.tick_interval.0);
         let interval = if interval.is_zero() {
             DEFAULT_TICK_INTERVAL
         } else {
             interval
         };
+        let mut ticker = self.ticker.lock().await;
+        stop_locked(&mut ticker, &self.context).await;
+        *self.context.0.write() = Some(context.clone());
         let cancel = CancellationToken::new();
         let join = spawn_ticker(context, interval, cancel.clone());
-        *self.ticker.lock() = Some(TickerTask { cancel, join });
+        *ticker = Some(TickerTask { cancel, join });
         Ok(())
     }
 
     /// Cancels the ticker and awaits its exit, so no orphan task remains.
     async fn stop_ticker(&self) {
-        let Some(task) = self.ticker.lock().take() else {
-            return;
-        };
-        task.cancel.cancel();
-        if let Err(error) = task.join.await
-            && !error.is_cancelled()
-        {
-            tracing::warn!(%error, "the schedule ticker did not exit cleanly");
-        }
-        *self.context.0.write() = None;
+        let mut ticker = self.ticker.lock().await;
+        stop_locked(&mut ticker, &self.context).await;
     }
+}
+
+/// Cancels the ticker held, waits for it to exit and clears the context it
+/// ran with.
+async fn stop_locked(ticker: &mut Option<TickerTask>, context: &ContextSlot) {
+    let Some(task) = ticker.take() else {
+        return;
+    };
+    task.cancel.cancel();
+    if let Err(error) = task.join.await
+        && !error.is_cancelled()
+    {
+        tracing::warn!(%error, "the schedule ticker did not exit cleanly");
+    }
+    *context.0.write() = None;
 }
 
 /// The `poll_interval_seconds` setting as a duration, when it is a positive
@@ -209,7 +224,12 @@ fn descriptor() -> PluginDescriptor {
 }
 
 /// The head-pinned `schedule` tool: the dialogue head keeps it pinned to
-/// manage the calling companion's schedules without blocking the turn.
+/// manage the calling companion's own schedules without blocking the turn.
+///
+/// Every schedule it creates is the companion's self-schedule, so the tool
+/// takes one ISO 8601 instant in the future, within 24 hours, and at most
+/// three active ones per companion. Repeating, longer or larger schedules are
+/// the person's own, set through the `schedule.v1` action set.
 fn schedule_tool() -> ToolDef {
     ToolDef {
         name: SCHEDULE_TOOL.to_owned(),
@@ -217,11 +237,10 @@ fn schedule_tool() -> ToolDef {
             ("en".to_owned(), "Schedule".to_owned()),
             ("ja".to_owned(), "予定".to_owned()),
         ])),
-        description: "List, create or delete the calling companion's schedules. \
-            `run_at` is an ISO 8601 datetime (one-shot) or a 5-field cron expression \
-            (repeating), interpreted in the host's timezone. A `proactive` schedule is \
-            one the companion sets for itself: one-shot, within 24 hours, at most 3 \
-            active at once."
+        description: "List, create or delete the calling companion's own schedules. \
+            `run_at` is one ISO 8601 instant in the future, at most 24 hours ahead: \
+            this tool never creates a repeating cron, and at most 3 of its schedules \
+            may be active at once. The person's own settings keep the repeating ones."
             .to_owned(),
         input_schema: json!({
             "type": "object",
@@ -233,12 +252,12 @@ fn schedule_tool() -> ToolDef {
                 },
                 "id": {
                     "type": "string",
-                    "description": "The schedule id; create overwrites it, delete removes it."
+                    "description": "The schedule id: create replaces this companion's own, delete removes it."
                 },
                 "title": { "type": "string" },
                 "run_at": {
                     "type": "string",
-                    "description": "An ISO 8601 datetime or a 5-field cron expression."
+                    "description": "One ISO 8601 instant in the future, within 24 hours."
                 },
                 "text": {
                     "type": "string",
@@ -248,10 +267,6 @@ fn schedule_tool() -> ToolDef {
                     "type": "integer",
                     "minimum": 0,
                     "description": "How long a missed firing stays deliverable."
-                },
-                "proactive": {
-                    "type": "boolean",
-                    "description": "Whether the companion schedules this for itself."
                 }
             },
             "required": ["action"]

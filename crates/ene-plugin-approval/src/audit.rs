@@ -53,6 +53,12 @@ const REDACTED: &str = "[redacted]";
 /// The millisecond of one day, for the retention cutoff.
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
+/// How many writes pass between the age-based prunes of the log. The count
+/// cap is enforced on every write that crosses it, so a full log never grows;
+/// the age cap is swept this often, which keeps an ordinary write free of a
+/// storage listing.
+pub(crate) const PRUNE_EVERY: usize = 64;
+
 /// The `after_tool` hook: one entry for the run, then the retention caps.
 pub(crate) async fn after_tool(
     plugin: &ApprovalPlugin,
@@ -69,8 +75,27 @@ pub(crate) async fn after_tool(
     context
         .storage_set(&key, serde_json::to_value(&entry)?, DataClass::Settings)
         .await?;
-    prune(context.as_ref(), now).await;
+    retain(plugin, context.as_ref(), now).await;
     Ok(())
+}
+
+/// Applies the retention caps, counting from memory so an ordinary write
+/// costs no storage listing: the log is listed when this plugin has not
+/// counted it yet, when the write takes it past the count cap, and every
+/// [`PRUNE_EVERY`] writes for the age cap.
+async fn retain(plugin: &ApprovalPlugin, context: &dyn HostContext, now: Timestamp) {
+    let state = plugin.audit();
+    let (writes, held) = state.note_write();
+    let must_prune = held.is_none()
+        || writes.is_multiple_of(PRUNE_EVERY)
+        || held.is_some_and(|entries| entries > MAX_ENTRIES);
+    if !must_prune {
+        return;
+    }
+    match prune(context, now).await {
+        Some(remaining) => state.set_entries(remaining),
+        None => state.forget(),
+    }
 }
 
 /// One audited run, with its summary scrubbed of secrets.
@@ -106,7 +131,7 @@ fn decision_of(outcome: ToolOutcome) -> AuditDecision {
 
 /// The risk the call carried, read from what it does.
 fn risk_of(shape: &CallShape) -> Risk {
-    let escalation = crate::rules::escalation_of(shape, WorkOrigin::User);
+    let escalation = crate::rules::escalation_of(shape, WorkOrigin::User, shape.read_only);
     if escalation.external() {
         Risk::External
     } else if shape.read_only {
@@ -121,13 +146,15 @@ fn target_of(target: &CallTarget) -> String {
     crate::target_name(target)
 }
 
-/// Deletes the entries past the retention caps: the oldest go first.
-async fn prune(context: &dyn HostContext, now: Timestamp) {
+/// Deletes the entries past the retention caps — the oldest go first — and
+/// answers how many remain. `None` means the log could not be read, so the
+/// count is forgotten and the next write lists it again.
+async fn prune(context: &dyn HostContext, now: Timestamp) -> Option<usize> {
     let keys = match audit_keys(context).await {
         Ok(keys) => keys,
         Err(error) => {
             tracing::warn!(%error, "the audit log could not be pruned");
-            return;
+            return None;
         }
     };
     let cutoff = now.as_millisecond().saturating_sub(MAX_AGE_DAYS * DAY_MS);
@@ -140,15 +167,16 @@ async fn prune(context: &dyn HostContext, now: Timestamp) {
         doomed.extend(keys.iter().take(over));
     }
     if doomed.is_empty() {
-        return;
+        return Some(keys.len());
     }
     doomed.sort();
     doomed.dedup();
-    for key in doomed {
-        if let Err(error) = context.storage_delete(key).await {
+    for key in &doomed {
+        if let Err(error) = context.storage_delete(key.as_str()).await {
             tracing::warn!(%error, "an expired audit entry could not be deleted");
         }
     }
+    Some(keys.len().saturating_sub(doomed.len()))
 }
 
 /// Every audit key, oldest first.
@@ -257,14 +285,72 @@ async fn read_entry(context: &dyn HostContext, key: &str) -> Option<AuditEntry> 
     }
 }
 
-/// Removes secret-looking values, so the log never keeps a credential.
+/// Removes secret-looking values, so the log never keeps a credential: a
+/// bearer token, the key families providers issue (`sk-`, `AKIA`, `ghp_`,
+/// `github_pat_`, `xoxb-`, `AIza`, `sk_live_`, …), the value of `api_key=`,
+/// `password=`, `token=` or `secret=`, and the value of a JSON member whose
+/// key names one of them.
 pub(crate) fn scrub(text: &str) -> String {
     let text = redact_after(text, "bearer ", 1, token_run);
+    let text = redact_after(&text, "sk_live_", 8, secret_run);
     let text = redact_after(&text, "sk-", 8, secret_run);
+    let text = redact_after(&text, "AKIA", 12, secret_run);
+    let text = redact_after(&text, "ghp_", 10, secret_run);
+    let text = redact_after(&text, "gho_", 10, secret_run);
+    let text = redact_after(&text, "github_pat_", 10, secret_run);
+    let text = redact_after(&text, "xoxb-", 10, secret_run);
+    let text = redact_after(&text, "AIza", 16, secret_run);
     let text = redact_after(&text, "api_key=", 1, token_run);
     let text = redact_after(&text, "password=", 1, token_run);
     let text = redact_after(&text, "token=", 1, token_run);
-    redact_after(&text, "secret=", 1, token_run)
+    let text = redact_after(&text, "secret=", 1, token_run);
+    scrub_json(&text)
+}
+
+/// Removes the value of every JSON member whose key names a secret, so
+/// `{"api_key": "abc123"}` never keeps the key.
+fn scrub_json(text: &str) -> String {
+    let text = redact_json_member(text, "api_key");
+    let text = redact_json_member(&text, "password");
+    let text = redact_json_member(&text, "token");
+    redact_json_member(&text, "secret")
+}
+
+/// Replaces the value of one `"key"` JSON member with [`REDACTED`], keeping
+/// the key so the log still says what was there.
+fn redact_json_member(text: &str, key: &str) -> String {
+    let marker = format!("\"{key}\"");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = find_ascii_ci(rest, &marker) {
+        let after = at + marker.len();
+        out.push_str(&rest[..after]);
+        let tail = &rest[after..];
+        match json_value_span(tail) {
+            Some((start, length)) if length > 0 => {
+                out.push_str(&tail[..start]);
+                out.push_str(REDACTED);
+                rest = &tail[start + length..];
+            }
+            _ => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where a JSON member's quoted value starts and how long it is, read from
+/// right after its key: spaces, `:`, spaces, `"`, the value, `"`.
+fn json_value_span(tail: &str) -> Option<(usize, usize)> {
+    let colon = tail.find(':').filter(|at| *at <= 32)?;
+    let after_colon = &tail[colon + 1..];
+    let spaces = after_colon.len() - after_colon.trim_start_matches(' ').len();
+    if !after_colon[spaces..].starts_with('"') {
+        return None;
+    }
+    let start = colon + 1 + spaces + 1;
+    let length = tail.get(start..)?.find('"')?;
+    Some((start, length))
 }
 
 /// Replaces every value that follows `marker` with [`REDACTED`], leaving the
@@ -313,11 +399,13 @@ fn token_run(text: &str) -> usize {
         .map_or(text.len(), |(at, _)| at)
 }
 
-/// How far the body of `sk-...` runs: letters, digits, `-` and `_`.
+/// How far the body of a token secret runs: letters, digits, `-`, `_`, `.`,
+/// `/`, `+` and `=`, so one key is redacted whole however it was written.
 fn secret_run(text: &str) -> usize {
     text.char_indices()
         .find(|(_, character)| {
-            !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+            !(character.is_ascii_alphanumeric()
+                || matches!(character, '-' | '_' | '.' | '/' | '+' | '='))
         })
         .map_or(text.len(), |(at, _)| at)
 }
@@ -362,6 +450,65 @@ mod tests {
         let text = "wrote 3 files in /home/u/ene; exit 0";
         assert_eq!(scrub(text), text);
         assert_eq!(scrub("認証は通った"), "認証は通った");
+    }
+
+    #[test]
+    fn a_key_is_redacted_whole_however_it_was_written() {
+        assert_eq!(
+            scrub("token sk-proj-a.b/c+d=e, then done"),
+            "token sk-[redacted], then done",
+            "one key, one redaction, even with a path and a separator in it"
+        );
+    }
+
+    #[test]
+    fn every_provider_key_family_is_redacted() {
+        for (text, expected) in [
+            ("AKIAIOSFODNN7EXAMPLE", "AKIA[redacted]"),
+            ("ghp_abcdefghij", "ghp_[redacted]"),
+            ("gho_abcdefghij", "gho_[redacted]"),
+            ("github_pat_abcdefghij", "github_pat_[redacted]"),
+            ("xoxb-abcdefghij", "xoxb-[redacted]"),
+            ("AIzaSyA1234567890abcdef", "AIza[redacted]"),
+            ("sk_live_abcdefgh", "sk_live_[redacted]"),
+        ] {
+            assert_eq!(scrub(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_short_key_is_left_alone() {
+        for text in ["AKIA12345", "ghp_abcd", "xoxb-abc", "AIzaabc"] {
+            assert_eq!(scrub(text), text, "{text} is too short to be a key");
+        }
+    }
+
+    #[test]
+    fn a_json_member_that_names_a_secret_loses_its_value() {
+        let text =
+            r#"{"api_key": "abc123", "password" : "hunter2", "token":"toksecret", "secret":""}"#;
+        let scrubbed = scrub(text);
+        assert!(!scrubbed.contains("abc123"), "{scrubbed}");
+        assert!(!scrubbed.contains("hunter2"), "{scrubbed}");
+        assert!(!scrubbed.contains("toksecret"), "{scrubbed}");
+        assert!(
+            scrubbed.contains(r#""api_key": "[redacted]""#),
+            "{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains(r#""password" : "[redacted]""#),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.contains(r#""token":"[redacted]""#), "{scrubbed}");
+        assert!(
+            scrubbed.contains(r#""secret":"""#),
+            "an empty value carries nothing: {scrubbed}"
+        );
+        assert_eq!(
+            scrub(r#"{"path": "/home/u/ene/a.txt"}"#),
+            r#"{"path": "/home/u/ene/a.txt"}"#,
+            "an ordinary member stays"
+        );
     }
 
     #[test]

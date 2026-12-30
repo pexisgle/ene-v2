@@ -60,6 +60,15 @@ async fn the_model_is_asked_through_the_plugins_own_slot_and_low_effort() {
     );
     assert_eq!(request.priority, ModelPriority::Interactive);
     assert!(request.tools.is_empty(), "screening never calls a tool");
+    let schema = request
+        .output_schema
+        .as_ref()
+        .expect("the answer's shape is asked for");
+    assert_eq!(
+        schema["properties"]["verdict"]["enum"],
+        json!(["allow", "ask_companion", "ask_user", "deny"]),
+        "the four verdicts it may answer with"
+    );
 }
 
 #[tokio::test]
@@ -250,12 +259,21 @@ async fn an_unknown_verdict_word_asks_instead_of_refusing() {
 }
 
 #[tokio::test]
-async fn a_proactive_change_falls_back_to_the_head_not_the_person() {
-    let host = Arc::new(MockHost::with_replies([Reply::Fail("busy".to_owned())]));
-    let plugin = start(host.clone(), json!({})).await;
+async fn a_proactive_change_falls_back_to_the_person_not_the_head() {
+    for reply in [
+        Reply::Fail("busy".to_owned()),
+        Reply::Answer("I think it is fine.".to_owned()),
+    ] {
+        let host = Arc::new(MockHost::with_replies([reply.clone()]));
+        let plugin = start(host.clone(), json!({"decision_timeout_ms": 50})).await;
 
-    let call = originated(screened(), WorkOrigin::Proactive);
-    assert_eq!(answerer(&before(&plugin, call).await), Answerer::Companion);
+        let call = originated(screened(), WorkOrigin::Proactive);
+        assert_eq!(
+            answerer(&before(&plugin, call).await),
+            Answerer::User,
+            "{reply:?}: nobody asked for this work, so only the person may agree"
+        );
+    }
 }
 
 #[tokio::test]
@@ -322,4 +340,34 @@ async fn a_classified_tool_sends_the_next_call_to_the_model() {
         "a tool classified as external is screened and asks the person"
     );
     assert_eq!(host.model_calls(), 2, "the classification and the verdict");
+}
+
+#[tokio::test]
+async fn a_verdict_wrapped_in_a_code_fence_is_read() {
+    let host = Arc::new(MockHost::with_replies([Reply::Answer(
+        "```json\n{\"verdict\": \"allow\", \"reason\": \"in line\"}\n```".to_owned(),
+    )]));
+    let plugin = start(host.clone(), json!({})).await;
+
+    assert_eq!(before(&plugin, screened()).await, BeforeToolVerdict::Allow);
+}
+
+#[tokio::test]
+async fn prose_that_wraps_an_echoed_argument_never_lets_the_call_through() {
+    for answer in [
+        "The call looks fine: {\"path\": \"/home/u/ene/report.md\"}",
+        "Sure! {\"verdict\": \"allow\"} — done",
+        "I would allow it {\"verdict\": \"allow\", \"reason\": \"fine\"}",
+    ] {
+        let host = Arc::new(MockHost::with_replies([Reply::Answer(answer.to_owned())]));
+        let plugin = start(host.clone(), json!({})).await;
+
+        let verdict = before(&plugin, screened()).await;
+        assert_ne!(
+            verdict,
+            BeforeToolVerdict::Allow,
+            "`{answer}` is not the JSON asked for"
+        );
+        assert_eq!(answerer(&verdict), Answerer::Companion);
+    }
 }

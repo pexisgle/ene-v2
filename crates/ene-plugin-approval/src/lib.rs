@@ -15,6 +15,10 @@
 //!   failure when the model does not answer.
 //! - `after_tool` (advisory) records what ran in [`audit`], which also
 //!   answers the `audit.list` action of the `audit.v1` action set.
+//! - `on_history_erased` (advisory) drops the grants and classifications held
+//!   in memory when the person resets this plugin's data, so
+//!   `DELETE /v1/plugins/ene.approval/data` takes effect at once instead of at
+//!   the next host restart.
 //!
 //! The plugin never stores conversation data: what it keeps are the person's
 //! rules and grants, and the audit log, all in the `Settings` data class.
@@ -26,15 +30,18 @@ mod rules;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ene_domain::id::PluginId;
 use ene_domain::safety::CallTarget;
 use ene_domain::types::{LocalizedText, Modality};
 use ene_plugin_abi::actions::{AUDIT_V1, audit_actions};
 use ene_plugin_abi::descriptor::{HookEvent, HookSubscription, ModelSlotDecl, PluginDescriptor};
-use ene_plugin_abi::hooks::{AfterToolInput, BeforeToolInput, BeforeToolVerdict};
+use ene_plugin_abi::hooks::{
+    AfterToolInput, BeforeToolInput, BeforeToolVerdict, EraseScope, OnHistoryErasedInput,
+};
 use ene_plugin_abi::host::{BoxFuture, Extension, HostContext, HostPlugin};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde_json::{Map, Value};
 
 pub use decision::{ToolClass, classify_mcp_tool};
@@ -65,6 +72,7 @@ pub struct ApprovalPlugin {
     settings: RwLock<rules::Settings>,
     grants: RwLock<rules::Grants>,
     classes: RwLock<BTreeMap<String, ToolClass>>,
+    audit: AuditState,
 }
 
 impl ApprovalPlugin {
@@ -83,6 +91,58 @@ impl ApprovalPlugin {
     /// the model call that follows.
     fn settings(&self) -> rules::Settings {
         self.settings.read().clone()
+    }
+
+    /// The audit log's bookkeeping, so an ordinary write costs no listing.
+    pub(crate) fn audit(&self) -> &AuditState {
+        &self.audit
+    }
+
+    /// Forgets everything held in memory: the plugin's own data was reset, so
+    /// no grant or classification may outlive it.
+    fn clear_memory(&self) {
+        *self.grants.write() = rules::Grants::default();
+        self.classes.write().clear();
+        self.audit.reset();
+    }
+}
+
+/// The bookkeeping that keeps one audit write free of a storage listing: how
+/// many writes this plugin has made, and how many entries the log holds once
+/// it has been counted.
+#[derive(Debug, Default)]
+pub(crate) struct AuditState {
+    writes: AtomicUsize,
+    entries: Mutex<Option<usize>>,
+}
+
+impl AuditState {
+    /// Counts one write and answers the write number with the number of
+    /// entries the log holds once the write landed, when that is known. The
+    /// count is read and raised under one lock, so two concurrent writes can
+    /// never both claim the same number of entries.
+    pub(crate) fn note_write(&self) -> (usize, Option<usize>) {
+        let writes = self.writes.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut entries = self.entries.lock();
+        let held = entries.map(|known| known + 1);
+        *entries = held;
+        (writes, held)
+    }
+
+    /// Records how many entries the log holds after a prune.
+    pub(crate) fn set_entries(&self, entries: usize) {
+        *self.entries.lock() = Some(entries);
+    }
+
+    /// Forgets the count, so the next write lists the log again.
+    pub(crate) fn forget(&self) {
+        *self.entries.lock() = None;
+    }
+
+    /// Forgets the count of a log that was emptied by a data reset.
+    pub(crate) fn reset(&self) {
+        self.writes.store(0, Ordering::Relaxed);
+        *self.entries.lock() = Some(0);
     }
 }
 
@@ -157,6 +217,19 @@ impl Extension for ApprovalPlugin {
         Box::pin(audit::after_tool(self, input))
     }
 
+    fn on_history_erased(&self, input: OnHistoryErasedInput) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            // A plugin data reset drops this plugin's own stored keys, so the
+            // grants and classifications held in memory must go with them;
+            // a conversation erase keeps the person's settings, so it keeps
+            // the grants a person allowed on purpose.
+            if input.scope == EraseScope::All {
+                self.clear_memory();
+            }
+            Ok(())
+        })
+    }
+
     fn invoke_action(&self, action: &str, params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
         let action = action.to_owned();
         Box::pin(async move { audit::invoke_action(self, &action, params).await })
@@ -198,6 +271,13 @@ fn descriptor() -> PluginDescriptor {
             priority: 500,
             timeout_ms: AFTER_TOOL_TIMEOUT_MS,
         },
+        HookSubscription {
+            event: HookEvent::OnHistoryErased,
+            kinds: Vec::new(),
+            critical: false,
+            priority: 500,
+            timeout_ms: AFTER_TOOL_TIMEOUT_MS,
+        },
     ];
     descriptor.stores_conversation_data = false;
     descriptor.stimulus_sources = false;
@@ -226,7 +306,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_descriptor_declares_the_two_hooks_and_the_audit_action() {
+    fn the_descriptor_declares_the_three_hooks_and_the_audit_action() {
         let descriptor = ApprovalPlugin::new().descriptor();
         assert_eq!(
             descriptor.abi,
@@ -235,7 +315,7 @@ mod tests {
         assert_eq!(descriptor.id, PluginId::from("ene.approval"));
         assert!(!descriptor.stores_conversation_data);
         assert!(!descriptor.stimulus_sources);
-        assert_eq!(descriptor.hooks.len(), 2, "one hook per tool phase");
+        assert_eq!(descriptor.hooks.len(), 3, "one hook per phase it answers");
 
         let before = &descriptor.hooks[0];
         assert_eq!(before.event, HookEvent::BeforeTool);
@@ -248,6 +328,14 @@ mod tests {
         assert_eq!(after.event, HookEvent::AfterTool);
         assert!(!after.critical, "an audit write never blocks a call");
         assert_eq!(after.timeout_ms, 3_000);
+
+        let erased = &descriptor.hooks[2];
+        assert_eq!(
+            erased.event,
+            HookEvent::OnHistoryErased,
+            "a data reset clears the grants held in memory"
+        );
+        assert!(!erased.critical, "a reset never waits for this plugin");
 
         assert_eq!(
             descriptor.model_slots[0].id, "approval.decision",

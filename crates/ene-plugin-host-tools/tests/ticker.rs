@@ -126,3 +126,32 @@ async fn shutdown_without_initialize_is_a_no_op() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn two_concurrent_initializes_leave_one_ticker() -> anyhow::Result<()> {
+    let host = MockHost::with_timezone("UTC");
+    schedule::save_schedule(&host.context(), due_in("tick-4", -1)?, Timestamp::now()).await?;
+
+    let plugin = HostToolsPlugin::with_tick_interval(Duration::from_millis(50));
+    let (first, second) = tokio::join!(
+        plugin.initialize(host.context(), Map::new()),
+        plugin.initialize(host.context(), Map::new()),
+    );
+    first?;
+    second?;
+
+    let fired = wait_for(|| !host.emitted().is_empty(), Duration::from_secs(5)).await;
+    assert!(fired, "the surviving ticker never fired");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        host.emitted().len(),
+        1,
+        "two concurrent initializes must not leave two tickers: {:?}",
+        host.emitted()
+            .iter()
+            .map(|stimulus| stimulus.id.clone())
+            .collect::<Vec<_>>()
+    );
+    plugin.shutdown().await?;
+    Ok(())
+}

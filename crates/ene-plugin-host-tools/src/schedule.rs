@@ -5,9 +5,11 @@
 //!
 //! Everything is stored under `schedule/{id}` with `DataClass::Settings`, so a
 //! history erase keeps the person's schedules ([plugins](docs/design/plugins.md)
-//! 4). A schedule the companion sets for itself (`proactive`) is held to the
-//! guardrails of [tasks](docs/features/tasks.md): one-shot, within 24 hours,
-//! at most three active per companion.
+//! 4). Every schedule the companion sets for itself through the `schedule`
+//! tool is `proactive` and is held to the guardrails of
+//! [tasks](docs/features/tasks.md): one-shot, within 24 hours, at most three
+//! active per companion. Only the person's own settings route may create a
+//! repeating, longer or larger schedule.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -41,6 +43,11 @@ pub const MAX_PROACTIVE_SCHEDULES: usize = 3;
 
 /// The horizon a proactive self-schedule must fire within, in seconds.
 pub const PROACTIVE_HORIZON_SECONDS: i64 = 24 * 60 * 60;
+
+/// The longest a firing of a proactive self-schedule stays deliverable: the
+/// same 24 hours, so a missed firing cannot outlive the horizon it was made
+/// under.
+pub const MAX_PROACTIVE_TTL_SECONDS: u64 = 24 * 60 * 60;
 
 /// One schedule as stored: the public [`ScheduleEntry`] plus the fields the
 /// ticker needs — the companion binding, the kind, and the firing cursors.
@@ -205,14 +212,20 @@ async fn store_schedule(
         .await
 }
 
-/// Every schedule, sorted by `created_at` ascending, then `id` ascending.
+/// Every schedule, sorted by `created_at` as the instant it is — so
+/// `…:00.5Z` sorts after `…:00Z` — then `id` ascending. A record whose
+/// `created_at` no longer parses falls back to comparing the text.
 pub async fn list_schedules(context: &Arc<dyn HostContext>) -> anyhow::Result<Vec<StoredSchedule>> {
     let mut schedules = load_schedules(context).await?;
     schedules.sort_by(|a, b| {
-        a.entry
-            .created_at
-            .cmp(&b.entry.created_at)
-            .then_with(|| a.entry.id.cmp(&b.entry.id))
+        match (
+            Timestamp::from_str(&a.entry.created_at),
+            Timestamp::from_str(&b.entry.created_at),
+        ) {
+            (Ok(left), Ok(right)) => left.cmp(&right),
+            _ => a.entry.created_at.cmp(&b.entry.created_at),
+        }
+        .then_with(|| a.entry.id.cmp(&b.entry.id))
     });
     Ok(schedules)
 }
@@ -225,7 +238,8 @@ pub async fn delete_schedule(context: &Arc<dyn HostContext>, id: &str) -> anyhow
 /// Validates and stores one schedule, computing its next firing in the host's
 /// timezone. The proactive self-schedule guardrails are enforced by the
 /// `schedule` tool at creation ([`handle_tool_call`]), not here: the settings
-/// screen's `schedule.save` is the person's direct control.
+/// screen's `schedule.save` is the person's direct control, and only it may
+/// create a repeating, longer or unbounded schedule.
 pub async fn save_schedule(
     context: &Arc<dyn HostContext>,
     new: NewSchedule,
@@ -290,10 +304,10 @@ fn initial_next_run_at(
 }
 
 /// The proactive self-schedule guardrails of [tasks](docs/features/tasks.md),
-/// enforced when the `schedule` tool creates a `proactive` schedule: one-shot
-/// only, firing within 24 hours, at most [`MAX_PROACTIVE_SCHEDULES`] active
-/// per companion.
-async fn check_proactive_tool_schedule(
+/// enforced on every schedule the `schedule` tool creates: one-shot only,
+/// firing within 24 hours, at most [`MAX_PROACTIVE_SCHEDULES`] active per
+/// companion.
+async fn check_tool_schedule(
     context: &Arc<dyn HostContext>,
     new: &NewSchedule,
 ) -> anyhow::Result<()> {
@@ -334,6 +348,16 @@ async fn check_proactive_guardrails(
         return Err(ActionError::invalid(
             "run_at",
             "a proactive schedule must fire within 24 hours",
+        )
+        .into());
+    }
+    if new
+        .ttl_seconds
+        .is_some_and(|ttl| ttl > MAX_PROACTIVE_TTL_SECONDS)
+    {
+        return Err(ActionError::invalid(
+            "ttl_seconds",
+            "a proactive schedule stays deliverable for at most 24 hours",
         )
         .into());
     }
@@ -492,6 +516,10 @@ pub async fn check_due_at(context: &Arc<dyn HostContext>, now: Timestamp) -> any
 }
 
 /// The arguments of the `schedule` tool.
+///
+/// There is no `proactive` flag: every schedule this tool creates is the
+/// companion's own self-schedule, so every one of them is guardrailed. A
+/// `proactive` an older model still sends is ignored.
 #[derive(Clone, Debug, Deserialize)]
 struct ScheduleToolArgs {
     action: String,
@@ -505,8 +533,6 @@ struct ScheduleToolArgs {
     text: Option<String>,
     #[serde(default)]
     ttl_seconds: Option<u64>,
-    #[serde(default)]
-    proactive: bool,
 }
 
 /// A tool answer that is not an error.
@@ -529,6 +555,9 @@ fn tool_error(message: impl Into<String>) -> ToolCallOutput {
 
 /// Runs the head-pinned `schedule` tool for the calling companion: its
 /// schedules only, bound to `call.companion_id`.
+///
+/// A call without a companion is refused rather than served host-wide: this
+/// tool manages one companion's own schedules and nothing else.
 pub async fn handle_tool_call(
     context: &Arc<dyn HostContext>,
     call: &PluginToolCall,
@@ -536,6 +565,11 @@ pub async fn handle_tool_call(
     if call.name != SCHEDULE_TOOL {
         return Err(anyhow!("unknown tool `{}`", call.name));
     }
+    let Some(companion) = call.companion_id.clone() else {
+        return Ok(tool_error(
+            "the schedule tool needs the calling companion: it manages nothing host-wide",
+        ));
+    };
     let args: ScheduleToolArgs = match serde_json::from_value(call.arguments.clone()) {
         Ok(args) => args,
         Err(error) => {
@@ -543,9 +577,9 @@ pub async fn handle_tool_call(
         }
     };
     match args.action.as_str() {
-        "list" => tool_list(context, call).await,
-        "create" => tool_create(context, call, args).await,
-        "delete" => tool_delete(context, call, args).await,
+        "list" => tool_list(context, &companion).await,
+        "create" => tool_create(context, &companion, args).await,
+        "delete" => tool_delete(context, &companion, args).await,
         other => Ok(tool_error(format!(
             "unknown schedule action `{other}`; expected list, create or delete"
         ))),
@@ -555,22 +589,23 @@ pub async fn handle_tool_call(
 /// The tool's `list`: the calling companion's schedules, sorted.
 async fn tool_list(
     context: &Arc<dyn HostContext>,
-    call: &PluginToolCall,
+    companion: &CompanionId,
 ) -> anyhow::Result<ToolCallOutput> {
     let entries: Vec<ScheduleEntry> = list_schedules(context)
         .await?
         .iter()
-        .filter(|schedule| schedule.companion_id == call.companion_id)
+        .filter(|schedule| schedule.companion_id.as_ref() == Some(companion))
         .map(|schedule| schedule.entry.clone())
         .collect();
     tool_ok(&ScheduleListResponse { entries })
 }
 
-/// The tool's `create`: binds the schedule to the calling companion and
-/// enforces the proactive guardrails when `proactive` is set.
+/// The tool's `create`: binds the schedule to the calling companion as its
+/// own self-schedule, so the proactive guardrails always apply, and refuses to
+/// overwrite a schedule that belongs to somebody else.
 async fn tool_create(
     context: &Arc<dyn HostContext>,
-    call: &PluginToolCall,
+    companion: &CompanionId,
     args: ScheduleToolArgs,
 ) -> anyhow::Result<ToolCallOutput> {
     let (Some(title), Some(run_at), Some(text)) = (args.title, args.run_at, args.text) else {
@@ -578,6 +613,18 @@ async fn tool_create(
             "schedule create needs `title`, `run_at` and `text`",
         ));
     };
+    if let Some(id) = args
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        && let Some(existing) = load_schedule(context, id).await?
+        && existing.companion_id.as_ref() != Some(companion)
+    {
+        return Ok(tool_error(format!(
+            "the schedule `{id}` belongs to someone else, so this companion never overwrites it"
+        )));
+    }
     let new = NewSchedule {
         id: args.id,
         title,
@@ -585,12 +632,12 @@ async fn tool_create(
         text,
         ttl_seconds: args.ttl_seconds,
         enabled: true,
-        companion_id: call.companion_id.clone(),
-        proactive: args.proactive,
+        companion_id: Some(companion.clone()),
+        // Every schedule this tool creates is the companion's own, so the
+        // guardrails below apply to all of them.
+        proactive: true,
     };
-    if new.proactive
-        && let Err(error) = check_proactive_tool_schedule(context, &new).await
-    {
+    if let Err(error) = check_tool_schedule(context, &new).await {
         return match error.downcast_ref::<ActionError>() {
             Some(action_error) => Ok(tool_error(action_error.to_string())),
             None => Err(error),
@@ -609,14 +656,14 @@ async fn tool_create(
 /// missing one is reported rather than silently ignored.
 async fn tool_delete(
     context: &Arc<dyn HostContext>,
-    call: &PluginToolCall,
+    companion: &CompanionId,
     args: ScheduleToolArgs,
 ) -> anyhow::Result<ToolCallOutput> {
     let Some(id) = args.id else {
         return Ok(tool_error("schedule delete needs `id`"));
     };
     match load_schedule(context, &id).await? {
-        Some(schedule) if schedule.companion_id == call.companion_id => {
+        Some(schedule) if schedule.companion_id.as_ref() == Some(companion) => {
             delete_schedule(context, &id).await?;
             tool_ok(&json!({ "deleted": id }))
         }

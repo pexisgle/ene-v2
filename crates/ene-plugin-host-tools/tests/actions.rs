@@ -340,3 +340,48 @@ async fn list_can_filter_to_one_companion() -> anyhow::Result<()> {
     assert_eq!(mine["entries"][0]["id"], json!("mine"));
     Ok(())
 }
+
+#[tokio::test]
+async fn list_sorts_by_the_instant_created_at_names() -> anyhow::Result<()> {
+    let host = MockHost::with_timezone("UTC");
+    for (id, created_at) in [
+        ("half", "2026-01-01T00:00:00.5Z"),
+        ("whole", "2026-01-01T00:00:00Z"),
+        ("late", "2026-01-01T00:00:01Z"),
+    ] {
+        let record = json!({
+            "id": id,
+            "title": id,
+            "run_at": "2026-01-16T09:00:00Z",
+            "text": "x",
+            "enabled": true,
+            "created_at": created_at,
+            "is_one_shot": true,
+            "next_run_at": "2026-01-16T09:00:00Z"
+        });
+        host.storage_set(&format!("schedule/{id}"), record, DataClass::Settings)
+            .await?;
+    }
+
+    let plugin = initialized_plugin(&host).await?;
+    let listed = extension_of(&plugin)?
+        .invoke_action("schedule.list", json!({}))
+        .await?;
+    let ids: Vec<String> = listed["entries"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("entries is not an array"))?
+        .iter()
+        .map(|entry| {
+            entry["id"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("an entry has no id"))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    assert_eq!(
+        ids,
+        ["whole", "half", "late"],
+        "a sub-second instant sorts after the plain one it is later than"
+    );
+    Ok(())
+}
