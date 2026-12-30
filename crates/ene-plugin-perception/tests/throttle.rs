@@ -1,9 +1,12 @@
-//! Throttle behavior: dedup windows, frequency intervals and daily caps,
-//! and IANA-timezone quiet hours, all against an injected clock.
+//! Throttle behavior: dedup windows, frequency intervals and daily caps, the
+//! per-companion budgets behind them, and IANA-timezone quiet hours, all
+//! against an injected clock.
 
+use ene_domain::id::CompanionId;
 use ene_domain::safety::StimulusKind;
 use ene_plugin_perception::{
-    Frequency, ThrottleConfig, ThrottleDecision, ThrottleState, evaluate, is_quiet_hour,
+    Frequency, ThrottleConfig, ThrottleDecision, ThrottleState, ThrottleSubject, evaluate,
+    is_quiet_hour,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -39,6 +42,24 @@ fn config(frequency: Frequency) -> ThrottleConfig {
     }
 }
 
+/// One stimulus for `companion` at `now`, read in `timezone`.
+fn subject<'a>(
+    companion: Option<&'a CompanionId>,
+    kind: StimulusKind,
+    key: &'a str,
+    now: &'a Timestamp,
+    timezone: &'a TimeZone,
+) -> ThrottleSubject<'a> {
+    ThrottleSubject {
+        companion,
+        kind,
+        dedup_key: key,
+        now,
+        timezone,
+    }
+}
+
+/// One stimulus of a host with a single, unnamed budget, read in UTC.
 fn decide(
     config: &ThrottleConfig,
     state: &mut ThrottleState,
@@ -46,7 +67,8 @@ fn decide(
     key: &str,
     now: &Timestamp,
 ) -> ThrottleDecision {
-    evaluate(config, state, kind, key, now, &tz("UTC"))
+    let utc = tz("UTC");
+    evaluate(config, state, &subject(None, kind, key, now, &utc))
 }
 
 #[test]
@@ -174,6 +196,87 @@ fn the_daily_cap_resets_on_the_next_local_date() {
 }
 
 #[test]
+fn each_companion_spends_its_own_interval_and_daily_budget() {
+    let config = config(Frequency::Low);
+    let tokyo = tz("Asia/Tokyo");
+    let mut state = ThrottleState::default();
+    let ene = CompanionId::from("ene");
+    let mio = CompanionId::from("mio");
+    let t0 = ts("2026-01-15T00:00:00Z");
+
+    /// One stimulus of `companion`, whose dedup key names it, as the plugin's own
+    /// `(kind, target, text)` key does.
+    fn spoke(
+        config: &ThrottleConfig,
+        state: &mut ThrottleState,
+        companion: &CompanionId,
+        text: &str,
+        now: &Timestamp,
+        tokyo: &TimeZone,
+    ) -> ThrottleDecision {
+        let key = format!("NodeEvent|{companion}|{text}");
+        evaluate(
+            config,
+            state,
+            &subject(Some(companion), StimulusKind::NodeEvent, &key, now, tokyo),
+        )
+    }
+
+    // The first stimulus of the day passes for both companions.
+    for companion in [&ene, &mio] {
+        assert_eq!(
+            spoke(&config, &mut state, companion, "こんにちは", &t0, &tokyo),
+            ThrottleDecision::Allow,
+            "{companion} speaks on its own budget"
+        );
+    }
+
+    // Half an hour later each companion is still inside its own three-hour
+    // interval, so neither may speak again.
+    let later = plus_minutes(&t0, 30);
+    for companion in [&ene, &mio] {
+        assert_eq!(
+            spoke(&config, &mut state, companion, "まだいます", &later, &tokyo),
+            ThrottleDecision::Drop,
+            "{companion} waits out its own interval"
+        );
+    }
+
+    // Three hours on, `ene` spends another of its day's three.
+    let third = plus_minutes(&t0, 180);
+    assert_eq!(
+        spoke(&config, &mut state, &ene, "星がきれい", &third, &tokyo),
+        ThrottleDecision::Allow,
+        "ene's second pass of the day"
+    );
+    let fourth = plus_minutes(&t0, 360);
+    assert_eq!(
+        spoke(&config, &mut state, &ene, "そろそろ寝よう", &fourth, &tokyo),
+        ThrottleDecision::Allow,
+        "ene's third and last pass of the day"
+    );
+
+    // Every later attempt is a full interval after the last one, so only `ene`'s
+    // own daily cap can be what drops it.
+    for minutes in [540, 720] {
+        let now = plus_minutes(&t0, minutes);
+        assert_eq!(
+            spoke(&config, &mut state, &ene, "また話したい", &now, &tokyo),
+            ThrottleDecision::Drop,
+            "ene is capped for the rest of its day at {minutes} minutes"
+        );
+    }
+
+    // `mio`, whose own budget is untouched, still has two left.
+    let mio_still = spoke(&config, &mut state, &mio, "星がきれい", &third, &tokyo);
+    assert_eq!(
+        mio_still,
+        ThrottleDecision::Allow,
+        "one companion reaching its cap never mutes another"
+    );
+}
+
+#[test]
 fn the_daily_counter_follows_the_host_timezone_date() {
     let config = config(Frequency::Low);
     let tokyo = tz("Asia/Tokyo");
@@ -192,10 +295,7 @@ fn the_daily_counter_follows_the_host_timezone_date() {
         let decision = evaluate(
             &config,
             &mut state,
-            StimulusKind::NodeEvent,
-            &key,
-            &ts(utc),
-            &tokyo,
+            &subject(None, StimulusKind::NodeEvent, &key, &ts(utc), &tokyo),
         );
         assert_eq!(decision, ThrottleDecision::Allow, "stimulus {index}");
     }
@@ -203,10 +303,13 @@ fn the_daily_counter_follows_the_host_timezone_date() {
     let capped = evaluate(
         &config,
         &mut state,
-        StimulusKind::NodeEvent,
-        "k3",
-        &ts("2026-01-15T09:30:00Z"),
-        &tokyo,
+        &subject(
+            None,
+            StimulusKind::NodeEvent,
+            "k3",
+            &ts("2026-01-15T09:30:00Z"),
+            &tokyo,
+        ),
     );
     assert_eq!(capped, ThrottleDecision::Drop);
 
@@ -215,10 +318,13 @@ fn the_daily_counter_follows_the_host_timezone_date() {
     let next_tokyo_day = evaluate(
         &config,
         &mut state,
-        StimulusKind::NodeEvent,
-        "k4",
-        &ts("2026-01-15T15:30:00Z"),
-        &tokyo,
+        &subject(
+            None,
+            StimulusKind::NodeEvent,
+            "k4",
+            &ts("2026-01-15T15:30:00Z"),
+            &tokyo,
+        ),
     );
     assert_eq!(next_tokyo_day, ThrottleDecision::Allow);
 }
@@ -236,19 +342,19 @@ fn quiet_hours_drop_time_idle_and_tag_observations_in_tokyo() {
     let idle = evaluate(
         &config,
         &mut state,
-        StimulusKind::TimeIdle,
-        "idle",
-        &late,
-        &tokyo,
+        &subject(None, StimulusKind::TimeIdle, "idle", &late, &tokyo),
     );
     assert_eq!(idle, ThrottleDecision::Drop);
     let observation = evaluate(
         &config,
         &mut state,
-        StimulusKind::PresenceObservation,
-        "obs",
-        &late,
-        &tokyo,
+        &subject(
+            None,
+            StimulusKind::PresenceObservation,
+            "obs",
+            &late,
+            &tokyo,
+        ),
     );
     assert_eq!(observation, ThrottleDecision::QuietHours);
 
@@ -258,10 +364,13 @@ fn quiet_hours_drop_time_idle_and_tag_observations_in_tokyo() {
     let night = evaluate(
         &config,
         &mut state,
-        StimulusKind::NodeEvent,
-        "node",
-        &after_midnight,
-        &tokyo,
+        &subject(
+            None,
+            StimulusKind::NodeEvent,
+            "node",
+            &after_midnight,
+            &tokyo,
+        ),
     );
     assert_eq!(night, ThrottleDecision::QuietHours);
 
@@ -271,10 +380,13 @@ fn quiet_hours_drop_time_idle_and_tag_observations_in_tokyo() {
     let before_end = evaluate(
         &config,
         &mut state,
-        StimulusKind::PresenceObservation,
-        "obs",
-        &early,
-        &tokyo,
+        &subject(
+            None,
+            StimulusKind::PresenceObservation,
+            "obs",
+            &early,
+            &tokyo,
+        ),
     );
     assert_eq!(before_end, ThrottleDecision::QuietHours);
     let morning = ts("2026-01-14T22:30:00Z");
@@ -282,10 +394,13 @@ fn quiet_hours_drop_time_idle_and_tag_observations_in_tokyo() {
     let after_end = evaluate(
         &config,
         &mut state,
-        StimulusKind::PresenceObservation,
-        "obs",
-        &morning,
-        &tokyo,
+        &subject(
+            None,
+            StimulusKind::PresenceObservation,
+            "obs",
+            &morning,
+            &tokyo,
+        ),
     );
     assert_eq!(after_end, ThrottleDecision::Allow);
 }
@@ -303,10 +418,7 @@ fn the_same_instant_is_not_quiet_in_utc() {
     let decision = evaluate(
         &config,
         &mut state,
-        StimulusKind::PresenceObservation,
-        "obs",
-        &now,
-        &utc,
+        &subject(None, StimulusKind::PresenceObservation, "obs", &now, &utc),
     );
     assert_eq!(decision, ThrottleDecision::Allow);
 }
@@ -322,10 +434,13 @@ fn same_day_quiet_windows_apply() {
     let at_three = evaluate(
         &config,
         &mut state,
-        StimulusKind::NodeEvent,
-        "n",
-        &ts("2026-01-15T03:00:00Z"),
-        &utc,
+        &subject(
+            None,
+            StimulusKind::NodeEvent,
+            "n",
+            &ts("2026-01-15T03:00:00Z"),
+            &utc,
+        ),
     );
     assert_eq!(at_three, ThrottleDecision::QuietHours);
 
@@ -333,10 +448,13 @@ fn same_day_quiet_windows_apply() {
     let at_noon = evaluate(
         &config,
         &mut state,
-        StimulusKind::NodeEvent,
-        "n",
-        &ts("2026-01-15T12:00:00Z"),
-        &utc,
+        &subject(
+            None,
+            StimulusKind::NodeEvent,
+            "n",
+            &ts("2026-01-15T12:00:00Z"),
+            &utc,
+        ),
     );
     assert_eq!(at_noon, ThrottleDecision::Allow);
 }

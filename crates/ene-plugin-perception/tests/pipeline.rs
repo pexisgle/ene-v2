@@ -7,6 +7,7 @@ mod common;
 use common::{
     ModelBehavior, StubContext, advance, initialized_plugin, run_hook, shared_clock, stimulus,
 };
+use ene_domain::id::CompanionId;
 use ene_domain::safety::StimulusKind;
 use ene_domain::types::Urgency;
 use ene_plugin_abi::hooks::OnStimulusOutput;
@@ -180,4 +181,92 @@ async fn an_empty_patch_is_a_plain_continue() {
     let plugin = initialized_plugin(context, json!({}), noon()).await;
     let output = run_hook(&plugin, stimulus(StimulusKind::NodeEvent, "plain")).await;
     assert_eq!(output, OnStimulusOutput::Continue);
+}
+
+#[tokio::test]
+async fn a_local_only_observation_travels_only_as_a_triage_summary() {
+    // A summary answered: the gist travels, the raw blobs do not.
+    let context = StubContext::new(
+        "UTC",
+        ModelBehavior::Answer(
+            "{\"action\":\"summarize\",\"summary\":\"a window opened\"}".to_owned(),
+        ),
+    );
+    let plugin = initialized_plugin(context, json!({}), noon()).await;
+    let mut local = stimulus(StimulusKind::PresenceObservation, "raw screen text");
+    local.local_only = true;
+    let output = run_hook(&plugin, local).await;
+    let OnStimulusOutput::Mutate { patch } = output else {
+        panic!("expected a summary patch, got {output:?}");
+    };
+    assert_eq!(patch.text.as_deref(), Some("a window opened"));
+    assert!(patch.drop_blobs, "the raw screen images stop traveling");
+
+    // A model that only passes it through leaves nothing that could vouch for
+    // the raw text, so the whole observation is dropped.
+    let context = StubContext::new("UTC", continue_model());
+    let plugin = initialized_plugin(context.clone(), json!({}), noon()).await;
+    let mut local = stimulus(StimulusKind::PresenceObservation, "raw screen text");
+    local.local_only = true;
+    assert_eq!(run_hook(&plugin, local).await, OnStimulusOutput::Drop);
+    assert_eq!(
+        context.requests().len(),
+        1,
+        "the plugin asked the triage model, and only a summary may pass"
+    );
+
+    // The same observation without `local_only` is ordinary: it passes on.
+    let context = StubContext::new("UTC", continue_model());
+    let plugin = initialized_plugin(context, json!({}), noon()).await;
+    let output = run_hook(
+        &plugin,
+        stimulus(StimulusKind::PresenceObservation, "raw screen text"),
+    )
+    .await;
+    assert_eq!(output, OnStimulusOutput::Continue);
+}
+
+#[tokio::test]
+async fn two_companions_keep_their_own_voice_even_when_one_is_throttled() {
+    let ene = CompanionId::from("ene");
+    let mio = CompanionId::from("mio");
+    let (now, read) = shared_clock(noon());
+    let plugin = PerceptionPlugin::new();
+    plugin.set_clock(read);
+    plugin
+        .initialize(
+            StubContext::new("UTC", continue_model()),
+            json!({ "frequency": "normal" })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        )
+        .await
+        .expect("initialize");
+
+    let mut first = stimulus(StimulusKind::NodeEvent, "a window opened");
+    first.target_companion_id = Some(ene.clone());
+    assert_eq!(run_hook(&plugin, first).await, OnStimulusOutput::Continue);
+
+    // `ene` is inside its own hour, but `mio` has not spoken at all.
+    let mut second = stimulus(StimulusKind::NodeEvent, "a file changed");
+    second.target_companion_id = Some(ene);
+    assert_eq!(run_hook(&plugin, second).await, OnStimulusOutput::Drop);
+
+    let mut for_mio = stimulus(StimulusKind::NodeEvent, "a window opened");
+    for_mio.target_companion_id = Some(mio);
+    assert_eq!(
+        run_hook(&plugin, for_mio).await,
+        OnStimulusOutput::Continue,
+        "one companion's interval never mutes another"
+    );
+
+    advance(&now, 30);
+    let mut for_mio = stimulus(StimulusKind::NodeEvent, "a file changed");
+    for_mio.target_companion_id = Some(CompanionId::from("mio"));
+    assert_eq!(
+        run_hook(&plugin, for_mio).await,
+        OnStimulusOutput::Drop,
+        "each companion's own interval still applies"
+    );
 }

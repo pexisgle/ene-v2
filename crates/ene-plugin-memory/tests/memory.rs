@@ -362,3 +362,78 @@ async fn the_memory_tool_acts_for_the_calling_companion_and_never_for_one_its_ar
     assert!(unknown.is_error, "{}", unknown.text);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_premise_corrections_ride_the_tail_until_the_next_compaction() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    // Both memos are written and read into the cached head.
+    for (text, scope) in [
+        ("利用者は東京に住んでいる", "shared"),
+        ("呼び方は「ぺき」", "companion"),
+    ] {
+        let written = case
+            .tool(
+                Some("ene"),
+                "memory",
+                json!({ "action": "update_premise", "text": text, "scope": scope }),
+            )
+            .await;
+        assert!(!written.is_error, "{}", written.text);
+    }
+    let head = case
+        .turn("ene", None)
+        .await
+        .static_prefix
+        .expect("a cached head");
+    for memo in ["利用者は東京に住んでいる", "呼び方は「ぺき」"] {
+        assert!(head.contains(memo), "{memo} is in the head: {head}");
+    }
+
+    // The person corrects the shared memo and then the companion memo.
+    case.action(
+        "memory.update",
+        json!({ "id": "premise/shared", "text": "利用者は大阪に住んでいる", "base_revision": 1 }),
+    )
+    .await?;
+    case.action(
+        "memory.update",
+        json!({ "id": "premise/companion/ene", "text": "呼び方は「ぺきさん」", "base_revision": 1 }),
+    )
+    .await?;
+
+    let turn = case.turn("ene", Some("そういえば")).await;
+    assert_eq!(
+        turn.static_prefix.as_deref(),
+        Some(head.as_str()),
+        "the cached head must not be rewritten mid-conversation"
+    );
+    let tail = turn.dynamic_tail.clone().unwrap_or_default();
+    assert!(
+        tail.contains("利用者は大阪に住んでいる"),
+        "the first correction is still carried: {tail}"
+    );
+    assert!(
+        tail.contains("呼び方は「ぺきさん」"),
+        "and so is the second: {tail}"
+    );
+
+    // The next compaction rebuilds the head with both and clears both slots.
+    case.host.queue_reply("{}");
+    case.compact("ene", &MessageId::new_uuid()).await?;
+    let rebuilt = case.turn("ene", Some("で、続きだけど")).await;
+    let head = rebuilt.static_prefix.unwrap_or_default();
+    for corrected in ["利用者は大阪に住んでいる", "呼び方は「ぺきさん」"] {
+        assert!(
+            head.contains(corrected),
+            "{corrected} is in the head: {head}"
+        );
+    }
+    assert!(
+        !rebuilt
+            .dynamic_tail
+            .unwrap_or_default()
+            .contains("前提メモの訂正"),
+        "the head holds both now, so the tail repeats neither"
+    );
+    Ok(())
+}

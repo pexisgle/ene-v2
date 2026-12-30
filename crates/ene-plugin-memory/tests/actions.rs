@@ -7,8 +7,17 @@
 mod mock;
 
 use ene_plugin_abi::actions::ActionError;
-use mock::{Case, memory_id};
-use serde_json::{Value, json};
+use ene_plugin_abi::host::IndexDocument;
+use mock::{Case, memory_id, metadata_of};
+use serde_json::{Map, Value, json};
+
+/// One memory's index document, when it is still stored.
+fn document(case: &Case, id: &str) -> IndexDocument {
+    match case.host.docs().get(id) {
+        Some(document) => document.clone(),
+        None => panic!("the memory {id} is no longer stored"),
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn memory_list_pages_through_every_kind_it_was_asked_for() -> anyhow::Result<()> {
@@ -327,5 +336,203 @@ async fn an_unknown_action_is_a_not_found_and_a_broken_request_names_no_field() 
         ActionError::InvalidInput { field, .. } => assert_eq!(field, None),
         other => panic!("expected an input error, got {other:?}"),
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_importance_refuses_another_companions_private_memory() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let stored = case
+        .tool(
+            Some("ene"),
+            "memory",
+            json!({ "action": "remember", "text": "星を見るのが好き", "importance": 5 }),
+        )
+        .await;
+    assert!(!stored.is_error, "{}", stored.text);
+    let id = memory_id(&case, "星を見るのが好き");
+
+    // Another companion may not weigh a memory that is not its own.
+    let refused = case
+        .tool(
+            Some("mio"),
+            "memory",
+            json!({ "action": "set_importance", "memory_id": id, "importance": 0 }),
+        )
+        .await;
+    assert!(refused.is_error, "{}", refused.text);
+    assert_eq!(
+        metadata_of(&case, &id)["importance"],
+        json!(5.0),
+        "the owner's memory keeps its weight"
+    );
+
+    // Its owner may, and so may anyone with a shared memory.
+    let changed = case
+        .tool(
+            Some("ene"),
+            "memory",
+            json!({ "action": "set_importance", "memory_id": id, "importance": 9 }),
+        )
+        .await;
+    assert!(!changed.is_error, "{}", changed.text);
+    assert_eq!(metadata_of(&case, &id)["importance"], json!(9.0));
+
+    let shared = case
+        .tool(
+            Some("ene"),
+            "memory",
+            json!({ "action": "remember", "text": "近所にパン屋ができた", "scope": "shared", "importance": 4 }),
+        )
+        .await;
+    assert!(!shared.is_error, "{}", shared.text);
+    let shared = memory_id(&case, "近所にパン屋ができた");
+    let weighed = case
+        .tool(
+            Some("mio"),
+            "memory",
+            json!({ "action": "set_importance", "memory_id": shared, "importance": 6 }),
+        )
+        .await;
+    assert!(!weighed.is_error, "{}", weighed.text);
+    assert_eq!(metadata_of(&case, &shared)["importance"], json!(6.0));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editing_a_memorys_text_moves_or_clears_its_embedding() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    case.tool(
+        Some("ene"),
+        "memory",
+        json!({ "action": "remember", "text": "星を見るのが好き", "importance": 5 }),
+    )
+    .await;
+    let id = memory_id(&case, "星を見るのが好き");
+    let before = document(&case, &id);
+    let vector = before.embedding.clone().expect("the memory was embedded");
+    assert_eq!(before.embedding_space_id.as_deref(), Some("mock-space"));
+
+    // A rewritten text gets a vector of the new words, not the old one.
+    case.action(
+        "memory.update",
+        json!({ "id": id, "text": "星を見るのが好きで、写真も撮る", "base_revision": 0 }),
+    )
+    .await?;
+    let after = document(&case, &id);
+    let moved = after.embedding.clone().expect("the memory was re-embedded");
+    assert_ne!(
+        moved, vector,
+        "the old vector does not describe the new text"
+    );
+    assert_eq!(
+        moved,
+        vec!["星を見るのが好きで、写真も撮る".chars().count() as f32, 1.0],
+        "the embedding is recomputed from the new text"
+    );
+
+    // With no embedding model answering, the stale vector is cleared so the
+    // full-text side ranks the memory instead.
+    case.host.take_embedding_down();
+    case.action(
+        "memory.update",
+        json!({ "id": id, "text": "星の写真を撮るのが好き", "base_revision": 1 }),
+    )
+    .await?;
+    let cleared = document(&case, &id);
+    assert_eq!(cleared.text, "星の写真を撮るのが好き");
+    assert_eq!(cleared.embedding, None, "no stale vector is left behind");
+    assert_eq!(cleared.embedding_space_id, None);
+
+    // An edit that leaves the text alone keeps the vector it has.
+    let untouched = case
+        .action(
+            "memory.update",
+            json!({ "id": id, "importance": 7.0, "base_revision": 2 }),
+        )
+        .await?;
+    assert_eq!(untouched["importance"], json!(7.0));
+    assert_eq!(document(&case, &id).embedding, None);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mind_facet_cleared_with_an_empty_value_goes_away() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    case.action(
+        "mind.update",
+        json!({
+            "companion_id": "ene",
+            "emotion": "嬉しい",
+            "relationship": "相棒",
+            "interest": "星",
+            "base_revision": 0
+        }),
+    )
+    .await?;
+
+    let cleared = case
+        .action(
+            "mind.update",
+            json!({ "companion_id": "ene", "interest": "", "base_revision": 1 }),
+        )
+        .await?;
+    assert_eq!(cleared["interest"], json!(""), "an empty facet clears it");
+    assert_eq!(cleared["emotion"], json!("嬉しい"), "the others stay");
+    assert_eq!(cleared["relationship"], json!("相棒"));
+    assert_eq!(cleared["revision"], json!(2));
+
+    // An absent facet still preserves what is there.
+    let kept = case
+        .action(
+            "mind.update",
+            json!({ "companion_id": "ene", "relationship": "親友", "base_revision": 2 }),
+        )
+        .await?;
+    assert_eq!(kept["emotion"], json!("嬉しい"));
+    assert_eq!(kept["relationship"], json!("親友"));
+
+    // And the prompt stops showing the cleared facet.
+    let tail = case
+        .turn("ene", None)
+        .await
+        .dynamic_tail
+        .unwrap_or_default();
+    assert!(!tail.contains("関心"), "the cleared facet is gone: {tail}");
+    assert!(tail.contains("感情"), "{tail}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_premise_cannot_write_the_shared_memo_when_sharing_is_off() -> anyhow::Result<()> {
+    let case = Case::with_settings(Map::from_iter([(
+        "shared_policy".to_owned(),
+        json!("none"),
+    )]))
+    .await?;
+
+    let refused = case
+        .tool(
+            Some("ene"),
+            "memory",
+            json!({ "action": "update_premise", "text": "利用者は東京に住んでいる", "scope": "shared" }),
+        )
+        .await;
+    assert!(refused.is_error, "{}", refused.text);
+    assert!(
+        case.host.kv("premise/shared").is_none(),
+        "nothing is written to the shared memo"
+    );
+
+    // This companion's own memo is still its own to write.
+    let own = case
+        .tool(
+            Some("ene"),
+            "memory",
+            json!({ "action": "update_premise", "text": "呼び方は「ぺき」", "scope": "companion" }),
+        )
+        .await;
+    assert!(!own.is_error, "{}", own.text);
+    assert!(case.host.kv("premise/companion/ene").is_some());
     Ok(())
 }

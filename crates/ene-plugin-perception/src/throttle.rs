@@ -5,10 +5,15 @@
 //! midnight wrap-around, dedup windows and daily resets without sleeping.
 //! The plugin keeps one [`ThrottleState`] in memory and feeds it through
 //! [`evaluate`] for each droppable proactive stimulus.
+//!
+//! The interval and the daily cap belong to one companion: the dedup key already
+//! names the target, and the budget is kept per target too, so companion A
+//! speaking does not mute companion B for the next three hours.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
+use ene_domain::id::CompanionId;
 use ene_domain::safety::StimulusKind;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -95,14 +100,43 @@ pub enum ThrottleDecision {
     QuietHours,
 }
 
-/// The in-memory throttle memory: the last pass, the daily counter and the
-/// recent dedup keys. Resets on its own when the local date changes.
+/// One stimulus, as the throttle reads it.
+#[derive(Clone, Copy, Debug)]
+pub struct ThrottleSubject<'a> {
+    /// The companion the stimulus is for, whose own budget it spends.
+    pub companion: Option<&'a CompanionId>,
+    pub kind: StimulusKind,
+    /// The normalized `(kind, target_companion_id, text)` dedup key.
+    pub dedup_key: &'a str,
+    pub now: &'a Timestamp,
+    pub timezone: &'a TimeZone,
+}
+
+/// One companion's own interval and daily budget.
+#[derive(Clone, Debug, Default)]
+struct CompanionBudget {
+    /// When this companion last spent its interval budget.
+    last_pass: Option<Timestamp>,
+    /// The local date `daily_count` belongs to.
+    day: Option<String>,
+    /// How many proactive stimuli this companion spoke on during `day`.
+    daily_count: u32,
+}
+
+/// The in-memory throttle memory: one budget per companion plus the recent dedup
+/// keys, which every companion shares. A daily budget resets on its own when the
+/// local date changes.
 #[derive(Debug, Default)]
 pub struct ThrottleState {
-    last_pass: Option<Timestamp>,
-    day: Option<String>,
-    daily_count: u32,
+    companions: BTreeMap<Option<CompanionId>, CompanionBudget>,
     recent: VecDeque<(String, Timestamp)>,
+}
+
+impl ThrottleState {
+    /// The budget one companion has spent so far.
+    fn budget(&mut self, companion: Option<&CompanionId>) -> &mut CompanionBudget {
+        self.companions.entry(companion.cloned()).or_default()
+    }
 }
 
 /// Whether `hour` (local, 0..=23) falls inside the quiet window.
@@ -129,48 +163,47 @@ pub fn local_hour_and_date(now: &Timestamp, tz: &TimeZone) -> (i8, String) {
 
 /// Decides one droppable proactive stimulus against the config and state.
 ///
-/// `dedup_key` is the normalized `(kind, target_companion_id, text)` triple.
-/// Order: frequency off, dedup, quiet hours, minimum interval, daily cap.
-/// Only an [`ThrottleDecision::Allow`] consumes interval and daily budget.
+/// Order: frequency off, dedup, quiet hours, minimum interval, daily cap. Only
+/// an [`ThrottleDecision::Allow`] consumes interval and daily budget, and only
+/// the budget of the companion the stimulus is for.
 pub fn evaluate(
     config: &ThrottleConfig,
     state: &mut ThrottleState,
-    kind: StimulusKind,
-    dedup_key: &str,
-    now: &Timestamp,
-    tz: &TimeZone,
+    subject: &ThrottleSubject<'_>,
 ) -> ThrottleDecision {
     if config.frequency == Frequency::Off {
         return ThrottleDecision::Drop;
     }
     let window_seconds = i64::try_from(config.dedup_window_seconds).unwrap_or(i64::MAX);
-    prune_recent(state, now, window_seconds);
-    if state.recent.iter().any(|(key, _)| key == dedup_key) {
+    prune_recent(state, subject.now, window_seconds);
+    if state.recent.iter().any(|(key, _)| key == subject.dedup_key) {
         return ThrottleDecision::Drop;
     }
-    let (hour, date) = local_hour_and_date(now, tz);
+    let (hour, date) = local_hour_and_date(subject.now, subject.timezone);
     if is_quiet_hour(hour, config.quiet_hours_start, config.quiet_hours_end) {
-        if kind == StimulusKind::TimeIdle {
+        if subject.kind == StimulusKind::TimeIdle {
             return ThrottleDecision::Drop;
         }
-        remember(state, dedup_key, now);
+        remember(state, subject.dedup_key, subject.now);
         return ThrottleDecision::QuietHours;
     }
-    if let (Some(interval), Some(last)) = (config.frequency.min_interval(), state.last_pass)
-        && elapsed_seconds(now, &last) < i64::try_from(interval.as_secs()).unwrap_or(i64::MAX)
+    let budget = state.budget(subject.companion);
+    if let (Some(interval), Some(last)) = (config.frequency.min_interval(), budget.last_pass)
+        && elapsed_seconds(subject.now, &last)
+            < i64::try_from(interval.as_secs()).unwrap_or(i64::MAX)
     {
         return ThrottleDecision::Drop;
     }
-    if state.day.as_deref() != Some(date.as_str()) {
-        state.day = Some(date);
-        state.daily_count = 0;
+    if budget.day.as_deref() != Some(date.as_str()) {
+        budget.day = Some(date);
+        budget.daily_count = 0;
     }
-    if state.daily_count >= config.frequency.daily_cap() {
+    if budget.daily_count >= config.frequency.daily_cap() {
         return ThrottleDecision::Drop;
     }
-    state.last_pass = Some(*now);
-    state.daily_count += 1;
-    remember(state, dedup_key, now);
+    budget.last_pass = Some(*subject.now);
+    budget.daily_count += 1;
+    remember(state, subject.dedup_key, subject.now);
     ThrottleDecision::Allow
 }
 

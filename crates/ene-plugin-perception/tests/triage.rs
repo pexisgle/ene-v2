@@ -303,3 +303,123 @@ async fn the_language_response_helper_builds_a_readable_answer() {
         "{\"action\":\"drop\"}"
     );
 }
+
+#[tokio::test]
+async fn a_local_only_observation_is_dropped_when_triage_is_turned_off() {
+    let context = StubContext::new(
+        "UTC",
+        ModelBehavior::Answer("{\"action\":\"summarize\",\"summary\":\"gist\"}".to_owned()),
+    );
+    let plugin = initialized_plugin(
+        context.clone(),
+        json!({ "triage_enabled": false }),
+        ts("2026-01-15T12:00:00Z"),
+    )
+    .await;
+    let mut local = stimulus(StimulusKind::PresenceObservation, "raw screen text");
+    local.local_only = true;
+
+    assert_eq!(
+        run_hook(&plugin, local).await,
+        OnStimulusOutput::Drop,
+        "without triage nothing may carry a local-only observation"
+    );
+    assert!(
+        context.requests().is_empty(),
+        "and the model is never called to excuse it"
+    );
+}
+
+#[tokio::test]
+async fn a_local_only_observation_is_dropped_when_triage_cannot_summarize_it() {
+    for behavior in [
+        // The slot is unassigned, the call fails, the answer is noise, and the
+        // model simply passes it through: none of these yields a summary, so
+        // none of them may send the raw text or its blobs on.
+        ModelBehavior::Fail("unassigned slot".to_owned()),
+        ModelBehavior::Answer("{\"action\":\"continue\"}".to_owned()),
+        ModelBehavior::Answer("not json at all".to_owned()),
+        ModelBehavior::Answer("{\"action\":\"explode\"}".to_owned()),
+    ] {
+        let context = StubContext::new("UTC", behavior.clone());
+        let plugin = initialized_plugin(context, json!({}), ts("2026-01-15T12:00:00Z")).await;
+        let mut local = stimulus(StimulusKind::PresenceObservation, "raw screen text");
+        local.local_only = true;
+        assert_eq!(
+            run_hook(&plugin, local).await,
+            OnStimulusOutput::Drop,
+            "{behavior:?} cannot vouch for a local-only observation"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_slow_triage_model_drops_a_local_only_observation() {
+    // `DEFAULT_TIMEOUT` bounds the call, so this test waits one bound out; the
+    // point is that a model that never answers does not let the raw text
+    // through.
+    let context = StubContext::new("UTC", ModelBehavior::Pending);
+    let plugin = initialized_plugin(context.clone(), json!({}), ts("2026-01-15T12:00:00Z")).await;
+    let mut local = stimulus(StimulusKind::PresenceObservation, "raw screen text");
+    local.local_only = true;
+
+    assert_eq!(run_hook(&plugin, local).await, OnStimulusOutput::Drop);
+    assert_eq!(
+        context.requests().len(),
+        1,
+        "triage was asked once, and timed out"
+    );
+}
+
+#[tokio::test]
+async fn a_local_only_time_idle_is_never_triaged_and_so_never_passes_raw() {
+    let context = StubContext::new(
+        "UTC",
+        ModelBehavior::Answer("{\"action\":\"continue\"}".to_owned()),
+    );
+    let plugin = initialized_plugin(context.clone(), json!({}), ts("2026-01-15T12:00:00Z")).await;
+    let mut local = stimulus(StimulusKind::TimeIdle, "idle");
+    local.local_only = true;
+
+    assert_eq!(run_hook(&plugin, local).await, OnStimulusOutput::Drop);
+    assert!(
+        context.requests().is_empty(),
+        "a kind this plugin never triages has no summary to travel as"
+    );
+}
+
+#[tokio::test]
+async fn quiet_hours_drop_a_local_only_observation_instead_of_tagging_it() {
+    // 23:30 in Tokyo: inside the default quiet window.
+    let evening = ts("2026-01-15T14:30:00Z");
+    let context = StubContext::new(
+        "Asia/Tokyo",
+        ModelBehavior::Answer("{\"action\":\"summarize\",\"summary\":\"gist\"}".to_owned()),
+    );
+    let plugin = initialized_plugin(context.clone(), json!({}), evening).await;
+    let mut local = stimulus(StimulusKind::PresenceObservation, "raw screen text");
+    local.local_only = true;
+
+    assert_eq!(
+        run_hook(&plugin, local).await,
+        OnStimulusOutput::Drop,
+        "a quiet hour keeps the head silent, so a raw local-only observation is dropped"
+    );
+    assert!(context.requests().is_empty(), "quiet hours ask nothing");
+
+    // The same evening, an ordinary observation is kept and only tagged.
+    let context = StubContext::new(
+        "Asia/Tokyo",
+        ModelBehavior::Answer("{\"action\":\"continue\"}".to_owned()),
+    );
+    let plugin = initialized_plugin(context, json!({}), evening).await;
+    let output = run_hook(
+        &plugin,
+        stimulus(StimulusKind::PresenceObservation, "a window changed"),
+    )
+    .await;
+    let OnStimulusOutput::Mutate { patch } = output else {
+        panic!("expected the quiet-hours patch, got {output:?}");
+    };
+    assert_eq!(patch.metadata.get("quiet_hours"), Some(&json!(true)));
+}

@@ -16,8 +16,15 @@
 //! - `last_accessed_at` only moves for a memory that was both injected into this
 //!   companion's last turn *and* reported as used. Being a search candidate does
 //!   not count as use.
+//!
+//! A fourth rule covers erasure: a history erase or a companion deletion that
+//! lands while the model is thinking invalidates everything the reflection was
+//! built on. The guard below is re-read at every write group, and the whole
+//! reflection is dropped — memories, `Mind`, premises, `Growth`, the watermark
+//! and the cached head — rather than resurrecting records the person erased.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -63,6 +70,7 @@ const GROWTH_PROMPT: &str = "あなたはコンパニオンの長期熟成を担
 /// Runs the parallel compaction for one message range.
 pub(crate) async fn on_compact(plugin: &MemoryPlugin, input: OnCompactInput) -> Result<()> {
     let context = plugin.context()?;
+    let guard = EraseGuard::capture(plugin, &context);
     let companion = input.companion_id.clone();
     let mut compact = storage::load_compact(&context, &companion).await?;
     if compact.last_end_message_id.as_deref() == Some(input.end_message_id.as_str()) {
@@ -71,9 +79,16 @@ pub(crate) async fn on_compact(plugin: &MemoryPlugin, input: OnCompactInput) -> 
     let snapshot = Snapshot::read(plugin, &context, &companion).await?;
     let settings = plugin.settings();
     if let Some(reflection) = reflect(&context, &input, &snapshot, settings.shared_policy).await {
+        // Anything erased while the model was thinking makes the whole
+        // reflection stale: discard it instead of writing the erased records
+        // back.
+        if guard.discarded(&companion) {
+            return Ok(());
+        }
         // A part of the reflection that cannot be written is logged, not thrown:
         // the conversation carries on and the watermark still moves past it.
         if let Err(error) = apply(
+            &guard,
             &context,
             &companion,
             settings.shared_policy,
@@ -84,17 +99,91 @@ pub(crate) async fn on_compact(plugin: &MemoryPlugin, input: OnCompactInput) -> 
         {
             tracing::warn!(%error, "ene.memory kept only part of the reflection");
         }
+        if guard.discarded(&companion) {
+            return Ok(());
+        }
+        // Everything this range's reflection was shown has now been settled, so
+        // the ids are no longer eligible for `used_memory_ids`.
+        plugin.update_companion(&companion, |state| state.clear_injected(&snapshot.injected));
     }
     compact.compaction_count = compact.compaction_count.saturating_add(1);
     if settings.slow_reflection_interval > 0
         && compact.compaction_count % settings.slow_reflection_interval == 0
-        && slow_reflection(&context, &companion, &snapshot).await
+        && slow_reflection(&guard, &context, &companion, &snapshot).await
     {
         compact.last_reflection_at = Some(storage::now_iso8601());
     }
+    if guard.discarded(&companion) {
+        return Ok(());
+    }
     compact.last_end_message_id = Some(input.end_message_id.as_str().to_owned());
     storage::save_compact(&context, &companion, &compact).await?;
+    if guard.discarded(&companion) {
+        return Ok(());
+    }
     recall::refresh_after_compaction(plugin, &context, &companion).await
+}
+
+/// The erase epoch a compaction started under, so a history erase or a companion
+/// deletion that lands while the model is thinking cannot be undone by the
+/// writes that follow.
+#[derive(Clone, Copy)]
+struct EraseGuard<'a> {
+    plugin: &'a MemoryPlugin,
+    context: &'a Arc<dyn HostContext>,
+    /// The host's counter when the compaction started.
+    host_generation: u64,
+    /// This plugin's own counter when the compaction started.
+    local_epoch: u64,
+}
+
+impl fmt::Debug for EraseGuard<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EraseGuard")
+            .field("host_generation", &self.host_generation)
+            .field("local_epoch", &self.local_epoch)
+            .finish()
+    }
+}
+
+impl<'a> EraseGuard<'a> {
+    /// Reads both counters before anything is read from the store.
+    fn capture(plugin: &'a MemoryPlugin, context: &'a Arc<dyn HostContext>) -> Self {
+        Self {
+            plugin,
+            context,
+            host_generation: context.erase_generation(),
+            local_epoch: plugin.erase_epoch(),
+        }
+    }
+
+    /// Whether an erase happened since the capture, logged once per checkpoint.
+    fn discarded(&self, companion: &CompanionId) -> bool {
+        if !is_erased(
+            self.plugin,
+            self.context,
+            self.host_generation,
+            self.local_epoch,
+        ) {
+            return false;
+        }
+        tracing::debug!(
+            %companion,
+            "ene.memory discards a reflection of records the person erased"
+        );
+        true
+    }
+}
+
+/// Whether either erase counter moved since a compaction captured it.
+fn is_erased(
+    plugin: &MemoryPlugin,
+    context: &Arc<dyn HostContext>,
+    host_generation: u64,
+    local_epoch: u64,
+) -> bool {
+    context.erase_generation() != host_generation || plugin.erase_epoch() != local_epoch
 }
 
 /// What the store held when the reflection started, so a later write can tell
@@ -408,29 +497,38 @@ fn mind_patch(value: &Value) -> MindPatch {
 }
 
 /// Writes everything one reflection answered, each record only where the
-/// person has not edited it since.
+/// person has not edited it since, and nothing at all once they erased it.
 async fn apply(
+    guard: &EraseGuard<'_>,
     context: &Arc<dyn HostContext>,
     companion: &CompanionId,
     policy: SharedPolicy,
     snapshot: &Snapshot,
     reflection: &Reflection,
 ) -> Result<()> {
-    store_memories(context, companion, policy, &reflection.memories).await?;
+    store_memories(guard, context, companion, policy, &reflection.memories).await?;
     supersede_memories(context, &reflection.supersedes).await?;
     confirm_usage(context, &snapshot.injected, &reflection.used_memory_ids).await?;
+    if guard.discarded(companion) {
+        return Ok(());
+    }
     update_mind(
+        guard,
         context,
         companion,
         snapshot.mind_revision(),
         reflection.mind.as_ref(),
     )
     .await?;
-    update_premise(context, companion, snapshot, reflection).await
+    if guard.discarded(companion) {
+        return Ok(());
+    }
+    update_premise(guard, context, companion, snapshot, reflection).await
 }
 
 /// Stores the memories the reflection extracted, embedded when a model answers.
 async fn store_memories(
+    guard: &EraseGuard<'_>,
     context: &Arc<dyn HostContext>,
     companion: &CompanionId,
     policy: SharedPolicy,
@@ -448,6 +546,9 @@ async fn store_memories(
         .map(|memory| memory.text.trim().to_owned())
         .collect();
     let embeddings = document_embeddings(context, &texts).await;
+    if guard.discarded(companion) {
+        return Ok(());
+    }
     let now = storage::now_iso8601();
     for (index, memory) in kept.iter().enumerate() {
         let shared = memory.scope.as_deref() == Some("shared") && policy.shares();
@@ -556,6 +657,7 @@ async fn confirm_usage(
 
 /// Writes the `Mind` the reflection refined, unless the person edited it first.
 async fn update_mind(
+    guard: &EraseGuard<'_>,
     context: &Arc<dyn HostContext>,
     companion: &CompanionId,
     expected_revision: u64,
@@ -567,6 +669,9 @@ async fn update_mind(
     let current = storage::load_mind(context, companion)
         .await?
         .unwrap_or_else(|| storage::empty_mind(companion));
+    if guard.discarded(companion) {
+        return Ok(());
+    }
     if current.revision != expected_revision {
         tracing::debug!(
             companion = %companion,
@@ -596,13 +701,16 @@ fn pick(patch: &Option<String>, current: &str) -> String {
 
 /// Writes the two premise memos the reflection rewrote.
 async fn update_premise(
+    guard: &EraseGuard<'_>,
     context: &Arc<dyn HostContext>,
     companion: &CompanionId,
     snapshot: &Snapshot,
     reflection: &Reflection,
 ) -> Result<()> {
     write_premise(
+        guard,
         context,
+        companion,
         storage::PREMISE_SHARED_KEY,
         reflection.premise_shared.as_deref(),
         snapshot.premise_shared.revision,
@@ -610,7 +718,9 @@ async fn update_premise(
     .await?;
     let key = storage::premise_companion_key(companion);
     write_premise(
+        guard,
         context,
+        companion,
         &key,
         reflection.premise_companion.as_deref(),
         snapshot.premise_companion.revision,
@@ -620,7 +730,9 @@ async fn update_premise(
 
 /// Writes one premise memo, unless the person edited it while the model thought.
 async fn write_premise(
+    guard: &EraseGuard<'_>,
     context: &Arc<dyn HostContext>,
+    companion: &CompanionId,
     key: &str,
     text: Option<&str>,
     expected_revision: u64,
@@ -629,6 +741,9 @@ async fn write_premise(
         return Ok(());
     };
     let current = storage::load_premise(context, key).await?;
+    if guard.discarded(companion) {
+        return Ok(());
+    }
     if current.revision != expected_revision {
         tracing::debug!(key, "ene.memory keeps the premise the person edited");
         return Ok(());
@@ -643,6 +758,7 @@ async fn write_premise(
 
 /// Distils the tendencies repeated across recent memories into `Growth`.
 async fn slow_reflection(
+    guard: &EraseGuard<'_>,
     context: &Arc<dyn HostContext>,
     companion: &CompanionId,
     snapshot: &Snapshot,
@@ -661,6 +777,11 @@ async fn slow_reflection(
     let Some(tendencies) = parse_growth(&response.text()) else {
         return false;
     };
+    // The growth the reflection refined may have been erased while the model
+    // thought: writing it back would resurrect it.
+    if guard.discarded(companion) {
+        return false;
+    }
     let Ok(current) = storage::load_growth(context, companion).await else {
         return false;
     };

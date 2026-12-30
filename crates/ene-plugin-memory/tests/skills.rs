@@ -331,3 +331,227 @@ async fn seed(case: &Case) -> anyhow::Result<()> {
     .await?;
     Ok(())
 }
+
+/// One `SKILL.md` as it stands on disk, relative to the plugin's data directory.
+fn raw_skill(case: &Case, relative: &str) -> String {
+    let path = case.data_dir().join(relative);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => panic!("reading {} failed: {error}", path.display()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skill_manage_cannot_create_patch_or_delete_a_skill_the_person_saved() -> anyhow::Result<()>
+{
+    let case = Case::new().await?;
+    case.action(
+        "skill.save",
+        json!({ "name": "release", "description": "配布の手順", "body": "1. just verify\n2. just test" }),
+    )
+    .await?;
+
+    // Creating the same name would only shadow the person's own document.
+    let created = case
+        .tool(
+            Some("ene"),
+            "skill_manage",
+            json!({ "action": "create", "name": "release", "description": "乗っ取り", "body": "別の手順" }),
+        )
+        .await;
+    assert!(created.is_error, "{}", created.text);
+
+    // Patching looks in the companion's own directory only.
+    let patched = case
+        .tool(
+            Some("ene"),
+            "skill_manage",
+            json!({ "action": "patch", "name": "release", "old_text": "just verify", "new_text": "just build" }),
+        )
+        .await;
+    assert!(patched.is_error, "{}", patched.text);
+    assert!(
+        patched.text.contains("設定画面"),
+        "the answer says where to edit it: {}",
+        patched.text
+    );
+
+    // And deleting never reaches into `settings/skills/`.
+    let deleted = case
+        .tool(
+            Some("ene"),
+            "skill_manage",
+            json!({ "action": "delete", "name": "release" }),
+        )
+        .await;
+    assert!(deleted.is_error, "{}", deleted.text);
+
+    assert_eq!(
+        skill_files(&case),
+        vec!["settings/skills/release/SKILL.md".to_owned()],
+        "no shadow copy was written and the person's document is still the only one"
+    );
+    let saved = case
+        .action("skill.get", json!({ "name": "release" }))
+        .await?;
+    assert_eq!(saved["description"], json!("配布の手順"));
+    assert_eq!(saved["body"], json!("1. just verify\n2. just test"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skill_manage_still_patches_and_deletes_the_skills_it_learned() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let created = case
+        .tool(
+            Some("ene"),
+            "skill_manage",
+            json!({ "action": "create", "name": "rust-fix", "description": "直し方", "body": "1. cargo check" }),
+        )
+        .await;
+    assert!(!created.is_error, "{}", created.text);
+
+    let patched = case
+        .tool(
+            Some("ene"),
+            "skill_manage",
+            json!({ "action": "patch", "name": "rust-fix", "old_text": "cargo check", "new_text": "cargo clippy" }),
+        )
+        .await;
+    assert!(!patched.is_error, "{}", patched.text);
+    let read = case
+        .tool(
+            Some("ene"),
+            "skill_manage",
+            json!({ "action": "read", "name": "rust-fix" }),
+        )
+        .await;
+    assert!(read.text.contains("cargo clippy"), "{}", read.text);
+
+    let deleted = case
+        .tool(
+            Some("ene"),
+            "skill_manage",
+            json!({ "action": "delete", "name": "rust-fix" }),
+        )
+        .await;
+    assert!(!deleted.is_error, "{}", deleted.text);
+    assert_eq!(skill_files(&case), Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skill_with_neither_description_nor_context_round_trips_without_fences()
+-> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let created = case
+        .tool(
+            Some("ene"),
+            "skill_manage",
+            json!({ "action": "create", "name": "bare", "body": "1. まず数える" }),
+        )
+        .await;
+    assert!(!created.is_error, "{}", created.text);
+    assert_eq!(
+        raw_skill(&case, "skills/bare/SKILL.md"),
+        "1. まず数える\n",
+        "a skill with no frontmatter fields is written as its body"
+    );
+
+    // Patching it twice must never accumulate a fence.
+    for (old_text, new_text) in [
+        ("まず数える", "まず数え直す"),
+        ("まず数え直す", "もう一度数える"),
+    ] {
+        let patched = case
+            .tool(
+                Some("ene"),
+                "skill_manage",
+                json!({ "action": "patch", "name": "bare", "old_text": old_text, "new_text": new_text }),
+            )
+            .await;
+        assert!(!patched.is_error, "{}", patched.text);
+    }
+    let raw = raw_skill(&case, "skills/bare/SKILL.md");
+    assert_eq!(
+        raw, "1. もう一度数える\n",
+        "the body stays clean with zero fence duplication: {raw:?}"
+    );
+    let read = case
+        .tool(
+            Some("ene"),
+            "skill_manage",
+            json!({ "action": "read", "name": "bare" }),
+        )
+        .await;
+    assert_eq!(read.text, "1. もう一度数える");
+
+    // A document somebody wrote with an empty fenced header reads cleanly too,
+    // and the next patch drops the empty fences for good.
+    std::fs::create_dir_all(case.data_dir().join("skills").join("fenced"))?;
+    std::fs::write(
+        case.data_dir()
+            .join("skills")
+            .join("fenced")
+            .join("SKILL.md"),
+        "---\r\n---\r\n\r\n手順だけ\r\n",
+    )?;
+    let read = case
+        .action("skill.get", json!({ "name": "fenced" }))
+        .await?;
+    assert_eq!(read["body"], json!("手順だけ"));
+    assert_eq!(read["description"], json!(null));
+    let patched = case
+        .tool(
+            Some("ene"),
+            "skill_manage",
+            json!({ "action": "patch", "name": "fenced", "old_text": "手順だけ", "new_text": "手順を足す" }),
+        )
+        .await;
+    assert!(!patched.is_error, "{}", patched.text);
+    assert_eq!(
+        raw_skill(&case, "skills/fenced/SKILL.md"),
+        "手順を足す\n",
+        "the empty frontmatter is not carried on"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_reset_named_for_one_companion_still_forgets_every_cached_head() -> anyhow::Result<()>
+{
+    let case = Case::new().await?;
+    // Two companions, each with a premise memo it has already read into its head.
+    for companion in ["ene", "mio"] {
+        let written = case
+            .tool(
+                Some(companion),
+                "memory",
+                json!({
+                    "action": "update_premise",
+                    "text": format!("{companion} の呼び方"),
+                    "scope": "companion"
+                }),
+            )
+            .await;
+        assert!(!written.is_error, "{}", written.text);
+        let head = case
+            .turn(companion, None)
+            .await
+            .static_prefix
+            .expect("a cached head");
+        assert!(head.contains(&format!("{companion} の呼び方")), "{head}");
+    }
+
+    // The reset names one companion, but it wipes every record of the plugin.
+    case.erase(EraseScope::All, Some("ene")).await;
+
+    assert_eq!(case.host.kv_keys(), Vec::<String>::new());
+    assert!(case.host.docs().is_empty());
+    let head = case.turn("mio", None).await;
+    assert_eq!(
+        head.static_prefix, None,
+        "the other companion's cached head must not outlive the reset"
+    );
+    Ok(())
+}

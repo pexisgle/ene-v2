@@ -14,6 +14,11 @@ const REDACTED: &str = "[REDACTED]";
 
 /// The built-in rules, as `(pattern, replacement)` pairs. The replacement may
 /// name capture groups (`$1`) to keep a key name next to its redacted value.
+///
+/// The key-value rule opens with `(^|[^A-Za-z0-9_])` rather than `\b`, and keeps
+/// that character in the replacement: Rust's `regex` reads a Japanese character
+/// as a word character, so `パスワードにpassword=hunter2` has no `\b` before
+/// `password`, while an ASCII boundary keeps `mypassword=` unmatched.
 const BUILT_IN_RULES: &[(&str, &str)] = &[
     (r"(?i)bearer\s+[A-Za-z0-9._~+/\-]+={0,2}", REDACTED),
     (r"sk-[A-Za-z0-9_\-]{8,}", REDACTED),
@@ -21,8 +26,8 @@ const BUILT_IN_RULES: &[(&str, &str)] = &[
     (r"github_pat_[A-Za-z0-9_]{20,}", REDACTED),
     (r"\bAKIA[A-Z0-9]{16}\b", REDACTED),
     (
-        r"(?i)\b(password|secret|token|api[_-]?key)(\s*[:=]\s*)\S+",
-        "${1}${2}[REDACTED]",
+        r"(?i)(^|[^A-Za-z0-9_])(password|secret|token|api[_-]?key)(\s*[:=]\s*)\S+",
+        "${1}${2}${3}[REDACTED]",
     ),
     (r"\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b", REDACTED),
 ];

@@ -532,20 +532,23 @@ pub(crate) fn injected_ids(plugin: &MemoryPlugin, companion: &CompanionId) -> BT
 /// alone. A full history erase takes every memory this plugin made of the
 /// conversation, including the shared ones, and the skills the companions
 /// learned; [`EraseScope::All`] also removes the skills the person saved.
+///
+/// Every arm bumps the plugin's own erase epoch first, so a compaction already
+/// holding these records discards its reflection instead of writing them back.
 pub(crate) async fn on_history_erased(
     plugin: &MemoryPlugin,
     input: OnHistoryErasedInput,
 ) -> Result<()> {
     let context = plugin.context()?;
+    plugin.mark_erased();
     match (input.scope, input.companion_id) {
-        (EraseScope::All, companion) => {
+        (EraseScope::All, _) => {
             erase_every_record(&context).await?;
             erase_every_memory(&context).await?;
             crate::skills::erase_every_skill(context.data_dir())?;
-            match companion {
-                Some(companion) => plugin.forget_companion(&companion),
-                None => plugin.forget_every_companion(),
-            }
+            // An erase of everything takes every companion's records, so no
+            // cached prompt may outlive it, whatever the input named.
+            plugin.forget_every_companion();
         }
         (EraseScope::Conversation, Some(companion)) => {
             erase_companion_records(&context, &companion).await?;
@@ -569,6 +572,7 @@ pub(crate) async fn on_companion_deleted(
     input: OnCompanionDeletedInput,
 ) -> Result<()> {
     let context = plugin.context()?;
+    plugin.mark_erased();
     erase_companion_records(&context, &input.companion_id).await?;
     erase_companion_memories(&context, &input.companion_id).await?;
     plugin.forget_companion(&input.companion_id);

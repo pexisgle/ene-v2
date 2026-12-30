@@ -35,6 +35,25 @@ fn key_value_secrets_keep_the_key_name() {
 }
 
 #[test]
+fn japanese_adjacent_key_value_secrets_are_redacted() {
+    let mask = PrivacyMask::default();
+
+    // A Japanese character before the key is still a boundary: in Rust's
+    // `regex` it is a word character, so `\b` alone would never match here.
+    let masked = mask
+        .mask_text("パスワードにpassword=hunter2")
+        .expect("the assignment is redacted");
+    assert_eq!(masked, "パスワードにpassword=[REDACTED]", "{masked}");
+
+    // An ASCII word continues into `password`, so it is not a key of its own.
+    assert_eq!(mask.mask_text("mypassword=notmatched"), None);
+
+    // A plain assignment at the start of the text is redacted as well.
+    let masked = mask.mask_text("token=abc123").expect("redacted");
+    assert_eq!(masked, "token=[REDACTED]", "{masked}");
+}
+
+#[test]
 fn credit_card_like_digit_runs_are_redacted() {
     let mask = PrivacyMask::default();
     let spaced = mask.mask_text("card 4111 1111 1111 1111 was charged");

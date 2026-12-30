@@ -28,9 +28,10 @@ mod recall;
 mod skills;
 mod storage;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ene_domain::id::{CompanionId, PluginId};
 use ene_domain::settings::{SettingChoice, SettingField, SettingType};
@@ -65,6 +66,9 @@ const DEFAULT_RECALL_LIMIT: usize = 6;
 /// How many compactions pass between Slow Reflections when the setting names
 /// none.
 const DEFAULT_SLOW_REFLECTION_INTERVAL: u64 = 10;
+/// How many recalled memory ids one companion keeps until a compaction settles
+/// them, so a long range stays bounded.
+const MAX_INJECTED_IDS: usize = 256;
 
 /// How far memories of one host are shared between its companions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -140,13 +144,19 @@ impl Settings {
 /// What one companion's prompt snapshot remembers between turns.
 ///
 /// `loaded` says the snapshot was read at least once, so a companion with no
-/// `Growth` and no premise memo is not re-read on every turn.
+/// `Growth` and no premise memo is not re-read on every turn. The two premise
+/// edits are kept apart, so correcting the shared memo and then the companion
+/// memo both ride in the tail until the next compaction. `injected_ids`
+/// accumulates across turns instead of being overwritten, so a memory recalled
+/// two turns ago stays eligible for `used_memory_ids` until a compaction settles
+/// it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CompanionState {
     loaded: bool,
     static_prefix: Option<String>,
-    pending_premise_delta: Option<String>,
-    injected_ids: BTreeSet<String>,
+    pending_shared_delta: Option<String>,
+    pending_companion_delta: Option<String>,
+    injected_ids: VecDeque<String>,
 }
 
 impl CompanionState {
@@ -161,24 +171,54 @@ impl CompanionState {
         self.static_prefix = prefix;
     }
 
-    /// The premise edit not yet written into the cached head, when there is one.
-    pub(crate) fn pending_delta(&self) -> Option<String> {
-        self.pending_premise_delta.clone()
+    /// The premise edits the cached head has not picked up yet, shared memo
+    /// first, each already a line of the tail.
+    pub(crate) fn pending_deltas(&self) -> Vec<String> {
+        [
+            self.pending_shared_delta.clone(),
+            self.pending_companion_delta.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
-    /// Records, or clears, the premise edit the next tail carries.
-    pub(crate) fn set_pending_delta(&mut self, delta: Option<String>) {
-        self.pending_premise_delta = delta;
+    /// Records the edit of the shared premise memo the next tail carries.
+    pub(crate) fn set_pending_shared(&mut self, delta: Option<String>) {
+        self.pending_shared_delta = delta;
     }
 
-    /// The memory ids injected into the last turn of this companion.
+    /// Records the edit of this companion's own premise memo.
+    pub(crate) fn set_pending_companion(&mut self, delta: Option<String>) {
+        self.pending_companion_delta = delta;
+    }
+
+    /// Drops both carried premise edits, which a rebuilt head now holds.
+    pub(crate) fn clear_pending_deltas(&mut self) {
+        self.pending_shared_delta = None;
+        self.pending_companion_delta = None;
+    }
+
+    /// The memory ids injected since the last compaction of this companion.
     pub(crate) fn injected(&self) -> BTreeSet<String> {
-        self.injected_ids.clone()
+        self.injected_ids.iter().cloned().collect()
     }
 
-    /// Remembers which memories the last turn was shown.
-    pub(crate) fn set_injected(&mut self, ids: BTreeSet<String>) {
-        self.injected_ids = ids;
+    /// Remembers the memories this turn was shown, keeping the newest ones.
+    pub(crate) fn add_injected(&mut self, ids: impl IntoIterator<Item = String>) {
+        for id in ids {
+            if !self.injected_ids.contains(&id) {
+                self.injected_ids.push_back(id);
+            }
+        }
+        while self.injected_ids.len() > MAX_INJECTED_IDS {
+            self.injected_ids.pop_front();
+        }
+    }
+
+    /// Forgets the ids a compaction settled, keeping any newer turn's own.
+    pub(crate) fn clear_injected(&mut self, settled: &BTreeSet<String>) {
+        self.injected_ids.retain(|id| !settled.contains(id));
     }
 }
 
@@ -222,12 +262,26 @@ struct PluginState {
 #[derive(Debug, Default)]
 pub struct MemoryPlugin {
     state: Mutex<PluginState>,
+    /// How many times this plugin's own records were erased. A background hook
+    /// that read them before the erase compares this value before writing
+    /// anything back, so an in-flight compaction cannot resurrect erased data.
+    erase_epoch: AtomicU64,
 }
 
 impl MemoryPlugin {
     /// A plugin with no host context yet and the default settings.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How many erases this plugin has answered.
+    pub(crate) fn erase_epoch(&self) -> u64 {
+        self.erase_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Records that the records a background hook may still hold are gone.
+    pub(crate) fn mark_erased(&self) {
+        self.erase_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The host callback surface this plugin was started with.

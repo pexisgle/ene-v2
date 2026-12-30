@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::Result;
 use ene_domain::id::BlobId;
@@ -47,10 +47,15 @@ pub(crate) struct MockHost {
     replies: Mutex<VecDeque<String>>,
     seen: Mutex<Vec<LanguageRequest>>,
     embeddings: Mutex<Vec<EmbeddingRequest>>,
-    during_language: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    during_language: Mutex<Option<DuringCall>>,
     language_down: AtomicBool,
     embedding_down: AtomicBool,
+    erasures: AtomicU64,
 }
+
+/// What a test runs while the next language call is in flight: an edit, an
+/// erase, or anything else the test needs to interleave.
+type DuringCall = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
 
 impl std::fmt::Debug for MockHost {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -76,6 +81,7 @@ impl MockHost {
             during_language: Mutex::new(None),
             language_down: AtomicBool::new(false),
             embedding_down: AtomicBool::new(false),
+            erasures: AtomicU64::new(0),
         }
     }
 
@@ -135,9 +141,19 @@ impl MockHost {
     }
 
     /// Runs `edit` while the next language call is in flight, so a test can let
-    /// the person edit the same record the model is about to rewrite.
-    pub(crate) fn edit_during_next_call(&self, edit: impl FnOnce() + Send + 'static) {
+    /// the person edit the same record the model is about to rewrite, or erase
+    /// everything the reflection was built on.
+    pub(crate) fn edit_during_next_call(
+        &self,
+        edit: impl FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
+    ) {
         *self.during_language.lock() = Some(Box::new(edit));
+    }
+
+    /// Moves the host's own erase counter on, as the kernel does when history is
+    /// erased or a companion is deleted.
+    pub(crate) fn bump_erase_generation(&self) {
+        self.erasures.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Makes every language call fail.
@@ -189,12 +205,16 @@ impl HostContext for MockHost {
         _sink: Option<Arc<dyn LanguageDeltaSink>>,
     ) -> BoxFuture<'_, Result<LanguageResponse>> {
         self.seen.lock().push(request);
-        if let Some(edit) = self.during_language.lock().take() {
-            edit();
-        }
-        let answer = if self.language_down.load(Ordering::SeqCst) {
-            Err(anyhow::anyhow!("the mock model is down"))
-        } else {
+        let edit = self.during_language.lock().take();
+        let down = self.language_down.load(Ordering::SeqCst);
+        Box::pin(async move {
+            // The test's own work happens here, while this "model" is in flight.
+            if let Some(edit) = edit {
+                edit().await;
+            }
+            if down {
+                return Err(anyhow::anyhow!("the mock model is down"));
+            }
             self.replies
                 .lock()
                 .pop_front()
@@ -205,8 +225,7 @@ impl HostContext for MockHost {
                     raw_finish_reason: None,
                 })
                 .ok_or_else(|| anyhow::anyhow!("the mock model has no answer queued"))
-        };
-        Box::pin(async move { answer })
+        })
     }
 
     fn model_embedding(
@@ -297,6 +316,10 @@ impl HostContext for MockHost {
         Box::pin(async move { Ok(hits) })
     }
 
+    fn erase_generation(&self) -> u64 {
+        self.erasures.load(Ordering::SeqCst)
+    }
+
     fn data_dir(&self) -> Option<&Path> {
         Some(&self.dir)
     }
@@ -330,7 +353,7 @@ fn score(text: &str, query: &str) -> Option<f32> {
 /// One started plugin and the host it runs on.
 pub(crate) struct Case {
     pub(crate) host: Arc<MockHost>,
-    pub(crate) plugin: MemoryPlugin,
+    pub(crate) plugin: Arc<MemoryPlugin>,
     dir: tempfile::TempDir,
 }
 
@@ -347,7 +370,11 @@ impl Case {
         let plugin = MemoryPlugin::new();
         let context: Arc<dyn HostContext> = host.clone();
         plugin.initialize(context, settings).await?;
-        Ok(Self { host, plugin, dir })
+        Ok(Self {
+            host,
+            plugin: Arc::new(plugin),
+            dir,
+        })
     }
 
     /// The plugin's own data directory.

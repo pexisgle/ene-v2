@@ -11,7 +11,10 @@
 //!   companion only: the companion id comes from the call, never from the
 //!   arguments, so no prompt can speak for another companion.
 //! - `skill_manage` and `context_memory` belong to the hands, and keep work
-//!   knowledge out of the dialogue prompt.
+//!   knowledge out of the dialogue prompt. `skill_manage` only ever writes the
+//!   companion's own `skills/`: `settings/skills/` holds what the person saved
+//!   from the settings screen, so the hands' tool refuses a name that is already
+//!   there rather than shadowing or deleting it.
 //!
 //! A failure the settings screen can act on answers a typed
 //! [`ActionError`](ene_plugin_abi::actions::ActionError): a stale revision is
@@ -417,9 +420,11 @@ async fn update_premise_item(
     let line = pending_line(label, &record.text);
     match companion {
         Some(companion) => {
-            plugin.update_companion(companion, |state| state.set_pending_delta(Some(line)));
+            plugin.update_companion(companion, |state| state.set_pending_companion(Some(line)));
         }
-        None => plugin.update_every_companion(|state| state.set_pending_delta(Some(line.clone()))),
+        None => {
+            plugin.update_every_companion(|state| state.set_pending_shared(Some(line.clone())));
+        }
     }
     Ok(premise_item_of(request, companion, &record))
 }
@@ -478,7 +483,8 @@ async fn update_growth_item(
     Ok(growth_item(&companion, &record.items[position], &record))
 }
 
-/// Edits one episodic memory, keeping its embedding and its source messages.
+/// Edits one episodic memory, keeping its source messages and, while its text is
+/// unchanged, its embedding.
 async fn update_episodic_item(
     context: &Arc<dyn HostContext>,
     request: &MemoryUpdateRequest,
@@ -496,7 +502,10 @@ async fn update_episodic_item(
     let mut metadata = storage::metadata_of(&document.metadata);
     check_revision(&request.id, metadata.revision, request.base_revision)?;
     if let Some(text) = request.text.as_deref() {
-        document.text = storage::clamp_chars(text, storage::MEMORY_TEXT_BUDGET);
+        let rewritten = storage::clamp_chars(text, storage::MEMORY_TEXT_BUDGET);
+        if rewritten != document.text {
+            reembed(context, &mut document, &rewritten).await;
+        }
     }
     if let Some(importance) = request.importance {
         metadata.importance = importance;
@@ -522,6 +531,23 @@ async fn update_episodic_item(
         .await
         .map_err(internal)?;
     Ok(item)
+}
+
+/// Rewrites a memory's text and takes its vector with it: the stored one
+/// describes words that are no longer there, so it is recomputed, or cleared so
+/// the full-text side ranks the memory instead of a stale vector.
+async fn reembed(context: &Arc<dyn HostContext>, document: &mut IndexDocument, text: &str) {
+    match crate::recall::embed(context, text, EmbeddingPurpose::Document).await {
+        Some((vector, space)) => {
+            document.embedding = Some(vector);
+            document.embedding_space_id = Some(space);
+        }
+        None => {
+            document.embedding = None;
+            document.embedding_space_id = None;
+        }
+    }
+    document.text = text.to_owned();
 }
 
 /// The caller's revision check: a stale one loses to the person's own edit.
@@ -552,14 +578,14 @@ async fn memory_delete(
         // The head may not change before the next compaction, so the tail says
         // the memo is gone until then.
         let line = pending_line("利用者の前提（共通）", "");
-        plugin.update_every_companion(|state| state.set_pending_delta(Some(line.clone())));
+        plugin.update_every_companion(|state| state.set_pending_shared(Some(line.clone())));
         return Ok(());
     }
     if let Some(companion) = id.strip_prefix(storage::PREMISE_COMPANION_PREFIX) {
         context.storage_delete(id).await.map_err(internal)?;
         let companion = CompanionId::from(companion);
         let line = pending_line("この子との前提", "");
-        plugin.update_companion(&companion, |state| state.set_pending_delta(Some(line)));
+        plugin.update_companion(&companion, |state| state.set_pending_companion(Some(line)));
         return Ok(());
     }
     if let Some(rest) = id.strip_prefix(storage::GROWTH_PREFIX) {
@@ -634,11 +660,13 @@ async fn mind_update(
     Ok(updated)
 }
 
-/// One facet an edit named, or the one already there.
+/// One facet an edit named, or the one already there: an empty string clears the
+/// facet, while an absent one preserves it.
 fn pick_text(patch: Option<String>, current: String) -> String {
     match patch {
-        Some(text) if !text.trim().is_empty() => text.trim().to_owned(),
-        _ => current,
+        Some(text) if text.trim().is_empty() => String::new(),
+        Some(text) => text.trim().to_owned(),
+        None => current,
     }
 }
 
@@ -709,7 +737,7 @@ async fn memory_tool(plugin: &MemoryPlugin, call: PluginToolCall) -> Result<Tool
         "update_premise" => {
             update_premise_tool(plugin, &context, &companion, &call.arguments).await
         }
-        "set_importance" => set_importance(&context, &call.arguments).await,
+        "set_importance" => set_importance(&context, &companion, &call.arguments).await,
         other => Ok(error_output(format!("未知の操作です: {other}"))),
     }
 }
@@ -798,6 +826,13 @@ async fn update_premise_tool(
         return Ok(error_output("新しい前提メモの本文がありません。"));
     };
     let shared = argument(args, "scope").as_deref() == Some("shared");
+    // The shared memo is what the companions of this host live by, so the
+    // person's `shared_policy` decides whether a companion may write it at all.
+    if shared && !plugin.settings().shared_policy.shares() {
+        return Ok(error_output(
+            "いまは仲間と共有しない設定なので、共通の前提メモは書き換えられません。",
+        ));
+    }
     let key = if shared {
         storage::PREMISE_SHARED_KEY.to_owned()
     } else {
@@ -817,9 +852,9 @@ async fn update_premise_tool(
     };
     let line = pending_line(label, &record.text);
     if shared {
-        plugin.update_every_companion(|state| state.set_pending_delta(Some(line.clone())));
+        plugin.update_every_companion(|state| state.set_pending_shared(Some(line.clone())));
     } else {
-        plugin.update_companion(companion, |state| state.set_pending_delta(Some(line)));
+        plugin.update_companion(companion, |state| state.set_pending_companion(Some(line)));
     }
     Ok(text_output(
         "前提メモを書き換えました。先頭のメモは次の会話圧縮で入れ替え、いまは今回の末尾で補います。",
@@ -836,8 +871,14 @@ fn pending_line(label: &str, text: &str) -> String {
     }
 }
 
-/// Changes how much one memory matters.
-async fn set_importance(context: &Arc<dyn HostContext>, args: &Value) -> Result<ToolCallOutput> {
+/// Changes how much one memory matters: only a memory the calling companion
+/// owns, or a shared one, since another companion's private memory is not its
+/// to weigh.
+async fn set_importance(
+    context: &Arc<dyn HostContext>,
+    companion: &CompanionId,
+    args: &Value,
+) -> Result<ToolCallOutput> {
     let Some(id) = argument(args, "memory_id") else {
         return Ok(error_output("どの記憶か（memory_id）がありません。"));
     };
@@ -853,6 +894,15 @@ async fn set_importance(context: &Arc<dyn HostContext>, args: &Value) -> Result<
     let Some(document) = storage::get_memory(context, &id).await? else {
         return Ok(error_output("その記憶は見つかりませんでした。"));
     };
+    if document
+        .companion_id
+        .as_ref()
+        .is_some_and(|owner| owner != companion)
+    {
+        return Ok(error_output(
+            "その記憶は別のコンパニオンのものなので、大切さは変えられません。",
+        ));
+    }
     let mut metadata = storage::metadata_of(&document.metadata);
     metadata.importance = importance;
     metadata.updated_at = storage::now_iso8601();
@@ -884,11 +934,18 @@ async fn skill_tool(plugin: &MemoryPlugin, call: PluginToolCall) -> Result<ToolC
     }
 }
 
-/// Creates or overwrites one learned skill.
+/// Creates or overwrites one learned skill, never one of the person's own.
 fn create_skill(dir: &Path, args: &Value) -> Result<ToolCallOutput> {
     let Some(name) = argument(args, "name") else {
         return Ok(error_output("スキルの名前がありません。"));
     };
+    // `settings/skills/` belongs to the person: a companion that wrote the same
+    // name there would only shadow their document.
+    if saved_skill(dir, &name)?.is_some() {
+        return Ok(error_output(
+            "このスキル名は利用者が設定で登録しているため変更できません。",
+        ));
+    }
     let request = SkillSaveRequest {
         name,
         description: argument(args, "description"),
@@ -902,7 +959,7 @@ fn create_skill(dir: &Path, args: &Value) -> Result<ToolCallOutput> {
     )))
 }
 
-/// Rewrites part of one skill's body, in the directory it lives in.
+/// Rewrites part of one learned skill's body.
 fn patch_skill(dir: &Path, args: &Value) -> Result<ToolCallOutput> {
     let Some(name) = argument(args, "name") else {
         return Ok(error_output("スキルの名前がありません。"));
@@ -913,10 +970,14 @@ fn patch_skill(dir: &Path, args: &Value) -> Result<ToolCallOutput> {
             "置き換える今の文（old_text）と、置き換えたあとの文（new_text）が要ります。",
         ));
     };
-    let Some((root, document)) = existing_skill(dir, &name)? else {
-        return Ok(error_output(format!(
-            "スキル `{name}` はまだありません。create で作ってください。"
-        )));
+    let Some(document) = skills::read_from(dir, Root::Conversation, &name)? else {
+        return Ok(error_output(if saved_skill(dir, &name)?.is_some() {
+            format!(
+                "スキル `{name}` は利用者が設定で登録しているため、ここからは直せません。設定画面から編集してください。"
+            )
+        } else {
+            format!("スキル `{name}` はまだありません。create で作ってください。")
+        }));
     };
     if !document.body.contains(&old_text) {
         return Ok(error_output("その文は本文に見つかりませんでした。"));
@@ -927,19 +988,28 @@ fn patch_skill(dir: &Path, args: &Value) -> Result<ToolCallOutput> {
         context: document.context,
         body: document.body.replace(&old_text, &new_text),
     };
-    let saved = skills::save(dir, root, &request)?;
+    let saved = skills::save(dir, Root::Conversation, &request)?;
     Ok(text_output(format!(
         "スキル `{}` を更新しました。",
         saved.name
     )))
 }
 
-/// Deletes one skill from both directories.
+/// Deletes one learned skill, leaving the person's own document standing.
 fn delete_skill(dir: &Path, args: &Value) -> Result<ToolCallOutput> {
     let Some(name) = argument(args, "name") else {
         return Ok(error_output("スキルの名前がありません。"));
     };
-    skills::delete(dir, &name)?;
+    if skills::read_from(dir, Root::Conversation, &name)?.is_none() {
+        return Ok(if saved_skill(dir, &name)?.is_some() {
+            error_output(format!(
+                "スキル `{name}` は利用者が設定で登録しているため、設定画面から削除してください。"
+            ))
+        } else {
+            text_output(format!("スキル `{name}` はまだありません。"))
+        });
+    }
+    skills::delete_from(dir, Root::Conversation, &name)?;
     Ok(text_output(format!("スキル `{name}` を消しました。")))
 }
 
@@ -954,14 +1024,9 @@ fn read_skill(dir: &Path, args: &Value) -> Result<ToolCallOutput> {
     }
 }
 
-/// The document a skill name already has, with the directory it lives in.
-fn existing_skill(dir: &Path, name: &str) -> Result<Option<(Root, SkillDocument)>> {
-    for root in [Root::Conversation, Root::Settings] {
-        if let Some(document) = skills::read_from(dir, root, name)? {
-            return Ok(Some((root, document)));
-        }
-    }
-    Ok(None)
+/// Whether the person saved a skill of this name in `settings/skills/`.
+fn saved_skill(dir: &Path, name: &str) -> Result<Option<SkillDocument>> {
+    skills::read_from(dir, Root::Settings, name)
 }
 
 /// The hands' environment memo tool: about 2,000 characters per work context.

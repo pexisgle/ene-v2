@@ -56,10 +56,12 @@ async fn head(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptCo
     let companion = input.companion_id.clone();
     let static_prefix = static_prefix(plugin, &context, &companion).await?;
     let mut tail = String::new();
-    if let Some(delta) = plugin.companion_state(&companion).pending_delta() {
+    let pending = plugin.companion_state(&companion).pending_deltas();
+    if !pending.is_empty() {
         tail.push_str("## 前提メモの訂正（いまから反映）\n");
-        tail.push_str(&delta);
-        tail.push('\n');
+        for delta in pending {
+            tail.push_str(&delta);
+        }
     }
     if let Some(mind) = storage::load_mind(&context, &companion).await? {
         tail.push_str(&render_mind(&mind));
@@ -74,8 +76,11 @@ async fn head(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptCo
                 tail.push_str(&memory.text);
                 tail.push('\n');
             }
-            let ids = recalled.into_iter().map(|memory| memory.id).collect();
-            plugin.update_companion(&companion, |state| state.set_injected(ids));
+            // The ids accumulate across turns: a compaction settles everything a
+            // range was shown, not only what its last turn happened to recall.
+            plugin.update_companion(&companion, |state| {
+                state.add_injected(recalled.into_iter().map(|memory| memory.id));
+            });
         }
     }
     Ok(PromptContribution {
@@ -175,8 +180,8 @@ fn render_growth(growth: &GrowthRecord) -> String {
     head
 }
 
-/// Rebuilds the cached head after a compaction and drops the carried premise
-/// edit, which the rebuilt head now holds.
+/// Rebuilds the cached head after a compaction and drops both carried premise
+/// edits, which the rebuilt head now holds.
 pub(crate) async fn refresh_after_compaction(
     plugin: &MemoryPlugin,
     context: &Arc<dyn HostContext>,
@@ -185,7 +190,7 @@ pub(crate) async fn refresh_after_compaction(
     let prefix = build_static_prefix(context, companion).await?;
     plugin.update_companion(companion, |state| {
         state.store_prefix(prefix.clone());
-        state.set_pending_delta(None);
+        state.clear_pending_deltas();
     });
     Ok(())
 }

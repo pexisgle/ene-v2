@@ -8,11 +8,17 @@
 //! it applies, in order:
 //!
 //! 1. [`mask`]: blocked-app drops and privacy redaction of secrets,
-//! 2. [`throttle`]: dedup, frequency caps and IANA-timezone quiet hours,
+//! 2. [`throttle`]: dedup, frequency caps and IANA-timezone quiet hours, each
+//!    companion on its own interval and daily budget,
 //! 3. [`triage`]: a bounded, advisory Decision Model call on the
 //!    `attention.triage` slot, which never blocks the watch when the model is
 //!    unassigned, busy or slow, and never sends a `local_only` observation to
 //!    a cloud model.
+//!
+//! A `local_only` observation fails closed: only the text-only summary of a
+//! triage that actually answered may reach the head, so an observation whose
+//! triage was turned off, dropped, timed out or answered nothing is dropped
+//! rather than passing its raw screen and blobs on.
 //!
 //! The hook is `critical: false`: it may drop or annotate proactive stimuli,
 //! but a failure inside it must never take the companion's attention layer
@@ -39,8 +45,8 @@ use serde_json::{Map, Value};
 
 pub use mask::PrivacyMask;
 pub use throttle::{
-    Frequency, ThrottleConfig, ThrottleDecision, ThrottleState, evaluate, is_quiet_hour,
-    local_hour_and_date,
+    Frequency, ThrottleConfig, ThrottleDecision, ThrottleState, ThrottleSubject, evaluate,
+    is_quiet_hour, local_hour_and_date,
 };
 pub use triage::{DEFAULT_TIMEOUT, TRIAGE_SLOT, TriageOutcome, run_triage};
 
@@ -157,14 +163,39 @@ impl PerceptionPlugin {
         evaluate(
             &config.throttle,
             &mut state,
-            stimulus.kind,
-            &key,
-            &now,
-            &timezone,
+            &ThrottleSubject {
+                companion: stimulus.target_companion_id.as_ref(),
+                kind: stimulus.kind,
+                dedup_key: &key,
+                now: &now,
+                timezone: &timezone,
+            },
         )
     }
 
+    /// The Decision Model's verdict, or `Unavailable` when triage is off, the
+    /// kind is never triaged, or the host handed no context to call it with.
+    async fn triage(
+        &self,
+        config: &PerceptionConfig,
+        stimulus: &Stimulus,
+        text: &str,
+    ) -> TriageOutcome {
+        if !config.triage_enabled || !is_triageable(stimulus.kind) {
+            return TriageOutcome::Unavailable;
+        }
+        let Some(context) = self.context() else {
+            return TriageOutcome::Unavailable;
+        };
+        run_triage(&context, stimulus, text, DEFAULT_TIMEOUT).await
+    }
+
     /// Runs the whole masking -> throttle -> triage pipeline for one stimulus.
+    ///
+    /// A `local_only` observation fails closed: it may only travel as the
+    /// text-only summary of a triage that actually answered, so a dropped
+    /// summary, a disabled triage, a quiet hour or an absent model drops the
+    /// stimulus instead of sending the raw screen or its blobs to the head.
     async fn evaluate_stimulus(&self, stimulus: &Stimulus) -> OnStimulusOutput {
         let config = self.config.read().clone();
         let original_text = stimulus.text.as_deref().unwrap_or("");
@@ -176,10 +207,18 @@ impl PerceptionPlugin {
         if let Some(redacted) = config.mask.mask_text(original_text) {
             patch.text = Some(redacted);
         }
-        let effective_text = patch.text.as_deref().unwrap_or(original_text);
+        let effective_text = patch.text.as_deref().unwrap_or(original_text).to_owned();
         if is_proactive(stimulus.kind) {
-            match self.throttle(&config, stimulus, effective_text).await {
+            match self.throttle(&config, stimulus, &effective_text).await {
                 ThrottleDecision::Drop => return OnStimulusOutput::Drop,
+                // Quiet hours keep the head silent, so a local-only observation
+                // has nothing left to travel as and is dropped.
+                ThrottleDecision::QuietHours if stimulus.local_only => {
+                    tracing::debug!(
+                        "ene.perception drops a local-only stimulus instead of tagging it for quiet hours"
+                    );
+                    return OnStimulusOutput::Drop;
+                }
                 ThrottleDecision::QuietHours => {
                     patch
                         .metadata
@@ -190,21 +229,22 @@ impl PerceptionPlugin {
                 ThrottleDecision::Allow => {}
             }
         }
-        if config.triage_enabled
-            && is_triageable(stimulus.kind)
-            && let Some(context) = self.context()
-        {
-            match run_triage(&context, stimulus, effective_text, DEFAULT_TIMEOUT).await {
-                TriageOutcome::Drop => return OnStimulusOutput::Drop,
-                TriageOutcome::Summarize { summary } => {
-                    patch.text = Some(summary);
-                    // A local-only observation keeps only its summary: the raw
-                    // screen images must not keep traveling after it.
-                    patch.drop_blobs = stimulus.local_only;
-                    return finish(patch);
-                }
-                TriageOutcome::Continue | TriageOutcome::Unavailable => {}
+        match self.triage(&config, stimulus, &effective_text).await {
+            TriageOutcome::Drop => return OnStimulusOutput::Drop,
+            TriageOutcome::Summarize { summary } => {
+                patch.text = Some(summary);
+                // A local-only observation keeps only its summary: the raw
+                // screen images must not keep traveling after it.
+                patch.drop_blobs = stimulus.local_only;
+                return finish(patch);
             }
+            TriageOutcome::Continue | TriageOutcome::Unavailable => {}
+        }
+        if stimulus.local_only && is_proactive(stimulus.kind) {
+            tracing::debug!(
+                "ene.perception drops a local-only stimulus that has no triage summary to travel as"
+            );
+            return OnStimulusOutput::Drop;
         }
         finish(patch)
     }

@@ -177,6 +177,15 @@ pub(crate) fn delete(data_dir: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Removes one document from one root, whether or not it was there.
+///
+/// The hands' tool uses this with [`Root::Conversation`] alone: the person's own
+/// `settings/skills/` is deleted from the settings screen, never by a companion.
+pub(crate) fn delete_from(data_dir: &Path, root: Root, name: &str) -> Result<()> {
+    let name = validated_name(name)?;
+    remove_document(data_dir, root, &name)
+}
+
 /// Removes one document from one root, pruning the folder it leaves empty.
 fn remove_document(data_dir: &Path, root: Root, name: &str) -> Result<()> {
     let path = document_path(data_dir, root, name);
@@ -247,11 +256,18 @@ fn split(raw: &str) -> (Option<String>, Option<String>, String) {
 
 /// The frontmatter and body of a `SKILL.md`, when it opens with a fenced
 /// header.
+///
+/// An empty header (`---\n---\n<body>`, from a skill with no description and no
+/// context) closes immediately: reading it as a body instead would carry the two
+/// fences into every later `patch`, and they would pile up on each save.
 fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
     let trimmed = raw.trim_start_matches('\u{feff}');
     let rest = trimmed
         .strip_prefix("---\n")
         .or_else(|| trimmed.strip_prefix("---\r\n"))?;
+    if let Some(body) = empty_frontmatter_body(rest) {
+        return Some(("", body));
+    }
     let end = rest.find("\n---")?;
     let (frontmatter, closing) = rest.split_at(end);
     let body = closing
@@ -259,6 +275,18 @@ fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
         .unwrap_or(closing)
         .trim_start_matches(['\r', '\n']);
     Some((frontmatter, body))
+}
+
+/// The body of a document whose frontmatter block is empty, when it closes right
+/// where it opened.
+fn empty_frontmatter_body(rest: &str) -> Option<&str> {
+    let closing = rest.strip_prefix("---")?;
+    if closing.is_empty() {
+        return Some("");
+    }
+    closing
+        .strip_prefix("\r\n")
+        .or_else(|| closing.strip_prefix('\n'))
 }
 
 /// One frontmatter value: trimmed, with surrounding quotes taken off.
@@ -280,14 +308,23 @@ fn field(value: &str) -> Option<String> {
 }
 
 /// One `SKILL.md`: a short frontmatter over the procedure body.
+///
+/// A document with neither a description nor a context is written as the body
+/// alone: an empty `---\n---\n` header would only be another fence to keep in
+/// step on every later `patch`.
 fn render(description: Option<&str>, context: Option<&str>, body: &str) -> String {
+    let description = description.filter(|text| !text.is_empty());
+    let context = context.map(str::trim).filter(|text| !text.is_empty());
+    if description.is_none() && context.is_none() {
+        return format!("{}\n", body.trim());
+    }
     let mut document = String::from("---\n");
-    if let Some(description) = description.filter(|text| !text.is_empty()) {
+    if let Some(description) = description {
         document.push_str("description: ");
         document.push_str(description);
         document.push('\n');
     }
-    if let Some(context) = context.map(str::trim).filter(|text| !text.is_empty()) {
+    if let Some(context) = context {
         document.push_str("context: ");
         document.push_str(context);
         document.push('\n');
