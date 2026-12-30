@@ -62,7 +62,7 @@ ene のドキュメント全体で共通して使う用語をまとめます。
 
 ### Host プラグイン
 
-`ene-host` の単一プラグイン契約（`ene-plugin-abi`：役割別の `Extension`・`ModelProvider`・`WorkHarness`）に従って、承認・記憶・見守り選別・作業戦略・モデルプロバイダー・ローカル推論・スケジュール・外部連携などを追加・On/Off・差し替えできる拡張モジュールです。独立クレート群（`crates/ene-plugin-*`）として同一プロセス内で動く組み込み Rust プラグイン（単一 `rusqlite` の名前空間付きストレージ・日本語ハイブリッド検索索引・`rig-core`・`BlobStore` を共有）と、再コンパイルなしで追加できる宣言的 `plugin.json` パッケージ（MCP サーバー・外部 ACP エージェント・単発 1 往復 Hook・`SKILL.md`）の二層で構成され、いずれも同じ設定 UI と安全パイプラインで動きます。
+`ene-host` の単一プラグイン契約（`ene-plugin-abi`：役割別の `Extension`・`ModelProvider`・`WorkHarness`）に従って、承認・記憶・見守り選別・作業戦略・モデルプロバイダー・ローカル推論・スケジュール・外部連携などを追加・On/Off・差し替えできる拡張モジュールです。独立クレート群（`plugins/builtin/ene-plugin-*`）として同一プロセス内で動く組み込み Rust プラグイン（単一 `rusqlite` の名前空間付きストレージ・日本語ハイブリッド検索索引・`rig-core`・`BlobStore` を共有）と、再コンパイルなしで追加できる宣言的 `plugin.json` パッケージ（MCP サーバー・外部 ACP エージェント・単発 1 往復 Hook・`SKILL.md`）の二層で構成され、いずれも同じ設定 UI と安全パイプラインで動きます。
 
 ## システム内部の 4 つの役割
 

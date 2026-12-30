@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/*", "crates/*"]
+members = ["apps/*", "crates/*", "plugins/builtin/*"]
 resolver = "3"
 
 [workspace.package]
@@ -52,11 +52,11 @@ ene-client-sdk = { path = "crates/ene-client-sdk" }
 ene-domain = { path = "crates/ene-domain" }
 ene-host-kernel = { path = "crates/ene-host-kernel" }
 ene-plugin-abi = { path = "crates/ene-plugin-abi" }
-ene-plugin-approval = { path = "crates/ene-plugin-approval" }
-ene-plugin-host-tools = { path = "crates/ene-plugin-host-tools" }
-ene-plugin-memory = { path = "crates/ene-plugin-memory" }
-ene-plugin-perception = { path = "crates/ene-plugin-perception" }
-ene-plugin-providers = { path = "crates/ene-plugin-providers" }
+ene-plugin-approval = { path = "plugins/builtin/ene-plugin-approval" }
+ene-plugin-host-tools = { path = "plugins/builtin/ene-plugin-host-tools" }
+ene-plugin-memory = { path = "plugins/builtin/ene-plugin-memory" }
+ene-plugin-perception = { path = "plugins/builtin/ene-plugin-perception" }
+ene-plugin-providers = { path = "plugins/builtin/ene-plugin-providers" }
 ene-protocol = { path = "crates/ene-protocol" }
 ene-store = { path = "crates/ene-store" }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }

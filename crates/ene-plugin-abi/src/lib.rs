@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! The Host plugin contract (`ene-plugin-abi`) built-in Rust plugins
-//! (`crates/ene-plugin-*`) implement in-process.
+//! (`plugins/builtin/ene-plugin-*`) implement in-process.
 //!
 //! - [`descriptor`]: the `PluginDescriptor` every plugin declares.
 //! - [`hooks`]: the input and output types of the standard hooks, one typed

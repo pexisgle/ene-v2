@@ -1,5 +1,5 @@
 //! The host side of the contract: [`HostPlugin`] is what every built-in
-//! Rust plugin (`crates/ene-plugin-*`) implements, [`Extension`] is the hooks,
+//! Rust plugin (`plugins/builtin/ene-plugin-*`) implements, [`Extension`] is the hooks,
 //! tools and actions it offers, [`ModelProvider`] its model connections, and
 //! [`HostContext`] the callback surface the host hands a plugin.
 //!

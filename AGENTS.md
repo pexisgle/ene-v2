@@ -15,7 +15,7 @@ Read README.md and the specifications under docs/ for the area you touch before 
 
 The workspace today:
 
-- New: `apps/ene-host`, `crates/ene-domain`, `crates/ene-protocol`, `crates/ene-plugin-abi`, `crates/ene-store`, `crates/ene-host-kernel`, `crates/ene-plugin-providers`, `crates/ene-plugin-memory`, `crates/ene-plugin-approval`, `crates/ene-plugin-perception`, `crates/ene-plugin-host-tools` and `crates/ene-client-sdk`.
+- New: `apps/ene-host`, `crates/ene-domain`, `crates/ene-protocol`, `crates/ene-plugin-abi`, `crates/ene-store`, `crates/ene-host-kernel`, `crates/ene-client-sdk`, and built-in plugins under `plugins/builtin/` (`ene-plugin-providers`, `ene-plugin-memory`, `ene-plugin-approval`, `ene-plugin-perception`, `ene-plugin-host-tools`).
 - Legacy, outside the workspace: everything under `legacy/`, with its own plugins and packaging.
 - Parked in `legacy/` until a new crate needs them: `legacy/ene-sidecar`, `legacy/ene-workspace`, `legacy/ene-platform-os`, `legacy/ene-vrm-wgpu` and `legacy/plugins/web-search`. Move one back into the workspace in the change that first uses it.
 
@@ -50,7 +50,7 @@ The detailed specs (types, DB columns, states, frames, limits) are a starting po
 
 - Separate `ene-domain` (pure types and invariants), `ene-protocol` (HTTP/OpenAPI + WebSocket DTOs, MCP-aligned `Node` tool schemas), `ene-plugin-abi` (in-process `Extension`, `ModelProvider`, `WorkHarness`, and `HostContext` contracts), `ene-store` (single `rusqlite` DB with 1 Writer + N Readers, Japanese FTS5, and namespaced plugin KV/index) and `ene-host-kernel`.
 - `ene-host-kernel` builds client notifications and snapshots directly as `ene-protocol` types. It holds no HTTP or WebSocket transport.
-- Built-in Host plugins (`crates/ene-plugin-*`, including optional `ene-plugin-local-runtime`) are independent crates that depend only on `ene-plugin-abi`, `ene-workspace`, `ene-sidecar`, and external ecosystem crates (`rig-core`, `rmcp`, `agent-client-protocol`, `wgpu`): never on the kernel, `ene-store` or each other.
+- Built-in Host plugins (`plugins/builtin/ene-plugin-*`, including optional `ene-plugin-local-runtime`) are independent crates that depend only on `ene-plugin-abi`, `ene-workspace`, `ene-sidecar`, and external ecosystem crates (`rig-core`, `rmcp`, `agent-client-protocol`, `wgpu`): never on the kernel, `ene-store` or each other.
 - `ene-client-sdk` depends only on `ene-protocol` (and pure ID/value types from `ene-domain`).
 - Keep window, tray, observation and input code in `ene-platform-os` and at the edge of `apps/ene-desktop`, which bundles local `Node` helpers such as `apps/ene-node-computer-use`.
 
@@ -78,7 +78,7 @@ The detailed specs (types, DB columns, states, frames, limits) are a starting po
 
 **Plugins** ([plugins](docs/design/plugins.md))
 
-- Keep every Host plugin (`crates/ene-plugin-*`, including `ene-plugin-memory`, `ene-plugin-approval`, and `ene-plugin-local-runtime`) independently toggleable and replaceable through `Extension` / `ModelProvider` / `WorkHarness` and `HostContext` (sharing atomic single-`rusqlite` namespaced KV & hybrid search index, `rig-core` native messages, and `BlobStore`), while runtime `plugin.json` packages compose MCP (`mcp_servers`), ACP (`acp_agent`), stateless 1-roundtrip Hooks (`hooks`), and `SKILL.md` (`skills/`). Typed standard resource routes (`/v1/memories`, `/v1/mind`, `/v1/skills`, `/v1/schedules`, `/v1/audit`) dispatch to the active capability-providing plugin (returning a disabled error when turned off).
+- Keep every Host plugin (`plugins/builtin/ene-plugin-*`, including `ene-plugin-memory`, `ene-plugin-approval`, and `ene-plugin-local-runtime`) independently toggleable and replaceable through `Extension` / `ModelProvider` / `WorkHarness` and `HostContext` (sharing atomic single-`rusqlite` namespaced KV & hybrid search index, `rig-core` native messages, and `BlobStore`), while runtime `plugin.json` packages compose MCP (`mcp_servers`), ACP (`acp_agent`), stateless 1-roundtrip Hooks (`hooks`), and `SKILL.md` (`skills/`). Typed standard resource routes (`/v1/memories`, `/v1/mind`, `/v1/skills`, `/v1/schedules`, `/v1/audit`) dispatch to the active capability-providing plugin (returning a disabled error when turned off).
 - `before_tool` hooks only return verdicts (`Allow` / `Ask` / `Deny`). The kernel owns the confirmation card, its storage and the resume.
 - Never turn a plugin off on the person's behalf.
 

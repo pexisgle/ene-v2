@@ -13,7 +13,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 
 | 対象 | 拡張の考え方 |
 | --- | --- |
-| Host（`ene-host`） | 唯一の統一プラグイン基盤（`ene-plugin-abi`）を持つ。標準機能群（承認・記憶/心/成長・見守り選別・作業戦略・クラウドプロバイダー・ローカル推論ランタイム・予定/ホストツール）は独立クレート（`crates/ene-plugin-*`）の **In-Process Rust `HostPlugin`** として同一プロセス内で損失ゼロ連携・個別の On/Off 管理を行い、利用者が再コンパイルなしで実行時に追加する拡張は **標準規格ベースの `plugin.json` パッケージ（MCP・ACP・単発 1 往復 Hook・`SKILL.md`）** で提供する。 |
+| Host（`ene-host`） | 唯一の統一プラグイン基盤（`ene-plugin-abi`）を持つ。標準機能群（承認・記憶/心/成長・見守り選別・作業戦略・クラウドプロバイダー・ローカル推論ランタイム・予定/ホストツール）は独立クレート（`plugins/builtin/ene-plugin-*`）の **In-Process Rust `HostPlugin`** として同一プロセス内で損失ゼロ連携・個別の On/Off 管理を行い、利用者が再コンパイルなしで実行時に追加する拡張は **標準規格ベースの `plugin.json` パッケージ（MCP・ACP・単発 1 往復 Hook・`SKILL.md`）** で提供する。 |
 | Node（プロトコルロール） | プラグイン基盤を持たない。`Node` は MCP（`rmcp`）互換の純粋な通信仕様（型定義とメソッド）であり、端末アプリ（公式デスクトップ等）が複数のローカル `Node` 機能（ワークスペース・画面操作子プロセス・ローカル MCP サーバー等）を束ねて申告することも、別機器の単体 `Node` を追加接続することもできる。 |
 | Presence（各 Client 実装） | 各 Client 実装の自由（Host は一切関知しない）。公式デスクトップ（`apps/ene-desktop`）は、演出と観測の解釈を足せる[端末のプラグイン](client.md#5-3-端末のプラグイン演出と観測の解釈)を持つが、デスクトップアプリ内部に閉じる。 |
 
@@ -219,7 +219,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 
 `deepseek-harness`（Cordis）・`Pi`・`Claude Code` の実績にならい、**ホスト内蔵のモジュール拡張（In-Process Rust `HostPlugin`）** と **再コンパイル不要のユーザー追加パッケージ（`plugin.json`）** を無理な双方向 `stdio` JSON-RPC で混ぜず、それぞれに最適な契約で構成します。
 
-### 5-1. 組み込み Rust プラグイン（独立クレート `crates/ene-plugin-*`）
+### 5-1. 組み込み Rust プラグイン（独立クレート `plugins/builtin/ene-plugin-*`）
 標準のコア周辺機能はそれぞれ独立した Rust クレートとして、[3 つの契約](#役割ごとの-3-つの契約)（`Extension`・`ModelProvider`・`WorkHarness`）のうち必要な trait を実装し、`apps/ene-host` で配線します。ワークスペース内で依存してよいのは `ene-plugin-abi` と汎用インフラ部品（`ene-workspace` / `ene-sidecar`）、および外部標準ライブラリ（`rig-core` / `rmcp` / `agent-client-protocol` / `wgpu` 等）だけです。**カーネル内部・`ene-store`・他のプラグインクレートへの依存は Cargo の依存グラフ（および `cargo deny`）で物理的に禁止**されているため、どのプラグインを Off にしたり別実装へ差し替えたりしても他方が壊れません。また同一プロセス内であるため、`HostContext` 経由で `rig-core` のメッセージ型（推論署名リプレイ対応）と `BlobStore` 画像参照をゼロコピーで扱えます。
 
 | 標準プラグインクレート | 主な役割 |

@@ -47,7 +47,7 @@ ene の目的・設計原則・共通の言葉を押さえたいときは、ま�
 | [作業実行・確認・接続保護の設計](design/work.md) | 並列 `WorkSession`、固定メタツール段階的開示、`inbox`、会話文脈付き 3 段 Auto-First 承認（静的ルール → Auto判断LLM → 頭/本人＋昇格遷移）、アクセス保護境界 |
 | [クライアント・音声・知覚・表現の設計](design/client.md) | `ene-client-sdk`、クロックドリフト補償・ヘッドホン配慮の AEC 付き音声パイプライン、文章単位＋位置比率の音声×`Expression` 同期、公式デスクトップのローカル MCP/Node 束ね設計 |
 | [画面操作の設計](design/computer-use.md) | デスクトップが束ねる MCP 互換の画面操作ヘルパー、前面/背面・ブラウザ・クリップボード・連続操作対応、誤操作防止ガードと緊急停止 |
-| [ローカル推論ランタイム](design/local-models.md) | 標準プラグイン `crates/ene-plugin-local-runtime`（`llama-server` 等の直接子プロセス管理、`wgpu` による GPU 検出）、カタログ検証導入と任意カスタム GGUF 対応、資源予算 |
+| [ローカル推論ランタイム](design/local-models.md) | 標準プラグイン `plugins/builtin/ene-plugin-local-runtime`（`llama-server` 等の直接子プロセス管理、`wgpu` による GPU 検出）、カタログ検証導入と任意カスタム GGUF 対応、資源予算 |
 | [モデルとプロバイダー](design/models.md) | 基本 4 モダリティとプラグイン宣言モデル用途、設定 3 層、プロバイダーのプラグイン化、`rig-core` ネイティブ型による推論署名リプレイと画像 `Blob` 連携 |
 
 ## 調査資料

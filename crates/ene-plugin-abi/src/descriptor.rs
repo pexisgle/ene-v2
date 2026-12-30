@@ -1,6 +1,6 @@
 //! The single `PluginDescriptor` every Host plugin declares at startup.
 //!
-//! A built-in plugin (`crates/ene-plugin-*`) builds its descriptor in code
+//! A built-in plugin (`plugins/builtin/ene-plugin-*`) builds its descriptor in code
 //! and is wired in-process by `apps/ene-host` ([plugins](docs/design/plugins.md)
 //! 5-2).
 

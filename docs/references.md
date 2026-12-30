@@ -8,7 +8,7 @@
 <a id="alpha-rig"></a>
 ### ホストカーネルとプラグイン境界（`ene-host-kernel` ＋ `ene-plugin-abi`）
 
-初期検討では `rig-ecs` への全面委譲や、すべての内部プラグインを双方向 `stdio` JSON-RPC sidecar と同一のシリアライズ DTO 境界に閉じ込める案も比較しました。しかし `deepseek-harness`（Cordis）・`Pi`・`OpenCode`・`Claude Code` の実績ある構造にならい、コンパニオンごとの常駐ループを持つ最小マイクロカーネル（`ene-host-kernel`）の上に、**「同一プロセス内の役割別型付きプラグイン（`Extension` / `ModelProvider` / `WorkHarness` を実装する個別クレート `crates/ene-plugin-*`）」と「標準規格ベースの外部 `plugin.json` パッケージ（MCP・ACP・単発 1 往復 Hook・`SKILL.md`）」を明確に分ける二層設計**を採用します。
+初期検討では `rig-ecs` への全面委譲や、すべての内部プラグインを双方向 `stdio` JSON-RPC sidecar と同一のシリアライズ DTO 境界に閉じ込める案も比較しました。しかし `deepseek-harness`（Cordis）・`Pi`・`OpenCode`・`Claude Code` の実績ある構造にならい、コンパニオンごとの常駐ループを持つ最小マイクロカーネル（`ene-host-kernel`）の上に、**「同一プロセス内の役割別型付きプラグイン（`Extension` / `ModelProvider` / `WorkHarness` を実装する個別クレート `plugins/builtin/ene-plugin-*`）」と「標準規格ベースの外部 `plugin.json` パッケージ（MCP・ACP・単発 1 往復 Hook・`SKILL.md`）」を明確に分ける二層設計**を採用します。
 これにより、コアを最小核に保ったまま、組み込みプラグイン（承認・記憶・見守り選別・作業戦略・クラウドプロバイダー・ローカル推論ランタイム・ホストツール）は `HostContext` 越しに単一 `rusqlite` の名前空間ストレージ／日本語ハイブリッド検索索引・`rig-core` ネイティブ型・`BlobStore` を損失ゼロかつ原子的なトランザクションで共有でき、実行時に利用者が追加する拡張も独自 RPC を学ばずに MCP・ACP・1 往復 Hook で完結します。接続・状態同期・停止制御は [全体アーキテクチャ](architecture.md) と [ホスト API](api.md) に定めます。
 
 <a id="alpha-mind"></a>

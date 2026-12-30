@@ -74,7 +74,7 @@ ene は `Codex` や `Claude Code` のような開発者向けのコード実装�
 
 ### 原則 4：Host へのプラグイン集約と二層拡張（役割別 In-Process 契約 ＋ 標準規格 `plugin.json`）
 - 拡張基盤（`ene-plugin-abi`）は Host のみに置き、`Node` にプラグイン基盤を強制しません（公式デスクトップ固有の演出・観測解釈はクライアント内部に閉じます）。
-- 記憶・心・承認・見守り/イベント選別・作業戦略・モデルプロバイダー・ローカル推論管理・予定は、役割ごとの 3 契約（`Extension`・`ModelProvider`・`WorkHarness`）のうち必要なものだけを実装する独立 Rust クレート（`crates/ene-plugin-*`）として分離・On/Off 可能にします。同一プロセス内で `HostContext` 越しに単一 `rusqlite` の名前空間付きストレージ／日本語ハイブリッド検索索引・`rig-core` ネイティブ型・`BlobStore` を損失ゼロで共有し、履歴消去の完全なトランザクション原子性を保証します。
+- 記憶・心・承認・見守り/イベント選別・作業戦略・モデルプロバイダー・ローカル推論管理・予定は、役割ごとの 3 契約（`Extension`・`ModelProvider`・`WorkHarness`）のうち必要なものだけを実装する独立 Rust クレート（`plugins/builtin/ene-plugin-*`）として分離・On/Off 可能にします。同一プロセス内で `HostContext` 越しに単一 `rusqlite` の名前空間付きストレージ／日本語ハイブリッド検索索引・`rig-core` ネイティブ型・`BlobStore` を損失ゼロで共有し、履歴消去の完全なトランザクション原子性を保証します。
 - 利用者が再コンパイルなしで追加する実行時プラグイン（`plugin.json` パッケージ）は、独自の双方向 `stdio` JSON-RPC を作らず、業界標準の **MCP（`mcp_servers`）・ACP（`acp_agent`）・コールバック不要の単発 1 往復 Hook（`hooks`）・スキル手順書（`SKILL.md`）** の組み合わせに統一します（独自推論サーバーは互換 HTTP 接続で追加します）。
 
 ### 原則 5：複数キャラ同席時の事前ルーティングと掛け合いリレー
