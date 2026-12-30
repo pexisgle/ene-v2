@@ -504,6 +504,175 @@ async fn a_mind_facet_cleared_with_an_empty_value_goes_away() -> anyhow::Result<
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn memory_list_reads_every_memory_past_the_first_page() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    // More memories than one page of the index holds, written straight into the
+    // index so the test costs no model call.
+    for index in 0..250 {
+        case.host.seed_memory(
+            &format!("memory-{index:03}"),
+            Some("ene"),
+            &format!("思い出{index}"),
+            json!({ "importance": 5.0, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z" }),
+        );
+    }
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = case
+            .action(
+                "memory.list",
+                json!({ "kind": "episodic", "limit": 100, "cursor": cursor.clone() }),
+            )
+            .await?;
+        for item in page["items"].as_array().expect("items") {
+            seen.push(item["id"].as_str().expect("an id").to_owned());
+        }
+        match page["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        250,
+        "every memory is listed, whatever the index page size"
+    );
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 250, "and no memory is listed twice");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_premise_that_does_not_fit_is_refused_with_its_limit_instead_of_cut() -> anyhow::Result<()>
+{
+    let case = Case::new().await?;
+    case.action(
+        "memory.update",
+        json!({ "id": "premise/companion/ene", "text": "呼び方は「ぺき」" }),
+    )
+    .await?;
+    let too_long = "星の写真を撮るのが好きで、".repeat(200);
+
+    let error = case
+        .action_error(
+            "memory.update",
+            json!({ "id": "premise/companion/ene", "text": too_long, "base_revision": 1 }),
+        )
+        .await;
+    match error {
+        ActionError::InvalidInput { field, message } => {
+            assert_eq!(field.as_deref(), Some("text"));
+            assert!(message.contains("1500"), "{message}");
+        }
+        other => panic!("expected an input error, got {other:?}"),
+    }
+    assert_eq!(
+        case.host.kv("premise/companion/ene").expect("the memo")["text"],
+        json!("呼び方は「ぺき」"),
+        "and the memo is left exactly as it was"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_addition_that_would_overflow_a_context_memo_answers_its_text_and_limit()
+-> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let first = "このリポジトリは just test で検証する。".repeat(75);
+    let written = case
+        .tool(
+            Some("ene"),
+            "context_memory",
+            json!({ "action": "add", "scope": "C:/work/ene", "text": first }),
+        )
+        .await;
+    assert!(!written.is_error, "{}", written.text);
+
+    let overflow = case
+        .tool(
+            Some("ene"),
+            "context_memory",
+            json!({ "action": "add", "scope": "C:/work/ene", "text": "あ".repeat(600) }),
+        )
+        .await;
+    assert!(overflow.is_error, "{}", overflow.text);
+    assert!(
+        overflow.text.contains("2000"),
+        "the answer names the limit: {}",
+        overflow.text
+    );
+    assert!(
+        overflow.text.contains(&first),
+        "and holds the current text to rewrite: {}",
+        overflow.text
+    );
+    assert!(
+        overflow.text.contains("replace"),
+        "and says how to replace all of it: {}",
+        overflow.text
+    );
+
+    // The whole text can then be replaced in one call.
+    let stored = case.host.kv("context/C:/work/ene").expect("the memo");
+    let replaced = case
+        .tool(
+            Some("ene"),
+            "context_memory",
+            json!({
+                "action": "replace",
+                "scope": "C:/work/ene",
+                "old_text": stored["text"].as_str().expect("the text"),
+                "new_text": "このリポジトリは just test で検証する"
+            }),
+        )
+        .await;
+    assert!(!replaced.is_error, "{}", replaced.text);
+    assert_eq!(
+        case.host.kv("context/C:/work/ene").expect("the memo")["text"],
+        json!("このリポジトリは just test で検証する")
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_premise_note_too_long_for_the_memory_tool_is_refused_with_its_text() -> anyhow::Result<()>
+{
+    let case = Case::new().await?;
+    case.tool(
+        Some("ene"),
+        "memory",
+        json!({ "action": "update_premise", "text": "呼び方は「ぺき」", "scope": "companion" }),
+    )
+    .await;
+    let overflow = case
+        .tool(
+            Some("ene"),
+            "memory",
+            json!({
+                "action": "update_premise",
+                "text": "星の写真を撮るのが好きで、".repeat(200),
+                "scope": "companion"
+            }),
+        )
+        .await;
+    assert!(overflow.is_error, "{}", overflow.text);
+    assert!(overflow.text.contains("1500"), "{}", overflow.text);
+    assert!(
+        overflow.text.contains("呼び方は「ぺき」"),
+        "the current memo is handed back to rewrite: {}",
+        overflow.text
+    );
+    assert_eq!(
+        case.host.kv("premise/companion/ene").expect("the memo")["text"],
+        json!("呼び方は「ぺき」")
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn update_premise_cannot_write_the_shared_memo_when_sharing_is_off() -> anyhow::Result<()> {
     let case = Case::with_settings(Map::from_iter([(
         "shared_policy".to_owned(),
@@ -534,5 +703,78 @@ async fn update_premise_cannot_write_the_shared_memo_when_sharing_is_off() -> an
         .await;
     assert!(!own.is_error, "{}", own.text);
     assert!(case.host.kv("premise/companion/ene").is_some());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_premise_edit_that_loses_a_write_landing_under_it_answers_changed_elsewhere()
+-> anyhow::Result<()> {
+    let case = Case::new().await?;
+    case.action(
+        "memory.update",
+        json!({ "id": "premise/companion/ene", "text": "呼び方は「ぺき」" }),
+    )
+    .await?;
+    let host = case.host.clone();
+    // A compaction settles the same memo between the read and the write.
+    case.host.edit_before_compare_and_set(move || {
+        host.put_kv(
+            "premise/companion/ene",
+            json!({
+                "text": "呼び方は「ぺきさん」",
+                "updated_at": "2026-01-05T00:00:00Z",
+                "revision": 2
+            }),
+        );
+        Box::pin(async {})
+    });
+
+    let error = case
+        .action_error(
+            "memory.update",
+            json!({
+                "id": "premise/companion/ene",
+                "text": "呼び方は「ぺき様」",
+                "base_revision": 1
+            }),
+        )
+        .await;
+    assert!(
+        matches!(error, ActionError::ChangedElsewhere(_)),
+        "the screen is told to read again instead of overwriting: {error:?}"
+    );
+    let stored = case.host.kv("premise/companion/ene").expect("the memo");
+    assert_eq!(
+        stored["text"],
+        json!("呼び方は「ぺきさん」"),
+        "the write that landed stands"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_work_memo_another_session_extends_keeps_both_additions() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let host = case.host.clone();
+    // Another work session adds its own line between the read and the write.
+    case.host.edit_before_compare_and_set(move || {
+        host.put_kv(
+            "context/repo",
+            json!({ "text": "ビルドは just build", "updated_at": "2026-01-05T00:00:00Z" }),
+        );
+        Box::pin(async {})
+    });
+    let add = json!({ "action": "add", "scope": "repo", "text": "テストは just test" });
+
+    let refused = case.tool(Some("ene"), "context_memory", add.clone()).await;
+    assert!(refused.is_error, "the hands are told to read again");
+    let again = case.tool(Some("ene"), "context_memory", add).await;
+
+    assert!(!again.is_error, "{}", again.text);
+    let stored = case.host.kv("context/repo").expect("the memo");
+    assert_eq!(
+        stored["text"],
+        json!("ビルドは just build\nテストは just test")
+    );
     Ok(())
 }

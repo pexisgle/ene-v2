@@ -16,6 +16,11 @@
 //!   from the settings screen, so the hands' tool refuses a name that is already
 //!   there rather than shadowing or deleting it.
 //!
+//! A premise or work context memo is never cut short with an ellipsis: half a
+//! memo reads as a wrong fact. An addition that would not fit answers a tool
+//! error holding the current text and the limit, and asks for the whole text to be
+//! rewritten instead.
+//!
 //! A failure the settings screen can act on answers a typed
 //! [`ActionError`](ene_plugin_abi::actions::ActionError): a stale revision is
 //! `ChangedElsewhere`, a missing item is `NotFound`, and a bad value names its
@@ -38,9 +43,11 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::MemoryPlugin;
 use crate::skills::{self, Root};
-use crate::storage::{self, ContextMemoryRecord, GrowthItem, MemoryMetadata, PremiseRecord};
+use crate::storage::{
+    self, ContextMemoryRecord, GrowthItem, GrowthRecord, MemoryMetadata, MindRecord, PremiseRecord,
+};
+use crate::{MemoryPlugin, pending_line};
 
 /// The name of the head's memory tool.
 const MEMORY_TOOL: &str = "memory";
@@ -148,9 +155,9 @@ async fn memory_list(
         .query
         .as_deref()
         .map(str::trim)
-        .filter(|q| !q.is_empty())
+        .filter(|query| !query.is_empty())
     {
-        items.retain(|item| item.kind == MemoryKind::Episodic || item.text.contains(query));
+        items.retain(|item| item.text.contains(query));
     }
     items.sort_by(|left, right| {
         right
@@ -197,20 +204,15 @@ async fn collect_items(
 
 /// The episodic memories the request asks for.
 ///
-/// The whole screen's worth is read, not one page: paging happens over the
-/// merged kinds, so a page size would otherwise cut the list behind the cursor.
+/// Every memory is read, page after page of the index: paging happens over the
+/// merged kinds, so a cut here would silently hide memories behind the cursor.
 async fn episodic_items(
     context: &Arc<dyn HostContext>,
     request: &MemoryListRequest,
 ) -> std::result::Result<Vec<MemoryItem>, ActionError> {
-    let hits = storage::list_memories(
-        context,
-        request.companion_id.as_ref(),
-        request.query.clone(),
-        MAX_PAGE as usize,
-    )
-    .await
-    .map_err(internal)?;
+    let hits = storage::all_memories(context, request.companion_id.as_ref())
+        .await
+        .map_err(internal)?;
     Ok(hits.into_iter().map(episodic_item).collect())
 }
 
@@ -243,17 +245,27 @@ async fn premise_item(
     if record.text.trim().is_empty() && record.revision == 0 {
         return Ok(None);
     }
-    Ok(Some(MemoryItem {
-        id: key.to_owned(),
+    Ok(Some(premise_item_of(key, kind, companion, &record)))
+}
+
+/// The item one premise memo answers with.
+fn premise_item_of(
+    id: &str,
+    kind: MemoryKind,
+    companion: Option<&CompanionId>,
+    record: &PremiseRecord,
+) -> MemoryItem {
+    MemoryItem {
+        id: id.to_owned(),
         kind,
         companion_id: companion.cloned(),
-        text: record.text,
+        text: record.text.clone(),
         importance: None,
         source_message_ids: Vec::new(),
         created_at: record.updated_at.clone(),
-        updated_at: record.updated_at,
+        updated_at: record.updated_at.clone(),
         revision: record.revision,
-    }))
+    }
 }
 
 /// Every companion premise memo the request asks for.
@@ -399,17 +411,55 @@ async fn update_premise_item(
         .await
         .map_err(internal)?;
     check_revision(&request.id, current.revision, request.base_revision)?;
-    let text = request.text.as_deref().map_or(current.text, |text| {
-        storage::clamp_chars(text, storage::PREMISE_BUDGET)
-    });
+    let text = match request.text.as_deref() {
+        Some(text) => {
+            // A premise memo is never cut to fit: the screen is asked for the
+            // whole text it wants instead.
+            if !storage::fits(text, storage::PREMISE_BUDGET) {
+                return Err(ActionError::invalid(
+                    "text",
+                    format!(
+                        "a premise memo holds at most {} characters: {}",
+                        storage::PREMISE_BUDGET,
+                        storage::char_count(text)
+                    ),
+                ));
+            }
+            text.trim().to_owned()
+        }
+        None => current.text.clone(),
+    };
+    let revision = current.revision;
+    let now = storage::now_iso8601();
+    // Written where the memo stands now, so a compaction that settled it in the
+    // meantime is not overwritten by the screen's older copy.
+    let changed = storage::change::<PremiseRecord>(context, &request.id, |held| {
+        let held = held.cloned().unwrap_or_default();
+        if held.revision != revision {
+            return None;
+        }
+        Some(PremiseRecord {
+            text: text.clone(),
+            updated_at: now.clone(),
+            revision: revision.saturating_add(1),
+        })
+    })
+    .await
+    .map_err(internal)?;
+    let written = match changed {
+        storage::Change::Written => current.revision.saturating_add(1),
+        storage::Change::Unchanged | storage::Change::Contended => {
+            return Err(ActionError::changed_elsewhere(format!(
+                "`{}` changed while it was being saved",
+                request.id
+            )));
+        }
+    };
     let record = PremiseRecord {
         text,
-        updated_at: storage::now_iso8601(),
-        revision: current.revision.saturating_add(1),
+        updated_at: now,
+        revision: written,
     };
-    storage::save_premise(context, &request.id, &record)
-        .await
-        .map_err(internal)?;
     // The cached head is left exactly as it was: the corrected memo rides in the
     // tail until the next compaction rebuilds the head from this record.
     let label = if companion.is_some() {
@@ -426,30 +476,12 @@ async fn update_premise_item(
             plugin.update_every_companion(|state| state.set_pending_shared(Some(line.clone())));
         }
     }
-    Ok(premise_item_of(request, companion, &record))
-}
-
-/// The item one edited premise memo answers with.
-fn premise_item_of(
-    request: &MemoryUpdateRequest,
-    companion: Option<&CompanionId>,
-    record: &PremiseRecord,
-) -> MemoryItem {
-    MemoryItem {
-        id: request.id.clone(),
-        kind: if companion.is_some() {
-            MemoryKind::PremiseCompanion
-        } else {
-            MemoryKind::PremiseShared
-        },
-        companion_id: companion.cloned(),
-        text: record.text.clone(),
-        importance: None,
-        source_message_ids: Vec::new(),
-        created_at: record.updated_at.clone(),
-        updated_at: record.updated_at.clone(),
-        revision: record.revision,
-    }
+    let kind = if companion.is_some() {
+        MemoryKind::PremiseCompanion
+    } else {
+        MemoryKind::PremiseShared
+    };
+    Ok(premise_item_of(&request.id, kind, companion, &record))
 }
 
 /// Edits one `Growth` tendency, named `growth/{companion}/{item}`.
@@ -461,26 +493,62 @@ async fn update_growth_item(
     let missing = || ActionError::not_found(format!("no growth item `{}`", request.id));
     let (companion, item_id) = rest.split_once('/').ok_or_else(missing)?;
     let companion = CompanionId::from(companion);
-    let mut record = storage::load_growth(context, &companion)
+    let record = storage::load_growth(context, &companion)
         .await
         .map_err(internal)?;
     check_revision(&request.id, record.revision, request.base_revision)?;
-    let position = record
-        .items
-        .iter()
-        .position(|item| item.id == item_id)
-        .ok_or_else(missing)?;
-    if let Some(text) = request.text.as_deref() {
-        record.items[position].text = storage::clamp_chars(text, storage::PREMISE_BUDGET);
+    if !record.items.iter().any(|item| item.id == item_id) {
+        return Err(missing());
     }
+    if let Some(text) = request.text.as_deref()
+        && !storage::fits(text, storage::PREMISE_BUDGET)
+    {
+        return Err(ActionError::invalid(
+            "text",
+            format!(
+                "a growth tendency holds at most {} characters: {}",
+                storage::PREMISE_BUDGET,
+                storage::char_count(text)
+            ),
+        ));
+    }
+    let revision = record.revision;
+    let text = request.text.as_deref().map(|text| text.trim().to_owned());
     let now = storage::now_iso8601();
-    record.items[position].updated_at = now.clone();
-    record.updated_at = now;
-    record.revision = record.revision.saturating_add(1);
-    storage::save_growth(context, &companion, &record)
+    let mut stored: Option<GrowthRecord> = None;
+    // Written where the tendency stands now, so a compaction that settled it in
+    // the meantime is not overwritten by the screen's older copy.
+    let changed =
+        storage::change::<GrowthRecord>(context, &storage::growth_key(&companion), |held| {
+            let mut held = held.cloned().unwrap_or_default();
+            if held.revision != revision {
+                return None;
+            }
+            let position = held.items.iter().position(|item| item.id == item_id)?;
+            if let Some(text) = text.as_deref() {
+                held.items[position].text = text.to_owned();
+            }
+            held.items[position].updated_at = now.clone();
+            held.updated_at = now.clone();
+            held.revision = held.revision.saturating_add(1);
+            stored = Some(held.clone());
+            Some(held)
+        })
         .await
         .map_err(internal)?;
-    Ok(growth_item(&companion, &record.items[position], &record))
+    if changed != storage::Change::Written {
+        return Err(ActionError::changed_elsewhere(format!(
+            "`{}` changed while it was being saved",
+            request.id
+        )));
+    }
+    let record = stored.ok_or_else(|| internal("a growth write answered without a record"))?;
+    let item = record
+        .items
+        .iter()
+        .find(|item| item.id == item_id)
+        .ok_or_else(missing)?;
+    Ok(growth_item(&companion, item, &record))
 }
 
 /// Edits one episodic memory, keeping its source messages and, while its text is
@@ -603,61 +671,100 @@ async fn remove_growth_item(
         return Ok(());
     };
     let companion = CompanionId::from(companion);
-    let mut record = storage::load_growth(context, &companion)
+    let changed =
+        storage::change::<GrowthRecord>(context, &storage::growth_key(&companion), |held| {
+            let mut held = held.cloned().unwrap_or_default();
+            let before = held.items.len();
+            held.items.retain(|item| item.id != item_id);
+            if held.items.len() == before {
+                return None;
+            }
+            held.revision = held.revision.saturating_add(1);
+            held.updated_at = storage::now_iso8601();
+            Some(held)
+        })
         .await
         .map_err(internal)?;
-    let before = record.items.len();
-    record.items.retain(|item| item.id != item_id);
-    if record.items.len() == before {
-        return Ok(());
+    // A tendency already gone, or never there, is what the screen wanted.
+    match changed {
+        storage::Change::Written | storage::Change::Unchanged => Ok(()),
+        storage::Change::Contended => {
+            let id = format!("{}{companion}/{item_id}", storage::GROWTH_PREFIX);
+            Err(ActionError::changed_elsewhere(format!(
+                "`{id}` changed while it was being saved"
+            )))
+        }
     }
-    record.revision = record.revision.saturating_add(1);
-    record.updated_at = storage::now_iso8601();
-    storage::save_growth(context, &companion, &record)
-        .await
-        .map_err(internal)
 }
 
-/// Reads a companion's `Mind` as it reads right now, emotion decay included.
+/// Reads a companion's `Mind` as it reads right now: only what is stored, with an
+/// emotion that has faded left out and never one made up.
 async fn mind_get(
     context: &Arc<dyn HostContext>,
     request: MindGetRequest,
 ) -> std::result::Result<MindState, ActionError> {
-    let state = storage::load_mind(context, &request.companion_id)
+    Ok(storage::load_mind_view(context, &request.companion_id)
         .await
         .map_err(internal)?
-        .unwrap_or_else(|| storage::empty_mind(&request.companion_id));
-    Ok(crate::recall::decayed_mind(&state))
+        .unwrap_or_else(|| storage::empty_mind(&request.companion_id)))
 }
 
 /// Writes a companion's `Mind`, refused when the caller read a stale revision.
+///
+/// A facet the request leaves out stays as it is, and an empty one clears it. The
+/// emotion keeps its own stamp: saving the page without touching the emotion
+/// neither revives one that has faded nor restarts its clock.
 async fn mind_update(
     context: &Arc<dyn HostContext>,
     request: MindUpdateRequest,
 ) -> std::result::Result<MindState, ActionError> {
-    let current = storage::load_mind(context, &request.companion_id)
-        .await
-        .map_err(internal)?
-        .unwrap_or_else(|| storage::empty_mind(&request.companion_id));
-    if request.base_revision != current.revision {
+    let companion = request.companion_id.clone();
+    let key = storage::mind_key(&companion);
+    let mut stale = None;
+    let now = storage::now_iso8601();
+    let written = storage::change::<MindRecord>(context, &key, |current| {
+        let base = current.map_or_else(
+            || storage::empty_mind(&companion),
+            |record| record.state.clone(),
+        );
+        if base.revision != request.base_revision {
+            stale = Some(base.revision);
+            return None;
+        }
+        let emotion = pick_text(request.emotion.clone(), base.emotion.clone());
+        let state = MindState {
+            companion_id: companion.clone(),
+            emotion: emotion.clone(),
+            relationship: pick_text(request.relationship.clone(), base.relationship.clone()),
+            tendency: pick_text(request.tendency.clone(), base.tendency.clone()),
+            interest: pick_text(request.interest.clone(), base.interest.clone()),
+            revision: base.revision.saturating_add(1),
+            updated_at: now.clone(),
+        };
+        let mut record = MindRecord::new(state);
+        if emotion == base.emotion {
+            record.emotion_at =
+                current.map_or_default(|previous| previous.emotion_stamp().to_owned());
+        }
+        Some(record)
+    })
+    .await
+    .map_err(internal)?;
+    if let Some(revision) = stale {
         return Err(ActionError::changed_elsewhere(format!(
-            "the mind of `{}` is at revision {}, not {}",
-            request.companion_id, current.revision, request.base_revision
+            "the mind of `{companion}` is at revision {revision}, not {}",
+            request.base_revision
         )));
     }
-    let updated = MindState {
-        companion_id: request.companion_id,
-        emotion: pick_text(request.emotion, current.emotion),
-        relationship: pick_text(request.relationship, current.relationship),
-        tendency: pick_text(request.tendency, current.tendency),
-        interest: pick_text(request.interest, current.interest),
-        revision: current.revision.saturating_add(1),
-        updated_at: storage::now_iso8601(),
-    };
-    storage::save_mind(context, &updated.companion_id, &updated)
+    if written != storage::Change::Written {
+        return Err(ActionError::changed_elsewhere(format!(
+            "the mind of `{companion}` kept changing while it was written"
+        )));
+    }
+    Ok(storage::load_mind_view(context, &companion)
         .await
-        .map_err(internal)?;
-    Ok(updated)
+        .map_err(internal)?
+        .unwrap_or_else(|| storage::empty_mind(&companion)))
 }
 
 /// One facet an edit named, or the one already there: an empty string clears the
@@ -823,7 +930,7 @@ async fn update_premise_tool(
     args: &Value,
 ) -> Result<ToolCallOutput> {
     let Some(text) = argument(args, "text") else {
-        return Ok(error_output("新しい前提メモの本文がありません。"));
+        return Ok(error_output("新しい前提メモの全体（text）がありません。"));
     };
     let shared = argument(args, "scope").as_deref() == Some("shared");
     // The shared memo is what the companions of this host live by, so the
@@ -839,18 +946,35 @@ async fn update_premise_tool(
         storage::premise_companion_key(companion)
     };
     let current = storage::load_premise(context, &key).await?;
-    let record = PremiseRecord {
-        text: storage::clamp_chars(&text, storage::PREMISE_BUDGET),
-        updated_at: storage::now_iso8601(),
-        revision: current.revision.saturating_add(1),
-    };
-    storage::save_premise(context, &key, &record).await?;
+    if !storage::fits(&text, storage::PREMISE_BUDGET) {
+        return Ok(overflow_output(
+            "前提メモ",
+            &current.text,
+            storage::PREMISE_BUDGET,
+            "action: update_premise の text に、全体を書き直した本文",
+        ));
+    }
+    let text = text.trim().to_owned();
+    let now = storage::now_iso8601();
+    let written = storage::change::<PremiseRecord>(context, &key, |held| {
+        Some(PremiseRecord {
+            text: text.clone(),
+            updated_at: now.clone(),
+            revision: held.map_or(0, |held| held.revision).saturating_add(1),
+        })
+    })
+    .await?;
+    if written != storage::Change::Written {
+        return Ok(error_output(
+            "前提メモはほかの書き込みと重なりました。少し置いて、もう一度書き直してください。",
+        ));
+    }
     let label = if shared {
         "利用者の前提（共通）"
     } else {
         "この子との前提"
     };
-    let line = pending_line(label, &record.text);
+    let line = pending_line(label, &text);
     if shared {
         plugin.update_every_companion(|state| state.set_pending_shared(Some(line.clone())));
     } else {
@@ -859,16 +983,6 @@ async fn update_premise_tool(
     Ok(text_output(
         "前提メモを書き換えました。先頭のメモは次の会話圧縮で入れ替え、いまは今回の末尾で補います。",
     ))
-}
-
-/// The line the tail carries for a premise memo the cached head has not picked
-/// up yet, since the head may not change before the next compaction.
-fn pending_line(label: &str, text: &str) -> String {
-    if text.trim().is_empty() {
-        format!("- {label}: （空にしました）\n")
-    } else {
-        format!("- {label}: {}\n", text.trim())
-    }
 }
 
 /// Changes how much one memory matters: only a memory the calling companion
@@ -1029,13 +1143,15 @@ fn saved_skill(dir: &Path, name: &str) -> Result<Option<SkillDocument>> {
     skills::read_from(dir, Root::Settings, name)
 }
 
-/// The hands' environment memo tool: about 2,000 characters per work context.
+/// The hands' environment memo tool: about 2,000 characters per work context,
+/// never cut short.
 async fn context_tool(plugin: &MemoryPlugin, call: PluginToolCall) -> Result<ToolCallOutput> {
     let context = plugin.context()?;
     let args = &call.arguments;
     let action = argument(args, "action").unwrap_or_default();
-    let scope =
-        argument(args, "scope").unwrap_or_else(|| storage::DEFAULT_CONTEXT_SCOPE.to_owned());
+    // One normal form for the scope, so the memo a session is shown is the memo
+    // the hands wrote, whatever separators the two wrote it with.
+    let scope = storage::normalize_scope(&argument(args, "scope").unwrap_or_default());
     let record = storage::load_context_memory(&context, &scope).await?;
     match action.as_str() {
         "get" => Ok(text_output(if record.text.trim().is_empty() {
@@ -1052,7 +1168,15 @@ async fn context_tool(plugin: &MemoryPlugin, call: PluginToolCall) -> Result<Too
             } else {
                 format!("{}\n{text}", record.text.trim_end())
             };
-            save_context(&context, &scope, &combined).await
+            if !storage::fits(&combined, storage::CONTEXT_BUDGET) {
+                return Ok(overflow_output(
+                    "作業先の環境メモ",
+                    &record.text,
+                    storage::CONTEXT_BUDGET,
+                    "action: replace の old_text にいまの本文、new_text に書き直した全体",
+                ));
+            }
+            save_context(&context, &scope, &record.text, &combined).await
         }
         "replace" => {
             let (Some(old_text), Some(new_text)) =
@@ -1066,7 +1190,15 @@ async fn context_tool(plugin: &MemoryPlugin, call: PluginToolCall) -> Result<Too
                 return Ok(error_output("その文は環境メモに見つかりませんでした。"));
             }
             let updated = record.text.replace(&old_text, &new_text);
-            save_context(&context, &scope, &updated).await
+            if !storage::fits(&updated, storage::CONTEXT_BUDGET) {
+                return Ok(overflow_output(
+                    "作業先の環境メモ",
+                    &record.text,
+                    storage::CONTEXT_BUDGET,
+                    "action: replace の old_text にいまの本文、new_text に書き直した全体",
+                ));
+            }
+            save_context(&context, &scope, &record.text, &updated).await
         }
         "remove" => {
             let Some(old_text) = argument(args, "old_text") else {
@@ -1076,26 +1208,49 @@ async fn context_tool(plugin: &MemoryPlugin, call: PluginToolCall) -> Result<Too
                 return Ok(error_output("その文は環境メモに見つかりませんでした。"));
             }
             let updated = record.text.replace(&old_text, "");
-            save_context(&context, &scope, &updated).await
+            save_context(&context, &scope, &record.text, &updated).await
         }
         other => Ok(error_output(format!("未知の操作です: {other}"))),
     }
 }
 
-/// Writes one work context's environment memo, trimmed to its budget.
+/// Writes one work context's environment memo, losing to a write that landed
+/// between the read and this call instead of overwriting it.
 async fn save_context(
     context: &Arc<dyn HostContext>,
     scope: &str,
+    read: &str,
     text: &str,
 ) -> Result<ToolCallOutput> {
-    let record = ContextMemoryRecord {
-        text: storage::clamp_chars(text, storage::CONTEXT_BUDGET),
-        updated_at: storage::now_iso8601(),
-    };
-    storage::save_context_memory(context, scope, &record).await?;
+    let changed =
+        storage::change::<ContextMemoryRecord>(context, &storage::context_key(scope), |held| {
+            if held.map_or("", |held| held.text.as_str()) != read {
+                return None;
+            }
+            Some(ContextMemoryRecord {
+                text: text.trim().to_owned(),
+                updated_at: storage::now_iso8601(),
+            })
+        })
+        .await?;
+    if changed != storage::Change::Written {
+        return Ok(error_output(format!(
+            "作業先の環境メモ（{scope}）はほかの書き込みと重なりました。読み直して、もう一度どうぞ。"
+        )));
+    }
     Ok(text_output(format!(
         "作業先の環境メモ（{scope}）を更新しました。"
     )))
+}
+
+/// The answer an addition that would overflow its memo gets: the whole current
+/// text, the limit, and the call that replaces all of it.
+fn overflow_output(label: &str, current: &str, limit: usize, rewrite_with: &str) -> ToolCallOutput {
+    error_output(format!(
+        "{label}は {limit} 文字までです。途中で切らずに書き直すため、いまの本文を次に示します。\
+全体を {limit} 文字以内に書き直し、{rewrite_with} で置き換えてください。\n---\n{}\n---",
+        current.trim()
+    ))
 }
 
 /// One string argument of a tool call.

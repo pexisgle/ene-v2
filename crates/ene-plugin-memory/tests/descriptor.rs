@@ -36,7 +36,12 @@ fn the_settings_carry_their_documented_defaults() {
         .collect();
     assert_eq!(
         keys,
-        vec!["shared_policy", "recall_limit", "slow_reflection_interval"]
+        vec![
+            "shared_policy",
+            "recall_limit",
+            "slow_reflection_interval",
+            "slow_reflection_days"
+        ]
     );
 
     let policy = &descriptor.settings[0];
@@ -53,6 +58,16 @@ fn the_settings_carry_their_documented_defaults() {
     assert_eq!(descriptor.settings[1].default_value, Some(json!(6)));
     assert_eq!(descriptor.settings[2].kind, SettingType::Number);
     assert_eq!(descriptor.settings[2].default_value, Some(json!(10)));
+    assert_eq!(
+        descriptor.settings[3].kind,
+        SettingType::Number,
+        "Slow Reflection also runs on a clock"
+    );
+    assert_eq!(
+        descriptor.settings[3].default_value,
+        Some(json!(7)),
+        "a week without one runs it again"
+    );
 }
 
 #[test]
@@ -128,7 +143,7 @@ fn every_hook_is_advisory_with_its_documented_timeout() {
         hooks,
         vec![
             (HookEvent::BeforeTurn, false, 100, 5_000),
-            (HookEvent::OnCompact, false, 100, 30_000),
+            (HookEvent::OnCompact, false, 100, 180_000),
             (HookEvent::OnHistoryErased, false, 100, 10_000),
             (HookEvent::OnCompanionDeleted, false, 100, 10_000),
         ]

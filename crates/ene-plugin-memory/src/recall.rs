@@ -7,14 +7,14 @@
 //! new text rides in the tail until the next compaction rebuilds the head.
 //!
 //! The tail (the [`PromptContribution::dynamic_tail`]) holds the pending premise
-//! edit, `Mind` — with its emotion decayed back to calm six hours after it was
-//! last written — and the episodic memories this turn's own words bring back.
+//! edit, `Mind` — with an emotion that has faded left out six hours after it was
+//! written — and the episodic memories this turn's own words bring back.
 //! Injecting a memory does not count as using it: only the reflection's word
 //! does, so `last_accessed_at` stays where it was.
 //!
 //! A work session is built from the tail alone: the hands see the environment
-//! memo and the skill summaries, never the companion's `Growth`, premise, `Mind`
-//! or memories.
+//! memos of the scopes the session acts on and the summaries of the skills that
+//! belong to it, never the companion's `Growth`, premise, `Mind` or memories.
 
 use std::sync::Arc;
 
@@ -29,10 +29,9 @@ use ene_plugin_abi::model::{EmbeddingRequest, EmbeddingResponse};
 use crate::storage::{self, GrowthRecord};
 use crate::{EMBEDDING_SLOT, MemoryPlugin};
 
-/// The emotion a companion comes back to once its `Mind` has settled.
-pub(crate) const NEUTRAL_EMOTION: &str = "落ち着いている";
-/// How long an emotion holds before it decays back to the companion's own calm.
-pub(crate) const EMOTION_DECAY_HOURS: f64 = 6.0;
+/// How long the query embedding may take before recall falls back to the text
+/// side of the index: the person is waiting for an answer, not for a vector.
+const EMBEDDING_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
 /// How long an unrecalled memory takes to look half as recent, in hours.
 const RECENCY_HOURS: f64 = 72.0;
 /// How many more candidates than recalled memories the index is asked for.
@@ -63,12 +62,18 @@ async fn head(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptCo
             tail.push_str(&delta);
         }
     }
-    if let Some(mind) = storage::load_mind(&context, &companion).await? {
+    if let Some(mind) = storage::load_mind_view(&context, &companion).await? {
         tail.push_str(&render_mind(&mind));
     }
-    if let Some(text) = input.user_text.as_deref() {
+    // A turn woken by a schedule, an observation or a work run has no person's
+    // words to go by, so what woke it is the handiest cue.
+    let cue = [input.user_text.as_deref(), input.stimulus_text.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|text| !text.trim().is_empty());
+    if let Some(cue) = cue {
         let recalled =
-            recall_memories(&context, &companion, text, plugin.settings().recall_limit).await;
+            recall_memories(&context, &companion, cue, plugin.settings().recall_limit).await;
         if !recalled.is_empty() {
             tail.push_str("## 思い出したこと\n");
             for memory in &recalled {
@@ -89,18 +94,19 @@ async fn head(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptCo
     })
 }
 
-/// The hands: the work context's environment memo and the skill summaries,
-/// and nothing of the companion's own mind.
+/// The hands: the environment memos of this session's scopes and the skill
+/// summaries, and nothing of the companion's own mind.
 async fn hands(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptContribution> {
     let context = plugin.context()?;
     let mut tail = String::new();
-    let scopes = context_scopes(input);
-    if let Some(memo) = storage::first_context_memory(&context, &scopes).await? {
-        tail.push_str("## 作業先の環境メモ\n");
-        tail.push_str(&memo);
+    for (scope, memo) in storage::context_memories(&context, &input.context_scopes).await? {
+        tail.push_str("## 作業先の環境メモ（");
+        tail.push_str(&scope);
+        tail.push_str("）\n");
+        tail.push_str(memo.trim_end());
         tail.push('\n');
     }
-    let skills = crate::skills::summaries_of(&context)?;
+    let skills = crate::skills::summaries_for(&context, &input.context_scopes)?;
     if !skills.is_empty() {
         tail.push_str("## 使えるスキル（必要なら本文を読む）\n");
         for skill in skills {
@@ -115,16 +121,6 @@ async fn hands(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptC
         static_prefix: None,
         dynamic_tail: non_empty(tail),
     })
-}
-
-/// The environment memos a work session may read, most specific first.
-fn context_scopes(input: &BeforeTurnInput) -> Vec<String> {
-    let mut scopes = Vec::new();
-    if let Some(session) = &input.work_session_id {
-        scopes.push(session.as_str().to_owned());
-    }
-    scopes.push(storage::DEFAULT_CONTEXT_SCOPE.to_owned());
-    scopes
 }
 
 /// The cached head, read from the store only the first time after a compaction,
@@ -167,7 +163,7 @@ async fn build_static_prefix(
 }
 
 /// `Growth` as tendencies noticed so far, never as rules to follow.
-fn render_growth(growth: &GrowthRecord) -> String {
+pub(crate) fn render_growth(growth: &GrowthRecord) -> String {
     if growth.items.is_empty() {
         return String::new();
     }
@@ -195,20 +191,22 @@ pub(crate) async fn refresh_after_compaction(
     Ok(())
 }
 
-/// `Mind` as the prompt shows it, with an emotion older than six hours decayed
-/// back to the companion's own calm. Relationship, tendency and interest do not
-/// fade with time.
-fn render_mind(state: &MindState) -> String {
-    let settled = decayed_mind(state);
-    let mut tail = String::from("## いまの心\n");
+/// `Mind` as the prompt shows it: only the facets that hold anything, and an
+/// emotion only while it has not faded. Nothing is invented for a facet that
+/// decayed — the companion simply reads as its own self again.
+pub(crate) fn render_mind(state: &MindState) -> String {
+    let mut tail = String::new();
     for (label, facet) in [
-        ("感情", &settled.emotion),
-        ("関係", &settled.relationship),
-        ("傾向", &settled.tendency),
-        ("関心", &settled.interest),
+        ("感情", &state.emotion),
+        ("関係", &state.relationship),
+        ("傾向", &state.tendency),
+        ("関心", &state.interest),
     ] {
         let text = facet.trim();
         if !text.is_empty() {
+            if tail.is_empty() {
+                tail.push_str("## いまの心\n");
+            }
             tail.push_str("- ");
             tail.push_str(label);
             tail.push_str(": ");
@@ -217,20 +215,6 @@ fn render_mind(state: &MindState) -> String {
         }
     }
     tail
-}
-
-/// The `Mind` as it reads now: an emotion written more than six hours ago has
-/// decayed to calm, and the three lasting facets stay as they were.
-pub(crate) fn decayed_mind(state: &MindState) -> MindState {
-    if state.updated_at.trim().is_empty()
-        || storage::age_hours(&state.updated_at) < EMOTION_DECAY_HOURS
-    {
-        return state.clone();
-    }
-    MindState {
-        emotion: NEUTRAL_EMOTION.to_owned(),
-        ..state.clone()
-    }
 }
 
 /// One memory brought back by this turn's own words.
@@ -244,10 +228,10 @@ pub(crate) struct Recalled {
 async fn recall_memories(
     context: &Arc<dyn HostContext>,
     companion: &CompanionId,
-    user_text: &str,
+    cue: &str,
     limit: usize,
 ) -> Vec<Recalled> {
-    let query = user_text.trim();
+    let query = cue.trim();
     if query.is_empty() || limit == 0 {
         return Vec::new();
     }
@@ -282,7 +266,7 @@ async fn recall_memories(
 /// One hit's recall weight, when the memory is worth recalling at all.
 fn scored_hit(hit: &IndexHit) -> Option<(f64, Recalled)> {
     let metadata = storage::hit_metadata(hit);
-    if metadata.importance < storage::MIN_RECALL_IMPORTANCE {
+    if metadata.importance < storage::MIN_RECALL_IMPORTANCE || metadata.replaced {
         return None;
     }
     let relevance = f64::from(hit.score).clamp(0.0, 1.0);
@@ -310,10 +294,29 @@ fn decay(importance: f64, age_hours: f64) -> f64 {
     0.5_f64.powf(age_hours / half_life)
 }
 
-/// The query embedding, or `None` when no embedding model answers: memory
-/// recall then simply falls back to the full-text side.
+/// The query embedding, or `None` when the model answers nothing within
+/// [`EMBEDDING_TIMEOUT`]: recall then falls back to the full-text side.
 async fn query_embedding(context: &Arc<dyn HostContext>, text: &str) -> Option<(Vec<f32>, String)> {
-    embed(context, text, EmbeddingPurpose::Query).await
+    let request = EmbeddingRequest {
+        model: EMBEDDING_SLOT.to_owned(),
+        input: vec![text.to_owned()],
+        purpose: EmbeddingPurpose::Query,
+        priority: ModelPriority::Interactive,
+        local_only: false,
+    };
+    let Ok(answer) =
+        tokio::time::timeout(EMBEDDING_TIMEOUT, context.model_embedding(request)).await
+    else {
+        tracing::debug!("ene.memory recalls by text while the embedding model is slow");
+        return None;
+    };
+    match answer {
+        Ok(response) => first_vector(response),
+        Err(error) => {
+            tracing::debug!(%error, "ene.memory carries on without an embedding");
+            None
+        }
+    }
 }
 
 /// One text's embedding through the declared slot, or `None` when no embedding

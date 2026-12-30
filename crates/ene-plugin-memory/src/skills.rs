@@ -18,10 +18,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 use ene_domain::id::validate_slug;
 use ene_plugin_abi::actions::{SkillDocument, SkillSaveRequest, SkillSummary};
 use ene_plugin_abi::host::HostContext;
+
+use crate::storage::normalize_scope;
 
 /// The file one skill directory holds.
 const SKILL_FILE_NAME: &str = "SKILL.md";
@@ -62,19 +64,15 @@ pub(crate) fn save(
     request: &SkillSaveRequest,
 ) -> Result<SkillDocument> {
     let name = validated_name(&request.name)?;
-    if let Some(context) = &request.context {
-        let context = context.trim();
-        ensure!(
-            context.is_empty() || validate_slug(context).is_ok(),
-            "skill context `{context}` cannot be a name"
-        );
-    }
+    // A work context is a workspace path or a node id, written on one line of the
+    // frontmatter so it can never break it.
+    let context = request
+        .context
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty());
     let description = request.description.as_deref().map(one_line);
-    let frontmatter = render(
-        description.as_deref(),
-        request.context.as_deref(),
-        &request.body,
-    );
+    let frontmatter = render(description.as_deref(), context.as_deref(), &request.body);
     let path = document_path(data_dir, root, &name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -86,7 +84,7 @@ pub(crate) fn save(
     Ok(SkillDocument {
         name,
         description,
-        context: request.context.as_deref().map(str::trim).map(str::to_owned),
+        context,
         body,
         updated_at: modified_at(&path),
     })
@@ -166,6 +164,28 @@ pub(crate) fn summaries_of(context: &Arc<dyn HostContext>) -> Result<Vec<SkillSu
         Some(dir) => list(dir),
         None => Ok(Vec::new()),
     }
+}
+
+/// The summaries one work session is shown: the global documents, and the ones
+/// bound to a scope this session acts on. That is the two tiers of
+/// [mind](docs/design/mind.md) 3-1, and a skill learned elsewhere is left out
+/// rather than shown as if it applied here.
+pub(crate) fn summaries_for(
+    context: &Arc<dyn HostContext>,
+    scopes: &[String],
+) -> Result<Vec<SkillSummary>> {
+    let scopes: Vec<String> = scopes.iter().map(|scope| normalize_scope(scope)).collect();
+    let skills = summaries_of(context)?;
+    Ok(skills
+        .into_iter()
+        .filter(|skill| match &skill.context {
+            None => true,
+            Some(bound) => {
+                let bound = normalize_scope(bound);
+                scopes.iter().any(|scope| scope == &bound)
+            }
+        })
+        .collect())
 }
 
 /// Removes one document from both roots, whether or not it was there.

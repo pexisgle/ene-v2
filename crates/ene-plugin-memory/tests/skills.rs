@@ -57,7 +57,11 @@ async fn a_learned_skill_and_a_saved_skill_live_in_different_directories() -> an
     assert_eq!(names, vec!["release", "rust-fix"]);
 
     // The hands see one line per skill, and the body only when they read it.
-    let tail = case.work_turn("ene").await.dynamic_tail.unwrap_or_default();
+    let tail = case
+        .work_turn("ene", &[])
+        .await
+        .dynamic_tail
+        .unwrap_or_default();
     assert!(tail.contains("rust-fix: Rust の直し方"), "{tail}");
     assert!(tail.contains("release: 配布の手順"), "{tail}");
     assert!(!tail.contains("cargo check を流す"), "{tail}");
@@ -161,7 +165,7 @@ async fn a_companion_erase_takes_its_own_records_and_leaves_shared_facts_and_ski
         "mind/ene",
         "premise/companion/ene",
         "growth/ene",
-        "compact/ene",
+        "reflection/ene",
     ] {
         assert!(case.host.kv(key).is_none(), "{key} is erased");
     }

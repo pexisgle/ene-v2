@@ -15,7 +15,8 @@
 //!   in the tail until the next compaction rebuilds the prefix, so the prompt
 //!   prefix cache survives.
 //! - `on_compact` extracts memories, `Mind` and premise memos in parallel with
-//!   the core summary, and runs Slow Reflection now and then ([`compact`]).
+//!   the core summary, one chunk of the range at a time, and runs Slow
+//!   Reflection now and then ([`compact`]).
 //! - `SKILL.md` documents live on disk, split between the conversation-scoped
 //!   ones a companion learns and the ones the person saved ([`skills`]).
 //! - `memory.v1` and `skill.v1` give the settings screen its typed pages, and
@@ -29,8 +30,6 @@ mod skills;
 mod storage;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ene_domain::id::{CompanionId, PluginId};
@@ -42,7 +41,9 @@ use ene_plugin_abi::hooks::{
     BeforeTurnInput, OnCompactInput, OnCompanionDeletedInput, OnHistoryErasedInput,
     PromptContribution, ToolCallOutput,
 };
-use ene_plugin_abi::host::{BoxFuture, Extension, HostContext, HostPlugin, PluginToolCall};
+use ene_plugin_abi::host::{
+    BoxFuture, Extension, HostContext, HostPlugin, HostSlot, PluginToolCall,
+};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
@@ -55,6 +56,8 @@ const SETTING_SHARED_POLICY: &str = "shared_policy";
 const SETTING_RECALL_LIMIT: &str = "recall_limit";
 /// The setting key naming how many compactions pass between Slow Reflections.
 const SETTING_SLOW_REFLECTION_INTERVAL: &str = "slow_reflection_interval";
+/// The setting key naming how many days pass between Slow Reflections.
+const SETTING_SLOW_REFLECTION_DAYS: &str = "slow_reflection_days";
 
 /// The model slot the reflection and Slow Reflection calls use.
 pub(crate) const REFLECTION_SLOT: &str = "memory.reflection";
@@ -66,6 +69,8 @@ const DEFAULT_RECALL_LIMIT: usize = 6;
 /// How many compactions pass between Slow Reflections when the setting names
 /// none.
 const DEFAULT_SLOW_REFLECTION_INTERVAL: u64 = 10;
+/// How many days pass between Slow Reflections when the setting names none.
+const DEFAULT_SLOW_REFLECTION_DAYS: u64 = 7;
 /// How many recalled memory ids one companion keeps until a compaction settles
 /// them, so a long range stays bounded.
 const MAX_INJECTED_IDS: usize = 256;
@@ -92,7 +97,8 @@ impl SharedPolicy {
         }
     }
 
-    /// Whether a memory the reflection marked `shared` may be shared at all.
+    /// Whether anything may be shared at all, with a memory or with a premise
+    /// memo: `none` blocks every shared write.
     pub(crate) fn shares(self) -> bool {
         !matches!(self, Self::None)
     }
@@ -105,8 +111,12 @@ pub(crate) struct Settings {
     pub(crate) shared_policy: SharedPolicy,
     /// How many memories one dialogue turn recalls.
     pub(crate) recall_limit: usize,
-    /// How many compactions pass between Slow Reflections; `0` never runs one.
+    /// How many compactions pass between Slow Reflections; `0` never runs one
+    /// for that reason.
     pub(crate) slow_reflection_interval: u64,
+    /// How many days pass between Slow Reflections; `0` never runs one for that
+    /// reason.
+    pub(crate) slow_reflection_days: u64,
 }
 
 impl Default for Settings {
@@ -115,6 +125,7 @@ impl Default for Settings {
             shared_policy: SharedPolicy::default(),
             recall_limit: DEFAULT_RECALL_LIMIT,
             slow_reflection_interval: DEFAULT_SLOW_REFLECTION_INTERVAL,
+            slow_reflection_days: DEFAULT_SLOW_REFLECTION_DAYS,
         }
     }
 }
@@ -133,10 +144,15 @@ impl Settings {
             .map_or(default.slow_reflection_interval, |interval| {
                 interval.min(1_000)
             });
+        let slow_reflection_days = saved
+            .get(SETTING_SLOW_REFLECTION_DAYS)
+            .and_then(Value::as_u64)
+            .map_or(default.slow_reflection_days, |days| days.min(365));
         Self {
             shared_policy: SharedPolicy::from_setting(saved.get(SETTING_SHARED_POLICY)),
             recall_limit,
             slow_reflection_interval,
+            slow_reflection_days,
         }
     }
 }
@@ -222,34 +238,11 @@ impl CompanionState {
     }
 }
 
-/// The host callback surface, wrapped so the plugin state stays `Debug`.
-#[derive(Clone)]
-struct ContextSlot(Arc<dyn HostContext>);
-
-impl ContextSlot {
-    /// The callback surface this slot holds.
-    fn arc(&self) -> Arc<dyn HostContext> {
-        Arc::clone(&self.0)
-    }
-}
-
-impl fmt::Debug for ContextSlot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("HostContext")
-    }
-}
-
-impl From<Arc<dyn HostContext>> for ContextSlot {
-    fn from(context: Arc<dyn HostContext>) -> Self {
-        Self(context)
-    }
-}
-
 /// Everything the plugin holds between calls: the host surface, the saved
 /// settings and the per-companion prompt snapshots.
 #[derive(Debug, Default)]
 struct PluginState {
-    context: Option<ContextSlot>,
+    host: HostSlot,
     settings: Settings,
     companions: BTreeMap<CompanionId, CompanionState>,
 }
@@ -285,13 +278,8 @@ impl MemoryPlugin {
     }
 
     /// The host callback surface this plugin was started with.
-    pub(crate) fn context(&self) -> anyhow::Result<Arc<dyn HostContext>> {
-        self.state
-            .lock()
-            .context
-            .as_ref()
-            .map(ContextSlot::arc)
-            .ok_or_else(|| anyhow::anyhow!("ene.memory has not been initialized by the host yet"))
+    pub(crate) fn context(&self) -> anyhow::Result<std::sync::Arc<dyn HostContext>> {
+        self.state.lock().host.get()
     }
 
     /// The settings the host saved for this plugin.
@@ -342,11 +330,11 @@ impl HostPlugin for MemoryPlugin {
     fn descriptor(&self) -> PluginDescriptor {
         let mut descriptor = PluginDescriptor::new(
             PluginId::from(PLUGIN_ID),
-            LocalizedText::Plain("記憶と心".to_owned()),
+            LocalizedText::ja_en("記憶と心", "Memory and mind"),
             env!("CARGO_PKG_VERSION"),
-            LocalizedText::Plain(
-                "成長・前提メモ・心・思い出・スキル手順書を、コンパニオンごとに覚えておきます。"
-                    .to_owned(),
+            LocalizedText::ja_en(
+                "成長・前提メモ・心・思い出・スキル手順書を、コンパニオンごとに覚えておきます。",
+                "Keeps growth, premise memos, mind, memories and skill notes for each companion.",
             ),
         );
         descriptor.settings = setting_fields();
@@ -365,11 +353,11 @@ impl HostPlugin for MemoryPlugin {
 
     fn initialize(
         &self,
-        context: Arc<dyn HostContext>,
+        context: std::sync::Arc<dyn HostContext>,
         settings: Map<String, Value>,
     ) -> BoxFuture<'_, anyhow::Result<()>> {
         let mut state = self.state.lock();
-        state.context = Some(ContextSlot::from(context));
+        state.host.set(context);
         state.settings = Settings::from_map(&settings);
         state.companions.clear();
         Box::pin(async { Ok(()) })
@@ -377,7 +365,7 @@ impl HostPlugin for MemoryPlugin {
 
     fn shutdown(&self) -> BoxFuture<'_, anyhow::Result<()>> {
         let mut state = self.state.lock();
-        state.context = None;
+        state.host.clear();
         state.companions.clear();
         Box::pin(async { Ok(()) })
     }
@@ -416,87 +404,111 @@ impl Extension for MemoryPlugin {
     }
 }
 
+/// The line the tail carries for a premise memo the cached head has not picked
+/// up yet, since the head may not change before the next compaction.
+pub(crate) fn pending_line(label: &str, text: &str) -> String {
+    if text.trim().is_empty() {
+        format!("- {label}: （空にしました）\n")
+    } else {
+        format!("- {label}: {}\n", text.trim())
+    }
+}
+
+/// One label the settings screen shows in both languages.
+fn label(ja: &str, en: &str) -> LocalizedText {
+    LocalizedText::ja_en(ja, en)
+}
+
 /// The settings the settings screen renders, each with its default.
 fn setting_fields() -> Vec<SettingField> {
     vec![
         shared_policy_field(),
         recall_limit_field(),
         slow_reflection_interval_field(),
+        slow_reflection_days_field(),
     ]
 }
 
 /// How far companions on one host share their memories.
 fn shared_policy_field() -> SettingField {
-    SettingField {
-        key: SETTING_SHARED_POLICY.to_owned(),
-        label: LocalizedText::Plain("共有の基準".to_owned()),
-        description: Some(LocalizedText::Plain(
-            "同じホストに暮らすコンパニオン同士で、どこまで記憶を共有するか。".to_owned(),
-        )),
-        kind: SettingType::Choice,
-        required: false,
-        choices: vec![
-            SettingChoice {
-                value: "objective_facts".to_owned(),
-                label: LocalizedText::Plain("客観的な事実だけ".to_owned()),
-                description: Some(LocalizedText::Plain(
-                    "近況や客観的な事実だけを共有し、個人的な思い出は共有しません。".to_owned(),
-                )),
-            },
-            SettingChoice {
-                value: "none".to_owned(),
-                label: LocalizedText::Plain("共有しない".to_owned()),
-                description: Some(LocalizedText::Plain(
-                    "どの思い出も、作ったコンパニオンのそばにとどめます。".to_owned(),
-                )),
-            },
-            SettingChoice {
-                value: "broad".to_owned(),
-                label: LocalizedText::Plain("広く共有する".to_owned()),
-                description: Some(LocalizedText::Plain(
-                    "共有してよさそうなことは、広めにコンパニオン同士で分け合います。".to_owned(),
-                )),
-            },
-        ],
-        default_value: Some(json!("objective_facts")),
-        fields: Vec::new(),
-        item_fields: Vec::new(),
-    }
+    SettingField::new(
+        SETTING_SHARED_POLICY,
+        SettingType::Choice,
+        label("共有の基準", "Sharing"),
+    )
+    .with_description(label(
+        "同じホストに暮らすコンパニオン同士で、どこまで記憶を共有するか。",
+        "How far companions on this host share what they remember.",
+    ))
+    .with_choices(vec![
+        SettingChoice {
+            value: "objective_facts".to_owned(),
+            label: label("客観的な事実だけ", "Objective facts only"),
+            description: Some(label(
+                "近況や客観的な事実だけを共有し、個人的な思い出は共有しません。",
+                "Only news and objective facts are shared; private memories stay put.",
+            )),
+        },
+        SettingChoice {
+            value: "none".to_owned(),
+            label: label("共有しない", "Do not share"),
+            description: Some(label(
+                "どの思い出も、作ったコンパニオンのそばにとどめます。",
+                "Every memory stays with the companion that made it.",
+            )),
+        },
+        SettingChoice {
+            value: "broad".to_owned(),
+            label: label("広く共有する", "Share broadly"),
+            description: Some(label(
+                "共有してよさそうなことは、広めにコンパニオン同士で分け合います。",
+                "Whatever seems worth sharing is shared across companions.",
+            )),
+        },
+    ])
+    .with_default(json!("objective_facts"))
 }
 
 /// How many memories one turn recalls.
 fn recall_limit_field() -> SettingField {
-    SettingField {
-        key: SETTING_RECALL_LIMIT.to_owned(),
-        label: LocalizedText::Plain("一度に思い出す数".to_owned()),
-        description: Some(LocalizedText::Plain(
-            "ひとつの返事で、話題に合う思い出をいくつまで自然に思い出すか。".to_owned(),
-        )),
-        kind: SettingType::Number,
-        required: false,
-        choices: Vec::new(),
-        default_value: Some(json!(DEFAULT_RECALL_LIMIT)),
-        fields: Vec::new(),
-        item_fields: Vec::new(),
-    }
+    SettingField::new(
+        SETTING_RECALL_LIMIT,
+        SettingType::Number,
+        label("一度に思い出す数", "Memories per turn"),
+    )
+    .with_description(label(
+        "ひとつの返事で、話題に合う思い出をいくつまで自然に思い出すか。",
+        "How many fitting memories one answer brings back.",
+    ))
+    .with_default(json!(DEFAULT_RECALL_LIMIT))
 }
 
 /// How many compactions pass between Slow Reflections.
 fn slow_reflection_interval_field() -> SettingField {
-    SettingField {
-        key: SETTING_SLOW_REFLECTION_INTERVAL.to_owned(),
-        label: LocalizedText::Plain("長期熟成の間隔".to_owned()),
-        description: Some(LocalizedText::Plain(
-            "会話の整理を何回行うごとに、繰り返された傾向を長期熟成で書き留めるか。0 で常に行いません。"
-                .to_owned(),
-        )),
-        kind: SettingType::Number,
-        required: false,
-        choices: Vec::new(),
-        default_value: Some(json!(DEFAULT_SLOW_REFLECTION_INTERVAL)),
-        fields: Vec::new(),
-        item_fields: Vec::new(),
-    }
+    SettingField::new(
+        SETTING_SLOW_REFLECTION_INTERVAL,
+        SettingType::Number,
+        label("長期熟成の間隔（整理の回数）", "Slow reflection (compactions)"),
+    )
+    .with_description(label(
+        "会話の整理を何回行うごとに、繰り返された傾向を長期熟成で書き留めるか。0 で回数では行いません。",
+        "After how many compactions repeated tendencies are distilled. 0 never runs it by count.",
+    ))
+    .with_default(json!(DEFAULT_SLOW_REFLECTION_INTERVAL))
+}
+
+/// How many days pass between Slow Reflections.
+fn slow_reflection_days_field() -> SettingField {
+    SettingField::new(
+        SETTING_SLOW_REFLECTION_DAYS,
+        SettingType::Number,
+        label("長期熟成の間隔（日数）", "Slow reflection (days)"),
+    )
+    .with_description(label(
+        "最後に長期熟成が済んでから何日たったら、次を行うか。0 で日数では行いません。",
+        "After how many days since the last slow reflection it runs again. 0 never runs it by days.",
+    ))
+    .with_default(json!(DEFAULT_SLOW_REFLECTION_DAYS))
 }
 
 /// The two model uses the plugin declares.
@@ -540,10 +552,14 @@ fn action_sets() -> BTreeMap<String, Vec<String>> {
 
 /// The hooks the plugin subscribes to: none of them is allowed to stop a turn,
 /// so a stopped plugin only leaves the prompt without memories.
+///
+/// `on_compact` gets three minutes: one or two reflection calls over a 6,000
+/// character chunk on a local model take far longer than a dialogue turn, and a
+/// hook cancelled at its limit leaves the host offering the same chunk for ever.
 fn hook_subscriptions() -> Vec<HookSubscription> {
     vec![
         subscription(HookEvent::BeforeTurn, 5_000),
-        subscription(HookEvent::OnCompact, 30_000),
+        subscription(HookEvent::OnCompact, 180_000),
         subscription(HookEvent::OnHistoryErased, 10_000),
         subscription(HookEvent::OnCompanionDeleted, 10_000),
     ]
@@ -570,7 +586,7 @@ fn tools() -> Vec<ToolDef> {
 fn memory_tool() -> ToolDef {
     ToolDef {
         name: "memory".to_owned(),
-        title: LocalizedText::Plain("記憶".to_owned()),
+        title: label("記憶", "Memory"),
         description: "覚えておいてほしいこと、思い出したいこと、呼び方などの前提の訂正、\
                       大切さの変更を、この場でそのまま反映します。"
             .to_owned(),
@@ -583,7 +599,7 @@ fn memory_tool() -> ToolDef {
                     "description": "remember は覚える、search は思い出す、update_premise は前提メモの訂正、\
                                     set_importance は大切さの変更です。"
                 },
-                "text": { "type": "string", "description": "覚えておく内容、または新しい前提メモの本文。" },
+                "text": { "type": "string", "description": "覚えておく内容、または新しい前提メモの全体。" },
                 "scope": {
                     "type": "string",
                     "enum": ["companion", "shared"],
@@ -616,7 +632,7 @@ fn memory_tool() -> ToolDef {
 fn skill_manage_tool() -> ToolDef {
     ToolDef {
         name: "skill_manage".to_owned(),
-        title: LocalizedText::Plain("スキルの手順書".to_owned()),
+        title: label("スキルの手順書", "Skill notes"),
         description: "何度も使える手順や作業先に固有の前提を、`SKILL.md` として残します。\
                       頭の会話には自動で入らないので、作業で得た知識だけを置けます。"
             .to_owned(),
@@ -652,7 +668,7 @@ fn skill_manage_tool() -> ToolDef {
 fn context_memory_tool() -> ToolDef {
     ToolDef {
         name: "context_memory".to_owned(),
-        title: LocalizedText::Plain("作業先の環境メモ".to_owned()),
+        title: label("作業先の環境メモ", "Work context notes"),
         description:
             "作業フォルダーや `Node` に固有の前提を、約 2,000 文字の範囲で整理して残します。\
                       頭の会話には混ざりません。"

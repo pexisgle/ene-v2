@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Behaviour tests for what one turn's prompt is shown: the cached head, the
-//! per-turn tail, the work session's isolation, and the emotion that decays.
+//! per-turn tail, the work session's isolation and its own scopes, recall from a
+//! stimulus, and the emotion that fades.
 
 #[path = "mock/host.rs"]
 mod mock;
@@ -64,7 +65,7 @@ async fn a_premise_edit_mid_conversation_keeps_the_cached_head_until_the_next_co
     let tail = second.dynamic_tail.clone().unwrap_or_default();
     assert!(tail.contains("呼び方は「ぺきさん」"), "{tail}");
     assert!(
-        !tail.contains("呼び方は「ぺき」"),
+        !tail.contains("呼び方は「ぺき」\n"),
         "only the corrected memo is shown: {tail}"
     );
 
@@ -155,7 +156,7 @@ async fn a_work_session_sees_only_the_environment_memo_and_the_skill_summaries()
         "the dialogue head is not shown the hands' knowledge: {head}"
     );
 
-    let hands = case.work_turn("ene").await;
+    let hands = case.work_turn("ene", &["default"]).await;
     assert_eq!(
         hands.static_prefix, None,
         "a work session gets no personal head at all"
@@ -168,13 +169,88 @@ async fn a_work_session_sees_only_the_environment_memo_and_the_skill_summaries()
         "星を見るのが好き",
         "相棒",
         "少し砕けた口調になる",
-        "落ち着いている",
     ] {
         assert!(
             !tail.contains(personal),
             "the hands must not see {personal}: {tail}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_work_session_is_shown_only_the_memos_of_the_scopes_it_acts_on() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    for (scope, text) in [
+        ("C:/work/ene", "ene は just test で検証する"),
+        ("C:/work/mio", "mio は cargo nextest を使う"),
+        ("default", "既定の作業メモ"),
+    ] {
+        let written = case
+            .tool(
+                Some("ene"),
+                "context_memory",
+                json!({ "action": "add", "scope": scope, "text": text }),
+            )
+            .await;
+        assert!(!written.is_error, "{}", written.text);
+    }
+
+    // The session acts on one workspace, written the way a Windows client writes
+    // it; the memo is found under the one normal form.
+    let tail = case
+        .work_turn("ene", &["C:\\work\\ene\\"])
+        .await
+        .dynamic_tail
+        .unwrap_or_default();
+    assert!(tail.contains("ene は just test で検証する"), "{tail}");
+    assert!(
+        !tail.contains("mio は cargo nextest を使う"),
+        "another workspace's memo is not shown: {tail}"
+    );
+    assert!(
+        !tail.contains("既定の作業メモ"),
+        "a scope the session does not act on is not shown: {tail}"
+    );
+
+    // A session that names no scope is shown no memo at all.
+    assert_eq!(
+        case.work_turn("ene", &[]).await.dynamic_tail,
+        None,
+        "no scopes, no memos"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skill_bound_to_another_workspace_is_not_listed_for_this_session() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    for (name, context) in [("shared", None), ("ene-only", Some("C:/work/ene"))] {
+        let mut request = json!({ "action": "create", "name": name, "body": "手順" });
+        if let Some(context) = context {
+            request["context"] = json!(context);
+        }
+        let created = case.tool(Some("ene"), "skill_manage", request).await;
+        assert!(!created.is_error, "{}", created.text);
+    }
+
+    let tail = case
+        .work_turn("ene", &["C:/work/mio"])
+        .await
+        .dynamic_tail
+        .unwrap_or_default();
+    assert!(
+        tail.contains("shared: "),
+        "a global skill is listed: {tail}"
+    );
+    assert!(
+        !tail.contains("ene-only"),
+        "a skill learned elsewhere is not claimed here: {tail}"
+    );
+
+    // The settings screen still lists both, whatever context they belong to.
+    let listed = case.action("skill.list", json!({})).await?;
+    assert_eq!(listed["skills"].as_array().map(Vec::len), Some(2));
     Ok(())
 }
 
@@ -202,7 +278,7 @@ async fn an_emotion_decays_after_six_hours_while_relationship_and_interest_stay(
     assert!(fresh.contains("嬉しい"), "{fresh}");
     assert!(fresh.contains("いまの心"), "{fresh}");
 
-    // Six hours later the emotion has decayed back to the companion's own calm.
+    // Six hours later the emotion is gone: nothing stands in for it.
     case.host.put_kv(
         "mind/ene",
         json!({
@@ -221,7 +297,10 @@ async fn an_emotion_decays_after_six_hours_while_relationship_and_interest_stay(
         .dynamic_tail
         .unwrap_or_default();
     assert!(!stale.contains("嬉しい"), "the emotion decayed: {stale}");
-    assert!(stale.contains("落ち着いている"), "{stale}");
+    assert!(
+        !stale.contains("感情"),
+        "no emotion is invented in its place: {stale}"
+    );
     for lasting in ["相棒", "穏やか", "星"] {
         assert!(
             stale.contains(lasting),
@@ -229,19 +308,109 @@ async fn an_emotion_decays_after_six_hours_while_relationship_and_interest_stay(
         );
     }
 
-    // `mind.get` reads the same settled view, and the record itself is untouched.
+    // `mind.get` reads the same settled view with the record's own stamp, and
+    // the record itself is untouched.
     let view = case
         .action("mind.get", json!({ "companion_id": "ene" }))
         .await?;
-    assert_eq!(view["emotion"], json!("落ち着いている"));
+    assert_eq!(view["emotion"], json!(""));
     assert_eq!(view["relationship"], json!("相棒"));
     assert_eq!(view["revision"], json!(1));
+    assert_eq!(view["updated_at"], json!("2020-01-01T00:00:00Z"));
     let stored = case.host.kv("mind/ene").expect("the mind is still stored");
     assert_eq!(
         stored["emotion"],
         json!("嬉しい"),
         "the view decays, the stored record does not"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_of_another_facet_does_not_revive_a_faded_emotion() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    case.host.put_kv(
+        "mind/ene",
+        json!({
+            "companion_id": "ene",
+            "emotion": "嬉しい",
+            "relationship": "相棒",
+            "tendency": "",
+            "interest": "",
+            "revision": 1,
+            "updated_at": "2020-01-01T00:00:00Z"
+        }),
+    );
+
+    // The page saves a new interest, leaving the emotion as it read: gone.
+    let written = case
+        .action(
+            "mind.update",
+            json!({ "companion_id": "ene", "interest": "星", "base_revision": 1 }),
+        )
+        .await?;
+    assert_eq!(written["emotion"], json!(""));
+    assert_eq!(written["interest"], json!("星"));
+
+    let tail = case
+        .turn("ene", None)
+        .await
+        .dynamic_tail
+        .unwrap_or_default();
+    assert!(
+        !tail.contains("嬉しい"),
+        "another facet's update never revives the emotion: {tail}"
+    );
+    assert!(tail.contains("星"), "{tail}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_the_mind_page_unchanged_does_not_write_a_faded_emotion_back() -> anyhow::Result<()>
+{
+    let case = Case::new().await?;
+    case.host.put_kv(
+        "mind/ene",
+        json!({
+            "companion_id": "ene",
+            "emotion": "嬉しい",
+            "relationship": "相棒",
+            "tendency": "",
+            "interest": "",
+            "revision": 1,
+            "updated_at": "2020-01-01T00:00:00Z"
+        }),
+    );
+    // What the page read.
+    let view = case
+        .action("mind.get", json!({ "companion_id": "ene" }))
+        .await?;
+    assert_eq!(view["emotion"], json!(""));
+
+    // What it saves back, unchanged.
+    let saved = case
+        .action(
+            "mind.update",
+            json!({
+                "companion_id": "ene",
+                "emotion": view["emotion"].clone(),
+                "relationship": view["relationship"].clone(),
+                "interest": view["interest"].clone(),
+                "base_revision": 1
+            }),
+        )
+        .await?;
+    assert_eq!(
+        saved["emotion"],
+        json!(""),
+        "the faded emotion is not written back"
+    );
+    let tail = case
+        .turn("ene", None)
+        .await
+        .dynamic_tail
+        .unwrap_or_default();
+    assert!(!tail.contains("嬉しい"), "{tail}");
     Ok(())
 }
 
@@ -295,6 +464,28 @@ async fn recall_keeps_the_memorable_and_leaves_out_what_was_marked_forgotten() -
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn recall_uses_the_stimulus_when_the_person_said_nothing() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    case.tool(
+        Some("ene"),
+        "memory",
+        json!({ "action": "remember", "text": "星を見るのが好き", "importance": 6 }),
+    )
+    .await;
+
+    let tail = case
+        .woken_turn("ene", "星を見るのが好きだよね")
+        .await
+        .dynamic_tail
+        .unwrap_or_default();
+    assert!(
+        tail.contains("星を見るのが好き"),
+        "what woke the companion is the cue: {tail}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn recall_falls_back_to_the_text_index_when_no_embedding_model_answers() -> anyhow::Result<()>
 {
     let case = Case::new().await?;
@@ -317,6 +508,34 @@ async fn recall_falls_back_to_the_text_index_when_no_embedding_model_answers() -
     assert!(
         case.host.embedding_requests().len() >= 2,
         "the plugin asked, and carried on without an answer"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_query_embedding_falls_back_to_the_text_index() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    case.tool(
+        Some("ene"),
+        "memory",
+        json!({ "action": "remember", "text": "星を見るのが好き", "importance": 6 }),
+    )
+    .await;
+    // Now the embedding model stops answering at all: recall has 800 ms, then
+    // goes on with the text side rather than holding the answer back.
+    case.host.never_answer_embeddings();
+    let tail = case
+        .turn("ene", Some("星を見るのが好きなんだよね"))
+        .await
+        .dynamic_tail
+        .unwrap_or_default();
+    assert!(
+        tail.contains("星を見るのが好き"),
+        "the text index answers instead: {tail}"
+    );
+    assert!(
+        case.host.embedding_requests().len() >= 2,
+        "the query embedding was asked for before falling back"
     );
     Ok(())
 }
@@ -435,5 +654,25 @@ async fn both_premise_corrections_ride_the_tail_until_the_next_compaction() -> a
             .contains("前提メモの訂正"),
         "the head holds both now, so the tail repeats neither"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memory_stored_before_supersedes_became_a_list_is_still_recalled() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    case.tool(
+        Some("ene"),
+        "memory",
+        json!({ "action": "remember", "text": "星を見るのが好き", "importance": 7 }),
+    )
+    .await;
+    let id = mock::memory_id(&case, "星を見るのが好き");
+
+    for old in [Value::Null, json!("an-older-memory")] {
+        case.host
+            .patch_metadata(&id, &json!({ "supersedes": old.clone() }));
+        let shown = all(&case.turn("ene", Some("星を見るのが好き")).await);
+        assert!(shown.contains("星を見るのが好き"), "{old}: {shown}");
+    }
     Ok(())
 }
