@@ -1,53 +1,33 @@
-#![forbid(unsafe_code)]
+//! The `ene-host` binary: parse the command line, then serve or manage.
 
-//! The `ene-host` binary: parse the command line, then serve, reset or manage.
+mod cli;
 
 use clap::Parser;
-use ene_host::auth::AuthStore;
-use ene_host::cli::{ClientAction, Command, HostArgs, PairingAction, split_list};
+use cli::HostArgs;
+use ene_host::paths::HostDirs;
 use ene_host::{HostConfig, HostServer};
-use ene_store::CoreStore;
-use std::path::Path;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = HostArgs::parse();
     init_tracing();
-    let state_dir = args.state_dir()?;
-    let runtime_dir = args.runtime_dir(&state_dir);
-    if args.reset_history {
-        return reset_history(&state_dir).await;
-    }
-    match args.command.clone() {
-        Some(command) => manage(&command, &state_dir, &runtime_dir).await,
-        None => serve(args, state_dir, runtime_dir).await,
+    match &args.command {
+        Some(command) => {
+            let dirs = HostDirs::resolve(args.state_dir.as_deref(), args.runtime_dir.as_deref())?;
+            command.run(&dirs).await
+        }
+        None => serve(args.try_into()?).await,
     }
 }
 
 /// Runs the host until the person stops it with `ctrl_c` or a signal.
-async fn serve(
-    args: HostArgs,
-    state_dir: std::path::PathBuf,
-    runtime_dir: std::path::PathBuf,
-) -> anyhow::Result<()> {
-    let config = HostConfig {
-        bind: args.socket_addr()?,
-        state_dir: state_dir.clone(),
-        runtime_dir: runtime_dir.clone(),
-        secrets: args.secrets(&state_dir),
-        assets_dir: args.assets(),
-        allowed_hosts: split_list(&args.allowed_hosts),
-        allowed_origins: split_list(&args.allowed_origins),
-        extra_plugins: Vec::new(),
-        // A device that drops keeps its companion's place for half a minute, so
-        // a short network hiccup does not move the companion away.
-        disconnect_grace: std::time::Duration::from_secs(30),
-    };
+async fn serve(config: HostConfig) -> anyhow::Result<()> {
+    let discovery = config.dirs.discovery_file();
     let host = HostServer::start(config).await?;
     tracing::info!(
         url = %host.base_url,
         client = %host.local_client_id,
-        discovery = %runtime_dir.join("connection.json").display(),
+        discovery = %discovery.display(),
         "ene-host is ready; the discovery file holds this device's token"
     );
     // `ctrl_c` is how a foreground host is stopped.
@@ -55,70 +35,6 @@ async fn serve(
         tracing::warn!(%error, "no shutdown signal could be awaited");
     }
     host.stop().await;
-    Ok(())
-}
-
-/// Physically erases every conversation and reports what is left.
-async fn reset_history(state_dir: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(state_dir)?;
-    let store = CoreStore::open(state_dir).await?;
-    store.erase_conversation_history(None).await?;
-    tracing::info!("every conversation is erased; settings and usage are kept");
-    Ok(())
-}
-
-/// Runs one headless management command.
-async fn manage(command: &Command, state_dir: &Path, runtime_dir: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(state_dir)?;
-    let store = CoreStore::open(state_dir).await?;
-    let auth = AuthStore::with_token_dir(store, runtime_dir);
-    match command {
-        Command::Pairings { action } => pairings(&auth, action).await,
-        Command::Clients { action } => clients(&auth, action).await,
-    }
-}
-
-/// Lists or approves pairing applications.
-async fn pairings(auth: &AuthStore, action: &PairingAction) -> anyhow::Result<()> {
-    match action {
-        PairingAction::List => {
-            for (pairing_id, record) in auth.pairings().await? {
-                println!(
-                    "{pairing_id}\tcode {}\t{:?}\t{}\t{}\texpires {}",
-                    record.sas_code(&pairing_id),
-                    record.status,
-                    record.client_id,
-                    record.label,
-                    record.expires_at
-                );
-            }
-        }
-        PairingAction::Approve { id } => {
-            let code = auth.pairing_code(id).await?;
-            auth.approve_pairing(id).await?;
-            println!("approved {id}; the code the device shows is {code}");
-        }
-    }
-    Ok(())
-}
-
-/// Lists or revokes paired devices.
-async fn clients(auth: &AuthStore, action: &ClientAction) -> anyhow::Result<()> {
-    match action {
-        ClientAction::List => {
-            for client in auth.list_clients().await? {
-                println!(
-                    "{}\t{}\t{:?}\tpaired {}",
-                    client.client_id, client.label, client.roles, client.paired_at
-                );
-            }
-        }
-        ClientAction::Revoke { client_id } => {
-            let client_id = HostArgs::client_id_of(client_id);
-            auth.revoke_client(&client_id).await?;
-            println!("revoked {client_id}");
-        }
-    }
     Ok(())
 }
 

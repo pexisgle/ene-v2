@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The short-lived binary store and the content-addressed avatar store.
 //!
 //! A `blob_id` is the only way a binary travels between a client and the host:
@@ -72,15 +70,14 @@ struct Inner {
 }
 
 impl BlobStore {
-    /// The store under `<state_dir>/blobs`, holding the documented bounds.
-    pub fn open(state_dir: &Path) -> ApiResult<Self> {
-        Self::open_with(state_dir, MAX_BLOB_TOTAL, BLOB_TTL)
+    /// The store under `dir`, holding the documented bounds.
+    pub fn open(dir: impl Into<PathBuf>) -> ApiResult<Self> {
+        Self::open_with(dir.into(), MAX_BLOB_TOTAL, BLOB_TTL)
     }
 
     /// The same store with explicit bounds, so a test can see them without
     /// filling a disk.
-    fn open_with(state_dir: &Path, capacity: usize, ttl: Duration) -> ApiResult<Self> {
-        let dir = state_dir.join("blobs");
+    fn open_with(dir: PathBuf, capacity: usize, ttl: Duration) -> ApiResult<Self> {
         PrivateDir::ensure(&dir).map_err(|error| {
             ApiError::internal(format!("the blob folder is not writable: {error}"))
         })?;
@@ -381,10 +378,10 @@ pub struct AvatarStore {
 }
 
 impl AvatarStore {
-    /// A store over `<state_dir>/avatars`.
-    pub fn new(state_dir: &Path) -> Self {
+    /// A store over `directory`.
+    pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
-            directory: state_dir.join("avatars"),
+            directory: directory.into(),
         }
     }
 
@@ -451,7 +448,12 @@ mod tests {
     use super::*;
 
     fn store(path: &Path, capacity: usize, ttl: Duration) -> BlobStore {
-        BlobStore::open_with(path, capacity, ttl).expect("a blob folder")
+        BlobStore::open_with(
+            crate::paths::HostDirs::from_state(path).blobs_dir(),
+            capacity,
+            ttl,
+        )
+        .expect("a blob folder")
     }
 
     fn desk() -> ClientId {
@@ -576,7 +578,8 @@ mod tests {
     #[test]
     fn an_avatar_is_named_by_its_bytes_and_refuses_an_unknown_name() -> ApiResult<()> {
         let state = tempfile::tempdir().expect("temp dir");
-        let store = AvatarStore::new(state.path());
+        let store =
+            AvatarStore::new(crate::paths::HostDirs::from_state(state.path()).avatars_dir());
         let sha = store.put(b"vrm bytes")?;
         assert_eq!(store.put(b"vrm bytes")?, sha, "the same bytes are one file");
         assert_eq!(store.get(&sha)?, b"vrm bytes");

@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Starting and stopping a whole host: the store, the kernel, the built-in
 //! plugins, the bundled characters and the listener.
 //!
@@ -12,6 +10,7 @@
 //! `local_token` a client can talk to at once.
 
 use crate::blobs::BlobStore;
+use crate::paths::{AssetsDir, HostDirs};
 use crate::state::HostState;
 use ene_domain::character::{BundledCharacter, MANIFEST};
 use ene_domain::id::ClientId;
@@ -45,14 +44,12 @@ const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10)
 pub struct HostConfig {
     /// Where to listen; `127.0.0.1:0` asks the OS for a free port.
     pub bind: SocketAddr,
-    /// The state folder: `ene.sqlite`, avatars and plugin data.
-    pub state_dir: PathBuf,
-    /// The private runtime folder: `connection.json` and parked tokens.
-    pub runtime_dir: PathBuf,
+    /// The state and private runtime folders.
+    pub dirs: HostDirs,
     /// Where API keys live.
     pub secrets: SecretStore,
-    /// Where `assets/characters/*/character.toml` lives, when it was found.
-    pub assets_dir: Option<PathBuf>,
+    /// Optional read-only bundled assets folder.
+    pub assets: Option<AssetsDir>,
     /// `Host` authorities trusted besides loopback.
     pub allowed_hosts: Vec<String>,
     /// Browser origins trusted besides loopback.
@@ -70,9 +67,8 @@ impl std::fmt::Debug for HostConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostConfig")
             .field("bind", &self.bind)
-            .field("state_dir", &self.state_dir)
-            .field("runtime_dir", &self.runtime_dir)
-            .field("assets_dir", &self.assets_dir)
+            .field("dirs", &self.dirs)
+            .field("assets", &self.assets)
             .field("allowed_hosts", &self.allowed_hosts)
             .field("allowed_origins", &self.allowed_origins)
             .field("extra_plugins", &self.extra_plugins.len())
@@ -85,14 +81,11 @@ impl HostConfig {
     /// A host over `state_dir`, listening on a free loopback port with an
     /// in-memory secret store: what an embedded host and a test want.
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
-        let state_dir = state_dir.into();
-        let runtime_dir = state_dir.join("runtime");
         Self {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
-            state_dir,
-            runtime_dir,
+            dirs: HostDirs::from_state(state_dir),
             secrets: SecretStore::memory(),
-            assets_dir: None,
+            assets: None,
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
             extra_plugins: Vec::new(),
@@ -108,7 +101,7 @@ impl HostConfig {
 
     /// The same host reading its characters from `assets_dir`.
     pub fn with_assets(mut self, assets_dir: impl Into<PathBuf>) -> Self {
-        self.assets_dir = Some(assets_dir.into());
+        self.assets = Some(AssetsDir::new(assets_dir));
         self
     }
 
@@ -186,21 +179,22 @@ pub struct HostServer;
 impl HostServer {
     /// Opens the store, wires the kernel and plugins, and serves `/v1/*`.
     pub async fn start(config: HostConfig) -> anyhow::Result<RunningHost> {
-        create_folder(&config.state_dir)?;
-        // `runtime_dir` itself is left to `PrivateDir::ensure`, which creates it
+        create_folder(&config.dirs.state)?;
+        // `runtime` itself is left to `PrivateDir::ensure`, which creates it
         // with an owner-only ACL: pre-creating it with `create_dir_all` inherits
         // broader parent ACLs on Windows and makes `private-fs` refuse it.
         if let Some(parent) = config
-            .runtime_dir
+            .dirs
+            .runtime
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
             create_folder(parent)?;
         }
-        let store = CoreStore::open(&config.state_dir).await?;
+        let store = CoreStore::open(&config.dirs.state).await?;
         // One blob store serves both sides: the HTTP routes that accept an
         // upload, and the kernel's plugins, which read the bytes by id.
-        let blobs = Arc::new(BlobStore::open(&config.state_dir)?);
+        let blobs = Arc::new(BlobStore::open(config.dirs.blobs_dir())?);
         let kernel = open_kernel(&store, &config, blobs.clone()).await?;
         kernel.refresh_all_blobs().await;
         let listener = tokio::net::TcpListener::bind(config.bind).await?;
@@ -274,17 +268,18 @@ async fn open_kernel(
     for plugin in &config.extra_plugins {
         kernel.register_plugin(plugin.clone(), false).await?;
     }
-    if let Some(assets_dir) = config.assets_dir.as_deref() {
-        seed_characters(&kernel, assets_dir).await?;
+    if let Some(assets) = config.assets.as_ref() {
+        seed_characters(&kernel, assets).await?;
     }
     Ok(kernel)
 }
 
 /// Creates the companion of every bundled character the store does not have.
-async fn seed_characters(kernel: &Kernel, assets_dir: &Path) -> anyhow::Result<()> {
-    let characters = bundled_characters(assets_dir);
+async fn seed_characters(kernel: &Kernel, assets: &AssetsDir) -> anyhow::Result<()> {
+    let characters_dir = assets.characters_dir();
+    let characters = bundled_characters(&characters_dir);
     if characters.is_empty() {
-        tracing::info!(path = %assets_dir.display(), "no bundled character was found");
+        tracing::info!(path = %characters_dir.display(), "no bundled character was found");
     }
     for companion_id in kernel.bootstrap_bundled_characters(characters).await? {
         tracing::info!(companion = %companion_id, "a bundled companion was created");
@@ -327,12 +322,12 @@ fn create_folder(folder: &Path) -> anyhow::Result<()> {
     })
 }
 
-/// Every `<assets_dir>/characters/<folder>/character.toml` that parses.
+/// Every `<characters_dir>/<folder>/character.toml` that parses.
 ///
 /// A broken definition is reported and skipped: one bad file must not stop the
 /// host from serving the companions that do parse.
-pub fn bundled_characters(assets_dir: &Path) -> Vec<BundledCharacter> {
-    let Ok(entries) = std::fs::read_dir(assets_dir.join("characters")) else {
+pub fn bundled_characters(characters_dir: &Path) -> Vec<BundledCharacter> {
+    let Ok(entries) = std::fs::read_dir(characters_dir) else {
         return Vec::new();
     };
     entries

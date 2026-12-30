@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! What the transport remembers besides the kernel: who is connected on which
 //! socket, and the views the HTTP and WebSocket layers share.
 //!
@@ -239,8 +237,8 @@ impl HostState {
         shutdown: CancellationToken,
     ) -> Self {
         Self {
-            auth: AuthStore::with_token_dir(store.clone(), &config.runtime_dir),
-            avatars: AvatarStore::new(&config.state_dir),
+            auth: AuthStore::new(store.clone(), &config.dirs),
+            avatars: AvatarStore::new(config.dirs.avatars_dir()),
             blobs,
             kernel,
             store,

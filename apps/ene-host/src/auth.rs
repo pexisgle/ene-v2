@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Device tokens, the pairing journey and the transport guard, per
 //! `docs/api.md` sections 2-1 and 2-2.
 //!
@@ -15,6 +13,7 @@
 //! never `*`.
 
 use crate::error::{ApiError, ApiResult};
+use crate::paths::{DISCOVERY_FILE_NAME, HostDirs};
 use ene_domain::id::ClientId;
 use ene_domain::types::ClientRole;
 use ene_protocol::http::{
@@ -27,7 +26,6 @@ use jiff::Timestamp;
 use private_fs::PrivateDir;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
@@ -130,16 +128,16 @@ struct ConnectionFile<'a> {
 #[derive(Clone, Debug)]
 pub struct AuthStore {
     store: CoreStore,
-    /// The private runtime folder: `connection.json` and the paired tokens.
-    runtime: Arc<PathBuf>,
+    /// The host's resolved directories: `connection.json` and parked pairing tokens.
+    dirs: Arc<HostDirs>,
 }
 
 impl AuthStore {
-    /// The store parking its tokens in `runtime_dir`, an owner-only folder.
-    pub fn with_token_dir(store: CoreStore, runtime_dir: &Path) -> Self {
+    /// The store parking its tokens and discovery file under `dirs`.
+    pub fn new(store: CoreStore, dirs: &HostDirs) -> Self {
         Self {
             store,
-            runtime: Arc::new(runtime_dir.to_owned()),
+            dirs: Arc::new(dirs.clone()),
         }
     }
 
@@ -172,14 +170,14 @@ impl AuthStore {
         let written = serde_json::to_vec(&file)
             .map_err(|error| error.to_string())
             .and_then(|bytes| {
-                PrivateDir::ensure(self.runtime.as_path())
+                PrivateDir::ensure(&self.dirs.runtime)
                     .map_err(|error| error.to_string())?
-                    .write_atomic_durable("connection.json", &bytes)
+                    .write_atomic_durable(DISCOVERY_FILE_NAME, &bytes)
                     .map_err(|error| error.to_string())
             });
         if let Err(error) = written {
             tracing::warn!(
-                path = %self.runtime.display(),
+                path = %self.dirs.runtime.display(),
                 %error,
                 "the discovery file was not written, so local clients cannot find this host"
             );
@@ -266,7 +264,7 @@ impl AuthStore {
         // usable token waits on disk for ever.
         for (pairing_id, record) in &waiting {
             if record.status == PairingStatus::Approved && expired(record, created) {
-                take_token(&self.runtime, pairing_id);
+                self.take_token(pairing_id);
             }
         }
         waiting.retain(|(_, record)| {
@@ -342,7 +340,7 @@ impl AuthStore {
 
     /// Parks an approved token where the device's poll collects it once.
     fn park_token(&self, pairing_id: &str, token: &str) -> ApiResult<()> {
-        PrivateDir::ensure(self.tokens())
+        PrivateDir::ensure(self.dirs.pairings_dir())
             .map_err(|error| error.to_string())
             .and_then(|directory| {
                 directory
@@ -373,13 +371,13 @@ impl AuthStore {
         if matches!(status, PairingStatus::Pending | PairingStatus::Approved)
             && expired(&record, Timestamp::now())
         {
-            take_token(&self.runtime, pairing_id);
+            self.take_token(pairing_id);
             self.set_status(pairing_id, &record, revision, PairingStatus::Expired)
                 .await?;
             status = PairingStatus::Expired;
         }
         let token = if status == PairingStatus::Approved {
-            take_token(&self.runtime, pairing_id)
+            self.take_token(pairing_id)
         } else {
             None
         };
@@ -401,7 +399,7 @@ impl AuthStore {
     /// The parked token goes with it, so a cancelled pairing never leaves a
     /// usable token on disk.
     pub async fn cancel_pairing(&self, pairing_id: &str) -> ApiResult<()> {
-        let _token = take_token(&self.runtime, pairing_id);
+        let _token = self.take_token(pairing_id);
         let Some((record, revision)) = self.maybe_pairing(pairing_id).await? else {
             return Ok(());
         };
@@ -508,24 +506,19 @@ impl AuthStore {
         Ok(())
     }
 
-    /// The owner-only folder an approved token waits in.
-    fn tokens(&self) -> PathBuf {
-        self.runtime.join("pairings")
+    /// Takes the parked token of one application, so it is handed out once and
+    /// no copy stays behind.
+    fn take_token(&self, pairing_id: &str) -> Option<String> {
+        let directory = PrivateDir::open(self.dirs.pairings_dir()).ok()?;
+        let name = format!("{pairing_id}.token");
+        let mut file = directory.open_file(&name).ok()?;
+        let mut token = String::new();
+        std::io::Read::read_to_string(&mut file, &mut token).ok()?;
+        drop(file);
+        let _removed = directory.remove_file(&name, private_fs::Durability::None);
+        let token = token.trim().to_owned();
+        (!token.is_empty()).then_some(token)
     }
-}
-
-/// Takes the parked token of one application, so it is handed out once and no
-/// copy stays behind.
-fn take_token(runtime_dir: &Path, pairing_id: &str) -> Option<String> {
-    let directory = PrivateDir::open(runtime_dir.join("pairings")).ok()?;
-    let name = format!("{pairing_id}.token");
-    let mut file = directory.open_file(&name).ok()?;
-    let mut token = String::new();
-    std::io::Read::read_to_string(&mut file, &mut token).ok()?;
-    drop(file);
-    let _removed = directory.remove_file(&name, private_fs::Durability::None);
-    let token = token.trim().to_owned();
-    (!token.is_empty()).then_some(token)
 }
 
 /// Whether one application has run out of time.
@@ -637,10 +630,10 @@ fn origin_is_loopback(origin: &str) -> bool {
 mod tests {
     use super::*;
 
-    async fn store(state_dir: &Path) -> AuthStore {
-        AuthStore::with_token_dir(
+    async fn store(state_dir: &std::path::Path) -> AuthStore {
+        AuthStore::new(
             CoreStore::open_in_memory().await.expect("a store"),
-            state_dir,
+            &HostDirs::from_state(state_dir),
         )
     }
 
@@ -715,7 +708,7 @@ mod tests {
         assert_eq!(polled.status, PairingStatus::Expired);
         assert!(polled.token.is_none());
         assert!(
-            take_token(runtime.path(), &created.pairing_id).is_none(),
+            auth.take_token(&created.pairing_id).is_none(),
             "an expired application leaves no token file behind"
         );
         Ok(())

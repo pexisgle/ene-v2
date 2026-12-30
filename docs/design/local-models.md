@@ -138,7 +138,7 @@ whisper.cpp の公式配布には CPU と CUDA（Windows）のビルドしかな
 | `ENE_HOST_LOCAL_DIR` | 上記保存先の代わりに使う絶対パス（大容量ディスク向け） |
 | `ENE_HOST_LLAMA_SERVER` / `ENE_HOST_WHISPER_SERVER` / `ENE_HOST_SPEECH_SERVER` / `ENE_HOST_VOICEVOX_ENGINE` | 自分でビルドしたサーバーの絶対パス。指定するとダウンロードせずに使う。ファイルが無ければ該当エンジンの起動を失敗として報告する |
 
-マニフェストで `stores_conversation_data: false` を宣言するため、履歴消去（`POST /v1/history/erase` / `--reset-history`）はローカルランタイムを消しません。
+マニフェストで `stores_conversation_data: false` を宣言するため、履歴消去（`POST /v1/history/erase` / `ene-host history erase`）はローカルランタイムを消しません。
 
 ## 用途との対応
 

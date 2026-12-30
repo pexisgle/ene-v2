@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The command line: where the host listens and keeps its state, plus the
 //! headless management a host without a presence still needs.
 //!
@@ -10,6 +8,10 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use ene_domain::id::ClientId;
+use ene_host::HostConfig;
+use ene_host::auth::AuthStore;
+use ene_host::paths::{AssetsDir, HostDirs};
+use ene_store::CoreStore;
 use ene_store::credentials::SecretStore;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -21,39 +23,65 @@ use std::path::PathBuf;
     about = "The ene host: HTTP / Control WS server for one person",
     version
 )]
-pub struct HostArgs {
+pub(crate) struct HostArgs {
     /// The address to listen on.
     #[arg(long, env = "ENE_HOST_BIND", default_value = "127.0.0.1:0")]
-    pub bind: String,
+    bind: SocketAddr,
     /// The state folder; defaults to this platform's data folder.
-    #[arg(long, env = "ENE_HOST_STATE_DIR")]
-    pub state_dir: Option<PathBuf>,
+    #[arg(long, global = true, env = "ENE_HOST_STATE_DIR")]
+    pub(crate) state_dir: Option<PathBuf>,
     /// The private runtime folder; defaults to `<state_dir>/runtime`.
-    #[arg(long, env = "ENE_HOST_RUNTIME_DIR")]
-    pub runtime_dir: Option<PathBuf>,
+    #[arg(long, global = true, env = "ENE_HOST_RUNTIME_DIR")]
+    pub(crate) runtime_dir: Option<PathBuf>,
     /// Where API keys live.
     #[arg(long, env = "ENE_HOST_CREDENTIALS", default_value = "keychain")]
-    pub credentials: CredentialsMode,
+    credentials: CredentialsMode,
     /// The folder holding `assets/characters/*/character.toml`.
     #[arg(long, env = "ENE_HOST_ASSETS")]
-    pub assets_dir: Option<PathBuf>,
+    assets_dir: Option<PathBuf>,
     /// Comma-separated `Host` authorities trusted besides loopback.
-    #[arg(long, env = "ENE_HOST_ALLOWED_HOSTS", default_value = "")]
-    pub allowed_hosts: String,
+    #[arg(long, env = "ENE_HOST_ALLOWED_HOSTS", value_delimiter = ',')]
+    allowed_hosts: Vec<String>,
     /// Comma-separated browser origins allowed strict CORS.
-    #[arg(long, env = "ENE_HOST_ALLOWED_ORIGINS", default_value = "")]
-    pub allowed_origins: String,
-    /// Physically erase every conversation and exit.
-    #[arg(long)]
-    pub reset_history: bool,
-    /// Manage pairings or devices without a running presence.
+    #[arg(long, env = "ENE_HOST_ALLOWED_ORIGINS", value_delimiter = ',')]
+    allowed_origins: Vec<String>,
+    /// Manage pairings, devices or history without a running presence.
     #[command(subcommand)]
-    pub command: Option<Command>,
+    pub(crate) command: Option<Command>,
+}
+
+impl TryFrom<HostArgs> for HostConfig {
+    type Error = anyhow::Error;
+
+    fn try_from(args: HostArgs) -> Result<Self, Self::Error> {
+        let dirs = HostDirs::resolve(args.state_dir.as_deref(), args.runtime_dir.as_deref())?;
+        let assets = args
+            .assets_dir
+            .map(AssetsDir::new)
+            .or_else(AssetsDir::discover);
+        let secrets = match args.credentials {
+            CredentialsMode::Keychain => SecretStore::System,
+            CredentialsMode::File => SecretStore::file(dirs.credentials_file()),
+            CredentialsMode::Memory => SecretStore::memory(),
+        };
+        Ok(Self {
+            bind: args.bind,
+            dirs,
+            secrets,
+            assets,
+            allowed_hosts: args.allowed_hosts,
+            allowed_origins: args.allowed_origins,
+            extra_plugins: Vec::new(),
+            // A device that drops keeps its companion's place for half a minute, so
+            // a short network hiccup does not move the companion away.
+            disconnect_grace: std::time::Duration::from_secs(30),
+        })
+    }
 }
 
 /// Where the host keeps API keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum CredentialsMode {
+enum CredentialsMode {
     /// The signed-in person's system keychain.
     Keychain,
     /// One owner-only JSON file inside the state folder.
@@ -64,24 +92,35 @@ pub enum CredentialsMode {
 
 /// The headless management commands.
 #[derive(Clone, Debug, Subcommand)]
-pub enum Command {
+pub(crate) enum Command {
     /// Pairing applications.
-    Pairings {
-        /// What to do with them.
-        #[command(subcommand)]
-        action: PairingAction,
-    },
+    #[command(subcommand)]
+    Pairings(PairingAction),
     /// Paired devices.
-    Clients {
-        /// What to do with them.
-        #[command(subcommand)]
-        action: ClientAction,
-    },
+    #[command(subcommand)]
+    Clients(ClientAction),
+    /// Conversation history.
+    #[command(subcommand)]
+    History(HistoryAction),
+}
+
+impl Command {
+    /// Runs one headless management command.
+    pub(crate) async fn run(&self, dirs: &HostDirs) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&dirs.state)?;
+        let store = CoreStore::open(&dirs.state).await?;
+        let auth = AuthStore::new(store.clone(), dirs);
+        match self {
+            Self::Pairings(action) => action.run(&auth).await,
+            Self::Clients(action) => action.run(&auth).await,
+            Self::History(action) => action.run(&store).await,
+        }
+    }
 }
 
 /// What to do with a pairing application.
 #[derive(Clone, Debug, Subcommand)]
-pub enum PairingAction {
+pub(crate) enum PairingAction {
     /// Show every waiting and approved application.
     List,
     /// Approve one by id, as the person would on a presence.
@@ -91,9 +130,35 @@ pub enum PairingAction {
     },
 }
 
+impl PairingAction {
+    /// Lists or approves pairing applications.
+    async fn run(&self, auth: &AuthStore) -> anyhow::Result<()> {
+        match self {
+            Self::List => {
+                for (pairing_id, record) in auth.pairings().await? {
+                    println!(
+                        "{pairing_id}\tcode {}\t{:?}\t{}\t{}\texpires {}",
+                        record.sas_code(&pairing_id),
+                        record.status,
+                        record.client_id,
+                        record.label,
+                        record.expires_at
+                    );
+                }
+            }
+            Self::Approve { id } => {
+                let code = auth.pairing_code(id).await?;
+                auth.approve_pairing(id).await?;
+                println!("approved {id}; the code the device shows is {code}");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What to do with a paired device.
 #[derive(Clone, Debug, Subcommand)]
-pub enum ClientAction {
+pub(crate) enum ClientAction {
     /// Show every paired device.
     List,
     /// Revoke one device's token.
@@ -103,84 +168,44 @@ pub enum ClientAction {
     },
 }
 
-impl HostArgs {
-    /// The state folder this run uses.
-    pub fn state_dir(&self) -> anyhow::Result<PathBuf> {
-        match &self.state_dir {
-            Some(dir) => Ok(dir.clone()),
-            None => Ok(default_data_dir()?.join("ene-host")),
+impl ClientAction {
+    /// Lists or revokes paired devices.
+    async fn run(&self, auth: &AuthStore) -> anyhow::Result<()> {
+        match self {
+            Self::List => {
+                for client in auth.list_clients().await? {
+                    println!(
+                        "{}\t{}\t{:?}\tpaired {}",
+                        client.client_id, client.label, client.roles, client.paired_at
+                    );
+                }
+            }
+            Self::Revoke { client_id } => {
+                let client_id = ClientId::from(client_id.trim());
+                auth.revoke_client(&client_id).await?;
+                println!("revoked {client_id}");
+            }
         }
+        Ok(())
     }
+}
 
-    /// The private runtime folder this run uses.
-    pub fn runtime_dir(&self, state_dir: &std::path::Path) -> PathBuf {
-        self.runtime_dir
-            .clone()
-            .unwrap_or_else(|| state_dir.join("runtime"))
-    }
+/// What to do with conversation history.
+#[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum HistoryAction {
+    /// Physically erase every conversation while keeping settings and usage.
+    Erase,
+}
 
-    /// The secret store the `--credentials` mode names.
-    pub fn secrets(&self, state_dir: &std::path::Path) -> SecretStore {
-        match self.credentials {
-            CredentialsMode::Keychain => SecretStore::System,
-            CredentialsMode::File => SecretStore::file(state_dir.join("private/credentials.json")),
-            CredentialsMode::Memory => SecretStore::memory(),
+impl HistoryAction {
+    /// Physically erases every conversation and reports what is left.
+    async fn run(&self, store: &CoreStore) -> anyhow::Result<()> {
+        match self {
+            Self::Erase => {
+                store.erase_conversation_history(None).await?;
+                tracing::info!("every conversation is erased; settings and usage are kept");
+            }
         }
+        Ok(())
     }
-
-    /// The address to bind, parsed.
-    pub fn socket_addr(&self) -> anyhow::Result<SocketAddr> {
-        self.bind
-            .parse()
-            .map_err(|error| anyhow::anyhow!("`{}` is not an address: {error}", self.bind))
-    }
-
-    /// The characters folder, when this run was told where it is.
-    pub fn assets(&self) -> Option<PathBuf> {
-        self.assets_dir.clone().or_else(discover_assets)
-    }
-
-    /// The device id one management command names.
-    pub fn client_id_of(client_id: &str) -> ClientId {
-        ClientId::from(client_id.trim())
-    }
-}
-
-/// A comma-separated list, trimmed and without empty entries.
-pub fn split_list(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-/// This platform's data folder for applications of this user.
-fn default_data_dir() -> anyhow::Result<PathBuf> {
-    directories::BaseDirs::new()
-        .map(|dirs| dirs.data_dir().to_path_buf())
-        .ok_or_else(|| anyhow::anyhow!("this platform has no data folder for the current user"))
-}
-
-/// Finds `assets/` next to the executable, in the working directory, or in the
-/// repository the binary was built from.
-fn discover_assets() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join("assets"));
-        candidates.push(dir.join("../../../assets"));
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("assets"));
-        candidates.push(cwd.join("../../assets"));
-    }
-    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
-        candidates.push(PathBuf::from(manifest).join("../../assets"));
-    }
-    candidates
-        .into_iter()
-        .find(|candidate| candidate.join("characters").is_dir())
 }

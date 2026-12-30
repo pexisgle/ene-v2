@@ -1,13 +1,11 @@
-#![forbid(unsafe_code)]
-
 //! Official `ene-host` binary: thin HTTP + WebSocket transport wiring around
 //! `ene-host-kernel` and the built-in Host plugins.
 //!
 //! - [`auth`]: device tokens, pairing applications and the `Host` / `Origin` /
 //!   CORS guard of `docs/api.md` 2.
 //! - [`blobs`]: the short-lived blob store and the content-addressed avatars.
-//! - [`cli`]: the command line a person starts the host with.
 //! - [`http`]: every `/v1/*` route of `docs/api.md` 5.
+//! - [`paths`]: default directory layout, discovery file and bundled asset lookup.
 //! - [`server`]: [`HostServer::start`](server::HostServer::start), the one call
 //!   that opens the store, wires the kernel and starts listening.
 //! - [`state`]: what the transport remembers besides the kernel.
@@ -19,9 +17,9 @@
 
 pub mod auth;
 pub mod blobs;
-pub mod cli;
 pub mod error;
 pub mod http;
+pub mod paths;
 pub mod server;
 pub mod state;
 pub mod ws;
