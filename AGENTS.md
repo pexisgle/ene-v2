@@ -7,7 +7,7 @@ Read README.md and the specifications under docs/ for the area you touch before 
 | | Legacy | New crates | Target design |
 | --- | --- | --- | --- |
 | Where | `legacy/` | `apps/ene-host` and the new crates below | docs/ and DESIGN.md |
-| Status | Frozen and no longer used | The host, with text conversation so far | Partly implemented by the new crates |
+| Status | Frozen and no longer used | The host: text conversation, memory, schedules and approval verdicts so far | Partly implemented by the new crates |
 | Trust it for | Nothing new | What is already built | Where ene is going |
 
 - Any other crate named in docs/ or under "Target design" below, such as `apps/ene-desktop` or `ene-plugin-local-runtime`, does not exist yet. Do not look for it.
@@ -29,6 +29,8 @@ The workspace today:
 
 ## New crates
 
+- **Build only what is used now.** Write the smallest implementation of the feature at hand, and add a type, field, route, table or option in the change that first uses it. docs/ records what comes later; the code holds no slot for it.
+- Write one test per behavior, at the boundary its user sees. Before adding one, look for a test that already fails for the same bug.
 - Build new features here, following "Target design" below. Where the code still follows an earlier design, move it only when that is the task.
 - `cargo deny` keeps `ene-host-kernel` and `ene-store` out of plugins and clients: only `apps/ene-host` wires the kernel. Do not widen its `wrappers` to get a build through.
 - Keep dialogue logic out of `apps/ene-host`. It only connects HTTP and WebSocket to the kernel and the built-in plugins.

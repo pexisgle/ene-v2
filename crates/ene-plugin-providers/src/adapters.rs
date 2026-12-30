@@ -2,10 +2,9 @@
 
 //! The standard provider adapters, one table row per provider type.
 //!
-//! The table drives everything else: the `providers` a plugin descriptor
-//! declares, the settings a connection of each kind asks for, the base URL a
-//! connection resolves to, and the header its key travels in. Nothing here
-//! ever puts an API key into an error message.
+//! The table drives the `providers` a descriptor declares, the settings a
+//! connection asks for, the base URL it resolves to and the header its key
+//! travels in. Nothing here ever puts an API key into an error message.
 
 use anyhow::{Result, anyhow, ensure};
 use ene_domain::settings::{SettingChoice, SettingField, SettingType};
@@ -17,59 +16,38 @@ use http::{HeaderName, HeaderValue};
 /// How a connection's API key travels, when the adapter takes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Auth {
-    /// `authorization: Bearer <key>`.
     Bearer,
-    /// `x-api-key: <key>`.
     XApiKey,
-    /// `x-goog-api-key: <key>`.
     XGoogApiKey,
-    /// The adapter takes no key.
     None,
 }
 
 /// The protocol family an adapter speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Family {
-    /// OpenAI's own API, on either completion route.
     OpenAi,
-    /// Any server on OpenAI's protocol.
     Compatible,
-    /// OpenRouter's gateway dialect.
     OpenRouter,
-    /// Anthropic's Messages API.
     Anthropic,
-    /// Gemini's GenerateContent API.
     Gemini,
-    /// Sakura AI Engine's OpenAI-shaped gateway, with its own quirks.
     Sakura,
-    /// A VOICEVOX-compatible speech engine.
     Voicevox,
-    /// A bare transcription endpoint.
     RawStt,
 }
 
 /// One row of the adapter table.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AdapterSpec {
-    /// The id a connection names in `adapter`.
     pub id: &'static str,
-    /// The label the settings screen shows.
     pub label: &'static str,
-    /// The endpoint a connection takes when it names none.
+    /// The endpoint a connection takes when it names none; a connection must
+    /// name one when the adapter has no default.
     pub default_endpoint: Option<&'static str>,
-    /// Whether a connection must name an endpoint.
-    pub endpoint_required: bool,
-    /// Whether a connection must bring an API key.
     pub key_required: bool,
-    /// The modalities the adapter serves.
     pub modalities: &'static [Modality],
-    /// How the key travels.
     pub auth: Auth,
-    /// The protocol family.
     pub family: Family,
-    /// The `api_mode` choices, empty when the adapter declares none.
     pub api_modes: &'static [(&'static str, &'static str)],
-    /// The `api_mode` a connection takes when it names none.
     pub default_api_mode: Option<&'static str>,
 }
 
@@ -98,7 +76,6 @@ pub(crate) const SPECS: &[AdapterSpec] = &[
         id: "openai",
         label: "OpenAI",
         default_endpoint: Some("https://api.openai.com/v1"),
-        endpoint_required: false,
         key_required: true,
         modalities: ALL_FOUR,
         auth: Auth::Bearer,
@@ -110,7 +87,6 @@ pub(crate) const SPECS: &[AdapterSpec] = &[
         id: "openai_compatible",
         label: "OpenAI 互換",
         default_endpoint: None,
-        endpoint_required: true,
         key_required: false,
         modalities: ALL_FOUR,
         auth: Auth::Bearer,
@@ -122,7 +98,6 @@ pub(crate) const SPECS: &[AdapterSpec] = &[
         id: "openrouter",
         label: "OpenRouter",
         default_endpoint: Some("https://openrouter.ai/api/v1"),
-        endpoint_required: false,
         key_required: true,
         modalities: LANGUAGE_EMBEDDING,
         auth: Auth::Bearer,
@@ -134,7 +109,6 @@ pub(crate) const SPECS: &[AdapterSpec] = &[
         id: "anthropic",
         label: "Anthropic",
         default_endpoint: Some("https://api.anthropic.com"),
-        endpoint_required: false,
         key_required: true,
         modalities: LANGUAGE,
         auth: Auth::XApiKey,
@@ -146,7 +120,6 @@ pub(crate) const SPECS: &[AdapterSpec] = &[
         id: "gemini",
         label: "Gemini",
         default_endpoint: Some("https://generativelanguage.googleapis.com"),
-        endpoint_required: false,
         key_required: true,
         modalities: LANGUAGE_EMBEDDING_TTS,
         auth: Auth::XGoogApiKey,
@@ -158,7 +131,6 @@ pub(crate) const SPECS: &[AdapterSpec] = &[
         id: "sakura",
         label: "さくらの AI Engine",
         default_endpoint: Some("https://api.ai.sakura.ad.jp/v1"),
-        endpoint_required: false,
         key_required: true,
         modalities: LANGUAGE_EMBEDDING,
         auth: Auth::Bearer,
@@ -170,7 +142,6 @@ pub(crate) const SPECS: &[AdapterSpec] = &[
         id: "voicevox",
         label: "VOICEVOX 互換",
         default_endpoint: None,
-        endpoint_required: true,
         key_required: false,
         modalities: TTS,
         auth: Auth::None,
@@ -182,7 +153,6 @@ pub(crate) const SPECS: &[AdapterSpec] = &[
         id: "raw_stt",
         label: "ローカル Raw STT",
         default_endpoint: None,
-        endpoint_required: true,
         key_required: false,
         modalities: STT,
         auth: Auth::Bearer,
@@ -192,8 +162,7 @@ pub(crate) const SPECS: &[AdapterSpec] = &[
     },
 ];
 
-/// The adapter `id` names, or `None` for a string the plugin knows nothing
-/// about.
+/// The adapter `id` names, or `None` for an unknown string.
 pub(crate) fn find(id: &str) -> Option<&'static AdapterSpec> {
     SPECS.iter().find(|spec| spec.id == id)
 }
@@ -203,8 +172,6 @@ pub(crate) fn all_providers() -> Vec<ProviderDecl> {
     SPECS.iter().map(declare).collect()
 }
 
-/// One adapter's row as a [`ProviderDecl`], with the connection-layer
-/// settings it declares.
 fn declare(spec: &AdapterSpec) -> ProviderDecl {
     ProviderDecl {
         id: spec.id.to_owned(),
@@ -214,81 +181,46 @@ fn declare(spec: &AdapterSpec) -> ProviderDecl {
     }
 }
 
-/// The settings a connection of this kind declares: where it reaches, the
-/// key it brings, and the completion route it speaks when it has a choice.
+/// The settings a connection of this kind declares.
 fn settings_of(spec: &AdapterSpec) -> Vec<SettingField> {
-    let mut fields = vec![endpoint_field(spec)];
+    let field = |key: &str, label: &str, kind: SettingType| {
+        SettingField::new(key, kind, LocalizedText::Plain(label.to_owned()))
+    };
+    let mut fields = vec![SettingField {
+        // Required exactly when the adapter names no default endpoint.
+        required: spec.default_endpoint.is_none(),
+        default_value: spec.default_endpoint.map(Into::into),
+        ..field("endpoint", "エンドポイント", SettingType::Text)
+    }];
     if spec.auth != Auth::None {
-        fields.push(secret_field("api_key", "API キー", spec.key_required));
+        fields.push(SettingField {
+            required: spec.key_required,
+            ..field("api_key", "API キー", SettingType::Secret)
+        });
     }
     if !spec.api_modes.is_empty() {
-        fields.push(mode_field(spec));
+        let mut mode = field("api_mode", "API", SettingType::Choice).with_choices(
+            spec.api_modes
+                .iter()
+                .map(|(value, label)| SettingChoice {
+                    value: (*value).to_owned(),
+                    label: LocalizedText::Plain((*label).to_owned()),
+                    description: None,
+                })
+                .collect(),
+        );
+        if let Some(default) = spec.default_api_mode {
+            mode = mode.with_default(default.into());
+        }
+        fields.push(mode);
     }
     if spec.family == Family::RawStt {
-        fields.push(text_field("path", "パス", false, Some("/asr")));
+        fields.push(field("path", "パス", SettingType::Text).with_default("/asr".into()));
     }
     fields
 }
 
-/// The endpoint setting: required when the adapter has no default.
-fn endpoint_field(spec: &AdapterSpec) -> SettingField {
-    text_field(
-        "endpoint",
-        "エンドポイント",
-        spec.endpoint_required,
-        spec.default_endpoint,
-    )
-}
-
-/// The `api_mode` choice setting of an OpenAI-shaped adapter.
-fn mode_field(spec: &AdapterSpec) -> SettingField {
-    let choices = spec
-        .api_modes
-        .iter()
-        .map(|(value, label)| SettingChoice {
-            value: (*value).to_owned(),
-            label: LocalizedText::Plain((*label).to_owned()),
-            description: None,
-        })
-        .collect();
-    SettingField {
-        key: "api_mode".to_owned(),
-        label: LocalizedText::Plain("API".to_owned()),
-        description: None,
-        kind: SettingType::Choice,
-        required: false,
-        choices,
-        default_value: spec.default_api_mode.map(Into::into),
-        fields: Vec::new(),
-        item_fields: Vec::new(),
-    }
-}
-
-/// A plain text setting.
-fn text_field(key: &str, label: &str, required: bool, default: Option<&str>) -> SettingField {
-    SettingField {
-        key: key.to_owned(),
-        label: LocalizedText::Plain(label.to_owned()),
-        description: None,
-        kind: SettingType::Text,
-        required,
-        choices: Vec::new(),
-        default_value: default.map(Into::into),
-        fields: Vec::new(),
-        item_fields: Vec::new(),
-    }
-}
-
-/// A secret setting, kept out of logs and diagnostics.
-fn secret_field(key: &str, label: &str, required: bool) -> SettingField {
-    SettingField {
-        kind: SettingType::Secret,
-        ..text_field(key, label, required, None)
-    }
-}
-
-/// A string setting of the connection, from its dedicated fields first and
-/// its settings map second.
+/// A string setting of the connection, from its settings map.
 pub(crate) fn setting<'a>(connection: &'a ProviderConnectionConfig, key: &str) -> Option<&'a str> {
     connection
         .settings
@@ -369,11 +301,6 @@ pub(crate) fn auth_header(
     })?;
     value.set_sensitive(true);
     Ok(Some((HeaderName::from_static(name), value)))
-}
-
-/// Whether the adapter serves the modality a call asks for.
-pub(crate) fn serves(spec: &AdapterSpec, modality: Modality) -> bool {
-    spec.modalities.contains(&modality)
 }
 
 /// The vector space an embedding call lands in: derived from the adapter,

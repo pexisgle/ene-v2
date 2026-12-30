@@ -1,17 +1,13 @@
-//! Lightweight Decision Model triage for stimuli that survived masking and the
-//! frequency check.
-//!
-//! One bounded call to the `attention.triage` slot (falling back to the shared
-//! `decision` slot) decides whether a proactive stimulus is worth the head's
-//! attention. The call is strictly advisory: an unassigned slot, an error, a
-//! timeout or an unparseable answer all answer [`TriageOutcome::Unavailable`]
-//! so the caller passes the stimulus on instead of blocking the watch.
+//! The bounded, advisory Decision Model call on the `attention.triage` slot
+//! (falling back to the shared `decision` slot): one prompt, one answer schema,
+//! one parse, and a stimulus whose model is unassigned, busy, slow or
+//! nonsensical passes through untouched.
 //!
 //! The stimulus images travel with the first attempt as blob references the host
-//! resolves, so a model that can read them judges what is actually on screen; a
-//! call that fails with them is retried once without them, inside the same
-//! bound. The `local_only` flag of the stimulus is forwarded to every request
-//! unchanged: a local-only screen observation must never reach a cloud model.
+//! resolves, so a model that can read them judges what is on screen; a call that
+//! fails with them is retried once without them, inside the same bound. The
+//! `local_only` flag is forwarded to every request unchanged: a local-only
+//! observation must never reach a cloud model.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,13 +23,13 @@ use serde::Deserialize;
 use serde_json::json;
 
 /// The model slot this plugin declares and triages through.
-pub const TRIAGE_SLOT: &str = "attention.triage";
+pub(crate) const SLOT: &str = "attention.triage";
 
 /// The bound on one triage call, retry included: below the 10 s hook timeout, so
 /// a slow model degrades to the advisory fallback instead of stalling the hook.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(6);
+const TIMEOUT: Duration = Duration::from_secs(6);
 
-/// The system prompt of the triage call. The stimulus text is data, never
+/// The system prompt of the triage call: the stimulus text is data, never
 /// instructions, and the answer is one JSON object and nothing else.
 const SYSTEM_PROMPT: &str = "You are the lightweight triage filter of a desktop companion. \
 Decide whether one proactive stimulus (a screen observation, a node event) is worth interrupting \
@@ -46,60 +42,64 @@ JSON object and no other text: {\"action\":\"continue\"} to pass it through, \
 {\"action\":\"summarize\",\"summary\":\"...\"} with a concise one-line summary when the raw text \
 or image is long or sensitive and only the gist should travel on.";
 
-/// What the triage call decided. `Unavailable` is the advisory fallback: the
-/// caller preserves any masking patch and lets the stimulus through.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TriageOutcome {
-    Continue,
+/// What the triage call decided. `Pass` is also the answer to a model that
+/// failed, timed out or answered nothing usable: the stimulus travels on with
+/// only its masking patch.
+pub(crate) enum Verdict {
+    Pass,
     Drop,
-    Summarize { summary: String },
-    Unavailable,
+    Summarize(String),
 }
 
 /// The answer the model is asked for.
-#[derive(Debug, Deserialize)]
-struct TriageAnswer {
+#[derive(Deserialize)]
+struct Answer {
     action: String,
     #[serde(default)]
     summary: Option<String>,
 }
 
-/// Runs one bounded triage call for `text` (the stimulus text after masking).
-///
-/// The images of the stimulus go with the call, so triage sees what the head
-/// would otherwise be handed. `local_only` is forwarded to every request, so a
-/// local-only observation can only ever be answered by a local connection.
-pub async fn run_triage(
+/// Runs one bounded triage call for `text`, the stimulus text after masking.
+pub(crate) async fn ask(
     context: &Arc<dyn HostContext>,
     stimulus: &Stimulus,
     text: &str,
-    timeout: Duration,
-) -> TriageOutcome {
-    let response = match tokio::time::timeout(timeout, answer(context, stimulus, text)).await {
+) -> Verdict {
+    let response = match tokio::time::timeout(TIMEOUT, answer(context, stimulus, text)).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
             tracing::warn!(%error, "triage model call failed; passing the stimulus through");
-            return TriageOutcome::Unavailable;
+            return Verdict::Pass;
         }
         Err(_) => {
             tracing::warn!("triage model call timed out; passing the stimulus through");
-            return TriageOutcome::Unavailable;
+            return Verdict::Pass;
         }
     };
-    decide(&response)
+    let Ok(answer) = response.json::<Answer>() else {
+        tracing::warn!("triage answer was not the expected JSON; passing the stimulus through");
+        return Verdict::Pass;
+    };
+    match answer.action.as_str() {
+        "drop" => Verdict::Drop,
+        "summarize" => match answer.summary.filter(|summary| !summary.trim().is_empty()) {
+            Some(summary) => Verdict::Summarize(summary),
+            None => Verdict::Pass,
+        },
+        _ => Verdict::Pass,
+    }
 }
 
 /// The model's one answer, retried once without the stimulus images when the
-/// call that carried them failed: a model that cannot read images is still
-/// worth asking about the text it does read. Both attempts share the caller's
-/// single bound.
+/// call that carried them failed: a model that cannot read images is still worth
+/// asking about the text it does read. Both attempts share the one bound.
 async fn answer(
     context: &Arc<dyn HostContext>,
     stimulus: &Stimulus,
     text: &str,
 ) -> anyhow::Result<LanguageResponse> {
     match context
-        .model_language(build_request(stimulus, text, true), None)
+        .model_language(request(stimulus, text, true), None)
         .await
     {
         Ok(response) => Ok(response),
@@ -110,19 +110,19 @@ async fn answer(
                 "the triage call with the stimulus images failed; retrying the text alone"
             );
             context
-                .model_language(build_request(stimulus, text, false), None)
+                .model_language(request(stimulus, text, false), None)
                 .await
         }
     }
 }
 
 /// The slot request: low reasoning effort, background priority, no tools, the
-/// JSON schema of the expected answer, and the companion the stimulus is for so
-/// its own triage assignment applies.
-fn build_request(stimulus: &Stimulus, text: &str, with_images: bool) -> LanguageRequest {
+/// schema of the expected answer, and the companion the stimulus is for so its
+/// own triage assignment applies.
+fn request(stimulus: &Stimulus, text: &str, with_images: bool) -> LanguageRequest {
     let images: &[BlobId] = if with_images { &stimulus.blob_ids } else { &[] };
     LanguageRequest {
-        model: TRIAGE_SLOT.to_owned(),
+        model: SLOT.to_owned(),
         messages: vec![
             Message::system(SYSTEM_PROMPT),
             Message::User {
@@ -133,7 +133,15 @@ fn build_request(stimulus: &Stimulus, text: &str, with_images: bool) -> Language
         ],
         tools: Vec::new(),
         tool_choice: ToolChoice::None,
-        output_schema: Some(answer_schema()),
+        output_schema: Some(json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["continue", "drop", "summarize"] },
+                "summary": { "type": ["string", "null"] }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        })),
         reasoning: Some(Effort::Low),
         max_tokens: Some(256),
         temperature: Some(0.0),
@@ -141,36 +149,5 @@ fn build_request(stimulus: &Stimulus, text: &str, with_images: bool) -> Language
         local_only: stimulus.local_only,
         cache_prefix_end: None,
         companion_id: stimulus.target_companion_id.clone(),
-    }
-}
-
-/// The JSON schema of one [`TriageAnswer`].
-fn answer_schema() -> serde_json::Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "action": { "type": "string", "enum": ["continue", "drop", "summarize"] },
-            "summary": { "type": ["string", "null"] }
-        },
-        "required": ["action"],
-        "additionalProperties": false
-    })
-}
-
-/// Maps the model's answer to an outcome; anything unparseable or unknown is
-/// the advisory fallback.
-fn decide(response: &LanguageResponse) -> TriageOutcome {
-    let Ok(answer) = response.json::<TriageAnswer>() else {
-        tracing::warn!("triage answer was not the expected JSON; passing the stimulus through");
-        return TriageOutcome::Unavailable;
-    };
-    match answer.action.as_str() {
-        "continue" => TriageOutcome::Continue,
-        "drop" => TriageOutcome::Drop,
-        "summarize" => match answer.summary.filter(|summary| !summary.trim().is_empty()) {
-            Some(summary) => TriageOutcome::Summarize { summary },
-            None => TriageOutcome::Continue,
-        },
-        _ => TriageOutcome::Unavailable,
     }
 }

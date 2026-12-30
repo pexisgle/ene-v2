@@ -3,14 +3,13 @@
 //! provider connections, model assignments, voices and host plugins alike.
 
 use crate::types::LocalizedText;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 
 /// One allowed value of a `choice` setting.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SettingChoice {
     pub value: String,
     pub label: LocalizedText,
@@ -19,7 +18,7 @@ pub struct SettingChoice {
 }
 
 /// The shape of a setting's value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingType {
     Text,
@@ -32,7 +31,7 @@ pub enum SettingType {
 }
 
 /// One setting a provider, a model use or a plugin declares.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SettingField {
     pub key: String,
     pub label: LocalizedText,
@@ -408,176 +407,123 @@ mod tests {
     use serde_json::json;
 
     fn field(key: &str, kind: SettingType) -> SettingField {
-        SettingField {
-            key: key.to_owned(),
-            label: LocalizedText::Plain(key.to_owned()),
-            description: None,
-            kind,
-            required: false,
-            choices: Vec::new(),
-            default_value: None,
-            fields: Vec::new(),
-            item_fields: Vec::new(),
-        }
+        SettingField::new(key, kind, LocalizedText::Plain(key.to_owned()))
     }
 
     fn values(value: &Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap_or_default()
     }
 
-    #[test]
-    fn a_built_field_carries_only_what_was_chained() {
-        let built = SettingField::new(
-            "mode",
-            SettingType::Choice,
-            LocalizedText::ja_en("モード", "Mode"),
-        );
-        assert_eq!(built.key, "mode");
-        assert_eq!(built.kind, SettingType::Choice);
-        assert_eq!(built.label, LocalizedText::ja_en("モード", "Mode"));
-        assert_eq!(built.description, None);
-        assert!(!built.required);
-        assert_eq!(built.choices, Vec::new());
-        assert_eq!(built.default_value, None);
-        assert_eq!(built.fields, Vec::new());
-        assert_eq!(built.item_fields, Vec::new());
-
-        let full = built
-            .clone()
-            .with_description(LocalizedText::ja_en("選ぶ", "Pick one"))
-            .with_default(json!("auto"))
-            .with_choices(vec![SettingChoice {
-                value: "auto".to_owned(),
-                label: LocalizedText::ja_en("自動", "Auto"),
-                description: None,
-            }])
-            .with_item_fields(vec![SettingField::new(
-                "key",
-                SettingType::Text,
-                LocalizedText::ja_en("鍵", "Key"),
-            )]);
-        assert_eq!(
-            full.description,
-            Some(LocalizedText::ja_en("選ぶ", "Pick one"))
-        );
-        assert_eq!(full.default_value, Some(json!("auto")));
-        assert_eq!(full.choices.len(), 1);
-        assert_eq!(full.item_fields.len(), 1);
-        assert_eq!(full.item_fields[0].key, "key");
+    fn choice(key: &str) -> SettingField {
+        field(key, SettingType::Choice).with_choices(vec![SettingChoice {
+            value: "auto".to_owned(),
+            label: LocalizedText::Plain("Auto".to_owned()),
+            description: None,
+        }])
     }
 
     #[test]
-    fn required_and_typed_values_are_checked() {
-        let mut name = field("name", SettingType::Text);
-        name.required = true;
+    fn each_setting_type_accepts_its_values_and_nothing_else() {
         let fields = [
-            name,
+            field("text", SettingType::Text),
+            field("secret", SettingType::Secret),
             field("count", SettingType::Number),
             field("on", SettingType::Boolean),
+            choice("mode"),
         ];
-        assert!(
-            validate_settings(
-                &fields,
-                &values(&json!({"name": "x", "count": 1, "on": true})),
-                true
-            )
-            .is_ok()
-        );
-        assert!(validate_settings(&fields, &values(&json!({"count": 1})), true).is_err());
-        assert!(validate_settings(&fields, &values(&json!({"name": 1})), true).is_err());
-        assert!(
-            validate_settings(
-                &fields,
-                &values(&json!({"name": "x", "count": "many"})),
-                true
-            )
-            .is_err()
-        );
-        // An absent optional field and an explicit null are both fine.
-        assert!(
-            validate_settings(&fields, &values(&json!({"name": "x", "count": null})), true).is_ok()
-        );
+        for (given, ok) in [
+            (
+                json!({"text": "x", "secret": "s", "count": 1, "on": true, "mode": "auto"}),
+                true,
+            ),
+            (json!({"count": 1.5}), true),
+            (json!({"text": 1}), false),
+            (json!({"secret": false}), false),
+            (json!({"count": "many"}), false),
+            (json!({"on": "yes"}), false),
+            (json!({"mode": "wild"}), false),
+            (json!({"count": null}), true),
+        ] {
+            assert_eq!(
+                validate_settings(&fields, &values(&given), true).is_ok(),
+                ok,
+                "{given}"
+            );
+        }
     }
 
     #[test]
-    fn choices_must_be_declared() {
-        let mut mode = field("mode", SettingType::Choice);
-        mode.choices = vec![
-            SettingChoice {
-                value: "auto".to_owned(),
-                label: LocalizedText::Plain("Auto".to_owned()),
-                description: None,
-            },
-            SettingChoice {
-                value: "careful".to_owned(),
-                label: LocalizedText::Plain("Careful".to_owned()),
-                description: None,
-            },
-        ];
-        let fields = [mode];
-        assert!(validate_settings(&fields, &values(&json!({"mode": "auto"})), true).is_ok());
-        let error = validate_settings(&fields, &values(&json!({"mode": "wild"})), true)
-            .expect_err("undeclared choice must fail");
-        assert_eq!(error.path, "mode");
+    fn required_and_unknown_settings_are_checked() {
+        let mut name = field("name", SettingType::Text);
+        name.required = true;
+        let fields = [name];
+        assert!(validate_settings(&fields, &values(&json!({"name": "x"})), true).is_ok());
+        let missing = validate_settings(&fields, &values(&json!({})), true).unwrap_err();
+        assert_eq!(missing.path, "name");
+
+        let extra = values(&json!({"name": "x", "b": "y"}));
+        assert!(validate_settings(&fields, &extra, true).is_err());
+        assert!(validate_settings(&fields, &extra, false).is_ok());
     }
 
     #[test]
-    fn unknown_keys_are_rejected_only_when_asked() {
-        let fields = [field("a", SettingType::Text)];
-        let given = values(&json!({"a": "x", "b": "y"}));
-        assert!(validate_settings(&fields, &given, true).is_err());
-        assert!(validate_settings(&fields, &given, false).is_ok());
+    fn objects_and_lists_validate_their_rows() {
+        let mut pattern = field("pattern", SettingType::Text);
+        pattern.required = true;
+        let rules = field("rules", SettingType::List)
+            .with_item_fields(vec![pattern, field("note", SettingType::Text)]);
+        let mut options = field("options", SettingType::Object);
+        options.fields = vec![field("depth", SettingType::Number)];
+        let fields = [rules, options];
+
+        let good = json!({"rules": [{"pattern": "git *"}], "options": {"depth": 3}});
+        assert!(validate_settings(&fields, &values(&good), true).is_ok());
+
+        for (given, path) in [
+            (
+                json!({"rules": [{"note": "no pattern"}]}),
+                "rules[0].pattern",
+            ),
+            (json!({"options": {"depth": "deep"}}), "options.depth"),
+            (
+                json!({"options": {"depth": 3, "extra": 1}}),
+                "options.extra",
+            ),
+            (json!({"rules": ["git *"]}), "rules[0]"),
+        ] {
+            let error = validate_settings(&fields, &values(&given), true).unwrap_err();
+            assert_eq!(error.path, path, "{given}");
+        }
     }
 
     /// A token at the top, one in an object and one per list row.
-    fn secret_fields() -> [SettingField; 4] {
+    fn secret_fields() -> [SettingField; 3] {
         let mut account = field("account", SettingType::Object);
-        account.fields = vec![
-            field("user", SettingType::Text),
-            field("password", SettingType::Secret),
-        ];
-        let mut hosts = field("hosts", SettingType::List);
-        hosts.item_fields = vec![
+        account.fields = vec![field("password", SettingType::Secret)];
+        let hosts = field("hosts", SettingType::List).with_item_fields(vec![
             field("host", SettingType::Text),
             field("key", SettingType::Secret),
-        ];
-        [
-            field("token", SettingType::Secret),
-            field("name", SettingType::Text),
-            account,
-            hosts,
-        ]
+        ]);
+        [field("token", SettingType::Secret), account, hosts]
     }
 
     #[test]
-    fn a_redacted_view_carries_no_secret_at_any_depth() {
-        let saved = values(&json!({
-            "token": "t-1",
-            "name": "x",
-            "account": {"user": "me", "password": "p-1"},
-            "hosts": [{"host": "a", "key": "k-a"}, {"host": "b"}]
-        }));
-        assert_eq!(
-            Value::Object(redact_secrets(&secret_fields(), &saved)),
-            json!({
-                "token": null,
-                "name": "x",
-                "account": {"user": "me", "password": null},
-                "hosts": [{"host": "a", "key": null}, {"host": "b"}]
-            })
-        );
-    }
-
-    #[test]
-    fn saving_a_redacted_view_changes_no_secret() {
+    fn a_redacted_view_carries_no_secret_and_saves_back_unchanged() {
         let fields = secret_fields();
         let saved = values(&json!({
             "token": "t-1",
-            "name": "x",
-            "account": {"user": "me", "password": "p-1"},
+            "account": {"password": "p-1"},
             "hosts": [{"host": "a", "key": "k-a"}, {"host": "b", "key": "k-b"}]
         }));
         let view = redact_secrets(&fields, &saved);
+        assert_eq!(
+            Value::Object(view.clone()),
+            json!({
+                "token": null,
+                "account": {"password": null},
+                "hosts": [{"host": "a", "key": null}, {"host": "b", "key": null}]
+            })
+        );
         assert_eq!(keep_secrets(&fields, &saved, view), saved);
     }
 
@@ -589,7 +535,10 @@ mod tests {
             (json!({"token": "t-2"}), json!({"token": "t-2"})),
             (json!({"token": ""}), json!({})),
             (json!({"token": null}), json!({"token": "t-1"})),
-            (json!({"name": "y"}), json!({"name": "y", "token": "t-1"})),
+            (
+                json!({"account": {"user": "y"}}),
+                json!({"account": {"user": "y"}, "token": "t-1"}),
+            ),
         ] {
             assert_eq!(
                 Value::Object(keep_secrets(&fields, &saved, values(&given))),
@@ -615,85 +564,27 @@ mod tests {
     }
 
     #[test]
-    fn objects_and_lists_validate_their_rows() {
-        let mut rule = field("pattern", SettingType::Text);
-        rule.required = true;
-        let mut rules = field("rules", SettingType::List);
-        rules.item_fields = vec![rule, field("note", SettingType::Text)];
-        let mut options = field("options", SettingType::Object);
-        options.fields = vec![field("depth", SettingType::Number)];
-        let fields = [rules, options];
-
-        let good = values(&json!({
-            "rules": [{"pattern": "git *", "note": "ok"}],
-            "options": {"depth": 3}
-        }));
-        assert!(validate_settings(&fields, &good, true).is_ok());
-
-        let bad_row = values(&json!({"rules": [{"note": "no pattern"}]}));
-        let error =
-            validate_settings(&fields, &bad_row, true).expect_err("missing nested required");
-        assert_eq!(error.path, "rules[0].pattern");
-
-        let bad_nested = values(&json!({"options": {"depth": "deep"}}));
-        assert!(validate_settings(&fields, &bad_nested, true).is_err());
-
-        let extra_key = values(&json!({"options": {"depth": 3, "extra": 1}}));
-        assert!(validate_settings(&fields, &extra_key, true).is_err());
-        assert!(validate_settings(&fields, &extra_key, false).is_ok());
-
-        let not_a_row = values(&json!({"rules": ["git *"]}));
-        assert!(validate_settings(&fields, &not_a_row, true).is_err());
-    }
-
-    #[test]
     fn split_and_merge_secrets_isolate_nested_and_list_values() {
-        let mut nested = field("auth", SettingType::Object);
-        nested.fields = vec![
-            field("token", SettingType::Secret),
-            field("user", SettingType::Text),
-        ];
-        let mut hosts = field("hosts", SettingType::List);
-        hosts.item_fields = vec![
-            field("host", SettingType::Text),
-            field("key", SettingType::Secret),
-        ];
-        let fields = [
-            field("api_key", SettingType::Secret),
-            field("empty_key", SettingType::Secret),
-            nested,
-            hosts,
-        ];
+        let fields = secret_fields();
         let full = values(&json!({
-            "api_key": "sk-top",
-            "empty_key": "",
-            "auth": { "token": "tok-1", "user": "alice" },
-            "hosts": [
-                { "host": "a", "key": "k-a" },
-                { "host": "b", "key": "" }
-            ]
+            "token": "sk-top",
+            "account": {"password": ""},
+            "hosts": [{"host": "a", "key": "k-a"}]
         }));
         let (sanitized, secrets) = split_secrets(&fields, &full);
         assert_eq!(
             Value::Object(sanitized.clone()),
-            json!({
-                "api_key": null,
-                "auth": { "token": null, "user": "alice" },
-                "hosts": [
-                    { "host": "a", "key": null },
-                    { "host": "b" }
-                ]
-            })
+            json!({"token": null, "account": {}, "hosts": [{"host": "a", "key": null}]})
         );
-        assert_eq!(secrets.get("api_key").map(String::as_str), Some("sk-top"));
-        assert_eq!(secrets.get("auth.token").map(String::as_str), Some("tok-1"));
+        assert_eq!(secrets.get("token").map(String::as_str), Some("sk-top"));
         assert_eq!(secrets.get("hosts[0].key").map(String::as_str), Some("k-a"));
-        assert!(!secrets.contains_key("empty_key"));
-        assert!(!secrets.contains_key("hosts[1].key"));
+        assert!(
+            !secrets.contains_key("account.password"),
+            "an empty secret is not stored"
+        );
 
         let merged = merge_secrets(&fields, &sanitized, &secrets);
-        assert_eq!(merged.get("api_key"), Some(&json!("sk-top")));
-        assert_eq!(merged["auth"]["token"], json!("tok-1"));
+        assert_eq!(merged.get("token"), Some(&json!("sk-top")));
         assert_eq!(merged["hosts"][0]["key"], json!("k-a"));
     }
 }

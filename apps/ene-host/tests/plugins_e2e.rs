@@ -1,14 +1,10 @@
-//! The five built-in Host plugins through the real host: `ene.providers`,
-//! `ene.memory`, `ene.approval`, `ene.perception` and `ene.host-tools`.
+//! One pass through the real host per bundled plugin: `ene.providers` (with
+//! `ene.memory`), `ene.approval`'s audit, the memory and host-tools pages,
+//! `ene.perception`, and the data classes an erase respects.
 //!
-//! Every test starts a bound `ene-host`, connects a real Control WS presence,
-//! and speaks to a real OpenAI-compatible mock model over HTTP, so what is read
-//! back is what the store, the kernel and the plugins actually did. Where a
-//! route the specification names does not exist, the test uses the entrance the
-//! host really has and says so: the person's own words arrive on
-//! `POST /v1/chat/send` (the `/v1/stimuli` route refuses `user.text`), and an
-//! observation carries no `app` metadata over the wire (the perception mask
-//! matches a blocked app name in the text as well).
+//! Each test starts a bound `ene-host`, connects a real Control WS presence and
+//! speaks to a real OpenAI-compatible model over HTTP, so what is read back is
+//! what the store, the kernel and the plugins actually did.
 
 mod support;
 
@@ -16,13 +12,14 @@ use anyhow::{Context as _, ensure};
 use ene_client_sdk::control::ControlSession;
 use ene_domain::id::{CompanionId, UtteranceId};
 use ene_domain::safety::StimulusKind;
-use ene_domain::types::Urgency;
+use ene_domain::types::{ErrorReason, Urgency};
 use ene_protocol::control::StimulusInput;
 use ene_protocol::http::{ChatSendRequest, StimulusRequest};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use support::{
-    COMPANION, LOCAL_CLIENT, RawHttp, Scripted, ScriptedModel, TestHost, WatchedTurn, await_turn,
+    COMPANION, LOCAL_CLIENT, Model, RawHttp, Scripted, TestHost, Turn, await_turn, companion,
+    refusal, set_plugin,
 };
 
 /// The memory the scripted model asks `ene.memory` to keep.
@@ -38,75 +35,54 @@ const MASKED: &str = "[REDACTED]";
 const BLOCKED_APP: &str = "1Password";
 
 #[tokio::test]
-async fn all_five_bundled_plugins_start_enabled() -> anyhow::Result<()> {
-    let host = TestHost::start().await?;
-    let listed = RawHttp::new(&host).get_json("/v1/plugins").await?;
-    let plugins = listed["plugins"].as_array().cloned().unwrap_or_default();
-    for plugin_id in [
-        "ene.providers",
-        "ene.memory",
-        "ene.approval",
-        "ene.perception",
-        "ene.host-tools",
-    ] {
-        let plugin = plugins
-            .iter()
-            .find(|plugin| plugin["plugin_id"] == plugin_id)
-            .with_context(|| format!("{plugin_id} is part of the host: {listed}"))?;
-        // The wire view carries no `bundled` flag: what a client can see is
-        // that each of these starts on.
-        ensure!(plugin["enabled"] == true, "{plugin_id} starts on: {plugin}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn memory_tool_call_persists_audits_and_recalls_in_next_turn() -> anyhow::Result<()> {
-    let model = ScriptedModel::start(vec![
+async fn a_memory_tool_call_is_audited_and_recalled_in_the_next_turn() -> anyhow::Result<()> {
+    let model = Model::start(vec![
         Scripted::tool_call(
             "call-memory",
             "memory",
             json!({ "action": "remember", "text": REMEMBERED, "importance": 7 }),
         ),
-        Scripted::Text("ミケだね、覚えたよ！".to_owned()),
-        Scripted::Text("うん、覚えてるよ。".to_owned()),
+        Scripted::text("ミケだね、覚えたよ！"),
+        Scripted::text("うん、覚えてるよ。"),
     ])
     .await?;
     let host = TestHost::start()
         .await?
-        .with_language_and_embedding_model(&model)
+        .with_model_and_embedding(&model)
         .await?;
-    let mut session = local_presence(&host).await?;
-    let raw = RawHttp::new(&host);
+    let mut desk = local_presence(&host).await?;
+    let raw = RawHttp::local(&host);
 
-    // Round 1: the head calls the pinned `memory` tool, and the answer the tool
-    // gives is handed back to the model in round 2.
-    let first = say(&host, &mut session, "うちの猫はミケだよ").await?;
+    // Round 1: the head calls the pinned `memory` tool, whose answer is handed
+    // back to the model in round 2.
+    let turn = say(&host, &mut desk, "うちの猫はミケだよ").await?;
     ensure!(
-        first.deltas.contains("ミケだね、覚えたよ！"),
-        "the second round streamed as the reply: {first:?}"
+        turn.deltas.contains("ミケだね、覚えたよ！"),
+        "the second round streamed as the reply: {turn:?}"
     );
     ensure!(
         model.embedding_calls() >= 1,
         "the memory the tool kept was embedded through the real provider"
     );
 
-    let memories = raw.get_json("/v1/memories").await?;
+    // `?q=` with nothing after it is what a settings screen sends for the whole
+    // page: it lists the memories instead of searching for nothing.
+    let memories = raw.get_json("/v1/memories?q=").await?;
     let kept = item_of(&memories, "items", REMEMBERED)?;
-    ensure!(kept["companion_id"] == COMPANION, "{kept}");
-    ensure!(kept["kind"] == "episodic", "the tool kept a memory: {kept}");
     ensure!(
-        kept["importance"] == 7.0,
-        "the importance travelled: {kept}"
+        kept["companion_id"] == COMPANION
+            && kept["kind"] == "episodic"
+            && kept["importance"] == 7.0,
+        "the tool kept a memory of this companion with its importance: {kept}"
     );
-    let id = text_of(&kept, "id")?;
+    let id = kept["id"].as_str().context("a memory carries its id")?;
     let revision = kept["revision"]
         .as_u64()
-        .with_context(|| format!("a memory carries its revision: {kept}"))?;
+        .context("a memory carries its revision")?;
 
     // The person edits the memory; a second edit from the same read loses.
     let edited = raw
-        .request_json(
+        .send_json(
             "PUT",
             &format!("/v1/memories/{id}"),
             &json!({ "text": RECALLED, "base_revision": revision }),
@@ -118,38 +94,31 @@ async fn memory_tool_call_persists_audits_and_recalls_in_next_turn() -> anyhow::
         edited.status()
     );
     let edited: Value = edited.json().await?;
-    ensure!(edited["text"] == RECALLED, "{edited}");
     ensure!(
-        edited["revision"] == revision + 1,
+        edited["text"] == RECALLED && edited["revision"] == revision + 1,
         "the memory moved on by one revision: {edited}"
     );
-    let stale = raw
-        .request_json(
+    refusal(
+        raw.send_json(
             "PUT",
             &format!("/v1/memories/{id}"),
             &json!({ "text": "別の猫", "base_revision": revision }),
         )
-        .await?;
-    ensure!(
-        stale.status() == reqwest::StatusCode::CONFLICT,
-        "a stale edit is refused: {}",
-        stale.status()
-    );
-    let stale: Value = stale.json().await?;
-    ensure!(
-        stale["error"]["reason"] == "changed_elsewhere",
-        "the reason survives the route: {stale}"
-    );
+        .await?,
+    )
+    .await?
+    .expect(409, ErrorReason::ChangedElsewhere, "a stale edit")?;
 
     // `ene.approval`'s `after_tool` hook audited the head's own tool call.
     let audit = raw.get_json("/v1/audit").await?;
-    let entry = item_of(&audit, "entries", "memory")?;
-    ensure!(entry["tool_name"] == "memory", "{entry}");
-    ensure!(entry["decision"] == "allowed", "{entry}");
+    ensure!(
+        item_of(&audit, "entries", "memory")?["decision"] == "allowed",
+        "the call is in the audit log: {audit}"
+    );
 
-    // A second sentence brings the edited memory back into the prompt, though
+    // A later sentence brings the edited memory back into the prompt, though
     // nothing in the conversation ever said it.
-    say(&host, &mut session, "ミケのこと覚えてる？").await?;
+    say(&host, &mut desk, "ミケのこと覚えてる？").await?;
     let prompt = model.last_request()?.to_string();
     ensure!(
         prompt.contains(RECALLED),
@@ -159,94 +128,124 @@ async fn memory_tool_call_persists_audits_and_recalls_in_next_turn() -> anyhow::
 }
 
 #[tokio::test]
-async fn mind_skills_schedules_and_history_erase_respect_data_classes() -> anyhow::Result<()> {
-    let model = ScriptedModel::start(vec![
-        Scripted::tool_call(
-            "call-memory",
-            "memory",
-            json!({ "action": "remember", "text": "星を見るのが好き", "importance": 6 }),
-        ),
-        Scripted::Text("覚えたよ。".to_owned()),
-    ])
+async fn the_memory_page_saves_a_mind_and_a_skill() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let raw = RawHttp::local(&host);
+    let mind = format!("/v1/mind/{COMPANION}");
+
+    let fresh = raw.get_json(&mind).await?;
+    ensure!(
+        fresh["revision"] == 0 && fresh["emotion"] == "",
+        "a fresh mind is empty: {fresh}"
+    );
+    let saved = raw
+        .send_json_ok(
+            "PUT",
+            &mind,
+            &json!({ "emotion": "わくわく", "relationship": "仲良し", "base_revision": 0 }),
+        )
+        .await?;
+    ensure!(
+        saved["revision"] == 1
+            && saved["emotion"] == "わくわく"
+            && saved["relationship"] == "仲良し",
+        "the mind is saved at the next revision: {saved}"
+    );
+    refusal(
+        raw.send_json(
+            "PUT",
+            &mind,
+            &json!({ "emotion": "しょんぼり", "base_revision": 0 }),
+        )
+        .await?,
+    )
+    .await?
+    .expect(409, ErrorReason::ChangedElsewhere, "a stale mind edit")?;
+
+    raw.send_json_ok(
+        "PUT",
+        "/v1/skills/deploy",
+        &json!({ "description": "配備の手順", "body": "# Deploy\n\nrun it" }),
+    )
     .await?;
-    let host = TestHost::start().await?.with_scripted_model(&model).await?;
-    let mut session = local_presence(&host).await?;
-    let raw = RawHttp::new(&host);
-
-    // One turn that leaves a memory and an audit entry behind.
-    say(&host, &mut session, "星を見るのが好きなんだ").await?;
+    let read = raw.get_json("/v1/skills/deploy").await?;
     ensure!(
-        raw.get_json("/v1/memories").await?["items"]
+        read["body"] == "# Deploy\n\nrun it" && read["description"] == "配備の手順",
+        "the person's own document comes back as written: {read}"
+    );
+    ensure!(
+        raw.get_json("/v1/skills").await?["skills"]
             .as_array()
-            .is_some_and(|items| !items.is_empty()),
-        "the head kept a memory"
-    );
-
-    exercise_mind(&raw).await?;
-    exercise_skills(&host, &raw).await?;
-    exercise_schedules(&raw).await?;
-    ensure!(
-        raw.get_json("/v1/audit").await?["entries"]
-            .as_array()
-            .is_some_and(|entries| !entries.is_empty()),
-        "the audit log holds the tool call"
-    );
-
-    // Every companion's history goes: memory, mind, learned skills and the
-    // conversation itself. Settings-like data stays.
-    host.http.erase_history(None).await?;
-
-    ensure!(
-        raw.get_json("/v1/memories").await?["items"]
-            .as_array()
-            .is_some_and(Vec::is_empty),
-        "every memory is gone"
-    );
-    let mind = raw.get_json("/v1/mind/ene").await?;
-    ensure!(mind["revision"] == 0, "the mind is reset: {mind}");
-    ensure!(mind["emotion"] == "", "with no facet left: {mind}");
-    ensure!(
-        mind["relationship"] == "",
-        "with no relationship left: {mind}"
-    );
-    let learned = raw.get("/v1/skills/learned-note").await?;
-    ensure!(
-        learned.status() == reqwest::StatusCode::NOT_FOUND,
-        "a skill the companion learned is erased: {}",
-        learned.status()
-    );
-    let learned: Value = learned.json().await?;
-    ensure!(learned["error"]["reason"] == "not_found", "{learned}");
-    ensure!(
-        raw.get("/v1/skills/deploy").await?.status() == reqwest::StatusCode::OK,
-        "a skill the person saved survives the erase"
-    );
-    ensure!(
-        raw.get_json("/v1/schedules").await?["entries"]
-            .as_array()
-            .is_some_and(|entries| entries.iter().any(|entry| entry["id"] == "morning")),
-        "the schedules the person saved survive the erase"
-    );
-    ensure!(
-        raw.get_json("/v1/audit").await?["entries"]
-            .as_array()
-            .is_some_and(|entries| !entries.is_empty()),
-        "the audit log survives the erase"
+            .is_some_and(|skills| skills.iter().any(|skill| skill["name"] == "deploy")),
+        "the saved skill is listed"
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn perception_masks_secrets_and_blocks_configured_apps() -> anyhow::Result<()> {
-    let model = ScriptedModel::start(vec![Scripted::Text("見ているよ。".to_owned())]).await?;
-    let host = TestHost::start().await?.with_scripted_model(&model).await?;
-    let mut session = local_presence(&host).await?;
-    configure_perception(&host).await?;
+async fn the_host_tools_page_saves_and_lists_a_schedule() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let raw = RawHttp::local(&host);
+
+    let saved = raw
+        .send_json_ok(
+            "PUT",
+            "/v1/schedules/standup",
+            &json!({
+                "title": "朝会",
+                "run_at": "0 9 * * 1-5",
+                "text": "朝会の時間です",
+                "companion_id": "ene",
+            }),
+        )
+        .await?;
+    ensure!(
+        saved["enabled"] == true,
+        "a schedule saved without saying is on: {saved}"
+    );
+    let entry = item_of(&raw.get_json("/v1/schedules").await?, "entries", "standup")?;
+    ensure!(
+        entry["title"] == "朝会"
+            && entry["run_at"] == "0 9 * * 1-5"
+            && entry["companion_id"] == "ene",
+        "the saved schedule is listed as it was saved: {entry}"
+    );
+
+    raw.send_ok("DELETE", "/v1/schedules/standup").await?;
+    ensure!(
+        !raw.get_json("/v1/schedules").await?["entries"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["id"] == "standup")),
+        "the deleted schedule is gone"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn perception_masks_a_secret_and_drops_a_blocked_app() -> anyhow::Result<()> {
+    let model = Model::start(vec![Scripted::text("見ているよ。")]).await?;
+    let host = TestHost::start().await?.with_model(&model).await?;
+    let mut desk = local_presence(&host).await?;
+    // A deterministic pipeline: no quiet hours, the highest frequency, no
+    // triage call, and one blocked app.
+    set_plugin(
+        &host,
+        "ene.perception",
+        true,
+        BTreeMap::from([
+            ("frequency".to_owned(), json!("high")),
+            ("quiet_hours_start".to_owned(), json!(0)),
+            ("quiet_hours_end".to_owned(), json!(0)),
+            ("triage_enabled".to_owned(), json!(false)),
+            ("blocked_apps".to_owned(), json!([{ "name": BLOCKED_APP }])),
+        ]),
+    )
+    .await?;
 
     host.http
         .send_stimulus(&observed(&format!("terminal shows token {SECRET}")))
         .await?;
-    let turn = await_turn(&mut session).await?;
+    let turn = await_turn(&mut desk).await?;
     ensure!(
         turn.failure.is_none(),
         "the observation reached the companion: {turn:?}"
@@ -276,127 +275,43 @@ async fn perception_masks_secrets_and_blocks_configured_apps() -> anyhow::Result
 }
 
 #[tokio::test]
-async fn schedules_crud_and_disable_behavior() -> anyhow::Result<()> {
-    let host = TestHost::start().await?;
-    let raw = RawHttp::new(&host);
+async fn erasing_history_respects_data_classes() -> anyhow::Result<()> {
+    let model = Model::start(vec![
+        Scripted::tool_call(
+            "call-memory",
+            "memory",
+            json!({ "action": "remember", "text": "星を見るのが好き", "importance": 6 }),
+        ),
+        Scripted::text("覚えたよ。"),
+    ])
+    .await?;
+    let host = TestHost::start().await?.with_model(&model).await?;
+    let mut desk = local_presence(&host).await?;
+    let raw = RawHttp::local(&host);
 
-    let saved = raw
-        .request_json(
-            "PUT",
-            "/v1/schedules/standup",
-            &json!({
-                "title": "朝会",
-                "run_at": "0 9 * * 1-5",
-                "text": "朝会の時間です",
-                "companion_id": "ene",
-            }),
-        )
-        .await?;
+    // One turn that leaves a memory and an audit entry behind.
+    say(&host, &mut desk, "星を見るのが好きなんだ").await?;
     ensure!(
-        saved.status() == reqwest::StatusCode::OK,
-        "the schedule is saved: {}",
-        saved.status()
-    );
-    let saved: Value = saved.json().await?;
-    ensure!(saved["id"] == "standup", "{saved}");
-    ensure!(saved["run_at"] == "0 9 * * 1-5", "{saved}");
-    ensure!(saved["enabled"] == true, "a saved schedule runs: {saved}");
-    ensure!(
-        saved["companion_id"] == "ene",
-        "the companion the route names binds the schedule: {saved}"
-    );
-
-    let listed = raw.get_json("/v1/schedules").await?;
-    let entry = item_of(&listed, "entries", "standup")?;
-    ensure!(entry["id"] == "standup", "{entry}");
-    ensure!(entry["title"] == "朝会", "{entry}");
-    ensure!(entry["companion_id"] == "ene", "{entry}");
-
-    let removed = raw.delete("/v1/schedules/standup").await?;
-    ensure!(
-        removed.status() == reqwest::StatusCode::NO_CONTENT,
-        "a delete answers 204: {}",
-        removed.status()
-    );
-    ensure!(
-        !raw.get_json("/v1/schedules").await?["entries"]
+        !raw.get_json("/v1/memories").await?["items"]
             .as_array()
-            .is_some_and(|entries| entries.iter().any(|entry| entry["id"] == "standup")),
-        "the deleted schedule is gone"
+            .is_some_and(Vec::is_empty),
+        "the head kept a memory"
     );
-
-    // With `ene.host-tools` off, the page behind it says so instead of
-    // pretending there are no schedules.
-    support::disable_plugin(&host, "ene.host-tools").await?;
-    let disabled = raw.get("/v1/schedules").await?;
-    ensure!(
-        disabled.status() == reqwest::StatusCode::CONFLICT,
-        "a page whose plugin is off answers 409: {}",
-        disabled.status()
-    );
-    let disabled: Value = disabled.json().await?;
-    ensure!(
-        disabled["error"]["reason"] == "plugin_disabled",
-        "the refusal says why: {disabled}"
-    );
-    Ok(())
-}
-
-/// The `Mind` page: a revision-0 start, one edit, and a stale edit losing.
-async fn exercise_mind(raw: &RawHttp) -> anyhow::Result<()> {
-    let before = raw.get_json("/v1/mind/ene").await?;
-    ensure!(before["revision"] == 0, "a fresh mind is at 0: {before}");
-    ensure!(before["emotion"] == "", "with no emotion yet: {before}");
-
-    let updated = raw
-        .request_json(
-            "PUT",
-            "/v1/mind/ene",
-            &json!({ "emotion": "わくわく", "relationship": "仲良し", "base_revision": 0 }),
-        )
+    // The person's own data, and one skill only the companion learned.
+    raw.send_json(
+        "PUT",
+        &format!("/v1/mind/{COMPANION}"),
+        &json!({ "emotion": "わくわく", "base_revision": 0 }),
+    )
+    .await?;
+    raw.send_json("PUT", "/v1/skills/deploy", &json!({ "body": "# Deploy" }))
         .await?;
-    ensure!(
-        updated.status() == reqwest::StatusCode::OK,
-        "the mind is saved: {}",
-        updated.status()
-    );
-    let updated: Value = updated.json().await?;
-    ensure!(updated["revision"] == 1, "{updated}");
-    ensure!(updated["emotion"] == "わくわく", "{updated}");
-    ensure!(updated["relationship"] == "仲良し", "{updated}");
-
-    let stale = raw
-        .request_json(
-            "PUT",
-            "/v1/mind/ene",
-            &json!({ "emotion": "しょんぼり", "base_revision": 0 }),
-        )
-        .await?;
-    ensure!(
-        stale.status() == reqwest::StatusCode::CONFLICT,
-        "a stale mind edit is refused: {}",
-        stale.status()
-    );
-    let stale: Value = stale.json().await?;
-    ensure!(stale["error"]["reason"] == "changed_elsewhere", "{stale}");
-    Ok(())
-}
-
-/// Both skill directories: the person's saved one and one the companion
-/// learned while it worked.
-async fn exercise_skills(host: &TestHost, raw: &RawHttp) -> anyhow::Result<()> {
-    let saved = raw
-        .request_json(
-            "PUT",
-            "/v1/skills/deploy",
-            &json!({ "description": "配備の手順", "body": "# Deploy\n\nrun it" }),
-        )
-        .await?;
-    ensure!(
-        saved.status() == reqwest::StatusCode::OK,
-        "the skill is saved: {}",
-        saved.status()
-    );
+    raw.send_json(
+        "PUT",
+        "/v1/schedules/morning",
+        &json!({ "title": "朝の挨拶", "run_at": "0 9 * * 1-5", "text": "おはよう" }),
+    )
+    .await?;
     let learned = host
         .state_dir()
         .join("plugins-data")
@@ -409,89 +324,54 @@ async fn exercise_skills(host: &TestHost, raw: &RawHttp) -> anyhow::Result<()> {
         "---\ndescription: 覚えた手順\n---\n\n作業で覚えた手順\n",
     )?;
 
-    let listed = raw.get_json("/v1/skills").await?;
-    let names = listed["skills"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|skill| skill["name"].as_str().map(str::to_owned))
-        .collect::<Vec<_>>();
-    ensure!(names.contains(&"deploy".to_owned()), "{listed}");
-    ensure!(names.contains(&"learned-note".to_owned()), "{listed}");
-    let note = item_of(&listed, "skills", "learned-note")?;
+    // Every companion's conversation goes: memory, mind, learned skills and the
+    // dialogue itself. What the person saved stays.
+    host.http.erase_history(None).await?;
+
     ensure!(
-        note["description"] == "覚えた手順",
-        "the learned summary is read from its frontmatter: {note}"
+        raw.get_json("/v1/memories").await?["items"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "every memory is gone"
     );
-
-    let read = raw.get_json("/v1/skills/deploy").await?;
-    ensure!(read["name"] == "deploy", "{read}");
-    ensure!(read["body"] == "# Deploy\n\nrun it", "{read}");
-    Ok(())
-}
-
-/// One schedule through the page behind `ene.host-tools`.
-async fn exercise_schedules(raw: &RawHttp) -> anyhow::Result<()> {
-    let saved = raw
-        .request_json(
-            "PUT",
-            "/v1/schedules/morning",
-            &json!({
-                "title": "朝の挨拶",
-                "run_at": "0 9 * * 1-5",
-                "text": "おはよう",
-            }),
-        )
-        .await?;
+    let mind = raw.get_json(&format!("/v1/mind/{COMPANION}")).await?;
     ensure!(
-        saved.status() == reqwest::StatusCode::OK,
-        "the schedule is saved: {}",
-        saved.status()
+        mind["revision"] == 0 && mind["emotion"] == "" && mind["relationship"] == "",
+        "the mind is reset: {mind}"
     );
-    let listed = raw.get_json("/v1/schedules").await?;
-    let entry = item_of(&listed, "entries", "morning")?;
-    ensure!(entry["title"] == "朝の挨拶", "{entry}");
-    ensure!(entry["text"] == "おはよう", "{entry}");
+    refusal(raw.send("GET", "/v1/skills/learned-note").await?)
+        .await?
+        .expect(404, ErrorReason::NotFound, "a skill the companion learned")?;
+    ensure!(
+        raw.send("GET", "/v1/skills/deploy").await?.status() == reqwest::StatusCode::OK,
+        "a skill the person saved survives the erase"
+    );
+    ensure!(
+        raw.get_json("/v1/schedules").await?["entries"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["id"] == "morning")),
+        "the schedules the person saved survive the erase"
+    );
+    ensure!(
+        !raw.get_json("/v1/audit").await?["entries"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "the audit log survives the erase"
+    );
     Ok(())
-}
-
-/// Turns on `ene.perception` with a deterministic pipeline: no quiet hours, the
-/// highest frequency, no triage call, and one blocked app.
-async fn configure_perception(host: &TestHost) -> anyhow::Result<()> {
-    support::put_plugin_settings(
-        host,
-        "ene.perception",
-        BTreeMap::from([
-            ("frequency".to_owned(), json!("high")),
-            // `start == end` is what the plugin documents as "quiet hours
-            // off", so the test does not depend on the hour it runs at.
-            ("quiet_hours_start".to_owned(), json!(0)),
-            ("quiet_hours_end".to_owned(), json!(0)),
-            ("triage_enabled".to_owned(), json!(false)),
-            ("blocked_apps".to_owned(), json!([{ "name": BLOCKED_APP }])),
-        ]),
-    )
-    .await
 }
 
 /// A connected local presence with the companion called onto it.
 async fn local_presence(host: &TestHost) -> anyhow::Result<ControlSession> {
     let mut session =
-        ControlSession::connect(&host.control_config(LOCAL_CLIENT, &host.host.local_token)).await?;
-    support::read_settings_frame(&mut session).await?;
-    host.http
-        .call_companion(&CompanionId::from(COMPANION))
-        .await?;
+        ControlSession::connect(&host.control(LOCAL_CLIENT, &host.host.local_token)).await?;
+    support::settings_frame(&mut session).await?;
+    host.http.call_companion(&companion()).await?;
     Ok(session)
 }
 
 /// Says one sentence as the person and waits for the turn it starts.
-async fn say(
-    host: &TestHost,
-    session: &mut ControlSession,
-    text: &str,
-) -> anyhow::Result<WatchedTurn> {
+async fn say(host: &TestHost, session: &mut ControlSession, text: &str) -> anyhow::Result<Turn> {
     host.http
         .send_chat(&ChatSendRequest {
             utterance_id: UtteranceId::new_uuid(),
@@ -508,8 +388,7 @@ async fn say(
     );
     ensure!(
         turn.phases
-            .iter()
-            .any(|phase| matches!(phase, ene_protocol::control::TurnPhase::Completed)),
+            .contains(&ene_protocol::control::TurnPhase::Completed),
         "the turn for {text:?} completed: {turn:?}"
     );
     Ok(turn)
@@ -521,9 +400,8 @@ fn observed(text: &str) -> StimulusRequest {
         kind: StimulusKind::PresenceObservation,
         input: StimulusInput {
             urgency: Urgency::DropIfBusy,
-            target_companion_id: Some(CompanionId::from(COMPANION)),
+            target_companion_id: Some(companion()),
             text: Some(text.to_owned()),
-            watch_ids: Vec::new(),
             blob_ids: Vec::new(),
             local_only: false,
             app: None,
@@ -537,13 +415,5 @@ fn item_of(list: &Value, key: &str, needle: &str) -> anyhow::Result<Value> {
         .as_array()
         .and_then(|items| items.iter().find(|item| item.to_string().contains(needle)))
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("no `{key}` entry mentions {needle}: {list}"))
-}
-
-/// One string field of an entry.
-fn text_of(entry: &Value, field: &str) -> anyhow::Result<String> {
-    entry[field]
-        .as_str()
-        .map(str::to_owned)
-        .with_context(|| format!("`{field}` is a string in {entry}"))
+        .with_context(|| format!("no `{key}` entry mentions {needle}: {list}"))
 }

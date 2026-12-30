@@ -17,6 +17,7 @@
 //! belong to it, never the companion's `Growth`, premise, `Mind` or memories.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use ene_domain::id::CompanionId;
@@ -31,7 +32,7 @@ use crate::{EMBEDDING_SLOT, MemoryPlugin};
 
 /// How long the query embedding may take before recall falls back to the text
 /// side of the index: the person is waiting for an answer, not for a vector.
-const EMBEDDING_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
+const EMBEDDING_TIMEOUT: Duration = Duration::from_millis(800);
 /// How long an unrecalled memory takes to look half as recent, in hours.
 const RECENCY_HOURS: f64 = 72.0;
 /// How many more candidates than recalled memories the index is asked for.
@@ -53,18 +54,16 @@ pub(crate) async fn before_turn(
 async fn head(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptContribution> {
     let context = plugin.context()?;
     let companion = input.companion_id.clone();
-    let static_prefix = static_prefix(plugin, &context, &companion).await?;
+    let static_prefix = cached_prefix(plugin, &context, &companion).await?;
     let mut tail = String::new();
-    let pending = plugin.companion_state(&companion).pending_deltas();
+    let pending = plugin.companion_state(&companion).pending_lines();
     if !pending.is_empty() {
         tail.push_str("## 前提メモの訂正（いまから反映）\n");
-        for delta in pending {
-            tail.push_str(&delta);
-        }
+        tail.push_str(&pending.join(""));
     }
-    if let Some(mind) = storage::load_mind_view(&context, &companion).await? {
-        tail.push_str(&render_mind(&mind));
-    }
+    tail.push_str(&render_mind(
+        &storage::mind_view(&context, &companion).await?,
+    ));
     // A turn woken by a schedule, an observation or a work run has no person's
     // words to go by, so what woke it is the handiest cue.
     let cue = [input.user_text.as_deref(), input.stimulus_text.as_deref()]
@@ -100,21 +99,15 @@ async fn hands(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptC
     let context = plugin.context()?;
     let mut tail = String::new();
     for (scope, memo) in storage::context_memories(&context, &input.context_scopes).await? {
-        tail.push_str("## 作業先の環境メモ（");
-        tail.push_str(&scope);
-        tail.push_str("）\n");
+        tail.push_str(&format!("## 作業先の環境メモ（{scope}）\n"));
         tail.push_str(memo.trim_end());
         tail.push('\n');
     }
-    let skills = crate::skills::summaries_for(&context, &input.context_scopes)?;
+    let skills = crate::skills::for_scopes(context.data_dir(), &input.context_scopes)?;
     if !skills.is_empty() {
         tail.push_str("## 使えるスキル（必要なら本文を読む）\n");
         for skill in skills {
-            tail.push_str("- ");
-            tail.push_str(&skill.name);
-            tail.push_str(": ");
-            tail.push_str(&skill.description);
-            tail.push('\n');
+            tail.push_str(&format!("- {}: {}\n", skill.name, skill.description));
         }
     }
     Ok(PromptContribution {
@@ -125,7 +118,7 @@ async fn hands(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptC
 
 /// The cached head, read from the store only the first time after a compaction,
 /// an erase or a restart.
-async fn static_prefix(
+async fn cached_prefix(
     plugin: &MemoryPlugin,
     context: &Arc<dyn HostContext>,
     companion: &CompanionId,
@@ -133,33 +126,46 @@ async fn static_prefix(
     if let Some(cached) = plugin.companion_state(companion).prefix() {
         return Ok(cached);
     }
-    let prefix = build_static_prefix(context, companion).await?;
-    plugin.update_companion(companion, |state| {
-        state.store_prefix(prefix.clone());
-    });
-    Ok(prefix)
+    let head = read_head(context, companion).await?;
+    plugin.update_companion(companion, |state| state.store_prefix(head.clone()));
+    Ok(head)
 }
 
 /// Reads `Growth` and the two premise memos as the head the prompt shows.
-async fn build_static_prefix(
+async fn read_head(
     context: &Arc<dyn HostContext>,
     companion: &CompanionId,
 ) -> Result<Option<String>> {
     let growth = storage::load_growth(context, companion).await?;
-    let shared = storage::load_shared_premise(context).await?;
-    let own = storage::load_companion_premise(context, companion).await?;
-    let mut head = String::new();
-    head.push_str(&render_growth(&growth));
+    let shared = storage::Premise::Shared.load(context).await?;
+    let own = storage::Premise::Companion(companion.clone())
+        .load(context)
+        .await?;
+    let mut head = render_growth(&growth);
     for (title, memo) in [("## 利用者の前提", &shared), ("## この子との前提", &own)] {
         let text = memo.text.trim();
         if !text.is_empty() {
-            head.push_str(title);
-            head.push('\n');
-            head.push_str(text);
-            head.push('\n');
+            head.push_str(&format!("{title}\n{text}\n"));
         }
     }
     Ok(non_empty(head))
+}
+
+/// Rebuilds the cached head after a compaction and drops the carried premise
+/// edits, which the rebuilt head now holds.
+pub(crate) async fn refresh_after_compaction(
+    plugin: &MemoryPlugin,
+    context: &Arc<dyn HostContext>,
+    companion: &CompanionId,
+) -> Result<()> {
+    // Held so an erase cannot land between the read and the cache.
+    let _erasures = plugin.erasures.lock().await;
+    let head = read_head(context, companion).await?;
+    plugin.update_companion(companion, |state| {
+        state.store_prefix(head);
+        state.clear_pending();
+    });
+    Ok(())
 }
 
 /// `Growth` as tendencies noticed so far, never as rules to follow.
@@ -169,26 +175,9 @@ pub(crate) fn render_growth(growth: &GrowthRecord) -> String {
     }
     let mut head = String::from("## これまでの傾向\n");
     for item in &growth.items {
-        head.push_str("- ");
-        head.push_str(item.text.trim());
-        head.push('\n');
+        head.push_str(&format!("- {}\n", item.text.trim()));
     }
     head
-}
-
-/// Rebuilds the cached head after a compaction and drops both carried premise
-/// edits, which the rebuilt head now holds.
-pub(crate) async fn refresh_after_compaction(
-    plugin: &MemoryPlugin,
-    context: &Arc<dyn HostContext>,
-    companion: &CompanionId,
-) -> Result<()> {
-    let prefix = build_static_prefix(context, companion).await?;
-    plugin.update_companion(companion, |state| {
-        state.store_prefix(prefix.clone());
-        state.clear_pending_deltas();
-    });
-    Ok(())
 }
 
 /// `Mind` as the prompt shows it: only the facets that hold anything, and an
@@ -203,25 +192,15 @@ pub(crate) fn render_mind(state: &MindState) -> String {
         ("関心", &state.interest),
     ] {
         let text = facet.trim();
-        if !text.is_empty() {
-            if tail.is_empty() {
-                tail.push_str("## いまの心\n");
-            }
-            tail.push_str("- ");
-            tail.push_str(label);
-            tail.push_str(": ");
-            tail.push_str(text);
-            tail.push('\n');
+        if text.is_empty() {
+            continue;
         }
+        if tail.is_empty() {
+            tail.push_str("## いまの心\n");
+        }
+        tail.push_str(&format!("- {label}: {text}\n"));
     }
     tail
-}
-
-/// One memory brought back by this turn's own words.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Recalled {
-    pub(crate) id: String,
-    pub(crate) text: String,
 }
 
 /// The memories this turn's words bring back, most human-weighted first.
@@ -230,13 +209,13 @@ async fn recall_memories(
     companion: &CompanionId,
     cue: &str,
     limit: usize,
-) -> Vec<Recalled> {
+) -> Vec<IndexHit> {
     let query = cue.trim();
     if query.is_empty() || limit == 0 {
         return Vec::new();
     }
     let embedding = query_embedding(context, query).await;
-    let hits = match storage::search_memories(
+    let Ok(hits) = storage::search_memories(
         context,
         companion,
         Some(query.to_owned()),
@@ -244,28 +223,21 @@ async fn recall_memories(
         limit.saturating_mul(CANDIDATE_SLACK),
     )
     .await
-    {
-        Ok(hits) => hits,
-        Err(error) => {
-            tracing::debug!(%error, "ene.memory recalls without its index");
-            return Vec::new();
-        }
+    else {
+        tracing::debug!("ene.memory recalls without its index");
+        return Vec::new();
     };
-    let mut scored: Vec<(f64, Recalled)> = hits
+    let mut scored: Vec<(f64, IndexHit)> = hits
         .into_iter()
-        .filter_map(|hit| scored_hit(&hit))
+        .filter_map(|hit| recall_weight(&hit).map(|weight| (weight, hit)))
         .collect();
     scored.sort_by(|left, right| right.0.total_cmp(&left.0));
-    scored
-        .into_iter()
-        .take(limit)
-        .map(|(_, memory)| memory)
-        .collect()
+    scored.into_iter().take(limit).map(|(_, hit)| hit).collect()
 }
 
 /// One hit's recall weight, when the memory is worth recalling at all.
-fn scored_hit(hit: &IndexHit) -> Option<(f64, Recalled)> {
-    let metadata = storage::hit_metadata(hit);
+fn recall_weight(hit: &IndexHit) -> Option<f64> {
+    let metadata = storage::metadata_of(&hit.metadata);
     if metadata.importance < storage::MIN_RECALL_IMPORTANCE || metadata.replaced {
         return None;
     }
@@ -276,15 +248,7 @@ fn scored_hit(hit: &IndexHit) -> Option<(f64, Recalled)> {
     );
     let recency = 1.0 / (1.0 + storage::age_hours(&metadata.last_accessed_at) / RECENCY_HOURS);
     let weight = decay * relevance * (metadata.importance / storage::MAX_IMPORTANCE) * recency;
-    (weight > 0.0).then(|| {
-        (
-            weight,
-            Recalled {
-                id: hit.id.clone(),
-                text: hit.text.clone(),
-            },
-        )
-    })
+    (weight > 0.0).then_some(weight)
 }
 
 /// How much a memory of `importance` has faded after `age_hours`: a memory the
@@ -297,26 +261,13 @@ fn decay(importance: f64, age_hours: f64) -> f64 {
 /// The query embedding, or `None` when the model answers nothing within
 /// [`EMBEDDING_TIMEOUT`]: recall then falls back to the full-text side.
 async fn query_embedding(context: &Arc<dyn HostContext>, text: &str) -> Option<(Vec<f32>, String)> {
-    let request = EmbeddingRequest {
-        model: EMBEDDING_SLOT.to_owned(),
-        input: vec![text.to_owned()],
-        purpose: EmbeddingPurpose::Query,
-        priority: ModelPriority::Interactive,
-        local_only: false,
-    };
-    let Ok(answer) =
-        tokio::time::timeout(EMBEDDING_TIMEOUT, context.model_embedding(request)).await
-    else {
-        tracing::debug!("ene.memory recalls by text while the embedding model is slow");
-        return None;
-    };
-    match answer {
-        Ok(response) => first_vector(response),
-        Err(error) => {
-            tracing::debug!(%error, "ene.memory carries on without an embedding");
-            None
-        }
-    }
+    tokio::time::timeout(
+        EMBEDDING_TIMEOUT,
+        embed(context, text, EmbeddingPurpose::Query),
+    )
+    .await
+    .ok()
+    .flatten()
 }
 
 /// One text's embedding through the declared slot, or `None` when no embedding
@@ -334,20 +285,14 @@ pub(crate) async fn embed(
         local_only: false,
     };
     match context.model_embedding(request).await {
-        Ok(response) => first_vector(response),
+        Ok(EmbeddingResponse {
+            vectors, space_id, ..
+        }) => vectors.into_iter().next().map(|vector| (vector, space_id)),
         Err(error) => {
             tracing::debug!(%error, "ene.memory carries on without an embedding");
             None
         }
     }
-}
-
-/// The first vector of an embedding answer, with its space.
-pub(crate) fn first_vector(response: EmbeddingResponse) -> Option<(Vec<f32>, String)> {
-    let EmbeddingResponse {
-        vectors, space_id, ..
-    } = response;
-    vectors.into_iter().next().map(|vector| (vector, space_id))
 }
 
 /// `text` when it holds anything, so an empty contribution stays absent instead

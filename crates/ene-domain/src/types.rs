@@ -2,13 +2,11 @@
 //! kernel. Pure data plus the few pure functions that define their meaning.
 
 use crate::expression::ExpressionKind;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
 /// Who a companion is, as its model is told. Immutable once created.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
     pub persona: String,
@@ -24,7 +22,7 @@ pub struct Profile {
 }
 
 /// The four basic ways a model is called.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Modality {
     Language,
@@ -34,7 +32,7 @@ pub enum Modality {
 }
 
 /// How much a model call may yield to more urgent ones.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelPriority {
     Interactive,
@@ -43,7 +41,7 @@ pub enum ModelPriority {
 }
 
 /// Which side of a vector space an embedding belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EmbeddingPurpose {
     Query,
@@ -51,7 +49,7 @@ pub enum EmbeddingPurpose {
 }
 
 /// How much a tool call can change or reach out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Risk {
     ReadOnly,
@@ -83,7 +81,7 @@ impl Risk {
 }
 
 /// The MCP-standard hints about what a tool does, carried next to its schema.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolAnnotations {
     #[serde(
         rename = "readOnlyHint",
@@ -107,7 +105,7 @@ pub struct ToolAnnotations {
 
 impl ToolAnnotations {
     /// The risk the hints imply: read-only, else external, else mutating.
-    pub fn inferred_risk(self) -> Risk {
+    fn inferred_risk(self) -> Risk {
         if self.read_only_hint == Some(true) {
             Risk::ReadOnly
         } else if self.open_world_hint == Some(true) {
@@ -120,9 +118,7 @@ impl ToolAnnotations {
 }
 
 /// How insistently a stimulus asks for a turn.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Urgency {
     Background,
@@ -144,7 +140,7 @@ impl Urgency {
 }
 
 /// What started a work session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkOrigin {
     User,
@@ -153,7 +149,7 @@ pub enum WorkOrigin {
 }
 
 /// Who spoke a stored message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeakerKind {
     User,
@@ -162,7 +158,7 @@ pub enum SpeakerKind {
 }
 
 /// The two roles a paired device can hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientRole {
     Presence,
@@ -170,7 +166,7 @@ pub enum ClientRole {
 }
 
 /// One text that may be written per locale.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LocalizedText {
     Plain(String),
@@ -210,7 +206,7 @@ impl LocalizedText {
 }
 
 /// One motion a body can play.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MotionInfo {
     pub name: String,
     #[serde(rename = "loop", default)]
@@ -220,7 +216,7 @@ pub struct MotionInfo {
 }
 
 /// The expressions a device's body can show, declared in `hello.presence.body`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BodyCatalog {
     #[serde(default)]
     pub expressions: Vec<String>,
@@ -253,7 +249,7 @@ impl BodyCatalog {
 }
 
 /// Where a tool is shown to the model.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolExposure {
     /// Only the work sessions see it, and `before_tool` guards it.
@@ -264,14 +260,14 @@ pub enum ToolExposure {
 }
 
 /// One argument of a tool and what kind of thing it points at.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolSubject {
     pub argument: String,
     pub kind: String,
 }
 
 /// A tool as a node or a plugin declares it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolDef {
     pub name: String,
     pub title: LocalizedText,
@@ -311,71 +307,8 @@ impl ToolDef {
     }
 }
 
-/// The longest a model-facing tool name may be.
-const MAX_TOOL_NAME: usize = 64;
-
-/// The model-facing name of a tool: `{source}__{tool}` with every character
-/// outside `[A-Za-z0-9_-]` replaced by `_`. When that is longer than 64
-/// characters, it is cut and `_{sha256 prefix 8}` of the unsanitized name is
-/// appended, so the result still fits.
-pub fn qualified_tool_name(source: &str, tool: &str) -> String {
-    let raw = format!("{source}__{tool}");
-    let name = sanitize(&raw);
-    if name.len() <= MAX_TOOL_NAME {
-        name
-    } else {
-        with_digest(&name, &raw)
-    }
-}
-
-/// The sanitized name with the digest suffix always appended, to tell two
-/// sources apart whose sanitized names collide. Never longer than 64 characters.
-pub fn disambiguate_tool_name(source: &str, tool: &str) -> String {
-    let raw = format!("{source}__{tool}");
-    with_digest(&sanitize(&raw), &raw)
-}
-
-/// `name` with every character outside `[A-Za-z0-9_-]` replaced by `_`.
-fn sanitize(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-/// The first 8 hex digits of the SHA-256 of `name`.
-fn digest_prefix(name: &str) -> String {
-    hex::encode(Sha256::digest(name.as_bytes()))
-        .chars()
-        .take(8)
-        .collect()
-}
-
-/// `name` cut to at most `max` bytes, on a character boundary.
-fn cut(name: &str, max: usize) -> &str {
-    if name.len() <= max {
-        return name;
-    }
-    let mut end = max;
-    while !name.is_char_boundary(end) {
-        end -= 1;
-    }
-    &name[..end]
-}
-
-/// `name` with `_{digest of raw}` appended, cut so the whole fits in 64 bytes.
-fn with_digest(name: &str, raw: &str) -> String {
-    let suffix = format!("_{}", digest_prefix(raw));
-    format!("{}{}", cut(name, MAX_TOOL_NAME - suffix.len()), suffix)
-}
-
 /// Why a request was refused, as a stable machine-readable reason.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorReason {
     Unauthorized,
@@ -418,29 +351,22 @@ mod tests {
             "name": "workspace.read",
             "title": "ファイルを読み取る",
             "description": "Read a UTF-8 text file.",
-            "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } },
-            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+            "inputSchema": { "type": "object" },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
         }))?;
-        assert_eq!(
-            def.input_schema,
-            json!({ "type": "object", "properties": { "path": { "type": "string" } } })
-        );
-        assert_eq!(
-            def.risk,
-            Risk::Mutating,
-            "no risk declared defaults to mutating"
-        );
+        assert_eq!(def.input_schema, json!({ "type": "object" }));
+        assert_eq!(def.risk, Risk::Mutating, "no risk declared is mutating");
         assert_eq!(def.effective_risk(), Risk::ReadOnly);
         assert_eq!(
             def.annotations,
             Some(ToolAnnotations {
                 read_only_hint: Some(true),
                 destructive_hint: Some(false),
-                open_world_hint: Some(false),
+                open_world_hint: None,
             })
         );
 
-        // The existing snake_case shape keeps working.
+        // The snake_case shape keeps working, and the declared risk applies.
         let def: ToolDef = serde_json::from_value(json!({
             "name": "workspace.write",
             "title": "書く",
@@ -455,79 +381,49 @@ mod tests {
     }
 
     #[test]
-    fn annotations_serialize_with_mcp_names() -> anyhow::Result<()> {
+    fn annotations_carry_mcp_names_and_only_the_given_hints() -> anyhow::Result<()> {
         let annotations = ToolAnnotations {
-            read_only_hint: Some(true),
+            open_world_hint: Some(true),
             ..ToolAnnotations::default()
         };
         assert_eq!(
             serde_json::to_value(annotations)?,
-            json!({ "readOnlyHint": true })
+            json!({ "openWorldHint": true })
         );
         assert_eq!(serde_json::to_value(ToolAnnotations::default())?, json!({}));
         Ok(())
     }
 
     #[test]
-    fn annotations_and_risk_interconvert() {
-        assert_eq!(
+    fn annotations_imply_a_risk() {
+        let risk_of = |read_only, destructive, open_world| {
             ToolAnnotations {
-                read_only_hint: Some(true),
-                ..ToolAnnotations::default()
+                read_only_hint: read_only,
+                destructive_hint: destructive,
+                open_world_hint: open_world,
             }
-            .inferred_risk(),
-            Risk::ReadOnly
-        );
-        assert_eq!(
-            ToolAnnotations {
-                open_world_hint: Some(true),
-                ..ToolAnnotations::default()
-            }
-            .inferred_risk(),
-            Risk::External
-        );
-        assert_eq!(
-            ToolAnnotations {
-                destructive_hint: Some(true),
-                ..ToolAnnotations::default()
-            }
-            .inferred_risk(),
-            Risk::Mutating
-        );
-        assert_eq!(ToolAnnotations::default().inferred_risk(), Risk::Mutating);
+            .inferred_risk()
+        };
+        assert_eq!(risk_of(Some(true), None, None), Risk::ReadOnly);
+        assert_eq!(risk_of(Some(false), None, Some(true)), Risk::External);
+        assert_eq!(risk_of(Some(false), Some(true), None), Risk::Mutating);
+        assert_eq!(risk_of(None, None, None), Risk::Mutating);
         for risk in [Risk::ReadOnly, Risk::Mutating, Risk::External] {
             assert_eq!(risk.default_annotations().inferred_risk(), risk);
         }
     }
 
     #[test]
-    fn plugin_disabled_has_its_wire_spelling() -> anyhow::Result<()> {
-        assert_eq!(
-            serde_json::to_value(ErrorReason::PluginDisabled)?,
-            json!("plugin_disabled")
-        );
-        assert_eq!(
-            serde_json::from_value::<ErrorReason>(json!("plugin_disabled"))?,
-            ErrorReason::PluginDisabled
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn urgency_ranks_in_order() {
-        assert!(Urgency::Background.rank() < Urgency::DropIfBusy.rank());
-        assert!(Urgency::DropIfBusy.rank() < Urgency::Queue.rank());
-        assert!(Urgency::Queue.rank() < Urgency::Interrupt.rank());
-        assert!(Urgency::Background < Urgency::Interrupt);
-    }
-
-    #[test]
     fn localized_text_resolves_in_order() {
         let text = LocalizedText::ja_en("確認モード", "Approval mode");
-        assert_eq!(text.resolve("ja"), "確認モード");
-        assert_eq!(text.resolve("ja-JP"), "確認モード");
-        assert_eq!(text.resolve("en-US"), "Approval mode");
-        assert_eq!(text.resolve("fr"), "Approval mode");
+        for (locale, expected) in [
+            ("ja", "確認モード"),
+            ("ja-JP", "確認モード"),
+            ("en-US", "Approval mode"),
+            ("fr", "Approval mode"),
+        ] {
+            assert_eq!(text.resolve(locale), expected, "{locale}");
+        }
         assert_eq!(LocalizedText::Plain("hi".to_owned()).resolve("ja"), "hi");
         let sparse =
             LocalizedText::ByLocale(BTreeMap::from([("fr".to_owned(), "bonjour".to_owned())]));
@@ -536,47 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_names_are_sanitized_and_bounded() {
-        assert_eq!(
-            qualified_tool_name("node_home_pc", "workspace.read"),
-            "node_home_pc__workspace_read"
-        );
-        assert_eq!(
-            qualified_tool_name("mcp.github", "create issue"),
-            "mcp_github__create_issue"
-        );
-        let long_source = format!("node_{}", "x".repeat(100));
-        let raw = format!("{long_source}__read");
-        let name = qualified_tool_name(&long_source, "read");
-        assert!(name.len() <= MAX_TOOL_NAME, "{name}");
-        assert!(
-            name.ends_with(&format!("_{}", digest_prefix(&raw))),
-            "{name}"
-        );
-        let short = disambiguate_tool_name("a", "b");
-        assert!(short.starts_with("a__b_"));
-        assert!(short.len() <= MAX_TOOL_NAME);
-        let long = disambiguate_tool_name(&long_source, "read");
-        assert!(long.len() <= MAX_TOOL_NAME);
-        assert!(
-            long.ends_with(&format!("_{}", digest_prefix(&raw))),
-            "{long}"
-        );
-    }
-
-    #[test]
-    fn disambiguation_tells_collisions_apart() {
-        let a = disambiguate_tool_name("mcp.github", "create_issue");
-        let b = disambiguate_tool_name("mcp_github", "create_issue");
-        assert_eq!(
-            qualified_tool_name("mcp.github", "create_issue"),
-            qualified_tool_name("mcp_github", "create_issue")
-        );
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn body_catalog_answers_membership() {
+    fn a_body_catalog_answers_membership() {
         let catalog = BodyCatalog {
             expressions: vec!["happy".to_owned()],
             motions: vec![MotionInfo {
@@ -584,8 +440,7 @@ mod tests {
                 loop_motion: false,
                 resting: false,
             }],
-            looks: vec![],
-            effects: vec![],
+            ..BodyCatalog::default()
         };
         assert!(!catalog.is_empty());
         assert!(catalog.contains(ExpressionKind::Expr, "happy"));

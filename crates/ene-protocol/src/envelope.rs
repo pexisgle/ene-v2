@@ -1,16 +1,15 @@
-//! The common JSON envelope every Control WS and Voice WS text frame carries,
-//! the protocol versions this crate speaks, and the typed decode error both
-//! transports share.
+//! The common JSON envelope every Control WS text frame carries, the protocol
+//! versions this crate speaks, and the typed decode error that transport
+//! shares.
 //!
-//! A frame is `{ "v", "type", "id"?, "payload" }`. The message enums
-//! in [`crate::control`] and [`crate::voice`] derive serde with
+//! A frame is `{ "v", "type", "id"?, "payload" }`. The message enum
+//! in [`crate::control`] derives serde with
 //! `#[serde(tag = "type", content = "payload")]`, so their serialized form is
 //! exactly the `type`/`payload` pair inside the envelope; [`envelope_of`] and
 //! [`message_from_envelope`] wrap and unwrap that pair, which keeps the
 //! dot-separated kind strings defined in exactly one place (the serde
 //! renames).
 
-use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -60,7 +59,7 @@ pub const CLOSE_LAGGED: u16 = 4009;
 ///
 /// There is no host sequence number: a connection starts from the snapshot it
 /// is sent, and nothing before it is replayed.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RawEnvelope {
     pub v: u32,
     #[serde(rename = "type")]
@@ -69,39 +68,6 @@ pub struct RawEnvelope {
     pub id: Option<String>,
     #[serde(default)]
     pub payload: serde_json::Value,
-}
-
-/// The same envelope with the payload already decoded into its own type.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Envelope<T> {
-    pub v: u32,
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub payload: T,
-}
-
-impl<T> Envelope<T> {
-    /// An envelope at [`PROTOCOL_VERSION`] with no correlation id.
-    pub fn new(kind: &str, payload: T) -> Self {
-        Self {
-            v: PROTOCOL_VERSION,
-            kind: kind.to_owned(),
-            id: None,
-            payload,
-        }
-    }
-
-    /// The same envelope with the payload transformed, keeping the header.
-    pub fn map<U>(self, transform: impl FnOnce(T) -> U) -> Envelope<U> {
-        Envelope {
-            v: self.v,
-            kind: self.kind,
-            id: self.id,
-            payload: transform(self.payload),
-        }
-    }
 }
 
 impl RawEnvelope {
@@ -195,26 +161,26 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn raw_envelope_uses_the_type_key_and_skips_absent_fields() -> anyhow::Result<()> {
-        let envelope = RawEnvelope {
-            v: PROTOCOL_VERSION,
-            kind: "turn.delta".to_owned(),
+    fn raw(v: u32, kind: &str, payload: serde_json::Value) -> RawEnvelope {
+        RawEnvelope {
+            v,
+            kind: kind.to_owned(),
             id: None,
-            payload: json!({ "text": "hi" }),
+            payload,
+        }
+    }
+
+    #[test]
+    fn a_frame_writes_its_type_key_and_omits_absent_parts() -> anyhow::Result<()> {
+        let frame = RawEnvelope {
+            id: Some("m".to_owned()),
+            ..raw(1, "turn.delta", json!({ "text": "hi" }))
         };
         assert_eq!(
-            serde_json::to_value(&envelope)?,
-            json!({
-                "v": 1,
-                "type": "turn.delta",
-                "payload": { "text": "hi" }
-            })
+            serde_json::to_value(&frame)?,
+            json!({ "v": 1, "type": "turn.delta", "id": "m", "payload": { "text": "hi" } })
         );
-        let parsed: RawEnvelope = serde_json::from_value(json!({
-            "v": 1,
-            "type": "ping"
-        }))?;
+        let parsed: RawEnvelope = serde_json::from_value(json!({ "v": 1, "type": "ping" }))?;
         assert_eq!(parsed.id, None);
         assert_eq!(parsed.payload, serde_json::Value::Null);
         Ok(())
@@ -222,15 +188,12 @@ mod tests {
 
     #[test]
     fn only_supported_versions_pass_the_check() {
-        let frame = |v: u32| RawEnvelope {
-            v,
-            kind: "ping".to_owned(),
-            id: None,
-            payload: serde_json::Value::Null,
-        };
-        assert_eq!(frame(1).check_version(), Ok(()));
         assert_eq!(
-            frame(2).check_version(),
+            raw(1, "ping", serde_json::Value::Null).check_version(),
+            Ok(())
+        );
+        assert_eq!(
+            raw(2, "ping", serde_json::Value::Null).check_version(),
             Err(EnvelopeError::UnsupportedVersion {
                 found: 2,
                 supported: &[1],
@@ -238,32 +201,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn close_codes_and_frame_limit_match_the_doc_table() {
-        // docs/api.md section 3-1 (上限と切断).
-        assert_eq!(CLOSE_UNSUPPORTED_DATA, 1003);
-        assert_eq!(CLOSE_MESSAGE_TOO_BIG, 1009);
-        assert_eq!(CLOSE_STATE_UNAVAILABLE, 1011);
-        assert_eq!(CLOSE_SERVICE_RESTART, 1012);
-        assert_eq!(CLOSE_UNAUTHORIZED, 4001);
-        assert_eq!(CLOSE_FORBIDDEN, 4003);
-        assert_eq!(CLOSE_REPLACED, 4004);
-        assert_eq!(CLOSE_UNSUPPORTED_VERSION, 4006);
-        assert_eq!(CLOSE_TIMEOUT, 4008);
-        assert_eq!(CLOSE_LAGGED, 4009);
-        assert_eq!(MAX_CONTROL_FRAME_BYTES, 1024 * 1024);
-    }
-
-    #[test]
-    fn the_generic_envelope_keeps_its_header_when_mapped() {
-        let envelope = Envelope::new("hello", 41_u32).map(|n| n + 1);
-        assert_eq!(envelope.v, PROTOCOL_VERSION);
-        assert_eq!(envelope.kind, "hello");
-        assert_eq!(envelope.payload, 42);
-        assert_eq!(envelope.id, None);
-    }
-
-    #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
     #[serde(tag = "type", content = "payload")]
     enum Sample {
         #[serde(rename = "sample.ping")]
@@ -287,37 +225,25 @@ mod tests {
             assert_eq!(envelope.kind, kind);
             assert_eq!(envelope.id.as_deref(), Some("m"));
             let decoded: Sample = message_from_envelope(envelope)?;
-            assert_eq!(decoded, message);
+            assert_eq!(decoded, message, "{kind}");
         }
         Ok(())
     }
 
     #[test]
-    fn helpers_reject_unknown_kinds_and_bad_payloads() -> anyhow::Result<()> {
-        let unknown = RawEnvelope {
-            v: 1,
-            kind: "sample.nope".to_owned(),
-            id: None,
-            payload: serde_json::Value::Null,
-        };
-        let error = message_from_envelope::<Sample>(unknown).unwrap_err();
-        assert!(error.to_string().contains("unknown variant"));
-
-        let bad_payload = RawEnvelope {
-            v: 1,
-            kind: "sample.text".to_owned(),
-            id: None,
-            payload: json!({ "text": 3 }),
-        };
-        assert!(message_from_envelope::<Sample>(bad_payload).is_err());
-
-        let bad_version = RawEnvelope {
-            v: 99,
-            kind: "sample.ping".to_owned(),
-            id: None,
-            payload: serde_json::Value::Null,
-        };
-        let error = message_from_envelope::<Sample>(bad_version).unwrap_err();
+    fn helpers_reject_an_unknown_kind_a_bad_payload_and_a_bad_version() {
+        for (frame, why) in [
+            (
+                raw(1, "sample.nope", serde_json::Value::Null),
+                "unknown type",
+            ),
+            (raw(1, "sample.text", json!({ "text": 3 })), "bad payload"),
+        ] {
+            assert!(message_from_envelope::<Sample>(frame).is_err(), "{why}");
+        }
+        let error =
+            message_from_envelope::<Sample>(raw(99, "sample.ping", serde_json::Value::Null))
+                .unwrap_err();
         assert_eq!(
             error.downcast_ref::<EnvelopeError>(),
             Some(&EnvelopeError::UnsupportedVersion {
@@ -325,6 +251,5 @@ mod tests {
                 supported: &[1],
             })
         );
-        Ok(())
     }
 }

@@ -2,10 +2,9 @@
 
 //! Standard built-in cloud and compatible model provider Host plugin.
 //!
-//! One table of adapter descriptors ([`adapters`]) drives the whole plugin:
-//! the `providers` the descriptor declares, and the connection each call
-//! resolves through ([`client`]). The plugin stores no conversation data and
-//! never writes an API key into an error.
+//! One table of adapter descriptors ([`adapters`]) drives the whole plugin.
+//! The plugin stores no conversation data and never writes an API key into
+//! an error.
 
 mod adapters;
 mod client;
@@ -40,6 +39,7 @@ struct ConnectionKey {
 }
 
 impl std::fmt::Debug for ConnectionKey {
+    /// The key itself never appears, only whether one is set.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectionKey")
             .field("connection_id", &self.connection_id)
@@ -75,25 +75,22 @@ impl ConnectionKey {
 /// The standard built-in cloud & compatible API model provider plugin.
 ///
 /// Pools `reqwest::Client` instances keyed by connection identity so TLS
-/// sessions and HTTP/2 streams are reused across turns and TTS segments.
-/// Credentials stay in memory only for the lifetime of the cached client and
-/// are dropped on shutdown.
+/// sessions are reused across turns. Credentials stay in memory only for the
+/// lifetime of the cached client and are dropped on shutdown.
 #[derive(Debug, Default)]
 pub struct CloudProvidersPlugin {
     cache: Mutex<BTreeMap<ConnectionKey, Arc<client::Connection>>>,
 }
 
 impl CloudProvidersPlugin {
-    /// Creates a provider plugin with an empty connection pool.
     pub fn new() -> Self {
         Self::default()
     }
 
     fn lock_cache(&self) -> MutexGuard<'_, BTreeMap<ConnectionKey, Arc<client::Connection>>> {
-        match self.cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn connection(
@@ -106,18 +103,23 @@ impl CloudProvidersPlugin {
         }
         let created = Arc::new(client::Connection::new(config)?);
         let mut cache = self.lock_cache();
-        if cache.len() >= MAX_CACHED_CONNECTIONS
-            && let Some(oldest) = cache.keys().next().cloned()
-        {
-            cache.remove(&oldest);
+        if cache.len() >= MAX_CACHED_CONNECTIONS {
+            cache.pop_first();
         }
         cache.insert(key, created.clone());
         Ok(created)
     }
 
-    /// Number of pooled connections currently cached (for diagnostics and tests).
-    pub fn cached_connection_count(&self) -> usize {
-        self.lock_cache().len()
+    /// Runs one provider call on the connection `config` resolves to.
+    fn with_conn<T: Send + 'static>(
+        &self,
+        config: &ProviderConnectionConfig,
+        call: impl FnOnce(Arc<client::Connection>) -> BoxFuture<'static, Result<T, ProviderError>>
+        + Send
+        + 'static,
+    ) -> BoxFuture<'_, Result<T, ProviderError>> {
+        let conn = self.connection(config);
+        Box::pin(async move { call(conn?).await })
     }
 }
 
@@ -149,10 +151,8 @@ impl ModelProvider for CloudProvidersPlugin {
         &self,
         connection: &ProviderConnectionConfig,
     ) -> BoxFuture<'_, Result<Vec<ProviderModelInfo>, ProviderError>> {
-        let conn = self.connection(connection);
-        Box::pin(async move {
-            let conn = conn?;
-            client::list_models(&conn).await
+        self.with_conn(connection, |c| {
+            Box::pin(async move { client::list_models(&c).await })
         })
     }
 
@@ -162,10 +162,8 @@ impl ModelProvider for CloudProvidersPlugin {
         request: LanguageRequest,
         sink: Option<Arc<dyn LanguageDeltaSink>>,
     ) -> BoxFuture<'_, Result<LanguageResponse, ProviderError>> {
-        let conn = self.connection(connection);
-        Box::pin(async move {
-            let conn = conn?;
-            client::language(&conn, request, sink).await
+        self.with_conn(connection, move |conn| {
+            Box::pin(async move { client::language(&conn, request, sink).await })
         })
     }
 
@@ -174,10 +172,8 @@ impl ModelProvider for CloudProvidersPlugin {
         connection: &ProviderConnectionConfig,
         request: EmbeddingRequest,
     ) -> BoxFuture<'_, Result<EmbeddingResponse, ProviderError>> {
-        let conn = self.connection(connection);
-        Box::pin(async move {
-            let conn = conn?;
-            client::embedding(&conn, request).await
+        self.with_conn(connection, move |conn| {
+            Box::pin(async move { client::embedding(&conn, request).await })
         })
     }
 
@@ -186,10 +182,8 @@ impl ModelProvider for CloudProvidersPlugin {
         connection: &ProviderConnectionConfig,
         request: SttRequest,
     ) -> BoxFuture<'_, Result<SttResponse, ProviderError>> {
-        let conn = self.connection(connection);
-        Box::pin(async move {
-            let conn = conn?;
-            client::stt(&conn, request).await
+        self.with_conn(connection, move |c| {
+            Box::pin(async move { client::stt(&c, request).await })
         })
     }
 
@@ -198,10 +192,8 @@ impl ModelProvider for CloudProvidersPlugin {
         connection: &ProviderConnectionConfig,
         request: TtsRequest,
     ) -> BoxFuture<'_, Result<TtsResponse, ProviderError>> {
-        let conn = self.connection(connection);
-        Box::pin(async move {
-            let conn = conn?;
-            client::tts(&conn, request).await
+        self.with_conn(connection, move |c| {
+            Box::pin(async move { client::tts(&c, request).await })
         })
     }
 
@@ -209,10 +201,8 @@ impl ModelProvider for CloudProvidersPlugin {
         &self,
         connection: &ProviderConnectionConfig,
     ) -> BoxFuture<'_, Result<ProviderProbeResult, ProviderError>> {
-        let conn = self.connection(connection);
-        Box::pin(async move {
-            let conn = conn?;
-            Ok(client::probe(&conn).await)
+        self.with_conn(connection, |c| {
+            Box::pin(async move { Ok(client::probe(&c).await) })
         })
     }
 }

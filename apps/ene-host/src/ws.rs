@@ -1,17 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! The two WebSockets: Control WS (`/v1/ws/control`) and Voice WS
-//! (`/v1/ws/voice`), per `docs/api.md` sections 3 and 4.
+//! The Control WS (`/v1/ws/control`), per `docs/api.md` section 3.
 //!
-//! Both sockets authenticate the same way: the `Authorization: Bearer` header
-//! of the upgrade, or `hello.auth.token` inside three seconds. A Control WS
-//! then declares its roles, receives `welcome` with a session id of its own,
-//! and from then on carries JSON only — a binary frame is a protocol violation.
-//! Every connection starts from one snapshot and is told only what happens
-//! after it. What the person does is sent over HTTP; the socket carries what
-//! only a connection can (`hello`, `client.update`, `node.event`, `node.result`
-//! and the keepalive). A Voice WS is tied to one Control WS session id and
-//! closes when that session does.
+//! The socket authenticates itself: the `Authorization: Bearer` header of the
+//! upgrade, or `hello.auth.token` inside three seconds. It then declares its
+//! roles, receives `welcome` with a session id of its own, and from then on
+//! carries JSON only — a binary frame is a protocol violation. Every connection
+//! starts from one snapshot and is told only what happens after it. What the
+//! person does is sent over HTTP; the socket carries what only a connection can
+//! (`hello`, `client.update`, `node.event` and the keepalive).
 
 use crate::auth::AuthPrincipal;
 use crate::http::chat;
@@ -19,26 +16,22 @@ use crate::state::{Area, Connection, HostState};
 use axum::{
     extract::{
         State,
-        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     http::HeaderMap,
     response::Response,
 };
-use ene_domain::id::ClientId;
 use ene_domain::safety::StimulusKind;
-use ene_domain::types::{ClientRole, ErrorReason};
-use ene_host_kernel::{ClientHello, Frame, NodeDeclaration, PresenceDeclaration, Subscription};
+use ene_domain::types::{BodyCatalog, ClientRole, ErrorReason};
+use ene_host_kernel::{ClientHello, Frame};
 use ene_protocol::control::{
-    ClientControlMessage, ClientUpdatePayload, ErrorPayload, HelloPayload, NodeCaps, PresenceCaps,
+    ClientControlMessage, ClientUpdatePayload, ErrorPayload, HelloPayload, PresenceCaps,
     ReplyPayload, ServerControlMessage, StimulusInput, WelcomePayload,
 };
 use ene_protocol::envelope::{
     CLOSE_FORBIDDEN, CLOSE_LAGGED, CLOSE_MESSAGE_TOO_BIG, CLOSE_REPLACED, CLOSE_SERVICE_RESTART,
     CLOSE_STATE_UNAVAILABLE, CLOSE_TIMEOUT, CLOSE_UNAUTHORIZED, CLOSE_UNSUPPORTED_DATA,
     CLOSE_UNSUPPORTED_VERSION, MAX_CONTROL_FRAME_BYTES, RawEnvelope, SUPPORTED_VERSIONS,
-};
-use ene_protocol::voice::{
-    ClientVoiceMessage, ServerVoiceMessage, VoiceBinaryHeader, VoiceWelcomePayload,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,18 +58,6 @@ pub async fn control(
     })
 }
 
-/// `GET /v1/ws/voice`: the Voice WS of one presence.
-pub async fn voice(
-    State(state): State<Arc<HostState>>,
-    headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
-) -> Response {
-    let bearer = crate::http::bearer_token(&headers);
-    upgrade.on_upgrade(move |socket| async move {
-        serve_voice(state, socket, bearer).await;
-    })
-}
-
 /// Why a connection was refused before it became a session.
 #[derive(Debug)]
 struct Refusal {
@@ -96,36 +77,37 @@ impl Refusal {
             message: message.into(),
         }
     }
-}
 
-/// Everything a checked `hello` declared.
-struct Declaration {
-    principal: AuthPrincipal,
-    /// The session id this connection is given, fresh every time.
-    session_id: String,
-    label: String,
-    watch_kinds: Vec<String>,
-    roles: Vec<ClientRole>,
-    presence: Option<PresenceCaps>,
-    node: Option<NodeCaps>,
+    /// The refusal of a state this host could not read: the client is told, and
+    /// the socket closes with `1011` so it reconnects instead of showing an
+    /// empty world.
+    fn unreadable(error: impl std::fmt::Display) -> Self {
+        Self::of(
+            CLOSE_STATE_UNAVAILABLE,
+            ErrorReason::Internal,
+            error.to_string(),
+        )
+    }
 }
 
 /// One accepted Control WS connection.
 struct Session {
     state: Arc<HostState>,
     socket: WebSocket,
+    /// The device the token is bound to, and the roles it granted.
     principal: AuthPrincipal,
+    /// What this connection declared, as the kernel holds it.
+    hello: ClientHello,
+    /// The session id this connection was given, fresh every time.
     session_id: String,
-    label: String,
-    watch_kinds: Vec<String>,
-    roles: Vec<ClientRole>,
-    presence: Option<PresenceCaps>,
-    node: Option<NodeCaps>,
     /// The frames sent after the snapshot this connection started from.
     frames: broadcast::Receiver<Frame>,
     /// The newest message sequence the snapshot already carried, so a
     /// `chat.message` frame it covers is not delivered twice.
     newest_seq: u64,
+    /// The `id` of the frame being handled, which its `reply` answers and which
+    /// is absent on a frame the client may not hear back about.
+    frame_id: Option<String>,
     /// Cancelled when a newer connection of the same device replaces this one,
     /// or when this session is closed for good.
     closed: CancellationToken,
@@ -133,10 +115,10 @@ struct Session {
 
 /// Reads the `hello`, authenticates the device, answers `welcome` and syncs.
 async fn serve_control(state: Arc<HostState>, mut socket: WebSocket, bearer: Option<String>) {
-    let declaration = match read_hello(&mut socket, &state, bearer.as_deref()).await {
+    let (principal, hello) = match read_hello(&mut socket, &state, bearer.as_deref()).await {
         Ok(declaration) => declaration,
         Err(refusal) => {
-            refuse_control(socket, refusal).await;
+            refuse(socket, refusal).await;
             return;
         }
     };
@@ -144,23 +126,20 @@ async fn serve_control(state: Arc<HostState>, mut socket: WebSocket, bearer: Opt
         // Replaced with the subscription the snapshot is built from, so nothing
         // between the two is read or missed.
         frames: state.kernel.subscribe().frames,
+        session_id: uuid::Uuid::new_v4().to_string(),
         state: state.clone(),
         socket,
-        principal: declaration.principal,
-        session_id: declaration.session_id,
-        label: declaration.label,
-        watch_kinds: declaration.watch_kinds,
-        roles: declaration.roles,
-        presence: declaration.presence,
-        node: declaration.node,
+        principal,
+        hello,
         newest_seq: 0,
+        frame_id: None,
         closed: CancellationToken::new(),
     };
     if let Err(refusal) = session.start().await {
         // The declaration already reached the kernel, so a connection that
         // never started leaves the same way a closed one does.
         session.depart().await;
-        refuse_control(session.socket, refusal).await;
+        refuse(session.socket, refusal).await;
         return;
     }
     match session.run().await {
@@ -171,22 +150,12 @@ async fn serve_control(state: Arc<HostState>, mut socket: WebSocket, bearer: Opt
     }
 }
 
-/// Logs one refusal and closes the socket with the typed `error` frame.
-async fn refuse_control(socket: WebSocket, refusal: Refusal) {
-    tracing::info!(
-        reason = ?refusal.reason,
-        message = %refusal.message,
-        "a control connection was refused"
-    );
-    refuse(socket, refusal).await;
-}
-
 /// Reads and checks the first frame of a Control WS connection.
 async fn read_hello(
     socket: &mut WebSocket,
     state: &Arc<HostState>,
     bearer: Option<&str>,
-) -> Result<Declaration, Refusal> {
+) -> Result<(AuthPrincipal, ClientHello), Refusal> {
     let _handshake = begin_handshake(state)?;
     let envelope = next_envelope(socket, HELLO_TIMEOUT).await?;
     envelope.check_version().map_err(|error| {
@@ -203,15 +172,12 @@ async fn read_hello(
             error.to_string(),
         )
     })?;
-    let hello: HelloPayload = match message {
-        ClientControlMessage::Hello(hello) => hello,
-        _ => {
-            return Err(Refusal::of(
-                CLOSE_UNAUTHORIZED,
-                ErrorReason::InvalidInput,
-                "the first frame must be `hello`",
-            ));
-        }
+    let ClientControlMessage::Hello(hello) = message else {
+        return Err(Refusal::of(
+            CLOSE_UNAUTHORIZED,
+            ErrorReason::InvalidInput,
+            "the first frame must be `hello`",
+        ));
     };
     let token = bearer_of(&hello, bearer)?;
     let principal = state
@@ -235,16 +201,24 @@ async fn read_hello(
             ),
         ));
     }
-    let roles = declared_roles(&hello, &principal)?;
-    Ok(Declaration {
-        principal,
-        session_id: uuid::Uuid::new_v4().to_string(),
+    let roles = declared_roles(
+        Refusal::of(
+            CLOSE_FORBIDDEN,
+            ErrorReason::Forbidden,
+            "a connection must declare the `presence` or `node` role",
+        ),
+        hello.presence.as_ref(),
+        hello.node.is_some(),
+        &principal.roles,
+    )?;
+    let declaration = ClientHello {
+        client_id: hello.client_id,
         label: hello.label,
-        watch_kinds: hello.watch_kinds,
         roles,
-        presence: hello.presence,
-        node: hello.node,
-    })
+        presence: body_of(hello.presence),
+        node: hello.node.is_some(),
+    };
+    Ok((principal, declaration))
 }
 
 /// The token a `hello` carries, from its `auth` or the upgrade header.
@@ -264,39 +238,39 @@ fn bearer_of(hello: &HelloPayload, bearer: Option<&str>) -> Result<String, Refus
         })
 }
 
-/// The roles one `hello` declares, checked against the token.
+/// The roles one declaration grants, refused when it names none (`none`, the
+/// refusal of an empty declaration, which a `hello` forbids and an update
+/// answers in its `reply`) or one the token never granted.
 fn declared_roles(
-    hello: &HelloPayload,
-    principal: &AuthPrincipal,
+    none: Refusal,
+    presence: Option<&PresenceCaps>,
+    node: bool,
+    granted: &[ClientRole],
 ) -> Result<Vec<ClientRole>, Refusal> {
-    let roles = roles_of(hello.presence.as_ref(), hello.node.as_ref());
-    if roles.is_empty() {
-        return Err(Refusal::of(
-            CLOSE_FORBIDDEN,
-            ErrorReason::Forbidden,
-            "a connection must declare the `presence` or `node` role",
-        ));
-    }
-    if let Some(extra) = roles.iter().find(|role| !principal.roles.contains(role)) {
-        return Err(Refusal::of(
-            CLOSE_FORBIDDEN,
-            ErrorReason::Forbidden,
-            format!("the token does not grant the {extra:?} role"),
-        ));
-    }
-    Ok(roles)
-}
-
-/// The roles a presence and node declaration amount to.
-fn roles_of(presence: Option<&PresenceCaps>, node: Option<&NodeCaps>) -> Vec<ClientRole> {
     let mut roles = Vec::new();
     if presence.is_some() {
         roles.push(ClientRole::Presence);
     }
-    if node.is_some() {
+    if node {
         roles.push(ClientRole::Node);
     }
-    roles
+    if roles.is_empty() {
+        return Err(none);
+    }
+    match roles.iter().find(|role| !granted.contains(role)) {
+        Some(extra) => Err(Refusal::of(
+            CLOSE_FORBIDDEN,
+            ErrorReason::Forbidden,
+            format!("the token does not grant the {extra:?} role"),
+        )),
+        None => Ok(roles),
+    }
+}
+
+/// The body a presence can play, as the kernel holds it: `Some` for a presence
+/// even when it declares no expression, and `None` for a device without one.
+fn body_of(presence: Option<PresenceCaps>) -> Option<BodyCatalog> {
+    presence.map(|caps| caps.body.unwrap_or_default())
 }
 
 /// A refusal as the typed payload both the `error` frame and a `reply` carry.
@@ -322,9 +296,22 @@ impl Session {
         }))
         .await;
         // Subscribed after `welcome` and before the rows are read, so the state
-        // below is complete and the frames after it are exactly the rest.
+        // below is complete and the frames after it are exactly the rest. A
+        // node-only connection is sent none of it (`docs/api.md` 3-2).
         let subscription = self.state.kernel.subscribe();
-        self.sync(&subscription).await?;
+        if self.is_presence() {
+            let (snapshot, newest_seq) = self
+                .state
+                .snapshot(&subscription)
+                .await
+                .map_err(Refusal::unreadable)?;
+            self.newest_seq = newest_seq;
+            self.send(&ServerControlMessage::StateSnapshot(Box::new(snapshot)))
+                .await;
+            let settings = self.state.settings().await.map_err(Refusal::unreadable)?;
+            self.send(&ServerControlMessage::StateSettings(Box::new(settings)))
+                .await;
+        }
         self.frames = subscription.frames;
         Ok(())
     }
@@ -334,49 +321,24 @@ impl Session {
     /// The registry and the kernel move together under one lock, so the
     /// clean-up of a socket that reconnects never unregisters its successor.
     async fn join_kernel(&mut self) -> Result<(), Refusal> {
-        let opened = {
+        let closed = {
             let _ordered = self.state.sessions.lock().await;
             self.state
                 .kernel
-                .connect_client(self.hello())
+                .connect_client(self.hello.clone())
                 .await
                 .map_err(|error| Refusal::of(CLOSE_FORBIDDEN, error.reason, error.message))?;
             self.state.connections.open(Connection {
                 client_id: self.principal.client_id.clone(),
-                label: self.label.clone(),
-                roles: self.roles.clone(),
+                roles: self.hello.roles.clone(),
                 session_id: self.session_id.clone(),
                 closed: CancellationToken::new(),
             })
         };
-        self.closed = opened;
-        if self.roles.contains(&ClientRole::Node) {
+        self.closed = closed;
+        if self.is_node() {
             self.state.announce(Area::Nodes).await;
         }
-        Ok(())
-    }
-
-    /// Sends the full state this connection starts from, and never the settings
-    /// of a node-only connection (`docs/api.md` 3-2, least privilege).
-    async fn sync(&mut self, subscription: &Subscription) -> Result<(), Refusal> {
-        if !self.is_presence() {
-            self.send(&ServerControlMessage::StateGuard {
-                interaction_pending: false,
-            })
-            .await;
-            return Ok(());
-        }
-        let (snapshot, newest_seq) = self
-            .state
-            .snapshot(subscription)
-            .await
-            .map_err(unreadable)?;
-        self.newest_seq = newest_seq;
-        self.send(&ServerControlMessage::StateSnapshot(Box::new(snapshot)))
-            .await;
-        let settings = self.state.settings().await.map_err(unreadable)?;
-        self.send(&ServerControlMessage::StateSettings(Box::new(settings)))
-            .await;
         Ok(())
     }
 
@@ -389,7 +351,7 @@ impl Session {
     /// kernel keeps residency and node state until the grace period elapses
     /// without a reconnect (`docs/api.md` 3-3).
     async fn depart(&mut self) {
-        let (is_node, grace_token) = {
+        let (is_node, grace) = {
             let _ordered = self.state.sessions.lock().await;
             if !self
                 .state
@@ -398,7 +360,7 @@ impl Session {
             {
                 return;
             }
-            let is_node = self.roles.contains(&ClientRole::Node);
+            let is_node = self.is_node();
             if self.state.disconnect_grace.is_zero() || self.state.shutdown.is_cancelled() {
                 if let Err(error) = self
                     .state
@@ -410,115 +372,81 @@ impl Session {
                 }
                 (is_node, None)
             } else {
-                (
-                    is_node,
-                    Some(
-                        self.state
-                            .connections
-                            .start_grace(&self.principal.client_id),
-                    ),
-                )
+                let grace = self
+                    .state
+                    .connections
+                    .start_grace(&self.principal.client_id);
+                (is_node, Some(grace))
             }
         };
-        if let Some(handle) = grace_token {
-            let state = self.state.clone();
-            let client_id = self.principal.client_id.clone();
-            let grace = state.disconnect_grace;
-            tokio::spawn(async move {
-                tokio::select! {
-                    () = tokio::time::sleep(grace) => {
-                        let _ordered = state.sessions.lock().await;
-                        if handle.cancel.is_cancelled() || !state.connections.finish_grace(&client_id, &handle) {
-                            return;
-                        }
-                        if let Err(error) = state.kernel.disconnect_client(&client_id).await {
-                            tracing::debug!(%error, "the client was already gone from the kernel");
-                        }
-                        drop(_ordered);
-                        if is_node {
-                            state.announce(Area::Nodes).await;
-                        }
+        let Some(grace) = grace else {
+            if is_node {
+                self.state.announce(Area::Nodes).await;
+            }
+            return;
+        };
+        let state = self.state.clone();
+        let client_id = self.principal.client_id.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(state.disconnect_grace) => {
+                    // The registry is read under the same lock a reconnect
+                    // takes, so a device that came back keeps its residency.
+                    let _ordered = state.sessions.lock().await;
+                    if grace.is_cancelled() {
+                        return;
                     }
-                    () = handle.cancel.cancelled() => {}
-                    () = state.shutdown.cancelled() => {
-                        state.connections.cancel_grace(&client_id);
+                    state.connections.finish_grace(&client_id);
+                    if let Err(error) = state.kernel.disconnect_client(&client_id).await {
+                        tracing::debug!(%error, "the client was already gone from the kernel");
+                    }
+                    drop(_ordered);
+                    if is_node {
+                        state.announce(Area::Nodes).await;
                     }
                 }
-            });
-            return;
-        }
-        if is_node {
-            self.state.announce(Area::Nodes).await;
-        }
-    }
-
-    /// The declaration this session currently holds, as the kernel wants it.
-    fn hello(&self) -> ClientHello {
-        ClientHello {
-            client_id: self.principal.client_id.clone(),
-            label: self.label.clone(),
-            roles: self.roles.clone(),
-            presence: self
-                .presence
-                .as_ref()
-                .map(|presence| presence_declaration(presence, self.watch_kinds.clone())),
-            node: self.node.as_ref().map(|node| NodeDeclaration {
-                label: self.label.clone(),
-                enabled: true,
-                summary: node.summary.clone(),
-                tools: node.tools.clone(),
-                watch_kinds: self.watch_kinds.clone(),
-            }),
-        }
+                () = grace.cancelled() => {}
+                () = state.shutdown.cancelled() => {
+                    state.connections.cancel_grace(&client_id);
+                }
+            }
+        });
     }
 
     fn is_presence(&self) -> bool {
-        self.roles.contains(&ClientRole::Presence)
+        self.hello.roles.contains(&ClientRole::Presence)
+    }
+
+    fn is_node(&self) -> bool {
+        self.hello.roles.contains(&ClientRole::Node)
     }
 
     /// The main loop: client frames, kernel frames, replacement, shutdown and
-    /// the keepalive.
+    /// the keepalive. `Some` once the connection is over.
     async fn run(&mut self) -> Departure {
         let mut ticker = tokio::time::interval(PING_INTERVAL);
         let mut last_seen = tokio::time::Instant::now();
         loop {
-            if let Some(departure) = self.next_step(&mut ticker, &mut last_seen).await {
+            let departure = tokio::select! {
+                incoming = self.socket.recv() => {
+                    last_seen = tokio::time::Instant::now();
+                    self.client_step(incoming).await
+                }
+                frame = self.frames.recv() => self.frame_step(frame).await,
+                () = self.closed.cancelled() => Some(self.replaced().await),
+                () = self.state.shutdown.cancelled() => Some(self.restarting().await),
+                _ = ticker.tick() => self.keepalive_step(last_seen).await,
+            };
+            if let Some(departure) = departure {
                 return departure;
             }
-        }
-    }
-
-    /// Waits for the next thing that happens and applies it; `Some` once the
-    /// connection is over.
-    async fn next_step(
-        &mut self,
-        ticker: &mut tokio::time::Interval,
-        last_seen: &mut tokio::time::Instant,
-    ) -> Option<Departure> {
-        let step = tokio::select! {
-            incoming = self.socket.recv() => {
-                *last_seen = tokio::time::Instant::now();
-                self.client_step(incoming).await
-            }
-            frame = self.frames.recv() => self.frame_step(frame).await,
-            () = self.closed.cancelled() => return Some(self.replaced().await),
-            () = self.state.shutdown.cancelled() => return Some(self.restarting().await),
-            _ = ticker.tick() => self.keepalive_step(*last_seen).await,
-        };
-        if step.keep_going() {
-            None
-        } else {
-            Some(Departure::Closed)
         }
     }
 
     /// Closes because a newer connection of the same device took this one's
     /// place (`docs/api.md` 3-1, `4004`).
     async fn replaced(&mut self) -> Departure {
-        tracing::info!(
-            client = %self.principal.client_id,
-            "a newer connection of this device replaced this one"
-        );
+        tracing::info!(client = %self.principal.client_id, "a newer connection replaced this one");
         self.close_with(CLOSE_REPLACED, "replaced by a newer connection")
             .await;
         Departure::Replaced
@@ -533,19 +461,29 @@ impl Session {
     }
 
     /// One incoming client frame.
-    async fn client_step(&mut self, incoming: Option<Result<Message, axum::Error>>) -> Step {
-        match incoming {
-            Some(Ok(message)) => Step::of(self.on_frame(message).await),
-            _ => Step::Stop,
+    async fn client_step(
+        &mut self,
+        incoming: Option<Result<Message, axum::Error>>,
+    ) -> Option<Departure> {
+        let Some(Ok(message)) = incoming else {
+            return Some(Departure::Closed);
+        };
+        if self.on_frame(message).await {
+            None
+        } else {
+            Some(Departure::Closed)
         }
     }
 
     /// One broadcast kernel frame.
-    async fn frame_step(&mut self, frame: Result<Frame, broadcast::error::RecvError>) -> Step {
+    async fn frame_step(
+        &mut self,
+        frame: Result<Frame, broadcast::error::RecvError>,
+    ) -> Option<Departure> {
         match frame {
             Ok(frame) => {
                 self.forward(&frame).await;
-                Step::Continue
+                None
             }
             // The buffer is gone, so the frames after this point cannot be
             // reconstructed: close with `4009` and let the client reconnect
@@ -558,19 +496,23 @@ impl Session {
                 );
                 self.close_with(CLOSE_LAGGED, "the client fell behind the frame buffer")
                     .await;
-                Step::Stop
+                Some(Departure::Closed)
             }
-            Err(broadcast::error::RecvError::Closed) => Step::Stop,
+            Err(broadcast::error::RecvError::Closed) => Some(Departure::Closed),
         }
     }
 
     /// The keepalive: ping, and give up on a client that stopped answering.
-    async fn keepalive_step(&mut self, last_seen: tokio::time::Instant) -> Step {
+    async fn keepalive_step(&mut self, last_seen: tokio::time::Instant) -> Option<Departure> {
         if last_seen.elapsed() > LIVENESS_TIMEOUT {
             tracing::info!(client = %self.principal.client_id, "a silent connection was closed");
-            return Step::Stop;
+            return Some(Departure::Closed);
         }
-        Step::of(self.send(&ServerControlMessage::Ping).await)
+        if self.send(&ServerControlMessage::Ping).await {
+            None
+        } else {
+            Some(Departure::Closed)
+        }
     }
 
     /// Handles one client frame; `false` ends the connection.
@@ -600,71 +542,56 @@ impl Session {
         }
         let envelope: RawEnvelope = match serde_json::from_str(text.as_str()) {
             Ok(envelope) => envelope,
+            // The `id` itself could not be read, so no `reply` can carry this.
             Err(error) => {
-                return self
-                    .send_error(ErrorReason::InvalidInput, error.to_string())
-                    .await;
+                let refusal = error_payload(ErrorReason::InvalidInput, error.to_string());
+                return self.send(&ServerControlMessage::Error(refusal)).await;
             }
         };
         if let Err(error) = envelope.check_version() {
-            self.send(&ServerControlMessage::Error(ErrorPayload {
-                reason: ErrorReason::UnsupportedVersion,
-                message: error.to_string(),
-                field: None,
-                supported_versions: Some(SUPPORTED_VERSIONS.to_vec()),
-            }))
-            .await;
+            let mut refusal = error_payload(ErrorReason::UnsupportedVersion, error.to_string());
+            refusal.supported_versions = Some(SUPPORTED_VERSIONS.to_vec());
+            self.send(&ServerControlMessage::Error(refusal)).await;
             self.close_with(CLOSE_UNSUPPORTED_VERSION, "unsupported protocol version")
                 .await;
             return false;
         }
-        let id = envelope.id.clone();
-        let message = match ClientControlMessage::from_envelope(envelope) {
-            Ok(message) => message,
+        self.frame_id = envelope.id.clone();
+        let outcome = match ClientControlMessage::from_envelope(envelope) {
+            Ok(message) => self.dispatch(message).await,
             Err(error) => {
-                let refusal = self
-                    .reject(id.as_deref(), ErrorReason::InvalidInput, error.to_string())
-                    .await;
-                return self.answer(id, refusal).await;
+                self.reject(ErrorReason::InvalidInput, error.to_string())
+                    .await
             }
         };
-        let outcome = self.dispatch(message, id.as_deref()).await;
-        self.answer(id, outcome).await
+        self.answer(outcome).await
     }
 
     /// Carries out one client message.
     ///
     /// Only what a connection itself holds is here: its declaration, its node's
-    /// events and results, and the keepalive. Everything the person does goes
-    /// over HTTP (`docs/api.md` 3-4).
-    async fn dispatch(&mut self, message: ClientControlMessage, id: Option<&str>) -> Outcome {
+    /// events, and the keepalive. Everything the person does goes over HTTP
+    /// (`docs/api.md` 3-4).
+    async fn dispatch(&mut self, message: ClientControlMessage) -> Outcome {
         match message {
-            ClientControlMessage::ClientUpdate(update) => self.on_update(update, id).await,
-            ClientControlMessage::NodeEvent(input) => self.on_node_event(input, id).await,
-            ClientControlMessage::NodeResult { call_id, .. } => {
-                tracing::debug!(%call_id, client = %self.principal.client_id, "a node result arrived");
-                Ok(())
-            }
+            ClientControlMessage::ClientUpdate(update) => self.on_update(update).await,
+            ClientControlMessage::NodeEvent(input) => self.on_node_event(input).await,
             ClientControlMessage::Ping => {
                 self.send(&ServerControlMessage::Pong).await;
                 Ok(())
             }
             ClientControlMessage::Pong => Ok(()),
             ClientControlMessage::Hello(_) => {
-                self.reject(
-                    id,
-                    ErrorReason::InvalidInput,
-                    "`hello` may only be sent once",
-                )
-                .await
+                self.reject(ErrorReason::InvalidInput, "`hello` may only be sent once")
+                    .await
             }
         }
     }
 
     /// Answers one id-carrying frame with exactly one `reply`, or with nothing
     /// at all when the client attached no `id` (`docs/api.md` 3-1).
-    async fn answer(&mut self, id: Option<String>, outcome: Outcome) -> bool {
-        let Some(id) = id else {
+    async fn answer(&mut self, outcome: Outcome) -> bool {
+        let Some(id) = self.frame_id.take() else {
             return true;
         };
         let reply = match outcome {
@@ -678,72 +605,50 @@ impl Session {
     /// Refuses one frame. A frame that carried an `id` is refused through the
     /// `reply` that `answer` sends; one that carried none gets the refusal as
     /// its own `error` frame, since nothing else would carry it.
-    async fn reject(
-        &mut self,
-        id: Option<&str>,
-        reason: ErrorReason,
-        message: impl Into<String>,
-    ) -> Outcome {
-        self.reject_payload(id, error_payload(reason, message))
-            .await
+    async fn reject(&mut self, reason: ErrorReason, message: impl Into<String>) -> Outcome {
+        self.reject_payload(error_payload(reason, message)).await
     }
 
     /// Re-declares what this device holds without moving a companion.
     ///
-    /// `presence`, `node` and `watch_kinds` replace what came before wholesale
-    /// rather than being merged onto it; an omitted `label` keeps the current
-    /// one (`docs/api.md` 3-2).
-    async fn on_update(&mut self, update: ClientUpdatePayload, id: Option<&str>) -> Outcome {
+    /// `presence` and `node` replace what came before wholesale rather than
+    /// being merged onto it; an omitted `label` keeps the current one
+    /// (`docs/api.md` 3-2).
+    async fn on_update(&mut self, update: ClientUpdatePayload) -> Outcome {
         let ClientUpdatePayload {
             label,
-            watch_kinds,
             presence,
             node,
         } = update;
-        let roles = roles_of(presence.as_ref(), node.as_ref());
-        if roles.is_empty() {
-            return self
-                .reject(
-                    id,
-                    ErrorReason::InvalidInput,
-                    "a connection must keep the `presence` or `node` role",
-                )
-                .await;
-        }
-        if let Some(extra) = roles
-            .iter()
-            .find(|role| !self.principal.roles.contains(role))
-        {
-            return self
-                .reject(
-                    id,
-                    ErrorReason::Forbidden,
-                    format!("the token does not grant the {extra:?} role"),
-                )
-                .await;
-        }
-        self.presence = presence;
-        self.node = node;
-        let was_node = self.roles.contains(&ClientRole::Node);
-        self.roles = roles;
-        self.watch_kinds = watch_kinds.unwrap_or_default();
+        let roles = match declared_roles(
+            Refusal::of(
+                CLOSE_FORBIDDEN,
+                ErrorReason::InvalidInput,
+                "a connection must keep the `presence` or `node` role",
+            ),
+            presence.as_ref(),
+            node.is_some(),
+            &self.principal.roles,
+        ) {
+            Ok(roles) => roles,
+            Err(refusal) => return self.reject(refusal.reason, refusal.message).await,
+        };
+        let was_node = self.is_node();
+        self.hello.roles = roles;
+        self.hello.presence = body_of(presence);
+        self.hello.node = node.is_some();
         if let Some(label) = label {
-            self.label = label;
+            self.hello.label = label;
         }
-        let hello = self.hello();
-        let client_id = hello.client_id.clone();
-        if let Err(error) = self.state.kernel.update_client(hello).await {
-            return self.reject(id, error.reason, error.message).await;
+        let client_id = self.principal.client_id.clone();
+        if let Err(error) = self.state.kernel.update_client(self.hello.clone()).await {
+            return self.reject(error.reason, error.message).await;
         }
-        let label = self.label.clone();
-        let roles = self.roles.clone();
-        let is_node = roles.contains(&ClientRole::Node);
-        self.state.connections.update(&client_id, |connection| {
-            connection.label = label;
-            connection.roles = roles;
-        });
+        self.state
+            .connections
+            .set_roles(&client_id, self.hello.roles.clone());
         // A device that gives the role up is as much news as one that takes it.
-        if is_node || was_node {
+        if self.is_node() || was_node {
             self.state.announce(Area::Nodes).await;
         }
         Ok(())
@@ -754,7 +659,7 @@ impl Session {
     /// The kind is `node.event` whatever the payload says, and the id is the
     /// host's, so a node cannot name the person's words nor a sentence to be
     /// answered twice (`docs/api.md` 3-4).
-    async fn on_node_event(&mut self, input: StimulusInput, id: Option<&str>) -> Outcome {
+    async fn on_node_event(&mut self, input: StimulusInput) -> Outcome {
         match chat::submit(
             &self.state,
             &self.principal,
@@ -766,31 +671,17 @@ impl Session {
         .await
         {
             Ok(()) => Ok(()),
-            Err(error) => {
-                let payload = error.into_payload();
-                self.reject_payload(id, payload).await
-            }
+            Err(error) => self.reject_payload(error.payload).await,
         }
     }
 
     /// Refuses one frame with a payload that is already typed.
-    async fn reject_payload(&mut self, id: Option<&str>, refusal: ErrorPayload) -> Outcome {
-        if id.is_none() {
+    async fn reject_payload(&mut self, refusal: ErrorPayload) -> Outcome {
+        if self.frame_id.is_none() {
             self.send(&ServerControlMessage::Error(refusal.clone()))
                 .await;
         }
         Err(refusal)
-    }
-
-    /// Sends one `error` frame; the connection stays open.
-    async fn send_error(&mut self, reason: ErrorReason, message: impl Into<String>) -> bool {
-        self.send(&ServerControlMessage::Error(ErrorPayload {
-            reason,
-            message: message.into(),
-            field: None,
-            supported_versions: None,
-        }))
-        .await
     }
 
     /// Passes one kernel frame on, unless this connection may not see it.
@@ -799,8 +690,10 @@ impl Session {
     /// node-only connection may see it, and whether the snapshot already
     /// carried the message it names.
     async fn forward(&mut self, frame: &Frame) {
-        if let Some(to) = &frame.to
-            && to != &self.principal.client_id
+        if frame
+            .to
+            .as_ref()
+            .is_some_and(|to| to != &self.principal.client_id)
         {
             return;
         }
@@ -812,14 +705,7 @@ impl Session {
         {
             return;
         }
-        let Ok(envelope) = frame.message.to_envelope(None) else {
-            tracing::warn!("a frame was not built");
-            return;
-        };
-        match serde_json::to_string(&envelope) {
-            Ok(text) => send_frame(&mut self.socket, Message::Text(text.into())).await,
-            Err(error) => tracing::warn!(%error, "a frame was not serialized"),
-        }
+        self.send(&frame.message).await;
     }
 
     async fn send(&mut self, message: &ServerControlMessage) -> bool {
@@ -827,24 +713,15 @@ impl Session {
     }
 
     async fn send_with(&mut self, message: &ServerControlMessage, id: Option<String>) -> bool {
-        let Ok(envelope) = message.to_envelope(id) else {
+        let Some(text) = text_of(message, id) else {
+            tracing::warn!("a message was not built");
             return true;
         };
-        let Ok(text) = serde_json::to_string(&envelope) else {
-            return true;
-        };
-        self.socket.send(Message::Text(text.into())).await.is_ok()
+        write(&mut self.socket, Message::Text(text.into())).await
     }
 
     async fn close_with(&mut self, code: u16, reason: &'static str) {
-        send_frame(
-            &mut self.socket,
-            Message::Close(Some(CloseFrame {
-                code,
-                reason: reason.into(),
-            })),
-        )
-        .await;
+        write(&mut self.socket, close_frame(code, reason)).await;
     }
 }
 
@@ -862,74 +739,36 @@ enum Departure {
     Replaced,
 }
 
-/// Whether a handshake or a loop step keeps the connection open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
-    /// Keep reading.
-    Continue,
-    /// End the connection.
-    Stop,
+/// One message as the text the socket carries.
+fn text_of(message: &ServerControlMessage, id: Option<String>) -> Option<String> {
+    let envelope = message.to_envelope(id).ok()?;
+    serde_json::to_string(&envelope).ok()
 }
 
-impl Step {
-    /// The step one `true`/`false` handler answer corresponds to.
-    fn of(keep_going: bool) -> Self {
-        if keep_going {
-            Self::Continue
-        } else {
-            Self::Stop
-        }
-    }
-
-    /// Whether the connection stays open.
-    fn keep_going(self) -> bool {
-        matches!(self, Self::Continue)
-    }
+/// One close frame with its code.
+fn close_frame(code: u16, reason: &'static str) -> Message {
+    Message::Close(Some(CloseFrame {
+        code,
+        reason: reason.into(),
+    }))
 }
 
-/// Sends one frame, treating a closed socket as the end of the conversation.
-async fn send_frame(socket: &mut WebSocket, message: Message) {
+/// Writes one frame, treating a closed socket as the end of the conversation.
+async fn write(socket: &mut WebSocket, message: Message) -> bool {
     if socket.send(message).await.is_err() {
         tracing::debug!("a WebSocket frame could not be sent");
+        return false;
     }
+    true
 }
 
-/// Whether a node-only connection may see one message: its own tools and the
-/// minimum safety flag, never dialogue, settings, the state lists or
-/// confirmations (`docs/api.md` 3-9).
+/// Whether a node-only connection may see one message: never dialogue, settings
+/// or the state lists (`docs/api.md` 3-9).
 fn visible_to_node(message: &ServerControlMessage) -> bool {
     matches!(
         message,
-        ServerControlMessage::StateGuard { .. }
-            | ServerControlMessage::NodeInvoke(_)
-            | ServerControlMessage::NodeCancel { .. }
-            | ServerControlMessage::WatchSet { .. }
-            | ServerControlMessage::Ping
-            | ServerControlMessage::Pong
+        ServerControlMessage::Ping | ServerControlMessage::Pong
     )
-}
-
-/// The refusal of a state this host could not read: the client is told, and the
-/// socket closes with `1011` so it reconnects instead of showing an empty world.
-fn unreadable(error: impl std::fmt::Display) -> Refusal {
-    Refusal::of(
-        CLOSE_STATE_UNAVAILABLE,
-        ErrorReason::Internal,
-        error.to_string(),
-    )
-}
-
-/// The kernel declaration of one presence, carrying the kinds it watches as
-/// well as its body capabilities.
-fn presence_declaration(caps: &PresenceCaps, watch_kinds: Vec<String>) -> PresenceDeclaration {
-    PresenceDeclaration {
-        audio_input: caps.audio.input,
-        audio_output: caps.audio.output,
-        interruptible: caps.audio.interruptible,
-        approval_ui: caps.approval_ui,
-        body: caps.body.clone().unwrap_or_default(),
-        watch_kinds,
-    }
 }
 
 /// Takes one of the bounded handshake permits, or refuses the socket when too
@@ -1003,290 +842,51 @@ async fn next_envelope(socket: &mut WebSocket, within: Duration) -> Result<RawEn
     }
 }
 
-/// Sends one `error` frame and closes with the refusal's code.
+/// Logs one refusal and closes the socket with the typed `error` frame.
 async fn refuse(mut socket: WebSocket, refusal: Refusal) {
+    tracing::info!(
+        reason = ?refusal.reason,
+        message = %refusal.message,
+        "a control connection was refused"
+    );
     let error = ServerControlMessage::Error(ErrorPayload {
         message: refusal.message,
         reason: refusal.reason,
         field: None,
         supported_versions: Some(SUPPORTED_VERSIONS.to_vec()),
     });
-    if let Ok(envelope) = error.to_envelope(None)
-        && let Ok(text) = serde_json::to_string(&envelope)
-    {
-        send_frame(&mut socket, Message::Text(text.into())).await;
+    if let Some(text) = text_of(&error, None) {
+        write(&mut socket, Message::Text(text.into())).await;
     }
-    send_frame(
-        &mut socket,
-        Message::Close(Some(CloseFrame {
-            code: refusal.code,
-            reason: "refused".into(),
-        })),
-    )
-    .await;
-}
-
-/// The one frame a voice `hello` became.
-struct VoiceHello {
-    client_id: ClientId,
-    session_id: String,
-}
-
-/// `GET /v1/ws/voice`: the Voice WS, tied to one Control WS session.
-async fn serve_voice(state: Arc<HostState>, mut socket: WebSocket, bearer: Option<String>) {
-    let hello = match read_voice_hello(&mut socket, &state, bearer.as_deref()).await {
-        Ok(hello) => hello,
-        Err(refusal) => {
-            refuse(socket, refusal).await;
-            return;
-        }
-    };
-    let Some(link) = state
-        .connections
-        .linked(&hello.client_id, &hello.session_id)
-    else {
-        refuse(
-            socket,
-            Refusal::of(
-                CLOSE_FORBIDDEN,
-                ErrorReason::Forbidden,
-                format!(
-                    "{} holds no control session {}",
-                    hello.client_id, hello.session_id
-                ),
-            ),
-        )
-        .await;
-        return;
-    };
-    let welcome = ServerVoiceMessage::Welcome(VoiceWelcomePayload {
-        session_id: hello.session_id.clone(),
-        supported_versions: SUPPORTED_VERSIONS.to_vec(),
-    });
-    if !send_voice(&mut socket, &welcome).await {
-        return;
-    }
-    loop {
-        tokio::select! {
-            () = link.closed.cancelled() => {
-                send_frame(
-                    &mut socket,
-                    Message::Close(Some(CloseFrame {
-                        code: close_code::NORMAL,
-                        reason: "the control session ended".into(),
-                    })),
-                )
-                .await;
-                return;
-            }
-            incoming = socket.recv() => {
-                let Some(Ok(message)) = incoming else { return };
-                if !on_voice_frame(&mut socket, message).await {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// One frame of a Voice WS connection; `false` ends it.
-async fn on_voice_frame(socket: &mut WebSocket, message: Message) -> bool {
-    match message {
-        Message::Text(text) => on_voice_text(socket, text.as_str()).await,
-        Message::Binary(bytes) => on_voice_audio(socket, &bytes).await,
-        Message::Ping(_) | Message::Pong(_) => true,
-        Message::Close(_) => false,
-    }
-}
-
-/// One JSON control frame of a Voice WS connection.
-async fn on_voice_text(socket: &mut WebSocket, text: &str) -> bool {
-    let Ok(envelope) = serde_json::from_str::<RawEnvelope>(text) else {
-        tracing::debug!("a voice frame was not JSON");
-        return true;
-    };
-    match ClientVoiceMessage::from_envelope(envelope) {
-        Ok(ClientVoiceMessage::Ping) => send_voice(socket, &ServerVoiceMessage::Pong).await,
-        Ok(_) => true,
-        Err(error) => {
-            tracing::debug!(%error, "a voice frame was not understood");
-            true
-        }
-    }
-}
-
-/// One audio frame, which must carry the fixed `EV` header.
-async fn on_voice_audio(socket: &mut WebSocket, bytes: &[u8]) -> bool {
-    if VoiceBinaryHeader::decode(bytes).is_ok() {
-        return true;
-    }
-    send_frame(
-        socket,
-        Message::Close(Some(CloseFrame {
-            code: close_code::PROTOCOL,
-            reason: "malformed voice frame header".into(),
-        })),
-    )
-    .await;
-    false
-}
-
-/// Sends one voice control frame.
-async fn send_voice(socket: &mut WebSocket, message: &ServerVoiceMessage) -> bool {
-    let Ok(envelope) = message.to_envelope(None) else {
-        return true;
-    };
-    let Ok(text) = serde_json::to_string(&envelope) else {
-        return true;
-    };
-    socket.send(Message::Text(text.into())).await.is_ok()
-}
-
-/// Reads and authenticates the first frame of a Voice WS connection.
-async fn read_voice_hello(
-    socket: &mut WebSocket,
-    state: &Arc<HostState>,
-    bearer: Option<&str>,
-) -> Result<VoiceHello, Refusal> {
-    let _handshake = begin_handshake(state)?;
-    let envelope = next_envelope(socket, HELLO_TIMEOUT).await?;
-    envelope.check_version().map_err(|error| {
-        Refusal::of(
-            CLOSE_UNSUPPORTED_VERSION,
-            ErrorReason::UnsupportedVersion,
-            error.to_string(),
-        )
-    })?;
-    let message = ClientVoiceMessage::from_envelope(envelope).map_err(|error| {
-        Refusal::of(
-            CLOSE_UNAUTHORIZED,
-            ErrorReason::InvalidInput,
-            error.to_string(),
-        )
-    })?;
-    let ClientVoiceMessage::Hello(hello) = message else {
-        return Err(Refusal::of(
-            CLOSE_UNAUTHORIZED,
-            ErrorReason::InvalidInput,
-            "the first voice frame must be `hello`",
-        ));
-    };
-    let token = hello
-        .auth
-        .as_ref()
-        .map(|auth| auth.token.clone())
-        .or_else(|| bearer.map(str::to_owned))
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| {
-            Refusal::of(
-                CLOSE_UNAUTHORIZED,
-                ErrorReason::Unauthorized,
-                "no bearer token was offered",
-            )
-        })?;
-    let principal = state
-        .auth
-        .authenticate_bearer(&token)
-        .await
-        .ok_or_else(|| {
-            Refusal::of(
-                CLOSE_UNAUTHORIZED,
-                ErrorReason::Unauthorized,
-                "that token is not valid for this host",
-            )
-        })?;
-    if principal.client_id != hello.client_id {
-        return Err(Refusal::of(
-            CLOSE_FORBIDDEN,
-            ErrorReason::Forbidden,
-            format!(
-                "the token is bound to {}, not {}",
-                principal.client_id, hello.client_id
-            ),
-        ));
-    }
-    if !principal.is_presence() {
-        return Err(Refusal::of(
-            CLOSE_FORBIDDEN,
-            ErrorReason::Forbidden,
-            "only a presence device may open the voice socket",
-        ));
-    }
-    Ok(VoiceHello {
-        client_id: hello.client_id,
-        session_id: hello.session_id,
-    })
+    write(&mut socket, close_frame(refusal.code, "refused")).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ene_domain::id::CompanionId;
-    use ene_protocol::control::{StateSettingsPayload, TurnPhase, TurnStatePayload};
 
     #[test]
-    fn a_node_only_connection_sees_only_its_own_area() {
-        assert!(visible_to_node(&ServerControlMessage::StateGuard {
-            interaction_pending: true,
-        }));
-        assert!(visible_to_node(&ServerControlMessage::Ping));
-        assert!(
-            !visible_to_node(&ServerControlMessage::StateNodes { nodes: Vec::new() }),
-            "the state lists are for presences only"
-        );
-        assert!(!visible_to_node(&ServerControlMessage::StateSettings(
-            Box::new(StateSettingsPayload {
-                connections: Vec::new(),
-                model_assignments: Vec::new(),
-                plugins: Vec::new(),
-                last_checks: Vec::new(),
-                presets: Vec::new(),
-            })
-        )));
-        assert!(!visible_to_node(&ServerControlMessage::TurnState(
-            TurnStatePayload {
-                companion_id: CompanionId::from("ene"),
-                turn_id: ene_domain::id::TurnId::new_uuid(),
-                origin_utterance_id: None,
-                origin_client_id: None,
-                phase: TurnPhase::Speaking,
-                failure: None,
-            }
-        )));
-    }
-
-    #[test]
-    fn the_close_codes_are_the_shared_ones() {
-        assert_eq!(CLOSE_UNAUTHORIZED, 4001);
-        assert_eq!(CLOSE_FORBIDDEN, 4003);
-        assert_eq!(CLOSE_REPLACED, 4004);
-        assert_eq!(CLOSE_UNSUPPORTED_VERSION, 4006);
-        assert_eq!(CLOSE_TIMEOUT, 4008);
-        assert_eq!(CLOSE_LAGGED, 4009);
-        assert_eq!(CLOSE_UNSUPPORTED_DATA, 1003);
-        assert_eq!(CLOSE_MESSAGE_TOO_BIG, 1009);
-        assert_eq!(CLOSE_STATE_UNAVAILABLE, 1011);
-        assert_eq!(CLOSE_SERVICE_RESTART, 1012);
-        assert_eq!(MAX_CONTROL_FRAME_BYTES, 1024 * 1024);
-    }
-
-    #[test]
-    fn a_presence_declaration_carries_the_kinds_it_watches() {
+    fn a_presence_declaration_carries_the_body_it_can_play() {
         let caps = PresenceCaps {
-            audio: ene_protocol::control::PresenceAudioCaps {
-                input: false,
-                output: true,
-                interruptible: true,
-            },
-            approval_ui: true,
-            body: None,
+            body: Some(BodyCatalog {
+                expressions: vec!["happy".to_owned()],
+                motions: Vec::new(),
+                looks: Vec::new(),
+                effects: Vec::new(),
+            }),
         };
-        let declaration = presence_declaration(&caps, vec!["window.focus".to_owned()]);
         assert_eq!(
-            declaration.watch_kinds,
-            vec!["window.focus".to_owned()],
-            "the kinds a presence watches reach the kernel with its caps"
+            body_of(Some(caps)).map(|body| body.expressions),
+            Some(vec!["happy".to_owned()]),
+            "the body a presence can play reaches the kernel with its caps"
         );
-        assert!(declaration.audio_output, "the audio caps still arrive");
+        assert!(
+            body_of(Some(PresenceCaps::default())).is_some_and(|body| body.is_empty()),
+            "a presence that declares none plays nothing, but stays a presence"
+        );
+        assert!(
+            body_of(None).is_none(),
+            "a device without one is no presence"
+        );
     }
 }

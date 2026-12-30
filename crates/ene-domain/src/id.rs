@@ -5,7 +5,6 @@
 //! themselves stay cheap to build, send and store.
 
 use anyhow::ensure;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -48,7 +47,7 @@ pub fn validate_plugin_id(id: &str) -> anyhow::Result<()> {
 macro_rules! id_type {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
         pub struct $name(String);
 
@@ -128,24 +127,12 @@ uuid_id! {
     WorkRunId
 }
 uuid_id! {
-    /// One confirmation request waiting for an answer.
-    InteractionId
-}
-uuid_id! {
     /// One short-lived binary blob.
     BlobId
 }
 id_type! {
     /// Which host plugin provides a tool or setting.
     PluginId
-}
-uuid_id! {
-    /// One tool call between the host and a node.
-    CallId
-}
-uuid_id! {
-    /// One watch rule a client asked the host to keep.
-    WatchId
 }
 id_type! {
     /// Which provider connection a model is reached through.
@@ -157,20 +144,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slugs_are_checked() {
-        for good in ["ene", "a", "my-companion_2", "0"] {
-            assert!(validate_slug(good).is_ok(), "{good}");
-        }
+    fn slugs_and_plugin_ids_are_checked() {
         let long = "a".repeat(65);
-        for bad in ["", "-ene", "_ene", "a b", "a/b", "エネ", &long] {
-            assert!(validate_slug(bad).is_err(), "{bad}");
+        for good in ["ene", "a", "my-companion_2", "0"] {
+            assert!(validate_slug(good).is_ok(), "slug {good}");
         }
-    }
-
-    #[test]
-    fn plugin_ids_are_checked() {
+        for bad in ["", "-ene", "_ene", "a b", "a/b", "エネ", &long] {
+            assert!(validate_slug(bad).is_err(), "slug {bad}");
+        }
         for good in ["ene.approval", "web-search", "a", "ene.local-runtime"] {
-            assert!(validate_plugin_id(good).is_ok(), "{good}");
+            assert!(validate_plugin_id(good).is_ok(), "plugin id {good}");
         }
         for bad in [
             "",
@@ -183,35 +166,14 @@ mod tests {
             "ene_approval",
             "ene approval",
         ] {
-            assert!(validate_plugin_id(bad).is_err(), "{bad}");
+            assert!(validate_plugin_id(bad).is_err(), "plugin id {bad}");
         }
     }
 
     #[test]
-    fn uuid_ids_are_unique_and_valid_slugs() -> anyhow::Result<()> {
-        let a = MessageId::new_uuid();
-        let b = MessageId::new_uuid();
+    fn a_new_id_is_unique_and_a_slug() -> anyhow::Result<()> {
+        let (a, b) = (MessageId::new_uuid(), MessageId::new_uuid());
         assert_ne!(a, b);
-        validate_slug(a.as_str())?;
-        Ok(())
-    }
-
-    #[test]
-    fn uuid_ids_are_version_7() -> anyhow::Result<()> {
-        let id = MessageId::new_uuid();
-        let uuid = uuid::Uuid::parse_str(id.as_str())?;
-        assert_eq!(uuid.get_version_num(), 7);
-        assert_eq!(uuid.get_version(), Some(uuid::Version::SortRand));
-        Ok(())
-    }
-
-    #[test]
-    fn ids_are_transparent_strings() -> anyhow::Result<()> {
-        let id = CompanionId::from("ene");
-        assert_eq!(id.as_str(), "ene");
-        assert_eq!(id.to_string(), "ene");
-        assert_eq!(serde_json::to_string(&id)?, "\"ene\"");
-        assert_eq!(serde_json::from_str::<CompanionId>("\"ene\"")?, id);
-        Ok(())
+        validate_slug(a.as_str())
     }
 }

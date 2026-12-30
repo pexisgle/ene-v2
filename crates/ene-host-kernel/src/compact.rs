@@ -1,20 +1,10 @@
-//! Zero-wait background sliding compaction.
+//! Zero-wait background sliding compaction: the older half of the history is
+//! folded into the summary behind the conversation.
 //!
-//! Once a reply is done and the raw history has grown past a soft threshold,
-//! the older half is folded into the summary behind the conversation. The core
-//! summary and every plugin's `on_compact` hook start together, and each goes at
-//! its own speed: the summary is committed as soon as it is ready, while the
-//! plugins may still be working through their chunks. It is only committed while
-//! the conversation still belongs to the generation the summary was computed
-//! from: an erase that lands in between bumps that generation, so the computed
-//! summary is thrown away instead of describing a history that no longer
-//! exists.
-//!
-//! The plugins do not share the summary's luck. Each one keeps its own durable
-//! cursor — the seq of the last message it finished — so a hook that failed or
-//! timed out is handed the same chunk at the next compaction instead of losing
-//! its range, and a summary that failed never re-offers a range a plugin has
-//! already folded.
+//! The summary is only committed while the conversation still belongs to the
+//! generation it was computed from, so an erase in between throws it away.
+//! Every plugin keeps its own durable cursor, so a hook that failed or timed out
+//! is handed the same chunk at the next compaction instead of losing its range.
 
 use crate::{
     KernelInner,
@@ -32,7 +22,7 @@ use ene_plugin_abi::{
 };
 use ene_store::{
     CoreStore, StoreError,
-    timeline::{StoredMessage, SummaryUpdate},
+    timeline::{StoredMessage, SummaryRecord},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -61,20 +51,10 @@ struct CompactCursor {
     up_to_seq: i64,
 }
 
-/// Starts a compaction behind the reply when the history has grown enough.
-pub(crate) fn spawn_if_needed(inner: Arc<KernelInner>, companion_id: CompanionId) {
-    spawn(inner, companion_id, false);
-}
-
-/// Starts a compaction of one companion whatever its history has grown to: a
-/// context overflow says the next prompt does not fit the model.
-pub(crate) fn spawn_forced(inner: Arc<KernelInner>, companion_id: CompanionId) {
-    spawn(inner, companion_id, true);
-}
-
 /// Starts a compaction behind whatever asked for it, unless one is already
-/// running for this companion.
-fn spawn(inner: Arc<KernelInner>, companion_id: CompanionId, forced: bool) {
+/// running for this companion. `forced` folds whatever the history has grown
+/// to, which a context overflow asks for.
+pub(crate) fn spawn(inner: Arc<KernelInner>, companion_id: CompanionId, forced: bool) {
     tokio::spawn(async move {
         if !forced && !needs_compaction(&inner, &companion_id).await {
             return;
@@ -90,14 +70,14 @@ fn spawn(inner: Arc<KernelInner>, companion_id: CompanionId, forced: bool) {
         if let Some(range) = &range
             && inner.claim_folding(&companion_id)
         {
-            let (inner, fold) = (Arc::clone(&inner), range.fold());
+            let (inner, range) = (Arc::clone(&inner), Arc::clone(range));
             tokio::spawn(async move {
-                fold_for_plugins(&inner, &fold).await;
-                inner.release_folding(&fold.companion_id);
+                fold_for_plugins(&inner, &range).await;
+                inner.release_folding(&range.companion_id);
             });
         }
         if let Some(range) = &range {
-            summarise_range(&inner, &companion_id, range).await;
+            summarise_range(&inner, range).await;
         }
         inner.release_compaction(&companion_id);
     });
@@ -112,10 +92,8 @@ fn soft_thresholds(context_length: u64) -> (usize, usize) {
 }
 
 /// Whether the recent history passed either soft threshold for the active model.
-///
-/// Only what the summary does not already cover is counted: reading the whole
-/// page would re-trigger a compaction on every turn once a companion has enough
-/// messages, and fold the messages that are already summarised over and over.
+/// Only what the summary does not already cover is counted, or a companion with
+/// enough messages would fold its summarised history again on every turn.
 async fn needs_compaction(inner: &Arc<KernelInner>, companion_id: &CompanionId) -> bool {
     let Some((_, messages)) = unsummarised(inner, companion_id).await else {
         return false;
@@ -146,55 +124,44 @@ async fn needs_compaction(inner: &Arc<KernelInner>, companion_id: &CompanionId) 
     messages.len() >= soft_messages || characters >= soft_chars
 }
 
-/// The messages the summary does not cover yet, oldest first, with the seq it
-/// covers up to.
+/// The messages the summary does not cover yet, oldest first, with the summary
+/// that covers them.
 async fn unsummarised(
     inner: &Arc<KernelInner>,
     companion_id: &CompanionId,
-) -> Option<(Option<i64>, Vec<StoredMessage>)> {
-    let after = inner
-        .store
-        .get_summary(companion_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|record| record.up_to_message_seq);
+) -> Option<(Option<SummaryRecord>, Vec<StoredMessage>)> {
+    // A summary that cannot be read is not a missing one: folding without it
+    // would replace it and lose what it says.
+    let summary = inner.store.get_summary(companion_id).await.ok()?;
+    let after = summary.as_ref().map(|record| record.up_to_message_seq);
     let page = inner
         .store
         .list_history(Some(companion_id), None, after, COMPACT_PAGE)
         .await
         .ok()?;
-    Some((after, page.messages))
+    Some((summary, page.messages))
 }
 
 /// Folds one range of a companion's timeline into its summary. An empty answer
-/// would replace a summary that still describes the history, so it is no answer
-/// at all.
-async fn summarise_range(inner: &Arc<KernelInner>, companion_id: &CompanionId, range: &FixedRange) {
-    let previous = inner
-        .store
-        .get_summary(companion_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|record| record.summary_text);
-    let summary = summarise(inner, &range.input, previous.as_deref()).await;
+/// would replace a summary that still describes the history, so it commits
+/// nothing.
+async fn summarise_range(inner: &Arc<KernelInner>, range: &Compaction) {
+    let summary = summarise(inner, range).await;
     if let Some(summary) = summary.ok().filter(|summary| !summary.is_empty()) {
-        commit(inner, companion_id, range, &summary).await;
+        commit(inner, range, &summary).await;
     }
 }
 
-/// Hands every plugin what it has not folded yet. Each one folds behind its own
-/// cursor in its own job, so a hook that is slow, failing or missing holds up
-/// neither the summary nor the plugin next to it.
-async fn fold_for_plugins(inner: &Arc<KernelInner>, fold: &Fold) {
+/// Hands every plugin what it has not folded yet, each behind its own cursor in
+/// its own job, so a slow or failing hook holds up neither the summary nor the
+/// plugin beside it.
+async fn fold_for_plugins(inner: &Arc<KernelInner>, range: &Arc<Compaction>) {
     let mut jobs = Vec::new();
     for plugin_id in inner.plugins.on_compact_plugins() {
-        let inner = Arc::clone(inner);
-        let fold = fold.clone();
+        let (inner, range) = (Arc::clone(inner), Arc::clone(range));
         jobs.push(tokio::spawn(async move {
             let cancel = CancellationToken::new();
-            let finished = fold_for_plugin(&inner, &plugin_id, &fold, &cancel).await;
+            let finished = fold_for_plugin(&inner, &plugin_id, &range, &cancel).await;
             (!finished).then_some(plugin_id)
         }));
     }
@@ -202,14 +169,14 @@ async fn fold_for_plugins(inner: &Arc<KernelInner>, fold: &Fold) {
         match job.await {
             Ok(Some(plugin_id)) => tracing::warn!(
                 plugin = %plugin_id,
-                companion = %fold.companion_id,
+                companion = %range.companion_id,
                 "a plugin stopped before its range was folded, so it is offered again"
             ),
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    companion = %fold.companion_id,
+                    companion = %range.companion_id,
                     "a plugin's fold broke off"
                 );
             }
@@ -217,81 +184,66 @@ async fn fold_for_plugins(inner: &Arc<KernelInner>, fold: &Fold) {
     }
 }
 
-/// The range one compaction folds, with the generation it was read at.
-struct FixedRange {
-    /// The conversation generation this range belongs to.
+/// One compaction: the range it folds, and what it needs to describe the
+/// conversation it was read from.
+#[derive(Clone, Debug)]
+struct Compaction {
+    companion_id: CompanionId,
+    /// The conversation generation the range belongs to.
     erase_generation: u64,
-    input: OnCompactInput,
     /// The seq the summary covered before this compaction, where a plugin
     /// without a cursor starts.
     covered_before: Option<i64>,
-    up_to_message_seq: i64,
-}
-
-impl FixedRange {
-    /// The same range as every plugin's cursor reads it.
-    fn fold(&self) -> Fold {
-        Fold {
-            companion_id: self.input.companion_id.clone(),
-            covered_before: self.covered_before,
-            up_to_seq: self.up_to_message_seq,
-            erase_generation: self.erase_generation,
-        }
-    }
-}
-
-/// The place one compaction folds, as one plugin's cursor reads it.
-#[derive(Clone, Debug)]
-struct Fold {
-    companion_id: CompanionId,
-    /// The seq the summary covered before this compaction.
-    covered_before: Option<i64>,
     /// The seq of the last message the range folds.
     up_to_seq: i64,
-    /// The conversation generation the range was read at.
-    erase_generation: u64,
+    /// The summary text before this compaction.
+    previous: Option<String>,
+    /// The older half of what the summary does not cover, as the summary and
+    /// every plugin read it.
+    messages: Vec<CompactMessage>,
 }
 
 /// Fixes the older half of what the summary does not cover yet, or answers
 /// nothing when that part is short.
-async fn fixed_range(inner: &Arc<KernelInner>, companion_id: &CompanionId) -> Option<FixedRange> {
-    let (covered_before, messages) = unsummarised(inner, companion_id).await?;
+async fn fixed_range(
+    inner: &Arc<KernelInner>,
+    companion_id: &CompanionId,
+) -> Option<Arc<Compaction>> {
+    // Read before the messages, so an erase that starts after this is noticed.
+    let erase_generation = inner.erase_generation();
+    let (summary, messages) = unsummarised(inner, companion_id).await?;
+    let covered_before = summary.as_ref().map(|record| record.up_to_message_seq);
+    let previous = summary.map(|record| record.summary_text);
     let keep = KEEP_RAW.min(messages.len());
     if messages.len() <= keep + 1 {
         return None;
     }
     let older = &messages[..messages.len() - keep];
     let last = older.last()?;
-    Some(FixedRange {
-        erase_generation: inner.erase_generation(),
-        input: OnCompactInput {
-            companion_id: companion_id.clone(),
-            start_message_id: older[0].id.clone(),
-            end_message_id: last.id.clone(),
-            messages: older.iter().map(compact_message).collect(),
-        },
+    Some(Arc::new(Compaction {
+        companion_id: companion_id.clone(),
+        erase_generation,
         covered_before,
-        up_to_message_seq: last.seq,
-    })
+        up_to_seq: last.seq,
+        previous,
+        messages: older.iter().map(compact_message).collect(),
+    }))
 }
 
 /// Hands one plugin every message after its own cursor, in chunks, and answers
-/// whether it finished them all.
-///
-/// A chunk the plugin answered `Ok` for is never offered again, and one it
-/// failed or timed out on is: the cursor only moves over what it has done.
+/// whether it finished them all. The cursor only moves over what it has done, so
+/// a chunk it failed or timed out on is offered again.
 async fn fold_for_plugin(
     inner: &Arc<KernelInner>,
     plugin_id: &PluginId,
-    fold: &Fold,
+    fold: &Compaction,
     cancel: &CancellationToken,
 ) -> bool {
     let after = match cursor_of(inner, plugin_id, &fold.companion_id).await {
         Some(cursor) => cursor.up_to_seq,
-        // A plugin that has no cursor yet starts where the summary stood before
-        // this compaction, so nothing it was never handed is skipped. Where that
-        // is becomes its cursor at once: a chunk it fails on is offered again,
-        // rather than being replaced by a later range next time.
+        // A plugin with no cursor starts where the summary stood before this
+        // compaction, so nothing it was never handed is skipped, and a chunk it
+        // fails on is offered again rather than skipped by a later range.
         None => {
             let start = fold.covered_before.unwrap_or(0);
             set_cursor(inner, plugin_id, &fold.companion_id, start).await;
@@ -316,9 +268,8 @@ async fn fold_for_plugin(
         {
             return false;
         }
-        // The history may have been erased while the hook ran: a cursor left
-        // behind would point into a timeline that is gone, exactly as a
-        // committed summary would ([`commit`]).
+        // An erase while the hook ran leaves a cursor pointing into a timeline
+        // that is gone, exactly as a committed summary would ([`commit`]).
         if inner.erase_generation() != fold.erase_generation {
             tracing::info!(
                 plugin = %plugin_id,
@@ -477,30 +428,28 @@ pub(crate) async fn forget_cursors(
 
 /// Commits the summary only while the conversation is still the one it
 /// describes.
-async fn commit(
-    inner: &Arc<KernelInner>,
-    companion_id: &CompanionId,
-    range: &FixedRange,
-    summary: &str,
-) {
+async fn commit(inner: &Arc<KernelInner>, range: &Compaction, summary: &str) {
+    let Some(last) = range.messages.last() else {
+        return;
+    };
     if inner.erase_generation() != range.erase_generation {
         tracing::info!(
-            companion = %companion_id,
+            companion = %range.companion_id,
             "the summary was discarded because the history was erased while it was written"
         );
         return;
     }
-    let update = SummaryUpdate {
-        companion_id: companion_id.clone(),
-        up_to_message_id: range.input.end_message_id.clone(),
-        up_to_message_seq: range.up_to_message_seq,
+    let update = SummaryRecord {
+        companion_id: range.companion_id.clone(),
+        up_to_message_id: last.id.clone(),
+        up_to_message_seq: range.up_to_seq,
         summary_text: summary.to_owned(),
         updated_at: now_iso8601(),
     };
-    report_commit(inner.store.save_summary(&update).await, companion_id);
+    report_commit(inner.store.save_summary(&update).await, &range.companion_id);
     // What the summary now covers is never replayed, so the blobs only those
     // turns named are no longer kept.
-    crate::refresh_blobs(inner, companion_id).await;
+    crate::refresh_blobs(inner, &range.companion_id).await;
 }
 
 /// Records what became of one commit, without ever failing the job.
@@ -509,36 +458,36 @@ fn report_commit(saved: Result<(), StoreError>, companion_id: &CompanionId) {
         Ok(()) => {}
         Err(StoreError::NotFound(_)) => tracing::info!(
             companion = %companion_id,
-            "the summary was discarded because the companion is gone"
+            "the summary was discarded because the history it covers is gone"
         ),
         Err(error) => tracing::warn!(%error, "the summary was not saved"),
     }
 }
 
 /// Asks the summary slot to fold the range into one paragraph.
-async fn summarise(
-    inner: &Arc<KernelInner>,
-    input: &OnCompactInput,
-    previous: Option<&str>,
-) -> KernelResult<String> {
+async fn summarise(inner: &Arc<KernelInner>, range: &Compaction) -> KernelResult<String> {
     let mut messages = vec![Message::system(
         "これまでの会話の古い部分を、あとで読み返すための要約にしてください。\
          人物・約束・好み・決めたこと・未解決のことを残し、雑談の細部は落とします。\
          推測は書かず、要約本文だけを返します。",
     )];
-    if let Some(previous) = previous.filter(|text| !text.trim().is_empty()) {
+    if let Some(previous) = range
+        .previous
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
         messages.push(user_text(format!("これまでの要約:\n{previous}")));
     }
     messages.push(user_text(format!(
         "続きの会話:\n{}",
-        transcript(&input.messages)
+        transcript(&range.messages)
     )));
     let response = inner
         .router
         .language(
             LanguageCall {
                 slot: SLOT_SUMMARY,
-                companion_id: Some(&input.companion_id),
+                companion_id: Some(&range.companion_id),
                 messages,
                 tools: Vec::new(),
                 tool_choice: ToolChoice::None,

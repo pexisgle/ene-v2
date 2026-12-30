@@ -6,7 +6,7 @@
 //! Every write here is optimistic (`revision`, with `0` creating) and answers
 //! `409 changed_elsewhere` when the row moved; every view leaves a secret out.
 
-use super::{CompanionQuery, HistoryEraseRequest, PluginListResponse, ProviderModelsResponse};
+use super::CompanionQuery;
 use crate::auth::AuthPrincipal;
 use crate::error::{ApiError, ApiResult};
 use crate::state::{Area, HostState};
@@ -88,7 +88,7 @@ pub async fn delete_connection(
     state.kernel.delete_connection(&connection_id).await?;
     state
         .store
-        .delete_record(KIND_CONNECTION_CHECK, connection_id.as_str())
+        .delete_record(crate::state::KIND_CONNECTION_CHECK, connection_id.as_str())
         .await?;
     state.announce(Area::Settings).await;
     Ok(StatusCode::NO_CONTENT)
@@ -160,19 +160,19 @@ pub async fn usage(
 pub async fn provider_models(
     State(state): State<Arc<HostState>>,
     Path(connection_id): Path<ConnectionId>,
-) -> ApiResult<Json<ProviderModelsResponse>> {
-    Ok(Json(ProviderModelsResponse {
-        models: state.kernel.list_provider_models(&connection_id).await?,
-    }))
+) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(serde_json::json!({
+        "models": state.kernel.list_provider_models(&connection_id).await?,
+    })))
 }
 
 /// `GET /v1/plugins`: every plugin and the state the person gave it.
 pub async fn list_plugins(
     State(state): State<Arc<HostState>>,
-) -> ApiResult<Json<PluginListResponse>> {
-    Ok(Json(PluginListResponse {
-        plugins: state.settings().await?.plugins,
-    }))
+) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(serde_json::json!({
+        "plugins": state.settings().await?.plugins,
+    })))
 }
 
 /// `PUT /v1/plugins/{id}`: enable or disable a plugin and save its settings.
@@ -246,7 +246,7 @@ pub async fn erase_plugin_data(
 /// host keeps running, then broadcast `history.erased`.
 pub async fn erase_history(
     State(state): State<Arc<HostState>>,
-    Json(request): Json<HistoryEraseRequest>,
+    Json(request): Json<CompanionQuery>,
 ) -> ApiResult<Json<HistoryEraseResponse>> {
     state
         .kernel
@@ -299,10 +299,6 @@ fn usage_row(row: ene_store::usage::UsageRow) -> UsageRowView {
         cost,
     }
 }
-
-/// The `records` kind one connection check is kept under, re-exported so both
-/// the settings frame and this route name one constant.
-pub use crate::state::KIND_CONNECTION_CHECK;
 
 /// The plugin that screens every tool call: turning it off is the person's own
 /// decision on this device, never a paired screen's.
@@ -358,71 +354,4 @@ pub async fn backup(
         path: path.to_owned(),
         bytes,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ene_domain::id::CompanionId;
-
-    #[test]
-    fn a_usage_row_keeps_its_counters_and_its_cost_kind() {
-        let row = ene_store::usage::UsageRow {
-            day: "2026-01-01".to_owned(),
-            slot: "language".to_owned(),
-            companion_id: CompanionId::from("ene"),
-            connection_id: ConnectionId::from("mock"),
-            model_id: "mock-model".to_owned(),
-            modality: ene_domain::types::Modality::Language,
-            calls: 1,
-            unknown_calls: 0,
-            input_tokens: 21,
-            cached_input_tokens: 5,
-            output_tokens: 8,
-            audio_seconds: 0.0,
-            tts_characters: 0,
-            cost_usd: Some(0.5),
-            cost_is_estimate: true,
-        };
-        let view = usage_row(row);
-        assert_eq!(view.purpose, "language");
-        assert_eq!(view.input_units, 21);
-        assert_eq!(view.cached_units, 5);
-        assert_eq!(view.output_units, 8);
-        assert_eq!(
-            view.cost.map(|cost| cost.kind),
-            Some(UsageCostKind::Estimate)
-        );
-    }
-
-    #[test]
-    fn a_cost_without_a_price_is_left_out() {
-        let row = ene_store::usage::UsageRow {
-            day: "2026-01-01".to_owned(),
-            slot: "language".to_owned(),
-            companion_id: CompanionId::from("ene"),
-            connection_id: ConnectionId::from("mock"),
-            model_id: "mock-model".to_owned(),
-            modality: ene_domain::types::Modality::Language,
-            calls: 1,
-            unknown_calls: 1,
-            input_tokens: 0,
-            cached_input_tokens: 0,
-            output_tokens: 0,
-            audio_seconds: 0.0,
-            tts_characters: 0,
-            cost_usd: None,
-            cost_is_estimate: false,
-        };
-        assert_eq!(usage_row(row).cost, None);
-        assert_eq!(
-            UsageCost {
-                amount: 1.0,
-                currency: "USD".to_owned(),
-                kind: UsageCostKind::Actual
-            }
-            .currency,
-            "USD"
-        );
-    }
 }

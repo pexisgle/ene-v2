@@ -16,12 +16,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use ene_domain::id::validate_slug;
 use ene_plugin_abi::actions::{SkillDocument, SkillSaveRequest, SkillSummary};
-use ene_plugin_abi::host::HostContext;
 
 use crate::storage::normalize_scope;
 
@@ -51,7 +49,7 @@ fn document_path(data_dir: &Path, root: Root, name: &str) -> PathBuf {
 }
 
 /// The skill name, checked so it can never name a path outside the directory.
-pub(crate) fn validated_name(name: &str) -> Result<String> {
+fn validated_name(name: &str) -> Result<String> {
     let name = name.trim();
     validate_slug(name).with_context(|| format!("skill name `{name}` cannot be a folder name"))?;
     Ok(name.to_owned())
@@ -72,20 +70,21 @@ pub(crate) fn save(
         .map(one_line)
         .filter(|text| !text.is_empty());
     let description = request.description.as_deref().map(one_line);
-    let frontmatter = render(description.as_deref(), context.as_deref(), &request.body);
     let path = document_path(data_dir, root, &name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the skill folder {}", parent.display()))?;
     }
-    std::fs::write(&path, frontmatter)
-        .with_context(|| format!("writing the skill {}", path.display()))?;
-    let body = request.body.trim().to_owned();
+    std::fs::write(
+        &path,
+        render(description.as_deref(), context.as_deref(), &request.body),
+    )
+    .with_context(|| format!("writing the skill {}", path.display()))?;
     Ok(SkillDocument {
         name,
         description,
         context,
-        body,
+        body: request.body.trim().to_owned(),
         updated_at: modified_at(&path),
     })
 }
@@ -118,7 +117,7 @@ pub(crate) fn read(data_dir: &Path, name: &str) -> Result<Option<SkillDocument>>
 }
 
 /// Every document of both roots, the person's copy winning a name collision.
-pub(crate) fn list(data_dir: &Path) -> Result<Vec<SkillSummary>> {
+fn list(data_dir: &Path) -> Result<Vec<SkillSummary>> {
     let mut merged: BTreeMap<String, SkillSummary> = BTreeMap::new();
     for root in [Root::Conversation, Root::Settings] {
         for summary in list_root(data_dir, root)? {
@@ -134,55 +133,44 @@ fn list_root(data_dir: &Path, root: Root) -> Result<Vec<SkillSummary>> {
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Ok(Vec::new());
     };
-    let mut summaries = Vec::new();
-    for entry in entries {
-        let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if validated_name(&name).is_err() {
-            continue;
-        }
-        let path = entry.path().join(SKILL_FILE_NAME);
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let (description, context, _) = split(&raw);
-        summaries.push(SkillSummary {
-            name,
-            description: description.unwrap_or_default(),
-            context,
-            updated_at: modified_at(&path),
-        });
-    }
+    let mut summaries: Vec<SkillSummary> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str().map(str::to_owned)?;
+            // A folder that cannot be a skill name is not one.
+            validated_name(&name).ok()?;
+            let path = entry.path().join(SKILL_FILE_NAME);
+            let raw = std::fs::read_to_string(&path).ok()?;
+            let (description, context, _) = split(&raw);
+            Some(SkillSummary {
+                name,
+                description: description.unwrap_or_default(),
+                context,
+                updated_at: modified_at(&path),
+            })
+        })
+        .collect();
+    summaries.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(summaries)
 }
 
-/// The documents list, as the work session's one-line summaries read.
-pub(crate) fn summaries_of(context: &Arc<dyn HostContext>) -> Result<Vec<SkillSummary>> {
-    match context.data_dir() {
-        Some(dir) => list(dir),
-        None => Ok(Vec::new()),
-    }
+/// The documents list, as the settings screen and the work sessions read it.
+pub(crate) fn listed(data_dir: Option<&Path>) -> Result<Vec<SkillSummary>> {
+    data_dir.map_or_else(|| Ok(Vec::new()), list)
 }
 
 /// The summaries one work session is shown: the global documents, and the ones
-/// bound to a scope this session acts on. That is the two tiers of
-/// [mind](docs/design/mind.md) 3-1, and a skill learned elsewhere is left out
-/// rather than shown as if it applied here.
-pub(crate) fn summaries_for(
-    context: &Arc<dyn HostContext>,
-    scopes: &[String],
-) -> Result<Vec<SkillSummary>> {
+/// bound to a scope this session acts on, so a skill learned elsewhere is left
+/// out rather than shown as if it applied here.
+pub(crate) fn for_scopes(data_dir: Option<&Path>, scopes: &[String]) -> Result<Vec<SkillSummary>> {
     let scopes: Vec<String> = scopes.iter().map(|scope| normalize_scope(scope)).collect();
-    let skills = summaries_of(context)?;
-    Ok(skills
+    Ok(listed(data_dir)?
         .into_iter()
         .filter(|skill| match &skill.context {
             None => true,
             Some(bound) => {
                 let bound = normalize_scope(bound);
-                scopes.iter().any(|scope| scope == &bound)
+                scopes.contains(&bound)
             }
         })
         .collect())
@@ -190,9 +178,8 @@ pub(crate) fn summaries_for(
 
 /// Removes one document from both roots, whether or not it was there.
 pub(crate) fn delete(data_dir: &Path, name: &str) -> Result<()> {
-    let name = validated_name(name)?;
     for root in [Root::Settings, Root::Conversation] {
-        remove_document(data_dir, root, &name)?;
+        remove_document(data_dir, root, name)?;
     }
     Ok(())
 }
@@ -202,53 +189,40 @@ pub(crate) fn delete(data_dir: &Path, name: &str) -> Result<()> {
 /// The hands' tool uses this with [`Root::Conversation`] alone: the person's own
 /// `settings/skills/` is deleted from the settings screen, never by a companion.
 pub(crate) fn delete_from(data_dir: &Path, root: Root, name: &str) -> Result<()> {
-    let name = validated_name(name)?;
-    remove_document(data_dir, root, &name)
+    remove_document(data_dir, root, name)
 }
 
 /// Removes one document from one root, pruning the folder it leaves empty.
 fn remove_document(data_dir: &Path, root: Root, name: &str) -> Result<()> {
-    let path = document_path(data_dir, root, name);
+    let name = validated_name(name)?;
+    let path = document_path(data_dir, root, &name);
     if path.exists() {
         std::fs::remove_file(&path)
             .with_context(|| format!("removing the skill {}", path.display()))?;
     }
     if let Some(folder) = path.parent()
         && folder.exists()
-    {
-        let empty = folder
+        && folder
             .read_dir()
-            .is_ok_and(|mut entries| entries.next().is_none());
-        if empty {
-            std::fs::remove_dir(folder)
-                .with_context(|| format!("removing the skill folder {}", folder.display()))?;
-        }
+            .is_ok_and(|mut entries| entries.next().is_none())
+    {
+        std::fs::remove_dir(folder)
+            .with_context(|| format!("removing the skill folder {}", folder.display()))?;
     }
     Ok(())
 }
 
-/// Removes the skills companions learned, keeping the person's own.
-pub(crate) fn erase_conversation_skills(data_dir: Option<&Path>) -> Result<()> {
+/// Removes the skills of `roots`, keeping the ones nobody named.
+pub(crate) fn erase(data_dir: Option<&Path>, roots: &[Root]) -> Result<()> {
     let Some(data_dir) = data_dir else {
         return Ok(());
     };
-    remove_tree(&root_dir(data_dir, Root::Conversation))
-}
-
-/// Removes every skill, learned or saved.
-pub(crate) fn erase_every_skill(data_dir: Option<&Path>) -> Result<()> {
-    let Some(data_dir) = data_dir else {
-        return Ok(());
-    };
-    remove_tree(&root_dir(data_dir, Root::Conversation))?;
-    remove_tree(&root_dir(data_dir, Root::Settings))
-}
-
-/// Removes one directory tree, when it is there.
-fn remove_tree(dir: &Path) -> Result<()> {
-    if dir.exists() {
-        std::fs::remove_dir_all(dir)
-            .with_context(|| format!("removing the skills in {}", dir.display()))?;
+    for root in roots {
+        let dir = root_dir(data_dir, *root);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)
+                .with_context(|| format!("removing the skills in {}", dir.display()))?;
+        }
     }
     Ok(())
 }
@@ -258,55 +232,39 @@ fn split(raw: &str) -> (Option<String>, Option<String>, String) {
     let Some((frontmatter, body)) = split_frontmatter(raw) else {
         return (None, None, raw.trim().to_owned());
     };
-    let mut description = None;
-    let mut context = None;
+    let (mut description, mut context) = (None, None);
     for line in frontmatter.lines() {
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
-        let value = field(value);
         match key.trim() {
-            "description" => description = value,
-            "context" => context = value,
+            "description" => description = field(value),
+            "context" => context = field(value),
             _ => {}
         }
     }
     (description, context, body.trim().to_owned())
 }
 
-/// The frontmatter and body of a `SKILL.md`, when it opens with a fenced
-/// header.
+/// The frontmatter and body of a `SKILL.md`, when it opens with a fenced header.
 ///
-/// An empty header (`---\n---\n<body>`, from a skill with no description and no
-/// context) closes immediately: reading it as a body instead would carry the two
-/// fences into every later `patch`, and they would pile up on each save.
+/// A header that closes right where it opened (`---\n---`, from a skill with no
+/// description and no context) reads as an empty frontmatter: reading it as a
+/// body instead would carry the two fences into every later `patch`.
 fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
     let trimmed = raw.trim_start_matches('\u{feff}');
     let rest = trimmed
-        .strip_prefix("---\n")
-        .or_else(|| trimmed.strip_prefix("---\r\n"))?;
-    if let Some(body) = empty_frontmatter_body(rest) {
-        return Some(("", body));
+        .strip_prefix("---\r\n")
+        .or_else(|| trimmed.strip_prefix("---\n"))?;
+    if let Some(body) = rest.strip_prefix("---") {
+        return Some(("", body.trim_start_matches(['\r', '\n'])));
     }
     let end = rest.find("\n---")?;
     let (frontmatter, closing) = rest.split_at(end);
-    let body = closing
-        .strip_prefix("\n---")
-        .unwrap_or(closing)
-        .trim_start_matches(['\r', '\n']);
-    Some((frontmatter, body))
-}
-
-/// The body of a document whose frontmatter block is empty, when it closes right
-/// where it opened.
-fn empty_frontmatter_body(rest: &str) -> Option<&str> {
-    let closing = rest.strip_prefix("---")?;
-    if closing.is_empty() {
-        return Some("");
-    }
-    closing
-        .strip_prefix("\r\n")
-        .or_else(|| closing.strip_prefix('\n'))
+    Some((
+        frontmatter,
+        closing["\n---".len()..].trim_start_matches(['\r', '\n']),
+    ))
 }
 
 /// One frontmatter value: trimmed, with surrounding quotes taken off.
@@ -327,27 +285,19 @@ fn field(value: &str) -> Option<String> {
     Some(unquoted.trim().to_owned())
 }
 
-/// One `SKILL.md`: a short frontmatter over the procedure body.
-///
-/// A document with neither a description nor a context is written as the body
-/// alone: an empty `---\n---\n` header would only be another fence to keep in
-/// step on every later `patch`.
+/// One `SKILL.md`: a short frontmatter over the procedure body, or the body
+/// alone when it has no frontmatter field to write.
 fn render(description: Option<&str>, context: Option<&str>, body: &str) -> String {
     let description = description.filter(|text| !text.is_empty());
-    let context = context.map(str::trim).filter(|text| !text.is_empty());
+    let context = context.filter(|text| !text.is_empty());
     if description.is_none() && context.is_none() {
         return format!("{}\n", body.trim());
     }
     let mut document = String::from("---\n");
-    if let Some(description) = description {
-        document.push_str("description: ");
-        document.push_str(description);
-        document.push('\n');
-    }
-    if let Some(context) = context {
-        document.push_str("context: ");
-        document.push_str(context);
-        document.push('\n');
+    for (key, value) in [("description", description), ("context", context)] {
+        if let Some(value) = value {
+            document.push_str(&format!("{key}: {value}\n"));
+        }
     }
     document.push_str("---\n\n");
     document.push_str(body.trim());

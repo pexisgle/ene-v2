@@ -33,7 +33,7 @@ pub struct StoredClient {
     pub label: String,
     /// The roles granted to this device.
     pub roles: Vec<ClientRole>,
-    /// Whether this device's node role is enabled for tool publication.
+    /// Whether this device's node role is enabled.
     pub node_enabled: bool,
     /// Optimistic lock revision for `node_enabled`.
     pub node_revision: u64,

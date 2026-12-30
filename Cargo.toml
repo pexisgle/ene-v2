@@ -65,7 +65,6 @@ hex = "0.4"
 http = "1"
 jiff = "1"
 keyring-core = "1"
-lazy-regex = "3.6"
 parking_lot = "0.13"
 private-fs = "0.2.1"
 regex = "1"
@@ -74,7 +73,6 @@ reqwest-websocket = "0.6"
 rig-core = { version = "0.47.1", default-features = false }
 rig-reqwest = { version = "0.47.1", features = ["rustls"] }
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
-schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

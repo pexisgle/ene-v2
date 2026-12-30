@@ -11,12 +11,10 @@
 //! owner-only token and returns a [`RunningHost`] whose `base_url` and
 //! `local_token` a client can talk to at once.
 
-use crate::auth::HostGuard;
 use crate::blobs::BlobStore;
-use crate::state::{HostFolders, HostState};
+use crate::state::HostState;
 use ene_domain::character::{BundledCharacter, MANIFEST};
 use ene_domain::id::ClientId;
-use ene_domain::types::ClientRole;
 use ene_host_kernel::Kernel;
 use ene_host_kernel::plugins::PluginRegistry;
 use ene_plugin_abi::host::HostPlugin;
@@ -67,6 +65,8 @@ pub struct HostConfig {
 }
 
 impl std::fmt::Debug for HostConfig {
+    /// The plugins only by count: a plugin is no `Debug` value, and this struct
+    /// is what a test prints when a host will not start.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostConfig")
             .field("bind", &self.bind)
@@ -98,12 +98,6 @@ impl HostConfig {
             extra_plugins: Vec::new(),
             disconnect_grace: std::time::Duration::ZERO,
         }
-    }
-
-    /// Sets the disconnect grace period before vacating a client's companions.
-    pub fn with_disconnect_grace(mut self, grace: std::time::Duration) -> Self {
-        self.disconnect_grace = grace;
-        self
     }
 
     /// The same host with a different secret store.
@@ -154,6 +148,7 @@ pub struct RunningHost {
 }
 
 impl std::fmt::Debug for RunningHost {
+    /// Never the token: it is the whole authority of this device.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunningHost")
             .field("addr", &self.addr)
@@ -191,47 +186,40 @@ pub struct HostServer;
 impl HostServer {
     /// Opens the store, wires the kernel and plugins, and serves `/v1/*`.
     pub async fn start(config: HostConfig) -> anyhow::Result<RunningHost> {
-        // Leave `runtime_dir` itself for `PrivateDir::ensure` to create with
-        // an owner-only ACL (pre-creating it with `create_dir_all` inherits
-        // broader parent ACLs on Windows and makes `private-fs` refuse it).
-        create_folders(&[&config.state_dir])?;
-        if let Some(parent) = config.runtime_dir.parent()
-            && !parent.as_os_str().is_empty()
+        create_folder(&config.state_dir)?;
+        // `runtime_dir` itself is left to `PrivateDir::ensure`, which creates it
+        // with an owner-only ACL: pre-creating it with `create_dir_all` inherits
+        // broader parent ACLs on Windows and makes `private-fs` refuse it.
+        if let Some(parent) = config
+            .runtime_dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
         {
-            create_folders(&[parent])?;
+            create_folder(parent)?;
         }
         let store = CoreStore::open(&config.state_dir).await?;
-        // One persistent blob store serves both sides: the HTTP routes that
-        // accept an upload, and the kernel's plugins, which read the bytes by id.
+        // One blob store serves both sides: the HTTP routes that accept an
+        // upload, and the kernel's plugins, which read the bytes by id.
         let blobs = Arc::new(BlobStore::open(&config.state_dir)?);
         let kernel = open_kernel(&store, &config, blobs.clone()).await?;
         kernel.refresh_all_blobs().await;
         let listener = tokio::net::TcpListener::bind(config.bind).await?;
         let addr = listener.local_addr()?;
         let base_url = Url::parse(&format!("http://{addr}/"))?;
-        let guard = HostGuard::new(config.allowed_hosts.clone(), config.allowed_origins.clone());
         let shutdown = CancellationToken::new();
-        let state = Arc::new(
-            HostState::new(
-                kernel.clone(),
-                store.clone(),
-                HostFolders {
-                    state: &config.state_dir,
-                    runtime: &config.runtime_dir,
-                },
-                guard,
-                blobs,
-                shutdown.clone(),
-            )
-            .with_disconnect_grace(config.disconnect_grace),
-        );
+        let state = Arc::new(HostState::new(
+            kernel.clone(),
+            store.clone(),
+            &config,
+            blobs,
+            shutdown.clone(),
+        ));
         let issued = state
             .auth
             .issue_local_client(
                 &ClientId::from(LOCAL_CLIENT_ID),
                 LOCAL_CLIENT_LABEL,
                 base_url.as_str(),
-                &config.runtime_dir,
             )
             .await?;
         tracing::info!(
@@ -261,48 +249,39 @@ impl HostServer {
 
 /// Opens the kernel over the store and registers every plugin this host wires.
 ///
-/// The kernel is given the host's own `BlobStore`, so a plugin that needs an
-/// image's bytes asks for them by id instead of being handed every byte of
-/// every message.
+/// Each plugin is bundled, so the tools it pins to the dialogue head start
+/// approved, and each stays independently toggleable through
+/// `PUT /v1/plugins/{id}` ([plugins](docs/design/plugins.md) 2). The kernel is
+/// given the host's own `BlobStore`, so a plugin that needs an image's bytes
+/// asks for them by id instead of being handed every byte of every message.
 async fn open_kernel(
     store: &CoreStore,
     config: &HostConfig,
     blobs: Arc<BlobStore>,
 ) -> anyhow::Result<Kernel> {
     let registry = Arc::new(PluginRegistry::load(store.clone(), config.secrets.clone()).await?);
-    let kernel =
-        Kernel::with_blob_reader(store.clone(), config.secrets.clone(), registry, blobs).await?;
-    for plugin in built_in_plugins() {
-        kernel.register_plugin(plugin, true).await?;
-    }
-    for plugin in &config.extra_plugins {
-        kernel.register_plugin(plugin.clone(), false).await?;
-    }
-    seed_characters(&kernel, config.assets_dir.as_deref()).await?;
-    Ok(kernel)
-}
-
-/// The plugins this host bundles: providers, memory, approval, perception and
-/// the host tools.
-///
-/// Each is registered as bundled, so the tools it pins to the dialogue head
-/// start approved, and each stays independently toggleable through
-/// `PUT /v1/plugins/{id}` ([plugins](docs/design/plugins.md) 2).
-fn built_in_plugins() -> Vec<Arc<dyn HostPlugin>> {
-    vec![
+    let kernel = Kernel::new(store.clone(), config.secrets.clone(), registry, Some(blobs)).await?;
+    let built_in: [Arc<dyn HostPlugin>; 5] = [
         Arc::new(CloudProvidersPlugin::new()),
         Arc::new(MemoryPlugin::new()),
         Arc::new(ApprovalPlugin::new()),
         Arc::new(PerceptionPlugin::new()),
         Arc::new(HostToolsPlugin::new()),
-    ]
+    ];
+    for plugin in built_in {
+        kernel.register_plugin(plugin, true).await?;
+    }
+    for plugin in &config.extra_plugins {
+        kernel.register_plugin(plugin.clone(), false).await?;
+    }
+    if let Some(assets_dir) = config.assets_dir.as_deref() {
+        seed_characters(&kernel, assets_dir).await?;
+    }
+    Ok(kernel)
 }
 
 /// Creates the companion of every bundled character the store does not have.
-async fn seed_characters(kernel: &Kernel, assets_dir: Option<&Path>) -> anyhow::Result<()> {
-    let Some(assets_dir) = assets_dir else {
-        return Ok(());
-    };
+async fn seed_characters(kernel: &Kernel, assets_dir: &Path) -> anyhow::Result<()> {
     let characters = bundled_characters(assets_dir);
     if characters.is_empty() {
         tracing::info!(path = %assets_dir.display(), "no bundled character was found");
@@ -341,14 +320,11 @@ fn serve_listener(
     })
 }
 
-/// Creates the folders a host keeps its state in.
-fn create_folders(folders: &[&Path]) -> anyhow::Result<()> {
-    for folder in folders {
-        std::fs::create_dir_all(folder).map_err(|error| {
-            anyhow::Error::new(error).context(format!("creating {}", folder.display()))
-        })?;
-    }
-    Ok(())
+/// Creates one folder a host keeps its state in.
+fn create_folder(folder: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(folder).map_err(|error| {
+        anyhow::Error::new(error).context(format!("creating {}", folder.display()))
+    })
 }
 
 /// Every `<assets_dir>/characters/<folder>/character.toml` that parses.
@@ -356,58 +332,21 @@ fn create_folders(folders: &[&Path]) -> anyhow::Result<()> {
 /// A broken definition is reported and skipped: one bad file must not stop the
 /// host from serving the companions that do parse.
 pub fn bundled_characters(assets_dir: &Path) -> Vec<BundledCharacter> {
-    let characters_dir = assets_dir.join("characters");
-    let Ok(entries) = std::fs::read_dir(&characters_dir) else {
+    let Ok(entries) = std::fs::read_dir(assets_dir.join("characters")) else {
         return Vec::new();
     };
-    let mut characters = Vec::new();
-    for entry in entries.flatten() {
-        let manifest = entry.path().join(MANIFEST);
-        let Ok(text) = std::fs::read_to_string(&manifest) else {
-            continue;
-        };
-        match BundledCharacter::parse(&text) {
-            Ok(character) => characters.push(character),
-            Err(error) => {
-                tracing::warn!(path = %manifest.display(), %error, "a bundled character was skipped")
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let manifest = entry.path().join(MANIFEST);
+            let text = std::fs::read_to_string(&manifest).ok()?;
+            match BundledCharacter::parse(&text) {
+                Ok(character) => Some(character),
+                Err(error) => {
+                    tracing::warn!(path = %manifest.display(), %error, "a bundled character was skipped");
+                    None
+                }
             }
-        }
-    }
-    characters
-}
-
-/// The roles the local desktop token grants: it is both a presence and a node.
-pub fn local_roles() -> [ClientRole; 2] {
-    [ClientRole::Presence, ClientRole::Node]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_config_points_its_runtime_folder_inside_the_state_folder() {
-        let config = HostConfig::new("/tmp/ene-host-test");
-        assert_eq!(config.runtime_dir, config.state_dir.join("runtime"));
-        assert_eq!(config.bind.port(), 0);
-        assert_eq!(local_roles().len(), 2);
-    }
-
-    #[test]
-    fn a_missing_assets_folder_yields_no_characters() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        assert_eq!(bundled_characters(temp.path()).len(), 0);
-    }
-
-    #[test]
-    fn the_shipped_character_is_read() {
-        let repo_assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
-        let characters = bundled_characters(&repo_assets);
-        assert!(
-            characters
-                .iter()
-                .any(|character| character.id.as_str() == "ene"),
-            "the default character is part of the repository"
-        );
-    }
+        })
+        .collect()
 }

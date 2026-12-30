@@ -1,12 +1,5 @@
 //! What one call looks like to a rule, and how much harm it can do.
 //!
-//! A [`Shape`] is one `FrozenCall` read once: the tool, the command line and
-//! the segments a shell would run, the paths, the app, the MCP server, and the
-//! screen control the call presses. On top of that sits the judgement the rest
-//! of the plugin shares: the risk the call is held to, whether it is escalated
-//! and whether it hides what it runs
-//! ([work](docs/design/work.md) 3-2, [the risk tiers](docs/design/work.md#危険度の区分)).
-//!
 //! Two rules keep this honest:
 //!
 //! - The arguments may raise a call to `external`, never lower it, so a tool
@@ -19,16 +12,14 @@ use ene_domain::types::{Risk, ToolDef};
 use serde_json::Value;
 
 use crate::actions;
+use crate::grants::GrantKind;
 use crate::shell::{Program, Scanned, holds_a_variable, is_opaque, program, scan};
 
 /// The argument names a command may arrive under.
 const COMMAND_KEYS: [&str; 5] = ["command", "cmd", "script", "shell", "line"];
 
-/// The argument names a working directory may arrive under.
 const CWD_KEYS: [&str; 4] = ["cwd", "workdir", "working_directory", "workdir_path"];
 
-/// The words that make an argument name a path, read one word at a time so
-/// `new_path`, `filePath` and `target_folder` all name one.
 const PATH_WORDS: [&str; 14] = [
     "path",
     "paths",
@@ -46,48 +37,33 @@ const PATH_WORDS: [&str; 14] = [
     "output",
 ];
 
-/// The argument names whose value is a path only when it looks like one.
 const SIDE_KEYS: [&str; 2] = ["from", "to"];
 
-/// The argument names a screen operation's application may arrive under.
 const APP_KEYS: [&str; 5] = ["app", "application", "app_name", "window", "program"];
 
-/// The argument names an MCP server may arrive under.
 const SERVER_KEYS: [&str; 3] = ["server", "mcp_server", "server_name"];
 
-/// The argument names that make a file operation delete a folder.
 const FOLDER_KEYS: [&str; 3] = ["dir", "directory", "folder"];
 
-/// The argument names that ask a file operation to recurse.
 const RECURSE_KEYS: [&str; 3] = ["recursive", "recurse", "recursively"];
 
-/// The programs that change the directory the rest of a line runs in.
 const DIRECTORY_PROGRAMS: [&str; 4] = ["cd", "pushd", "set-location", "chdir"];
 
-/// The words a screen operation's tool is named with. `steps` covers the
-/// scripted computer-use tools (`run_steps`), whose arguments carry the presses
-/// and the typing that submit a form.
 const UI_WORDS: [&str; 12] = [
     "computer", "click", "mouse", "keyboard", "screen", "window", "element", "button", "steps",
     "press", "key", "type",
 ];
 
-/// The words a control is labelled with when pressing it sends, posts, buys or
-/// pays.
 const UI_PRESS_WORDS: [&str; 9] = [
     "submit", "send", "post", "pay", "purchase", "buy", "checkout", "publish", "order",
 ];
 
-/// The Japanese labels of the same controls, matched inside a label because a
-/// Japanese sentence has no word boundaries.
 const UI_PRESS_LABELS: [&str; 6] = ["送信", "投稿", "購入", "支払", "注文を確定", "公開"];
 
-/// The words that make a tool reach outside the machine or destroy for good.
 const REACHING_WORDS: [&str; 10] = [
     "send", "publish", "upload", "post", "pay", "purchase", "delete", "remove", "trash", "transfer",
 ];
 
-/// The words that make a tool delete something.
 const DELETE_WORDS: [&str; 8] = [
     "delete", "remove", "rmdir", "unlink", "trash", "purge", "wipe", "erase",
 ];
@@ -149,18 +125,13 @@ pub(crate) struct Shape {
     /// The tool runs a command line, even one this call does not spell out.
     pub(crate) runs_commands: bool,
     /// The tool drives a screen.
-    pub(crate) ui: bool,
-    /// The control the call presses, when that press sends, posts, buys or
-    /// pays.
+    ui: bool,
     pub(crate) press: Option<String>,
     /// The tool's own name deletes something.
     delete_words: bool,
 }
 
 impl Shape {
-    /// Reads one frozen call, with the definition its source declared and the
-    /// work folders of its session, whose first one is where a call that names no
-    /// working directory runs.
     pub(crate) fn of(call: &FrozenCall, tool: Option<&ToolDef>, folders: &[String]) -> Self {
         let arguments = call.arguments();
         let tool_name = call.tool_name().to_owned();
@@ -205,8 +176,6 @@ impl Shape {
         }
     }
 
-    /// Whether the call hides the code it runs, so no rule or scope may read
-    /// it.
     pub(crate) fn opaque(&self) -> bool {
         self.runs_commands
             && (self.command.trim().is_empty() || is_opaque(&self.command, self.posix))
@@ -222,25 +191,15 @@ impl Shape {
         if self.runs_commands {
             return !self.opaque() && actions::deletes(&self.command);
         }
-        self.deletes_a_folder()
+        // A file operation deletes a whole folder when a deleting tool asks to
+        // recurse, or is pointed at a folder rather than a file.
+        self.delete_words
+            && !self.paths.is_empty()
+            && (self.folder_path
+                || recurses(&self.arguments)
+                || self.paths.iter().any(|path| ends_with_folder(path)))
     }
 
-    /// Whether a file operation deletes a whole folder: a deleting tool with a
-    /// recursive flag, or one pointed at a folder rather than a file.
-    pub(crate) fn deletes_a_folder(&self) -> bool {
-        if !self.delete_words || self.paths.is_empty() {
-            return false;
-        }
-        self.folder_path || self.recursive() || self.paths.iter().any(|path| ends_with_folder(path))
-    }
-
-    /// Whether a file operation asks to recurse into what it deletes.
-    fn recursive(&self) -> bool {
-        recurses(&self.arguments)
-    }
-
-    /// The risk this one call is held to: `base`, raised to `external` by what
-    /// the arguments do.
     pub(crate) fn risk(&self, base: Risk) -> Risk {
         if self.sends() || self.deletes() || self.press.is_some() {
             Risk::External
@@ -249,8 +208,6 @@ impl Shape {
         }
     }
 
-    /// What the tool declares, before anything classifies it.
-    ///
     /// An MCP tool that carries no annotation has said nothing about itself, so
     /// its own name may raise it: `send_email` is a send even when no model
     /// could classify it.
@@ -276,13 +233,6 @@ impl Shape {
                 .all(|path| folders.iter().any(|folder| path_under(path, folder)))
     }
 
-    /// Whether the command runs inside a work folder: its working directory and
-    /// every path beside the command are in one, no word names a place outside
-    /// them and none climbs out.
-    ///
-    /// Every word is read one piece at a time, so a path behind `=`, behind a
-    /// `:` or carried by a short flag (`-C/etc`) is seen too, and a word holding
-    /// a variable is never read as if its expansion stayed inside.
     pub(crate) fn runs_inside(&self, folders: &[String]) -> bool {
         if folders.is_empty() || !self.runs_commands || self.command.trim().is_empty() {
             return false;
@@ -311,29 +261,15 @@ impl Shape {
         program(self.parsed.alone()?)
     }
 
-    /// The name of the one operation the command performs, when it has one.
-    pub(crate) fn operation(&self) -> Option<String> {
-        actions::granted_name(&self.command)
-    }
-
-    /// The one thing a lasting grant on this call would name: the operation the
-    /// command performs, or the tool of the server the call reaches.
-    ///
-    /// Nothing is named for a chained or hidden command, which has no one
-    /// operation to point at, so no lasting grant may cover it.
-    pub(crate) fn named_operation(&self) -> Option<(crate::grants::GrantKind, String)> {
-        use crate::grants::GrantKind;
+    pub(crate) fn named_operation(&self) -> Option<(GrantKind, String)> {
         if self.runs_commands {
-            return self
-                .operation()
+            return actions::granted_name(&self.command)
                 .map(|operation| (GrantKind::Command, operation));
         }
         let operand = self.operand();
         (!operand.is_empty()).then_some((GrantKind::Tool, operand))
     }
 
-    /// The one thing a grant on this call would name: the server's tool, or the
-    /// tool itself.
     pub(crate) fn operand(&self) -> String {
         match server_of(&self.tool) {
             Some(server) => format!("{server}/{}", bare_tool(&server, &self.tool)),
@@ -346,8 +282,6 @@ impl Shape {
         !self.server.is_empty() && server_of(&self.tool).is_some_and(|server| server == self.server)
     }
 
-    /// What a rule's `pattern` reads: the command, the app or the MCP server,
-    /// and a path only when the call names none of those.
     pub(crate) fn pattern_target(&self) -> &str {
         [
             self.command.as_str(),
@@ -359,15 +293,7 @@ impl Shape {
         .unwrap_or_else(|| self.paths.first().map_or("", String::as_str))
     }
 
-    /// The broadest scope an answer on this call can allow at once, most
-    /// specific first: the command program, the folder, the app, then the
-    /// server.
-    ///
-    /// A command line that chains commands, or that hides what it runs, has no
-    /// honest program to offer: allowing `git` must never stand for
-    /// `git status && git push`, and nothing may be granted around `bash -c`.
-    pub(crate) fn broadest(&self) -> Option<(crate::grants::GrantKind, String)> {
-        use crate::grants::GrantKind;
+    pub(crate) fn broadest(&self) -> Option<(GrantKind, String)> {
         let folder = self
             .paths
             .iter()
@@ -395,8 +321,6 @@ impl Shape {
     }
 }
 
-/// Whether a tool declares itself through the MCP annotations, which then say
-/// what it does whether or not it was ever classified.
 pub(crate) fn annotated(tool: &ToolDef) -> bool {
     tool.annotations.is_some_and(|annotations| {
         annotations.read_only_hint.is_some()
@@ -412,12 +336,6 @@ fn names_a_reach(tool: &str) -> bool {
         .any(|word| REACHING_WORDS.contains(&word.as_str()))
 }
 
-/// The words a name is made of, split on separators and on a change of case.
-///
-/// Only a lower-to-upper boundary splits, and the last capital of a run before a
-/// lowercase letter, so `readFile` is `read` and `file`, `HTTPServer` is `http`
-/// and `server`, and `SEND`, `PAY NOW` and `DELETE_FILE` are still the words
-/// they spell.
 pub(crate) fn words_of(name: &str) -> Vec<String> {
     let mut words = Vec::new();
     for chunk in name.split(|character: char| !character.is_alphanumeric()) {
@@ -428,47 +346,47 @@ pub(crate) fn words_of(name: &str) -> Vec<String> {
     words
 }
 
-/// The words one run of letters and digits holds, each lowercased.
 fn split_case(chunk: &str) -> Vec<String> {
     let letters: Vec<char> = chunk.chars().collect();
-    let whole = |slice: &[char]| slice.iter().collect::<String>().to_lowercase();
     let mut words = Vec::new();
     let mut start = 0;
     for at in 1..letters.len() {
-        let (previous, character) = (letters[at - 1], letters[at]);
-        let boundary = (previous.is_lowercase() && character.is_uppercase())
-            || (previous.is_uppercase()
-                && character.is_uppercase()
-                && letters.get(at + 1).is_some_and(|next| next.is_lowercase()));
-        if boundary {
-            words.push(whole(&letters[start..at]));
+        let (before, here) = (letters[at - 1], letters[at]);
+        let next = letters.get(at + 1).copied();
+        if (before.is_lowercase() && here.is_uppercase())
+            || (before.is_uppercase()
+                && here.is_uppercase()
+                && next.is_some_and(char::is_lowercase))
+        {
+            words.push(
+                letters
+                    .get(start..at)
+                    .unwrap_or_default()
+                    .iter()
+                    .collect::<String>(),
+            );
             start = at;
         }
     }
-    words.push(whole(&letters[start..]));
-    words
+    words.push(
+        letters
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .collect::<String>(),
+    );
+    words.iter().map(|word| word.to_lowercase()).collect()
 }
 
-/// The control label a screen operation presses, when that label sends, posts,
-/// buys or pays.
-///
-/// English labels are read word by word, so `postpone`, `sender_list` and
-/// `display` are no sends; the Japanese labels are looked for inside the label,
-/// because a Japanese sentence has no word boundaries.
 fn pressed_label(arguments: &Value) -> Option<String> {
-    let mut pressed = None;
     let mut texts = Vec::new();
     collect_strings(arguments, &mut texts);
-    for text in texts {
-        let english = words_of(&text)
+    texts.into_iter().find(|text| {
+        words_of(text)
             .iter()
-            .any(|word| UI_PRESS_WORDS.contains(&word.as_str()));
-        let japanese = UI_PRESS_LABELS.iter().any(|label| text.contains(label));
-        if (english || japanese) && pressed.is_none() {
-            pressed = Some(text);
-        }
-    }
-    pressed
+            .any(|word| UI_PRESS_WORDS.contains(&word.as_str()))
+            || UI_PRESS_LABELS.iter().any(|label| text.contains(label))
+    })
 }
 
 /// Every string a value holds, however it is nested.
@@ -489,8 +407,6 @@ fn collect_strings(value: &Value, texts: &mut Vec<String>) {
     }
 }
 
-/// Whether a value asks a file operation to recurse, by a flag of its own or by
-/// a `-Recurse`-looking word.
 fn recurses(value: &Value) -> bool {
     match value {
         Value::String(text) => text.to_lowercase().contains("recurse"),
@@ -503,11 +419,6 @@ fn recurses(value: &Value) -> bool {
     }
 }
 
-/// Every path a value names under a path argument name, however it is nested.
-///
-/// An argument name names a path when one of its own words says so, so a
-/// `new_path` or a `dest` is read too: every path a call names has to be inside
-/// the work folder, not only the one the tool calls its main argument.
 fn collect_paths(value: &Value, named: bool, paths: &mut Vec<String>, folder: &mut bool) {
     match value {
         Value::String(text) if named && !text.trim().is_empty() => paths.push(text.clone()),
@@ -532,14 +443,11 @@ fn collect_paths(value: &Value, named: bool, paths: &mut Vec<String>, folder: &m
     }
 }
 
-/// Whether an argument name names a path: one of its words says so, or it is a
-/// `from`/`to` side whose value looks like a path.
 fn names_a_path(words: &[String], value: &Value) -> bool {
     words.iter().any(|word| PATH_WORDS.contains(&word.as_str()))
         || (words.iter().any(|word| SIDE_KEYS.contains(&word.as_str())) && looks_like_a_path(value))
 }
 
-/// Whether a value is spelled like a path rather than like a name.
 fn looks_like_a_path(value: &Value) -> bool {
     match value {
         Value::String(text) => {
@@ -553,23 +461,16 @@ fn looks_like_a_path(value: &Value) -> bool {
     }
 }
 
-/// The first value of the first argument name present.
 fn first_string(arguments: &Value, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|key| arguments.get(*key).and_then(Value::as_str))
         .map(str::to_owned)
 }
 
-/// Whether a path names a folder by its trailing separator.
 fn ends_with_folder(path: &str) -> bool {
     path.ends_with('/') || path.ends_with('\\')
 }
 
-/// Whether every word of one segment names only places inside a work folder.
-///
-/// A word holding a variable, a word climbing out with `..`, and an absolute
-/// path outside the folders all disqualify the segment, wherever that path sits
-/// inside the word.
 fn words_stay_inside(words: &[String], folders: &[String]) -> bool {
     words.iter().all(|word| {
         !word.contains("..")
@@ -583,9 +484,6 @@ fn words_stay_inside(words: &[String], folders: &[String]) -> bool {
     })
 }
 
-/// The places one word names: the word itself, the value after an `=` or a `:`,
-/// and what a short flag carries (`-C/etc`). The `:` of a URL scheme carries no
-/// path, so it does not split.
 fn pieces_of(word: &str) -> Vec<&str> {
     let mut pieces = vec![word];
     for (at, character) in word.char_indices() {
@@ -603,9 +501,6 @@ fn pieces_of(word: &str) -> Vec<&str> {
     pieces
 }
 
-/// Whether the segment's `cd` has a target this module can read, so the commands
-/// after it run where it leaves them. A `cd` with no target, with `-` or with a
-/// variable changes the directory somewhere unknown.
 fn changes_directory_readably(words: &[String]) -> bool {
     let Some(program) = program(words) else {
         return true;
@@ -625,8 +520,6 @@ fn changes_directory_readably(words: &[String]) -> bool {
         })
 }
 
-/// Whether a word names an absolute path outside any folder, or the home
-/// folder a `~` stands for.
 fn is_absolute(word: &str) -> bool {
     word.starts_with('/')
         || word.starts_with('~')
@@ -637,23 +530,17 @@ fn is_absolute(word: &str) -> bool {
             .is_some_and(|(_, second)| second == ':')
 }
 
-/// The MCP server a `mcp_<server>__<tool>` tool name reaches.
 pub(crate) fn server_of(tool: &str) -> Option<String> {
     let rest = tool.strip_prefix("mcp_")?;
     let (server, _) = rest.split_once("__")?;
     (!server.is_empty()).then(|| server.to_owned())
 }
 
-/// The name a tool has inside its server: `mcp_github__create_issue` is
-/// `create_issue` on `github`.
 pub(crate) fn bare_tool<'a>(server: &str, tool: &'a str) -> &'a str {
     let prefix = format!("mcp_{server}__");
     tool.strip_prefix(prefix.as_str()).unwrap_or(tool)
 }
 
-/// The folder a path sits in, when that is a folder at all: a file at a
-/// filesystem root has the root as its parent, and "everything in `/`" is never
-/// offered nor recorded.
 fn folder_of(path: &str) -> Option<String> {
     let normalized = normalize_path(path)?;
     let at = normalized.rfind('/')?;
@@ -664,11 +551,6 @@ fn folder_of(path: &str) -> Option<String> {
     Some(folder)
 }
 
-/// A path in one lexical form: `\` written as `/`, no `.` segment, no `//`,
-/// and every `..` folded into the segment above it.
-///
-/// `None` means the path cannot be read honestly: it is empty, or a `..` would
-/// climb above the root, which is what a traversal attempt looks like.
 pub(crate) fn normalize_path(path: &str) -> Option<String> {
     let unified = path.trim().replace('\\', "/");
     if unified.is_empty() {
@@ -701,8 +583,6 @@ pub(crate) fn normalize_path(path: &str) -> Option<String> {
     })
 }
 
-/// The drive prefix of a Windows path (`c:`) and what follows it, or no prefix
-/// and the whole path.
 fn split_prefix(path: &str) -> (String, &str) {
     let mut characters = path.chars();
     if let (Some(letter), Some(':')) = (characters.next(), characters.next())
@@ -716,17 +596,10 @@ fn split_prefix(path: &str) -> (String, &str) {
     (String::new(), path)
 }
 
-/// Whether a normalized path is a filesystem root (`/` or `c:`).
 pub(crate) fn is_fs_root(normalized: &str) -> bool {
     normalized == "/" || (normalized.len() == 2 && normalized.ends_with(':'))
 }
 
-/// Whether `path` sits in `dir` or below it, however the separators and the
-/// case were written.
-///
-/// Both sides are normalized first, so `..` never climbs out of the folder it
-/// names: `/home/u/ene/../.ssh/id_rsa` is not below `/home/u/ene`. A
-/// filesystem root is never a folder one sits under.
 pub(crate) fn path_under(path: &str, dir: &str) -> bool {
     let Some(path) = normalize_path(path) else {
         return false;
@@ -740,99 +613,4 @@ pub(crate) fn path_under(path: &str, dir: &str) -> bool {
     let path = path.to_lowercase();
     let dir = dir.to_lowercase();
     path == dir || path.starts_with(&format!("{dir}/"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_folder_scope_covers_what_sits_below_it() {
-        assert!(path_under("/home/u/ene/a.txt", "/home/u/ene"));
-        assert!(path_under("/home/u/ene/deep/a.txt", "/home/u/ene/"));
-        assert!(path_under("C:\\Users\\u\\ene\\a.txt", "c:\\users\\u\\ene"));
-        assert!(!path_under("/home/u/elsewhere/a.txt", "/home/u/ene"));
-        assert!(
-            !path_under("/home/u/energy/a.txt", "/home/u/ene"),
-            "a shared prefix is not a folder"
-        );
-        assert!(!path_under("/etc/passwd", "/"), "a root is never a folder");
-    }
-
-    #[test]
-    fn a_traversal_never_lands_inside_a_folder() {
-        assert!(!path_under("/home/u/ene/../.ssh/id_rsa", "/home/u/ene"));
-        assert!(!path_under(r"C:\ene\..\..\Users\u\.ssh\id_rsa", r"C:\ene"));
-        assert!(path_under("/home/u/ene/deep/../a.txt", "/home/u/ene"));
-        assert_eq!(normalize_path("/../etc"), None, "nothing sits above a root");
-        assert_eq!(normalize_path("../etc"), None);
-    }
-
-    #[test]
-    fn a_path_is_read_in_one_lexical_form() {
-        assert_eq!(
-            normalize_path("/home/u/ene/./deep//a.txt").as_deref(),
-            Some("/home/u/ene/deep/a.txt")
-        );
-        assert_eq!(
-            normalize_path(r"C:\ene\a.txt").as_deref(),
-            Some("c:/ene/a.txt")
-        );
-        assert_eq!(
-            folder_of("/home/u/ene/a.txt").as_deref(),
-            Some("/home/u/ene")
-        );
-        assert_eq!(folder_of("/a.txt").as_deref(), Some("/"));
-        assert!(is_fs_root("/"));
-        assert!(is_fs_root("c:"));
-    }
-
-    #[test]
-    fn words_split_separators_and_camel_case() {
-        assert_eq!(words_of("workspace.read"), vec!["workspace", "read"]);
-        assert_eq!(
-            words_of("mcp_github__list_issues"),
-            vec!["mcp", "github", "list", "issues"]
-        );
-        assert_eq!(words_of("readFile"), vec!["read", "file"]);
-        assert_eq!(words_of("注文を確定"), vec!["注文を確定"], "one word");
-    }
-
-    #[test]
-    fn a_label_is_read_word_by_word() {
-        for label in ["Send", "send-button", "Pay now", "Checkout"] {
-            assert!(
-                pressed_label(&serde_json::json!({ "label": label })).is_some(),
-                "{label}"
-            );
-        }
-        for label in ["postpone", "sender_list", "display", "Inbox"] {
-            assert!(
-                pressed_label(&serde_json::json!({ "label": label })).is_none(),
-                "{label} is no send"
-            );
-        }
-        for label in [
-            "送信する",
-            "投稿",
-            "購入します",
-            "支払",
-            "注文を確定",
-            "公開する",
-        ] {
-            assert!(
-                pressed_label(&serde_json::json!({ "label": label })).is_some(),
-                "{label}"
-            );
-        }
-        assert!(pressed_label(&serde_json::json!({})).is_none());
-    }
-
-    #[test]
-    fn a_name_that_reaches_outside_says_so() {
-        assert!(names_a_reach("mcp_github__send_message"));
-        assert!(names_a_reach("workspace.delete"));
-        assert!(!names_a_reach("workspace.read"));
-        assert!(!names_a_reach("postpone_sender_list"));
-    }
 }

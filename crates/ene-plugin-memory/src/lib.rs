@@ -1,27 +1,16 @@
 #![forbid(unsafe_code)]
 
-//! Standard built-in memory Host plugin (`ene.memory`).
+//! Standard built-in memory Host plugin (`ene.memory`): a companion's `Growth`,
+//! two premise memos, `Mind`, episodic memories, `SKILL.md` documents and the
+//! work-session `context_memory`, all on the [`HostContext`] the host hands it.
 //!
-//! One crate holds a companion's long-term knowledge: `Growth`, the two user
-//! premise memos, `Mind`, episodic memories, `SKILL.md` documents and the
-//! work-session `context_memory`. It runs in-process as a [`HostPlugin`] on the
-//! [`HostContext`] the host hands it — its own namespaced KV and hybrid search
-//! index, the model slots it declares, and its own data directory — and depends
-//! on neither the kernel nor `ene-store`.
-//!
-//! - `before_turn` keeps `Growth` and the premise memos in the cached
-//!   `static_prefix` and puts `Mind` and the recalled memories in the per-turn
-//!   `dynamic_tail` ([`recall`]). A premise edited mid-conversation is carried
-//!   in the tail until the next compaction rebuilds the prefix, so the prompt
-//!   prefix cache survives.
-//! - `on_compact` extracts memories, `Mind` and premise memos in parallel with
-//!   the core summary, one chunk of the range at a time, and runs Slow
-//!   Reflection now and then ([`compact`]).
-//! - `SKILL.md` documents live on disk, split between the conversation-scoped
-//!   ones a companion learns and the ones the person saved ([`skills`]).
-//! - `memory.v1` and `skill.v1` give the settings screen its typed pages, and
-//!   the `memory`, `skill_manage` and `context_memory` tools give the companion
-//!   its own ([`actions`], [`storage`]).
+//! `before_turn` keeps `Growth` and the premise memos in the cached
+//! `static_prefix` and puts `Mind` and the recalled memories in the per-turn
+//! `dynamic_tail` ([`recall`]); a premise edited mid-conversation rides the tail
+//! until a compaction rebuilds the prefix. `on_compact` thinks first and writes
+//! once ([`compact`]). `SKILL.md` documents live on disk ([`skills`]), and
+//! `memory.v1` / `skill.v1` together with the `memory`, `skill_manage` and
+//! `context_memory` tools are the one way in ([`actions`], [`storage`]).
 
 mod actions;
 mod compact;
@@ -30,7 +19,6 @@ mod skills;
 mod storage;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use ene_domain::id::{CompanionId, PluginId};
 use ene_domain::settings::{SettingChoice, SettingField, SettingType};
@@ -46,6 +34,8 @@ use ene_plugin_abi::host::{
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
+
+use crate::storage::Premise;
 
 /// The plugin id every host, route and `plugin.json` names this plugin by.
 pub const PLUGIN_ID: &str = "ene.memory";
@@ -133,108 +123,94 @@ impl Default for Settings {
 impl Settings {
     /// The settings the host saved, each field falling back to its default.
     fn from_map(saved: &Map<String, Value>) -> Self {
-        let default = Self::default();
-        let recall_limit = saved
-            .get(SETTING_RECALL_LIMIT)
-            .and_then(Value::as_u64)
-            .map_or(default.recall_limit, |limit| limit.clamp(1, 50) as usize);
-        let slow_reflection_interval = saved
-            .get(SETTING_SLOW_REFLECTION_INTERVAL)
-            .and_then(Value::as_u64)
-            .map_or(default.slow_reflection_interval, |interval| {
-                interval.min(1_000)
-            });
-        let slow_reflection_days = saved
-            .get(SETTING_SLOW_REFLECTION_DAYS)
-            .and_then(Value::as_u64)
-            .map_or(default.slow_reflection_days, |days| days.min(365));
+        let number = |key: &str, default: u64, most: u64| {
+            saved
+                .get(key)
+                .and_then(Value::as_u64)
+                .map_or(default, |value| value.min(most))
+        };
         Self {
             shared_policy: SharedPolicy::from_setting(saved.get(SETTING_SHARED_POLICY)),
-            recall_limit,
-            slow_reflection_interval,
-            slow_reflection_days,
+            recall_limit: number(SETTING_RECALL_LIMIT, DEFAULT_RECALL_LIMIT as u64, 50).clamp(1, 50)
+                as usize,
+            slow_reflection_interval: number(
+                SETTING_SLOW_REFLECTION_INTERVAL,
+                DEFAULT_SLOW_REFLECTION_INTERVAL,
+                1_000,
+            ),
+            slow_reflection_days: number(
+                SETTING_SLOW_REFLECTION_DAYS,
+                DEFAULT_SLOW_REFLECTION_DAYS,
+                365,
+            ),
         }
     }
 }
 
 /// What one companion's prompt snapshot remembers between turns.
 ///
-/// `loaded` says the snapshot was read at least once, so a companion with no
-/// `Growth` and no premise memo is not re-read on every turn. The two premise
-/// edits are kept apart, so correcting the shared memo and then the companion
-/// memo both ride in the tail until the next compaction. `injected_ids`
-/// accumulates across turns instead of being overwritten, so a memory recalled
-/// two turns ago stays eligible for `used_memory_ids` until a compaction settles
-/// it.
+/// `prefix` is `None` until the cached head is read. The premise edits that head
+/// has not picked up yet are kept per memo, so correcting the shared memo and
+/// then the companion memo both ride in the tail. `injected` accumulates across
+/// turns instead of being overwritten, so a memory recalled two turns ago stays
+/// eligible for `used_memory_ids` until a compaction settles it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CompanionState {
-    loaded: bool,
-    static_prefix: Option<String>,
-    pending_shared_delta: Option<String>,
-    pending_companion_delta: Option<String>,
-    injected_ids: VecDeque<String>,
+    prefix: Option<Option<String>>,
+    pending: BTreeMap<Premise, String>,
+    injected: VecDeque<String>,
 }
 
 impl CompanionState {
     /// The cached head, when it has been read already.
     pub(crate) fn prefix(&self) -> Option<Option<String>> {
-        self.loaded.then(|| self.static_prefix.clone())
+        self.prefix.clone()
     }
 
     /// Remembers the head read from the store.
-    pub(crate) fn store_prefix(&mut self, prefix: Option<String>) {
-        self.loaded = true;
-        self.static_prefix = prefix;
+    pub(crate) fn store_prefix(&mut self, head: Option<String>) {
+        self.prefix = Some(head);
     }
 
-    /// The premise edits the cached head has not picked up yet, shared memo
-    /// first, each already a line of the tail.
-    pub(crate) fn pending_deltas(&self) -> Vec<String> {
-        [
-            self.pending_shared_delta.clone(),
-            self.pending_companion_delta.clone(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
+    /// The premise edits the cached head has not picked up yet, each already a
+    /// line of the tail.
+    pub(crate) fn pending_lines(&self) -> Vec<String> {
+        self.pending
+            .iter()
+            .map(|(premise, text)| pending_line(premise.label(), text))
+            .collect()
     }
 
-    /// Records the edit of the shared premise memo the next tail carries.
-    pub(crate) fn set_pending_shared(&mut self, delta: Option<String>) {
-        self.pending_shared_delta = delta;
+    /// Records the edit of one premise memo the next tail carries.
+    pub(crate) fn set_pending(&mut self, premise: Premise, text: &str) {
+        self.pending.insert(premise, text.to_owned());
     }
 
-    /// Records the edit of this companion's own premise memo.
-    pub(crate) fn set_pending_companion(&mut self, delta: Option<String>) {
-        self.pending_companion_delta = delta;
-    }
-
-    /// Drops both carried premise edits, which a rebuilt head now holds.
-    pub(crate) fn clear_pending_deltas(&mut self) {
-        self.pending_shared_delta = None;
-        self.pending_companion_delta = None;
+    /// Drops the carried premise edits, which a rebuilt head now holds.
+    pub(crate) fn clear_pending(&mut self) {
+        self.pending.clear();
     }
 
     /// The memory ids injected since the last compaction of this companion.
     pub(crate) fn injected(&self) -> BTreeSet<String> {
-        self.injected_ids.iter().cloned().collect()
+        self.injected.iter().cloned().collect()
     }
 
     /// Remembers the memories this turn was shown, keeping the newest ones.
     pub(crate) fn add_injected(&mut self, ids: impl IntoIterator<Item = String>) {
         for id in ids {
-            if !self.injected_ids.contains(&id) {
-                self.injected_ids.push_back(id);
+            if !self.injected.contains(&id) {
+                self.injected.push_back(id);
             }
         }
-        while self.injected_ids.len() > MAX_INJECTED_IDS {
-            self.injected_ids.pop_front();
+        while self.injected.len() > MAX_INJECTED_IDS {
+            self.injected.pop_front();
         }
     }
 
     /// Forgets the ids a compaction settled, keeping any newer turn's own.
     pub(crate) fn clear_injected(&mut self, settled: &BTreeSet<String>) {
-        self.injected_ids.retain(|id| !settled.contains(id));
+        self.injected.retain(|id| !settled.contains(id));
     }
 }
 
@@ -255,26 +231,16 @@ struct PluginState {
 #[derive(Debug, Default)]
 pub struct MemoryPlugin {
     state: Mutex<PluginState>,
-    /// How many times this plugin's own records were erased. A background hook
-    /// that read them before the erase compares this value before writing
-    /// anything back, so an in-flight compaction cannot resurrect erased data.
-    erase_epoch: AtomicU64,
+    /// How many times this plugin's own records were erased. An erase and a
+    /// compaction's writes each hold it to the end, so a compaction that read
+    /// the records before an erase never writes any of them back.
+    pub(crate) erasures: tokio::sync::Mutex<u64>,
 }
 
 impl MemoryPlugin {
     /// A plugin with no host context yet and the default settings.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// How many erases this plugin has answered.
-    pub(crate) fn erase_epoch(&self) -> u64 {
-        self.erase_epoch.load(Ordering::SeqCst)
-    }
-
-    /// Records that the records a background hook may still hold are gone.
-    pub(crate) fn mark_erased(&self) {
-        self.erase_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The host callback surface this plugin was started with.
@@ -312,6 +278,19 @@ impl MemoryPlugin {
         let mut state = self.state.lock();
         for companion in state.companions.values_mut() {
             change(companion);
+        }
+    }
+
+    /// Carries a premise memo's new text in every prompt's tail until that
+    /// companion's own compaction rebuilds the head from the record.
+    pub(crate) fn carry_premise(&self, premise: &Premise, text: &str) {
+        match premise {
+            Premise::Shared => {
+                self.update_every_companion(|state| state.set_pending(Premise::Shared, text));
+            }
+            Premise::Companion(companion) => self.update_companion(companion, |state| {
+                state.set_pending(premise.clone(), text);
+            }),
         }
     }
 
@@ -421,17 +400,7 @@ fn label(ja: &str, en: &str) -> LocalizedText {
 
 /// The settings the settings screen renders, each with its default.
 fn setting_fields() -> Vec<SettingField> {
-    vec![
-        shared_policy_field(),
-        recall_limit_field(),
-        slow_reflection_interval_field(),
-        slow_reflection_days_field(),
-    ]
-}
-
-/// How far companions on one host share their memories.
-fn shared_policy_field() -> SettingField {
-    SettingField::new(
+    let policy = SettingField::new(
         SETTING_SHARED_POLICY,
         SettingType::Choice,
         label("共有の基準", "Sharing"),
@@ -466,12 +435,8 @@ fn shared_policy_field() -> SettingField {
             )),
         },
     ])
-    .with_default(json!("objective_facts"))
-}
-
-/// How many memories one turn recalls.
-fn recall_limit_field() -> SettingField {
-    SettingField::new(
+    .with_default(json!("objective_facts"));
+    let recall_limit = SettingField::new(
         SETTING_RECALL_LIMIT,
         SettingType::Number,
         label("一度に思い出す数", "Memories per turn"),
@@ -480,12 +445,8 @@ fn recall_limit_field() -> SettingField {
         "ひとつの返事で、話題に合う思い出をいくつまで自然に思い出すか。",
         "How many fitting memories one answer brings back.",
     ))
-    .with_default(json!(DEFAULT_RECALL_LIMIT))
-}
-
-/// How many compactions pass between Slow Reflections.
-fn slow_reflection_interval_field() -> SettingField {
-    SettingField::new(
+    .with_default(json!(DEFAULT_RECALL_LIMIT));
+    let interval = SettingField::new(
         SETTING_SLOW_REFLECTION_INTERVAL,
         SettingType::Number,
         label("長期熟成の間隔（整理の回数）", "Slow reflection (compactions)"),
@@ -494,12 +455,8 @@ fn slow_reflection_interval_field() -> SettingField {
         "会話の整理を何回行うごとに、繰り返された傾向を長期熟成で書き留めるか。0 で回数では行いません。",
         "After how many compactions repeated tendencies are distilled. 0 never runs it by count.",
     ))
-    .with_default(json!(DEFAULT_SLOW_REFLECTION_INTERVAL))
-}
-
-/// How many days pass between Slow Reflections.
-fn slow_reflection_days_field() -> SettingField {
-    SettingField::new(
+    .with_default(json!(DEFAULT_SLOW_REFLECTION_INTERVAL));
+    let days = SettingField::new(
         SETTING_SLOW_REFLECTION_DAYS,
         SettingType::Number,
         label("長期熟成の間隔（日数）", "Slow reflection (days)"),
@@ -508,7 +465,8 @@ fn slow_reflection_days_field() -> SettingField {
         "最後に長期熟成が済んでから何日たったら、次を行うか。0 で日数では行いません。",
         "After how many days since the last slow reflection it runs again. 0 never runs it by days.",
     ))
-    .with_default(json!(DEFAULT_SLOW_REFLECTION_DAYS))
+    .with_default(json!(DEFAULT_SLOW_REFLECTION_DAYS));
+    vec![policy, recall_limit, interval, days]
 }
 
 /// The two model uses the plugin declares.
@@ -557,6 +515,13 @@ fn action_sets() -> BTreeMap<String, Vec<String>> {
 /// character chunk on a local model take far longer than a dialogue turn, and a
 /// hook cancelled at its limit leaves the host offering the same chunk for ever.
 fn hook_subscriptions() -> Vec<HookSubscription> {
+    let subscription = |event: HookEvent, timeout_ms: u32| HookSubscription {
+        event,
+        kinds: Vec::new(),
+        critical: false,
+        priority: 100,
+        timeout_ms,
+    };
     vec![
         subscription(HookEvent::BeforeTurn, 5_000),
         subscription(HookEvent::OnCompact, 180_000),
@@ -565,32 +530,14 @@ fn hook_subscriptions() -> Vec<HookSubscription> {
     ]
 }
 
-/// One advisory hook subscription with a `timeout_ms`.
-fn subscription(event: HookEvent, timeout_ms: u32) -> HookSubscription {
-    HookSubscription {
-        event,
-        kinds: Vec::new(),
-        critical: false,
-        priority: 100,
-        timeout_ms,
-    }
-}
-
 /// The tools the plugin offers: one pinned to the head, two to the hands.
 fn tools() -> Vec<ToolDef> {
-    vec![memory_tool(), skill_manage_tool(), context_memory_tool()]
-}
-
-/// The dialogue head's memory tool. It acts for the calling companion only,
-/// never for the one its arguments name.
-fn memory_tool() -> ToolDef {
-    ToolDef {
-        name: "memory".to_owned(),
-        title: label("記憶", "Memory"),
-        description: "覚えておいてほしいこと、思い出したいこと、呼び方などの前提の訂正、\
-                      大切さの変更を、この場でそのまま反映します。"
-            .to_owned(),
-        input_schema: json!({
+    let mut memory = tool(
+        "memory",
+        label("記憶", "Memory"),
+        "覚えておいてほしいこと、思い出したいこと、呼び方などの前提の訂正、\
+         大切さの変更を、この場でそのまま反映します。",
+        json!({
             "type": "object",
             "properties": {
                 "action": {
@@ -617,78 +564,75 @@ fn memory_tool() -> ToolDef {
             },
             "required": ["action"]
         }),
-        exposure: ToolExposure::HeadPinned,
-        risk: Risk::Mutating,
-        annotations: None,
-        command: false,
-        external_io: false,
-        timeout_ms: Some(3_000),
-        subjects: Vec::new(),
-        immediate: true,
-    }
-}
-
-/// The hands' `SKILL.md` tool.
-fn skill_manage_tool() -> ToolDef {
-    ToolDef {
-        name: "skill_manage".to_owned(),
-        title: label("スキルの手順書", "Skill notes"),
-        description: "何度も使える手順や作業先に固有の前提を、`SKILL.md` として残します。\
-                      頭の会話には自動で入らないので、作業で得た知識だけを置けます。"
-            .to_owned(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["create", "patch", "delete", "read"],
-                    "description": "create は新規作成、patch は差分更新、delete は削除、read は本文の読み出し。"
+        ToolExposure::HeadPinned,
+    );
+    memory.timeout_ms = Some(3_000);
+    memory.immediate = true;
+    vec![
+        memory,
+        tool(
+            "skill_manage",
+            label("スキルの手順書", "Skill notes"),
+            "何度も使える手順や作業先に固有の前提を、`SKILL.md` として残します。\
+             頭の会話には自動で入らないので、作業で得た知識だけを置けます。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create", "patch", "delete", "read"],
+                        "description": "create は新規作成、patch は差分更新、delete は削除、read は本文の読み出し。"
+                    },
+                    "name": { "type": "string", "description": "手順書の名前（英数字と `-` `_`）。" },
+                    "description": { "type": "string", "description": "一覧に出す一行の概要。" },
+                    "context": { "type": "string", "description": "作業先や `Node` に紐づける場合の名前。" },
+                    "body": { "type": "string", "description": "手順書の本文（Markdown）。" },
+                    "old_text": { "type": "string", "description": "patch で置き換える今の文。" },
+                    "new_text": { "type": "string", "description": "patch で置き換えたあとの文。" }
                 },
-                "name": { "type": "string", "description": "手順書の名前（英数字と `-` `_`）。" },
-                "description": { "type": "string", "description": "一覧に出す一行の概要。" },
-                "context": { "type": "string", "description": "作業先や `Node` に紐づける場合の名前。" },
-                "body": { "type": "string", "description": "手順書の本文（Markdown）。" },
-                "old_text": { "type": "string", "description": "patch で置き換える今の文。" },
-                "new_text": { "type": "string", "description": "patch で置き換えたあとの文。" }
-            },
-            "required": ["action", "name"]
-        }),
-        exposure: ToolExposure::Work,
-        risk: Risk::Mutating,
-        annotations: None,
-        command: false,
-        external_io: false,
-        timeout_ms: None,
-        subjects: Vec::new(),
-        immediate: false,
-    }
-}
-
-/// The hands' environment memo tool.
-fn context_memory_tool() -> ToolDef {
-    ToolDef {
-        name: "context_memory".to_owned(),
-        title: label("作業先の環境メモ", "Work context notes"),
-        description:
+                "required": ["action", "name"]
+            }),
+            ToolExposure::Work,
+        ),
+        tool(
+            "context_memory",
+            label("作業先の環境メモ", "Work context notes"),
             "作業フォルダーや `Node` に固有の前提を、約 2,000 文字の範囲で整理して残します。\
-                      頭の会話には混ざりません。"
-                .to_owned(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["get", "add", "replace", "remove"],
-                    "description": "get は読み出し、add は追記、replace は置き換え、remove は削除。"
+             頭の会話には混ざりません。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["get", "add", "replace", "remove"],
+                        "description": "get は読み出し、add は追記、replace は置き換え、remove は削除。"
+                    },
+                    "scope": { "type": "string", "description": "作業先の名前。省略すると既定の枠。" },
+                    "text": { "type": "string", "description": "add で追記する文。" },
+                    "old_text": { "type": "string", "description": "replace と remove で対象にする今の文。" },
+                    "new_text": { "type": "string", "description": "replace で置き換えたあとの文。" }
                 },
-                "scope": { "type": "string", "description": "作業先の名前。省略すると既定の枠。" },
-                "text": { "type": "string", "description": "add で追記する文。" },
-                "old_text": { "type": "string", "description": "replace と remove で対象にする今の文。" },
-                "new_text": { "type": "string", "description": "replace で置き換えたあとの文。" }
-            },
-            "required": ["action"]
-        }),
-        exposure: ToolExposure::Work,
+                "required": ["action"]
+            }),
+            ToolExposure::Work,
+        ),
+    ]
+}
+
+/// One mutating tool definition, exposed to the side of the prompt it belongs to.
+fn tool(
+    name: &str,
+    title: LocalizedText,
+    description: &str,
+    input_schema: Value,
+    exposure: ToolExposure,
+) -> ToolDef {
+    ToolDef {
+        name: name.to_owned(),
+        title,
+        description: description.to_owned(),
+        input_schema,
+        exposure,
         risk: Risk::Mutating,
         annotations: None,
         command: false,

@@ -1,8 +1,6 @@
 //! Provider connections, model assignments, the pure slot resolver, and the
 //! four-modality router that calls the provider plugin a connection names.
-//!
-//! Assignments and connections are stored as `records` rows, so the store
-//! stays a pure database and every rule about a slot lives here.
+//! Everything is stored as `records` rows, so every rule about a slot lives here.
 
 use crate::{
     clock::{now_iso8601, today},
@@ -26,12 +24,7 @@ use ene_plugin_abi::{
         blob_reference_id, image_media_type,
     },
 };
-use ene_store::{
-    CoreStore,
-    credentials::SecretStore,
-    records::RecordReplacement,
-    usage::{UsageIncrement, UsageRow},
-};
+use ene_store::{CoreStore, credentials::SecretStore, records::RecordReplacement, usage::UsageRow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -63,11 +56,9 @@ pub fn host_companion() -> CompanionId {
     CompanionId::from("host")
 }
 
-/// The host's blob store as the kernel needs it: reading a reference, and
-/// keeping alive the blobs a companion's dialogue still names past their TTL.
-///
-/// Only [`Kernel`](crate::Kernel) holds one of these; plugins are handed the
-/// read-only [`BlobReader`] side.
+/// The host's blob store as the kernel needs it: reading a reference, and keeping
+/// the blobs a companion's dialogue still names past their TTL. Plugins are
+/// handed the read-only [`BlobReader`] side instead.
 pub trait BlobKeeper: BlobReader {
     /// Replaces the blobs kept for one companion: the set is exactly
     /// `blob_ids`, so calling it twice with the same set changes nothing.
@@ -218,9 +209,6 @@ pub fn resolve_model_candidates(
     catalog: &ModelCatalog<'_>,
     request: &SlotRequest<'_>,
 ) -> KernelResult<Vec<ResolvedModel>> {
-    if request.slot.trim().is_empty() {
-        return Err(KernelError::invalid("slot", "a slot name is required"));
-    }
     let mut resolved = Vec::new();
     let mut seen: BTreeSet<(ConnectionId, String)> = BTreeSet::new();
     for slot in slot_chain(catalog.slots, request.slot, request.modality) {
@@ -340,29 +328,11 @@ fn slot_chain(slots: &[ModelSlotDecl], slot: &str, modality: Modality) -> Vec<St
             .iter()
             .find(|declaration| declaration.id == id)
             .and_then(|declaration| declaration.fallback.clone());
-        let built_in = (modality == Modality::Language)
-            .then(|| built_in_fallback(&id))
-            .flatten()
-            .map(str::to_owned);
-        let next = declared
-            .or(built_in)
-            .or_else(|| (id != default).then(|| default.to_owned()));
+        let next = declared.or_else(|| (id != default).then(|| default.to_owned()));
         chain.push(id);
         current = next;
     }
     chain
-}
-
-/// The fallback each core and plugin slot is documented to follow.
-fn built_in_fallback(slot: &str) -> Option<&'static str> {
-    match slot {
-        SLOT_DECISION => Some(SLOT_LANGUAGE),
-        SLOT_SUMMARY | "memory.reflection" => Some(SLOT_LANGUAGE),
-        "approval.decision" | "attention.triage" => Some(SLOT_DECISION),
-        "work.light" | "work.deep" => Some("work.standard"),
-        "work.standard" => Some(SLOT_LANGUAGE),
-        _ => None,
-    }
 }
 
 /// What one call consumed, for the daily usage counters.
@@ -589,11 +559,9 @@ impl ModelRouter {
         Ok(self.language_with(call, cancel).await?.1)
     }
 
-    /// One language call, answering the connection and model that served it so
-    /// the caller can record which provider produced the reply.
-    ///
-    /// When the request carries images and a candidate fails with
-    /// `UnsupportedInput`, the next candidate in the fallback chain is tried.
+    /// One language call, answering the connection and model that served it. When
+    /// the request carries images and a candidate fails with `UnsupportedInput`,
+    /// the next candidate in the fallback chain is tried.
     pub async fn language_with(
         &self,
         call: LanguageCall<'_>,
@@ -616,7 +584,7 @@ impl ModelRouter {
         let last_index = candidates.len().saturating_sub(1);
         let _yielding = self.gate.enter(call.priority).await;
         for (index, resolved) in candidates.into_iter().enumerate() {
-            let plugin = self.provider(&resolved.connection.adapter, Modality::Language)?;
+            let plugin = self.provider(&resolved.connection.adapter, Some(Modality::Language))?;
             let provider = provider_of(&plugin, &resolved.connection.adapter)?;
             let connection = self.connection_config(&resolved.connection).await;
             let request = LanguageRequest {
@@ -679,39 +647,35 @@ impl ModelRouter {
         call: EmbeddingCall<'_>,
         cancel: &CancellationToken,
     ) -> KernelResult<EmbeddingResponse> {
-        let resolved = self
-            .resolve(&SlotRequest {
-                slot: call.slot,
-                companion_id: call.companion_id,
-                modality: Modality::Embedding,
-                local_only: call.local_only,
-                requires_images: false,
-            })
-            .await?;
-        let plugin = self.provider(&resolved.connection.adapter, Modality::Embedding)?;
-        let provider = provider_of(&plugin, &resolved.connection.adapter)?;
-        let connection = self.connection_config(&resolved.connection).await;
+        let slot = SlotRequest {
+            slot: call.slot,
+            companion_id: call.companion_id,
+            modality: Modality::Embedding,
+            local_only: call.local_only,
+            requires_images: false,
+        };
+        let serving = self.serving(&slot).await?;
+        let model = if call.model.is_empty() {
+            serving.resolved.model_id.clone()
+        } else {
+            call.model.to_owned()
+        };
         let request = EmbeddingRequest {
-            model: if call.model.is_empty() {
-                resolved.model_id.clone()
-            } else {
-                call.model.to_owned()
-            },
+            model,
             input: call.input,
             purpose: call.purpose,
             priority: call.priority,
             local_only: call.local_only,
         };
-        let response = tokio::select! {
-            result = provider.embedding(&connection, request) => {
-                result.map_err(|error| refused(&resolved.connection.adapter, &error))?
-            }
-            () = cancel.cancelled() => {
-                return Err(KernelError::timeout("the embedding call was cancelled"));
-            }
-        };
+        let response = answer(
+            &serving,
+            "embedding",
+            cancel,
+            serving.provider()?.embedding(&serving.connection, request),
+        )
+        .await?;
         self.record(
-            &resolved,
+            &serving.resolved,
             call.companion_id,
             Counts::from_tokens(response.usage.as_ref()),
         )
@@ -727,31 +691,26 @@ impl ModelRouter {
         request: SttRequest,
         cancel: &CancellationToken,
     ) -> KernelResult<SttResponse> {
-        let resolved = self
-            .resolve(&SlotRequest {
-                slot,
-                companion_id,
-                modality: Modality::Stt,
-                local_only: false,
-                requires_images: false,
-            })
-            .await?;
-        let plugin = self.provider(&resolved.connection.adapter, Modality::Stt)?;
-        let provider = provider_of(&plugin, &resolved.connection.adapter)?;
-        let connection = self.connection_config(&resolved.connection).await;
-        let response = tokio::select! {
-            result = provider.stt(&connection, request) => {
-                result.map_err(|error| refused(&resolved.connection.adapter, &error))?
-            }
-            () = cancel.cancelled() => {
-                return Err(KernelError::timeout("the speech-to-text call was cancelled"));
-            }
+        let slot = SlotRequest {
+            slot,
+            companion_id,
+            modality: Modality::Stt,
+            local_only: false,
+            requires_images: false,
         };
+        let serving = self.serving(&slot).await?;
+        let response = answer(
+            &serving,
+            "speech-to-text",
+            cancel,
+            serving.provider()?.stt(&serving.connection, request),
+        )
+        .await?;
         let counts = Counts {
             audio_seconds: response.duration_seconds,
             ..Counts::default()
         };
-        self.record(&resolved, companion_id, counts).await;
+        self.record(&serving.resolved, companion_id, counts).await;
         Ok(response)
     }
 
@@ -763,40 +722,33 @@ impl ModelRouter {
         request: TtsRequest,
         cancel: &CancellationToken,
     ) -> KernelResult<TtsResponse> {
-        let resolved = self
-            .resolve(&SlotRequest {
-                slot,
-                companion_id,
-                modality: Modality::Tts,
-                local_only: false,
-                requires_images: false,
-            })
-            .await?;
-        let plugin = self.provider(&resolved.connection.adapter, Modality::Tts)?;
-        let provider = provider_of(&plugin, &resolved.connection.adapter)?;
-        let connection = self.connection_config(&resolved.connection).await;
-        let response = tokio::select! {
-            result = provider.tts(&connection, request) => {
-                result.map_err(|error| refused(&resolved.connection.adapter, &error))?
-            }
-            () = cancel.cancelled() => {
-                return Err(KernelError::timeout("the text-to-speech call was cancelled"));
-            }
+        let slot = SlotRequest {
+            slot,
+            companion_id,
+            modality: Modality::Tts,
+            local_only: false,
+            requires_images: false,
         };
+        let serving = self.serving(&slot).await?;
+        let response = answer(
+            &serving,
+            "text-to-speech",
+            cancel,
+            serving.provider()?.tts(&serving.connection, request),
+        )
+        .await?;
         let counts = Counts {
             tts_characters: response.characters,
             ..Counts::default()
         };
-        self.record(&resolved, companion_id, counts).await;
+        self.record(&serving.resolved, companion_id, counts).await;
         Ok(response)
     }
 
     /// Replaces every blob reference in `messages` with the bytes the provider
     /// reads, and a reference whose blob is gone with the text that says so: a
-    /// provider never sees a reference, and a lost image does not cost the call.
-    ///
-    /// Each blob is read once however many parts name it. Nothing here logs a
-    /// blob id beside what the message says.
+    /// lost image does not cost the call. Each blob is read once however many
+    /// parts name it.
     async fn with_image_bytes(&self, messages: &mut [Message]) {
         let mut read: BTreeMap<BlobId, Option<BlobData>> = BTreeMap::new();
         for message in messages.iter_mut() {
@@ -840,7 +792,7 @@ impl ModelRouter {
         let connection = self.connection(connection_id).await?;
         let plugin = self
             .plugins
-            .provider_for(&connection.adapter)
+            .provider(&connection.adapter, None)
             .ok_or_else(|| missing_provider(&connection.adapter))?;
         let provider = provider_of(&plugin, &connection.adapter)?;
         let config = self.connection_config(&connection).await;
@@ -855,7 +807,7 @@ impl ModelRouter {
         let connection = self.connection(connection_id).await?;
         let plugin = self
             .plugins
-            .provider_for(&connection.adapter)
+            .provider(&connection.adapter, None)
             .ok_or_else(|| missing_provider(&connection.adapter))?;
         let provider = provider_of(&plugin, &connection.adapter)?;
         let config = self.connection_config(&connection).await;
@@ -897,10 +849,27 @@ impl ModelRouter {
         }
     }
 
-    fn provider(&self, adapter: &str, modality: Modality) -> KernelResult<Arc<dyn HostPlugin>> {
+    fn provider(
+        &self,
+        adapter: &str,
+        modality: Option<Modality>,
+    ) -> KernelResult<Arc<dyn HostPlugin>> {
         self.plugins
             .provider(adapter, modality)
             .ok_or_else(|| missing_provider(adapter))
+    }
+
+    /// The model one slot resolves to now, with the plugin and the
+    /// configuration that serve it.
+    async fn serving(&self, slot: &SlotRequest<'_>) -> KernelResult<Serving> {
+        let resolved = self.resolve(slot).await?;
+        let plugin = self.provider(&resolved.connection.adapter, Some(slot.modality))?;
+        let connection = self.connection_config(&resolved.connection).await;
+        Ok(Serving {
+            resolved,
+            plugin,
+            connection,
+        })
     }
 
     async fn record(
@@ -909,7 +878,7 @@ impl ModelRouter {
         companion_id: Option<&CompanionId>,
         counts: Counts,
     ) {
-        let increment = UsageIncrement {
+        let increment = UsageRow {
             day: today(),
             slot: resolved.slot.clone(),
             companion_id: companion_id.cloned().unwrap_or_else(host_companion),
@@ -936,11 +905,37 @@ impl ModelRouter {
 /// What the model is told in place of an image the host no longer holds.
 const EXPIRED_IMAGE: &str = "（画像は期限切れのため、もう見られません）";
 
-/// The output ceiling of one reply when the caller names none: a quarter of
-/// the assignment's `context_length`, capped at 4096 tokens. A quarter keeps
-/// the answer well inside the window it must share with the prompt, and the
-/// cap keeps a huge window from turning into an unbounded reply. A missing or
-/// unusable `context_length` falls back to 32768.
+/// One resolved slot with the plugin and the configuration that serve it.
+struct Serving {
+    resolved: ResolvedModel,
+    plugin: Arc<dyn HostPlugin>,
+    connection: ProviderConnectionConfig,
+}
+
+impl Serving {
+    /// The provider contract of the serving plugin.
+    fn provider(&self) -> KernelResult<&dyn ModelProvider> {
+        provider_of(&self.plugin, &self.resolved.connection.adapter)
+    }
+}
+
+/// One provider call, refused with the typed reason the provider gave, or
+/// stopped with the turn.
+async fn answer<T>(
+    serving: &Serving,
+    what: &str,
+    cancel: &CancellationToken,
+    call: impl std::future::Future<Output = Result<T, ProviderError>>,
+) -> KernelResult<T> {
+    tokio::select! {
+        result = call => result.map_err(|error| refused(&serving.resolved.connection.adapter, &error)),
+        () = cancel.cancelled() => Err(KernelError::timeout(format!("the {what} call was cancelled"))),
+    }
+}
+
+/// The output ceiling of one reply when the caller names none: a quarter of the
+/// assignment's `context_length`, capped at 4096 tokens. A missing or unusable
+/// `context_length` falls back to 32768.
 fn reply_ceiling(settings: &Map<String, Value>) -> u32 {
     let context_length = match settings.get("context_length").and_then(Value::as_u64) {
         Some(length) if length >= 4 => length,
@@ -1039,11 +1034,9 @@ pub async fn list_connections(store: &CoreStore) -> KernelResult<Vec<StoredConne
         .collect())
 }
 
-/// Writes one connection, keeping its secret in the secret store.
-///
-/// `secret` is `None` to leave the saved key alone, `Some("")` to remove it and
-/// anything else to replace it: the person never sees the key again, so saving
-/// a name or an address must not cost them the key.
+/// Writes one connection, keeping its secret in the secret store. `secret` is
+/// `None` to leave the saved key alone, `Some("")` to remove it and anything else
+/// to replace it: saving a name or an address must not cost them the key.
 pub async fn put_connection(
     store: &CoreStore,
     secrets: &SecretStore,
@@ -1121,12 +1114,9 @@ pub async fn list_model_assignments(store: &CoreStore) -> KernelResult<Vec<Store
 }
 
 /// Replaces the assignments with exactly `assignments`, each paired with the
-/// revision it was edited from.
-///
-/// The whole set moves in one transaction, so one stale revision refuses the
-/// save as `changed_elsewhere` and changes nothing. A stored per-companion override is never named by
-/// this call — the settings route only ever saves host-wide slots — so it is
-/// kept rather than deleted as an edit the saver could not have seen.
+/// revision it was edited from. The whole set moves in one transaction, so one
+/// stale revision refuses the save and changes nothing. A stored per-companion
+/// override is never named by this call, so it is kept.
 pub async fn put_model_assignments(
     store: &CoreStore,
     assignments: &[(StoredModelAssignment, u64)],
@@ -1283,23 +1273,6 @@ mod tests {
     }
 
     #[test]
-    fn a_built_in_chain_is_followed_without_a_declaration() {
-        let connections = vec![connection("local", "local", None)];
-        let assignments = vec![assignment("language", "local", "small")];
-        for slot in [
-            "approval.decision",
-            "attention.triage",
-            SLOT_DECISION,
-            SLOT_SUMMARY,
-            "work.deep",
-        ] {
-            let resolved = resolve(&connections, &assignments, &[], slot, false)
-                .expect("every documented chain ends at language");
-            assert_eq!(resolved.slot, SLOT_LANGUAGE, "{slot}");
-        }
-    }
-
-    #[test]
     fn a_companion_override_wins_over_the_host_slot() {
         let connections = vec![
             connection("host", "openai", Some("https://api.example.com")),
@@ -1435,12 +1408,6 @@ mod tests {
         assert_eq!(overridden.key(), "language");
         overridden.companion_id = Some(CompanionId::from("ene"));
         assert_eq!(overridden.key(), "ene:language");
-    }
-
-    #[test]
-    fn an_empty_slot_name_is_refused() {
-        let error = resolve(&[], &[], &[], " ", false).expect_err("no slot");
-        assert_eq!(error.field.as_deref(), Some("slot"));
     }
 
     #[test]

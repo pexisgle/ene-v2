@@ -29,7 +29,6 @@ pub(crate) fn stimulus(companion_id: &CompanionId, quiet_for: Duration) -> Stimu
             "{minutes}分ほど、利用者とのあいだに何も言葉がありません。"
         )),
         attachments: Vec::new(),
-        watch_ids: Vec::new(),
         blob_ids: Vec::new(),
         local_only: false,
         expires_at: None,

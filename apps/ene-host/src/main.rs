@@ -4,11 +4,10 @@
 
 use clap::Parser;
 use ene_host::auth::AuthStore;
-use ene_host::cli::{ClientAction, Command, HostArgs, PairingAction};
+use ene_host::cli::{ClientAction, Command, HostArgs, PairingAction, split_list};
 use ene_host::{HostConfig, HostServer};
 use ene_store::CoreStore;
 use std::path::Path;
-use tracing_subscriber::{EnvFilter, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -37,9 +36,11 @@ async fn serve(
         runtime_dir: runtime_dir.clone(),
         secrets: args.secrets(&state_dir),
         assets_dir: args.assets(),
-        allowed_hosts: split(&args.allowed_hosts),
-        allowed_origins: split(&args.allowed_origins),
+        allowed_hosts: split_list(&args.allowed_hosts),
+        allowed_origins: split_list(&args.allowed_origins),
         extra_plugins: Vec::new(),
+        // A device that drops keeps its companion's place for half a minute, so
+        // a short network hiccup does not move the companion away.
         disconnect_grace: std::time::Duration::from_secs(30),
     };
     let host = HostServer::start(config).await?;
@@ -49,16 +50,12 @@ async fn serve(
         discovery = %runtime_dir.join("connection.json").display(),
         "ene-host is ready; the discovery file holds this device's token"
     );
-    shutdown_signal().await;
-    host.stop().await;
-    Ok(())
-}
-
-/// Waits for `ctrl_c`, which is how a foreground host is stopped.
-async fn shutdown_signal() {
+    // `ctrl_c` is how a foreground host is stopped.
     if let Err(error) = tokio::signal::ctrl_c().await {
         tracing::warn!(%error, "no shutdown signal could be awaited");
     }
+    host.stop().await;
+    Ok(())
 }
 
 /// Physically erases every conversation and reports what is left.
@@ -125,18 +122,10 @@ async fn clients(auth: &AuthStore, action: &ClientAction) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A comma-separated list, trimmed and without empty entries.
-fn split(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
 /// `RUST_LOG`, or a quiet default that still says when the host is ready.
 fn init_tracing() {
+    use tracing_subscriber::{EnvFilter, layer::SubscriberExt as _, util::SubscriberInitExt as _};
+
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,ene_host_kernel=info"));
     if let Err(error) = tracing_subscriber::registry()

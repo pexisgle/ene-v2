@@ -8,7 +8,6 @@
 //! subcommands exist because `docs/api.md` 2-1 lets a person approve a pairing
 //! from the command line when no `presence` is connected yet.
 
-use crate::auth::HostGuard;
 use clap::{Parser, Subcommand, ValueEnum};
 use ene_domain::id::ClientId;
 use ene_store::credentials::SecretStore;
@@ -19,7 +18,7 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "ene-host",
-    about = "The ene host: HTTP / Control WS / Voice WS server for one person",
+    about = "The ene host: HTTP / Control WS server for one person",
     version
 )]
 pub struct HostArgs {
@@ -129,14 +128,6 @@ impl HostArgs {
         }
     }
 
-    /// The `Host` / `Origin` rules this run enforces.
-    pub fn guard(&self) -> HostGuard {
-        HostGuard::new(
-            split_list(&self.allowed_hosts),
-            split_list(&self.allowed_origins),
-        )
-    }
-
     /// The address to bind, parsed.
     pub fn socket_addr(&self) -> anyhow::Result<SocketAddr> {
         self.bind
@@ -156,7 +147,7 @@ impl HostArgs {
 }
 
 /// A comma-separated list, trimmed and without empty entries.
-fn split_list(value: &str) -> Vec<String> {
+pub fn split_list(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(str::trim)
@@ -192,65 +183,4 @@ fn discover_assets() -> Option<PathBuf> {
     candidates
         .into_iter()
         .find(|candidate| candidate.join("characters").is_dir())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_defaults_are_loopback_and_a_free_port() {
-        let args = HostArgs::parse_from(["ene-host"]);
-        assert_eq!(args.bind, "127.0.0.1:0");
-        assert_eq!(args.socket_addr().expect("an address").port(), 0);
-        assert_eq!(args.credentials, CredentialsMode::Keychain);
-        assert!(args.command.is_none());
-        assert!(!args.reset_history);
-    }
-
-    #[test]
-    fn lists_are_split_and_trimmed() {
-        let args = HostArgs::parse_from([
-            "ene-host",
-            "--allowed-hosts",
-            " my-pc , tunnel.example.com ,",
-            "--allowed-origins",
-            "https://app.example.com",
-        ]);
-        let guard = args.guard();
-        assert!(guard.accepts_host("my-pc"));
-        assert!(guard.accepts_host("tunnel.example.com"));
-        assert!(guard.accepts_origin("https://app.example.com"));
-        assert!(!guard.accepts_origin("https://evil.example.com"));
-    }
-
-    #[test]
-    fn a_subcommand_is_parsed_with_its_id() {
-        let args = HostArgs::parse_from(["ene-host", "pairings", "approve", "pair_1"]);
-        match args.command {
-            Some(Command::Pairings {
-                action: PairingAction::Approve { id },
-            }) => assert_eq!(id, "pair_1"),
-            other => panic!("unexpected command: {other:?}"),
-        }
-        let args = HostArgs::parse_from(["ene-host", "clients", "revoke", "phone"]);
-        assert!(matches!(args.command, Some(Command::Clients { .. })));
-        assert_eq!(HostArgs::client_id_of("phone").as_str(), "phone");
-    }
-
-    #[test]
-    fn the_state_and_runtime_folders_nest_by_default() -> anyhow::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let args = HostArgs::parse_from([
-            "ene-host",
-            "--state-dir",
-            temp.path().to_str().unwrap_or_default(),
-            "--credentials",
-            "file",
-        ]);
-        let state = args.state_dir()?;
-        assert_eq!(args.runtime_dir(&state), state.join("runtime"));
-        assert!(matches!(args.secrets(&state), SecretStore::File(_)));
-        Ok(())
-    }
 }

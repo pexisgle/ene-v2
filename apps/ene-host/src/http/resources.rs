@@ -11,17 +11,15 @@
 //! why it is empty rather than pretending there is nothing to show.
 //!
 //! The params are the typed DTOs of `ene_plugin_abi::actions`, never a free-form
-//! body: a route whose path already names the item fills that one field in, and
-//! the plugin reads the same shape whichever client called it.
+//! body: a route whose path already names the item reads the body as a JSON
+//! object, fills that one field in (the path wins over a body field of the same
+//! name) and deserializes the protocol's own request from it.
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::HostState;
 use axum::{
     Json,
-    extract::{
-        FromRequest, FromRequestParts, Path, Query, Request, State,
-        rejection::{JsonRejection, QueryRejection},
-    },
+    extract::{FromRequest, FromRequestParts, Path, Query, Request, State},
     http::{StatusCode, request::Parts},
 };
 use ene_domain::id::CompanionId;
@@ -31,7 +29,7 @@ use ene_plugin_abi::actions::{
     ScheduleSaveRequest, SkillDeleteRequest, SkillSaveRequest, audit_actions, memory_actions,
     schedule_actions, skill_actions,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -55,7 +53,7 @@ where
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
         match Json::<T>::from_request(request, state).await {
             Ok(Json(value)) => Ok(Self(value)),
-            Err(rejection) => Err(unreadable_body(&rejection)),
+            Err(rejection) => Err(ApiError::invalid("body", rejection.body_text())),
         }
     }
 }
@@ -75,20 +73,9 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         match Query::<T>::from_request_parts(parts, state).await {
             Ok(Query(value)) => Ok(Self(value)),
-            Err(rejection) => Err(unreadable_query(&rejection)),
+            Err(rejection) => Err(ApiError::invalid("query", rejection.body_text())),
         }
     }
-}
-
-/// The refusal one unreadable body answers with: a `400 invalid_input` naming
-/// the body as the field at fault.
-fn unreadable_body(rejection: &JsonRejection) -> ApiError {
-    ApiError::invalid("body", rejection.body_text())
-}
-
-/// The refusal one unreadable query answers with.
-fn unreadable_query(rejection: &QueryRejection) -> ApiError {
-    ApiError::invalid("query", rejection.body_text())
 }
 
 /// Runs one standard action against the plugin that provides its set.
@@ -107,7 +94,7 @@ async fn dispatch(
 }
 
 /// Runs one standard action with a typed request as its params.
-async fn dispatch_typed<T: Serialize>(
+async fn dispatch_typed<T: serde::Serialize>(
     state: &HostState,
     set: &str,
     action: &str,
@@ -128,6 +115,27 @@ fn query_params(query: BTreeMap<String, String>) -> Value {
     )
 }
 
+/// The typed request of one standard action, with the id the path names filled
+/// in: the path always wins over a body field of the same name.
+fn with_path<T: DeserializeOwned>(body: &Value, field: &str, id: &str) -> ApiResult<T> {
+    let Some(mut object) = body.as_object().cloned() else {
+        return Err(ApiError::invalid("body", "a JSON object is required"));
+    };
+    object.insert(field.to_owned(), Value::String(id.to_owned()));
+    serde_json::from_value(Value::Object(object))
+        .map_err(|error| ApiError::invalid("body", error.to_string()))
+}
+
+/// Refuses a body that leaves one required field out, naming it, as a body of
+/// a type that insisted on it would.
+fn required(body: &Value, field: &str) -> ApiResult<()> {
+    if body.get(field).is_some_and(|value| !value.is_null()) {
+        Ok(())
+    } else {
+        Err(ApiError::invalid(field, format!("{field} is required")))
+    }
+}
+
 /// `GET /v1/memories` and `GET /v1/memories?q=`: page through the memories.
 pub async fn list_memories(
     State(state): State<Arc<HostState>>,
@@ -136,39 +144,14 @@ pub async fn list_memories(
     dispatch_typed(&state, MEMORY_V1, memory_actions::LIST, &request).await
 }
 
-/// The body of `PUT /v1/memories/{id}`: what the person may change about one
-/// memory, and the revision the screen was showing.
-#[derive(Debug, Default, Deserialize)]
-pub struct MemoryUpdateBody {
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    importance: Option<f64>,
-    #[serde(default)]
-    base_revision: Option<u64>,
-}
-
-impl MemoryUpdateBody {
-    /// The request of `memory.update` for the memory the path names. A body that
-    /// leaves the revision out says it was not read from a revision, which the
-    /// plugin may accept or refuse.
-    fn request(self, id: String) -> MemoryUpdateRequest {
-        MemoryUpdateRequest {
-            id,
-            text: self.text,
-            importance: self.importance,
-            base_revision: self.base_revision,
-        }
-    }
-}
-
 /// `PUT /v1/memories/{id}`: edit one memory or premise memo.
 pub async fn put_memory(
     State(state): State<Arc<HostState>>,
     Path(id): Path<String>,
-    ApiJson(body): ApiJson<MemoryUpdateBody>,
+    ApiJson(body): ApiJson<Value>,
 ) -> ApiResult<Json<Value>> {
-    dispatch_typed(&state, MEMORY_V1, memory_actions::UPDATE, &body.request(id)).await
+    let request: MemoryUpdateRequest = with_path(&body, "id", &id)?;
+    dispatch_typed(&state, MEMORY_V1, memory_actions::UPDATE, &request).await
 }
 
 /// `DELETE /v1/memories/{id}`: forget one memory or premise memo.
@@ -200,53 +183,17 @@ pub async fn get_mind(
     .await
 }
 
-/// The body of `PUT /v1/mind/{companion_id}`: the four facets of `Mind`, and the
-/// revision the screen was showing.
-#[derive(Debug, Default, Deserialize)]
-pub struct MindUpdateBody {
-    #[serde(default)]
-    emotion: Option<String>,
-    #[serde(default)]
-    relationship: Option<String>,
-    #[serde(default)]
-    tendency: Option<String>,
-    #[serde(default)]
-    interest: Option<String>,
-    /// The revision the screen was showing. It is required: defaulting it to `0`
-    /// would send an edit based on nothing and come back as a misleading
-    /// `409 changed_elsewhere`.
-    #[serde(default)]
-    base_revision: Option<u64>,
-}
-
-impl MindUpdateBody {
-    /// The request of `mind.update` for the companion the path names, refusing a
-    /// body that names no revision to base the edit on.
-    fn request(self, companion_id: CompanionId) -> ApiResult<MindUpdateRequest> {
-        let Some(base_revision) = self.base_revision else {
-            return Err(ApiError::invalid(
-                "base_revision",
-                "base_revision is required",
-            ));
-        };
-        Ok(MindUpdateRequest {
-            companion_id,
-            emotion: self.emotion,
-            relationship: self.relationship,
-            tendency: self.tendency,
-            interest: self.interest,
-            base_revision,
-        })
-    }
-}
-
 /// `PUT /v1/mind/{companion_id}`: save the companion's `Mind`.
+///
+/// The revision is required: defaulting it to `0` would send an edit based on
+/// nothing and come back as a misleading `409 changed_elsewhere`.
 pub async fn put_mind(
     State(state): State<Arc<HostState>>,
     Path(companion_id): Path<CompanionId>,
-    ApiJson(body): ApiJson<MindUpdateBody>,
+    ApiJson(body): ApiJson<Value>,
 ) -> ApiResult<Json<Value>> {
-    let request = body.request(companion_id)?;
+    required(&body, "base_revision")?;
+    let request: MindUpdateRequest = with_path(&body, "companion_id", companion_id.as_str())?;
     dispatch_typed(&state, MEMORY_V1, memory_actions::MIND_UPDATE, &request).await
 }
 
@@ -272,41 +219,19 @@ pub async fn get_skill(
     .await
 }
 
-/// The body of `PUT /v1/skills/{name}`: the document itself.
-#[derive(Debug, Default, Deserialize)]
-pub struct SkillSaveBody {
-    #[serde(default)]
-    description: Option<String>,
-    /// Which set of skills it belongs to; absent is the host's own.
-    #[serde(default)]
-    context: Option<String>,
-    body: String,
-}
-
-impl SkillSaveBody {
-    /// The request of `skill.save` for the skill the path names.
-    fn request(self, name: String) -> SkillSaveRequest {
-        SkillSaveRequest {
-            name,
-            description: self.description,
-            context: self.context,
-            body: self.body,
-        }
-    }
-}
-
 /// `PUT /v1/skills/{name}`: create or overwrite one `SKILL.md` document.
 pub async fn put_skill(
     State(state): State<Arc<HostState>>,
     Path(name): Path<String>,
-    ApiJson(body): ApiJson<SkillSaveBody>,
+    ApiJson(body): ApiJson<Value>,
 ) -> ApiResult<Json<Value>> {
-    dispatch_typed(&state, SKILL_V1, skill_actions::SAVE, &body.request(name)).await
+    let request: SkillSaveRequest = with_path(&body, "name", &name)?;
+    dispatch_typed(&state, SKILL_V1, skill_actions::SAVE, &request).await
 }
 
 /// The query of `DELETE /v1/skills/{name}`: which set of skills to remove it
 /// from, when the person keeps more than one.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, serde::Deserialize)]
 pub struct SkillDeleteQuery {
     #[serde(default)]
     context: Option<String>,
@@ -345,56 +270,19 @@ pub async fn list_schedules(
     .await
 }
 
-/// Whether a schedule saved without saying is on: a schedule the person adds is
-/// meant to run.
-fn enabled_by_default() -> bool {
-    true
-}
-
-/// The body of `PUT /v1/schedules/{id}`: when to speak, what to say, how long
-/// the news stays worth delivering, and which companion it is for.
-#[derive(Debug, Default, Deserialize)]
-pub struct ScheduleSaveBody {
-    title: String,
-    run_at: String,
-    text: String,
-    #[serde(default)]
-    ttl_seconds: Option<u64>,
-    #[serde(default = "enabled_by_default")]
-    enabled: bool,
-    /// The companion the schedule is for; absent keeps the stored binding.
-    #[serde(default)]
-    companion_id: Option<CompanionId>,
-}
-
-impl ScheduleSaveBody {
-    /// The request of `schedule.save` for the schedule the path names.
-    fn request(self, id: String) -> ScheduleSaveRequest {
-        ScheduleSaveRequest {
-            id: Some(id),
-            title: self.title,
-            run_at: self.run_at,
-            text: self.text,
-            ttl_seconds: self.ttl_seconds,
-            enabled: self.enabled,
-            companion_id: self.companion_id,
-        }
-    }
-}
-
 /// `PUT /v1/schedules/{id}`: create or overwrite one schedule.
 pub async fn put_schedule(
     State(state): State<Arc<HostState>>,
     Path(id): Path<String>,
-    ApiJson(body): ApiJson<ScheduleSaveBody>,
+    ApiJson(body): ApiJson<Value>,
 ) -> ApiResult<Json<Value>> {
-    dispatch_typed(
-        &state,
-        SCHEDULE_V1,
-        schedule_actions::SAVE,
-        &body.request(id),
-    )
-    .await
+    // A schedule saved without saying is on: one the person adds is meant to run.
+    let mut body = body;
+    if let Some(object) = body.as_object_mut() {
+        object.entry("enabled").or_insert(Value::Bool(true));
+    }
+    let request: ScheduleSaveRequest = with_path(&body, "id", &id)?;
+    dispatch_typed(&state, SCHEDULE_V1, schedule_actions::SAVE, &request).await
 }
 
 /// `DELETE /v1/schedules/{id}`: remove one schedule.

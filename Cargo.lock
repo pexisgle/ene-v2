@@ -776,12 +776,8 @@ name = "ene-domain"
 version = "0.1.8"
 dependencies = [
  "anyhow",
- "hex",
- "lazy-regex",
- "schemars",
  "serde",
  "serde_json",
- "sha2",
  "toml",
  "uuid",
 ]
@@ -850,7 +846,6 @@ dependencies = [
  "anyhow",
  "ene-domain",
  "rig-core",
- "schemars",
  "serde",
  "serde_json",
 ]
@@ -864,6 +859,7 @@ dependencies = [
  "ene-plugin-abi",
  "jiff",
  "parking_lot",
+ "regex",
  "serde",
  "serde_json",
  "tokio",
@@ -880,7 +876,6 @@ dependencies = [
  "ene-domain",
  "ene-plugin-abi",
  "jiff",
- "parking_lot",
  "serde",
  "serde_json",
  "tokio",
@@ -946,11 +941,9 @@ version = "0.1.8"
 dependencies = [
  "anyhow",
  "ene-domain",
- "schemars",
  "serde",
  "serde_json",
  "sha2",
- "uuid",
 ]
 
 [[package]]
@@ -1716,29 +1709,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "281c851dbae0de36d405299dd463126df4826dc32665c1314e931696b8cdee77"
 dependencies = [
  "log",
-]
-
-[[package]]
-name = "lazy-regex"
-version = "3.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0a2cce8a22920a29fdcc8c9170aa5d29edd9fbcf8bea856e24c2cb1c2419f67"
-dependencies = [
- "lazy-regex-proc_macros",
- "once_cell",
- "regex",
-]
-
-[[package]]
-name = "lazy-regex-proc_macros"
-version = "3.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f1e4b1f1d8c71edb4ff2b2150ec4606445fd2ddf67ddc097655daf59286baa6"
-dependencies = [
- "proc-macro2",
- "quote",
- "regex",
- "syn 3.0.10",
 ]
 
 [[package]]

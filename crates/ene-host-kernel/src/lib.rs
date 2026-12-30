@@ -1,20 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Host microkernel: typed state machine, attention routing, the safety
-//! pipeline, four-layer prompt assembly, model routing and dialogue execution.
-//!
-//! The kernel owns only what the target design gives the core: the continuous
-//! timeline, the sliding summary, the immutable `Profile`, exclusive presence
-//! residency, the unified tool safety pipeline, and the four-modality model
-//! gateway. Memory, mind, approval policy, perception, work strategy and
-//! providers are plugins, reachable only through `ene-plugin-abi`.
-//!
-//! [`CoreState`] is pure and synchronous: every rule about who is connected,
-//! where a companion lives and which turn is running is decided in one place,
-//! and each transition sends the frames it implies while the state lock is
-//! held. [`Kernel`] is the thin async shell around it: it runs jobs and stores
-//! rows. A connection starts from a snapshot and then receives those frames;
-//! nothing is replayed from before it.
+//! Host microkernel: the pure state machine, attention routing, the safety
+//! pipeline, prompt assembly, model routing and dialogue execution, over plugins
+//! that are reachable only through `ene-plugin-abi`.
 
 pub mod clock;
 mod compact;
@@ -38,8 +26,7 @@ use crate::{
         list_model_assignments, put_connection, put_model_assignments, query_usage,
     },
     plugins::{
-        EraseGeneration, HostContextFactory, KernelHostContext, OnStimulusOutcome, PluginRegistry,
-        StimulusHandle,
+        EraseGeneration, KernelEnvironment, OnStimulusOutcome, PluginRegistry, StimulusHandle,
     },
     resident::{Order, StopTarget},
     state::CoreState,
@@ -47,14 +34,11 @@ use crate::{
 use ene_domain::{
     character::BundledCharacter,
     id::{BlobId, ClientId, CompanionId, ConnectionId, MessageId, PluginId, TurnId, UtteranceId},
-    safety::{
-        Answerer, Attachment, ConversationTurn, FrozenCall, InteractionRequest, Stimulus,
-        StimulusKind, ToolApprovalContext,
-    },
+    safety::{Attachment, FrozenCall, Stimulus, StimulusKind, ToolApprovalContext},
     types::{SpeakerKind, Urgency},
 };
 use ene_plugin_abi::{
-    host::{BlobReader, HostContext, HostPlugin, ProviderProbeResult},
+    host::{BlobReader, HostPlugin, ProviderProbeResult},
     model::{Message, ProviderModelInfo, blob_reference_id},
 };
 use ene_protocol::{
@@ -65,9 +49,9 @@ use ene_store::{
     CoreStore,
     companions::{NewCompanion, StoredCompanion},
     credentials::SecretStore,
+    inbox::NewInboxItem,
     timeline::{HistoryPage, NewMessage, StoredMessage},
     usage::UsageRow,
-    work::NewInboxItem,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
@@ -87,15 +71,9 @@ pub use models::{
     BlobKeeper, ModelCatalog, ResolvedModel, SlotRequest, is_slot_configured, resolve_model_slot,
 };
 pub use plugins::{BeforeToolDecision, PluginHealth, PluginView};
-pub use prompt::{DialoguePrompt, PresenceView, PromptContext, build_dialogue_messages};
+pub use prompt::{DialoguePrompt, build_dialogue_messages};
 pub use settings::{HOST_SETTINGS_ID, HostSettings, KIND_HOST_SETTINGS};
-pub use state::{
-    ClientHello, CompanionResidency, Frame, NodeDeclaration, PresenceDeclaration, chat_payload,
-};
-
-/// How much history the interaction-answer check reads when looking for the
-/// person's own words.
-const EVIDENCE_PAGE: u32 = 200;
+pub use state::{ClientHello, CompanionResidency, Frame, chat_payload};
 
 /// The device a stimulus is shown as coming from when its sender is a plugin and
 /// no presence is holding the companion: the host's own notice.
@@ -217,19 +195,9 @@ impl std::fmt::Debug for Kernel {
 #[derive(Debug)]
 pub struct Subscription {
     pub presences: Vec<PresenceState>,
-    pub voice_floor_client_id: Option<ClientId>,
     pub active_turns: Vec<ActiveTurnState>,
     pub history_epoch: u64,
     pub frames: broadcast::Receiver<Frame>,
-}
-
-/// How a confirmation was answered.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum InteractionAnswer {
-    /// The person pressed a choice on the card.
-    Card { choice_id: String },
-    /// The head read the person's own words.
-    Message { message_id: MessageId },
 }
 
 /// New plugin settings, the on/off switch and the pinned tools the person
@@ -248,38 +216,15 @@ impl Kernel {
     }
 
     /// Opens the kernel over one store, one secret store and one plugin
-    /// registry, loading the companions that are already stored.
-    ///
-    /// A host with a blob store opens it with [`Kernel::with_blob_reader`]
-    /// instead, so a plugin can read an image's bytes by id.
+    /// registry, loading the stored companions. With a `BlobKeeper` the router
+    /// reads an image by id, and a turn keeps the blobs its history names.
     pub async fn new(
-        store: CoreStore,
-        secrets: SecretStore,
-        plugins: Arc<PluginRegistry>,
-    ) -> KernelResult<Self> {
-        Self::build(store, secrets, plugins, None).await
-    }
-
-    /// The same kernel, with the host's `BlobStore` behind it: a plugin reads an
-    /// image's bytes by id, and a turn keeps the blobs its history names past
-    /// their TTL.
-    pub async fn with_blob_reader(
-        store: CoreStore,
-        secrets: SecretStore,
-        plugins: Arc<PluginRegistry>,
-        blobs: Arc<dyn BlobKeeper>,
-    ) -> KernelResult<Self> {
-        Self::build(store, secrets, plugins, Some(blobs)).await
-    }
-
-    /// Opens the kernel and hands out the callback surface of each plugin.
-    async fn build(
         store: CoreStore,
         secrets: SecretStore,
         plugins: Arc<PluginRegistry>,
         blobs: Option<Arc<dyn BlobKeeper>>,
     ) -> KernelResult<Self> {
-        // Plugins read a blob; only the kernel keeps one alive.
+        // The model router reads a blob; only the kernel keeps one alive.
         let reader: Option<Arc<dyn BlobReader>> = blobs
             .as_ref()
             .map(|blobs| Arc::clone(blobs) as Arc<dyn BlobReader>);
@@ -289,19 +234,16 @@ impl Kernel {
             plugins.clone(),
             reader.clone(),
         ));
-        // Filled in once the kernel exists, so a plugin can raise a stimulus
-        // without the kernel and its contexts holding each other alive.
+        // Shared with every plugin context: a plugin may raise a stimulus, and a
+        // background hook can tell that the history it read has been erased.
         let stimuli = StimulusHandle::default();
-        // Shared with every plugin context, so a background hook can tell that
-        // the history it was reading has been erased.
         let erasures = EraseGeneration::default();
-        plugins.attach_host(Arc::new(KernelEnvironment {
+        plugins.attach_host(KernelEnvironment {
             store: store.clone(),
             router: router.clone(),
-            blobs: reader,
             stimuli: stimuli.clone(),
             erasures: erasures.clone(),
-        }));
+        });
         let (frames, _) = broadcast::channel(state::FRAME_CAPACITY);
         let mut state = CoreState::new(frames);
         let companions = store.list_companions().await?;
@@ -391,7 +333,6 @@ impl Kernel {
                 id: character.id.clone(),
                 avatar_sha256: None,
                 profile: character.profile,
-                voices_json: "[]".to_owned(),
             };
             self.inner
                 .store
@@ -409,7 +350,7 @@ impl Kernel {
     /// Registers what a client declares and answers the companions it received.
     pub async fn connect_client(&self, hello: ClientHello) -> KernelResult<Vec<CompanionId>> {
         let client_id = hello.client_id.clone();
-        self.inner.with_state(|state| state.connect_client(&hello));
+        self.inner.with_state(|state| state.set_client(&hello));
         let placed: Vec<CompanionId> = self.inner.with_state(|state| {
             let known: Vec<CompanionId> = self.companions();
             known
@@ -439,7 +380,7 @@ impl Kernel {
                 hello.client_id
             )));
         }
-        self.inner.with_state(|state| state.update_client(&hello));
+        self.inner.with_state(|state| state.set_client(&hello));
         Ok(())
     }
 
@@ -461,9 +402,7 @@ impl Kernel {
     }
 
     /// Moves a companion to the presence the person just called it to, and
-    /// answers the new presence generation. A reply already in flight keeps
-    /// running and is redrawn on the new presence. A device that is not
-    /// connected as a presence has no place to call it to.
+    /// answers the new presence generation. A reply in flight keeps running.
     pub async fn call_companion(
         &self,
         client_id: &ClientId,
@@ -517,7 +456,6 @@ impl Kernel {
     pub fn subscribe(&self) -> Subscription {
         self.inner.with_state(|state| Subscription {
             presences: state.presence_states(),
-            voice_floor_client_id: state.voice_floor_client_id().cloned(),
             active_turns: state.active_turns(),
             history_epoch: state.history_epoch(),
             frames: state.frames(),
@@ -563,26 +501,12 @@ impl Kernel {
     }
 
     /// Creates or re-profiles a companion and answers its new revision.
-    ///
-    /// On an update (`expected_revision > 0`), an empty `voices_json` keeps
-    /// the companion's previously saved voices intact so the HTTP layer does
-    /// not need to read the store directly.
     pub async fn put_companion(
         &self,
-        mut companion: NewCompanion,
+        companion: NewCompanion,
         expected_revision: u64,
     ) -> KernelResult<u64> {
         let companion_id = companion.id.clone();
-        if expected_revision > 0 && companion.voices_json.trim().is_empty() {
-            companion.voices_json = self
-                .inner
-                .store
-                .get_companion(&companion_id)
-                .await?
-                .map_or_else(|| "[]".to_owned(), |saved| saved.voices_json);
-        } else if companion.voices_json.trim().is_empty() {
-            companion.voices_json = "[]".to_owned();
-        }
         let revision = self
             .inner
             .store
@@ -604,11 +528,9 @@ impl Kernel {
         }
     }
 
-    /// Deletes a companion, its timeline and what only it remembered.
-    ///
-    /// A companion that is answering right now is refused: the reply it is
-    /// writing belongs to the timeline this would remove, so the person stops
-    /// it first.
+    /// Deletes a companion, its timeline and what only it remembered. A companion
+    /// answering right now is refused: the reply it is writing belongs to the
+    /// timeline this would remove.
     pub async fn delete_companion(
         &self,
         companion_id: &CompanionId,
@@ -634,15 +556,10 @@ impl Kernel {
             .await;
         resume_loops(paused);
         drop(accepting);
-        let unfinished = unfinished?;
-        if unfinished.is_empty() {
-            Ok(())
-        } else {
-            Err(KernelError::partial_erase(format!(
-                "{companion_id} is gone, but these plugins did not confirm: {}",
-                plugin_list(&unfinished)
-            )))
-        }
+        erase_outcome(
+            &format!("{companion_id} is gone"),
+            &plugins_left(&unfinished?),
+        )
     }
 
     /// Deletes the companion's rows and tells the plugins, answering what did
@@ -659,10 +576,7 @@ impl Kernel {
             .await?;
         // What a plugin was handed of this timeline, and the prefix it last gave
         // it, describe a companion that is gone.
-        self.inner
-            .plugins
-            .forget_cursors(Some(companion_id), None)
-            .await;
+        compact::forget_cursors(&self.inner.store, Some(companion_id), None).await;
         self.inner
             .plugins
             .forget_companion_prefixes(Some(companion_id));
@@ -768,10 +682,8 @@ impl Kernel {
 
     /// Runs one typed standard resource route (`/v1/memories`, `/v1/mind`,
     /// `/v1/skills`, `/v1/schedules`, `/v1/audit`) against the plugin that
-    /// declares its `action_sets`.
-    ///
-    /// No enabled plugin behind a page is `409 plugin_disabled`, never an empty
-    /// list: the person turned that capability off, and the screen says so.
+    /// declares its `action_sets`. No enabled plugin behind a page is
+    /// `409 plugin_disabled`, never an empty list.
     pub async fn dispatch_action_set(
         &self,
         set: &str,
@@ -784,38 +696,14 @@ impl Kernel {
             .await
     }
 
-    /// The recent turns of one companion's conversation, for the
-    /// one-roundtrip Auto screening a `before_tool` hook reads
-    /// ([work](docs/design/work.md)).
-    pub async fn recent_conversation_turns(
-        &self,
-        companion_id: &CompanionId,
-        limit: u32,
-    ) -> KernelResult<Vec<ConversationTurn>> {
-        let page = self
-            .inner
-            .store
-            .list_history(Some(companion_id), None, None, limit)
-            .await?;
-        Ok(page.messages.into_iter().map(conversation_turn).collect())
-    }
-
-    /// Moves one confirmation from the companion to the person, and answers
-    /// whether it moved: the `companion -> user` escalation.
-    pub fn escalate_interaction_to_user(&self, request: &mut InteractionRequest) -> bool {
-        request.escalate_to_user()
-    }
-
     /// Every plugin and the state the person gave it.
     pub fn list_plugins(&self) -> Vec<PluginView> {
         self.inner.plugins.views()
     }
 
-    /// Applies new plugin settings and the on/off switch.
-    ///
-    /// When `expected_revision` is `Some(rev)`, the write enforces optimistic
-    /// locking atomically inside SQLite and fails with `changed_elsewhere` if
-    /// the stored revision moved.
+    /// Applies new plugin settings and the on/off switch. When
+    /// `expected_revision` is `Some(rev)`, the write checks it atomically inside
+    /// SQLite and fails with `changed_elsewhere` if the stored revision moved.
     pub async fn configure_plugin(
         &self,
         plugin_id: &PluginId,
@@ -847,12 +735,10 @@ impl Kernel {
             .await
     }
 
-    /// Erases one plugin's own data and tells that plugin about it.
-    ///
-    /// With no companion, everything the plugin kept goes and it is told so with
-    /// `EraseScope::All`. With one, only that companion's conversation data is
-    /// announced: the plugin's KV and data directory have no companion column,
-    /// so wiping them would erase the other companions' data too.
+    /// Erases one plugin's own data and tells that plugin about it. With a
+    /// companion, only its conversation data is announced: the plugin's KV and
+    /// folder have no companion column, so wiping them would erase the other
+    /// companions' data too.
     pub async fn erase_plugin_data(
         &self,
         plugin_id: &PluginId,
@@ -877,31 +763,20 @@ impl Kernel {
         let unfinished = self
             .inner
             .plugins
-            .run_on_history_erased_for(plugin_id, &input, &CancellationToken::new())
+            .run_on_history_erased(Some(plugin_id), &input, &CancellationToken::new())
             .await;
-        if unfinished.is_empty() {
-            Ok(())
-        } else {
-            Err(KernelError::partial_erase(format!(
-                "{plugin_id} data is gone, but these plugins did not confirm: {}",
-                plugin_list(&unfinished)
-            )))
-        }
+        erase_outcome(
+            &format!("{plugin_id} data is gone"),
+            &plugins_left(&unfinished),
+        )
     }
 
-    /// Accepts one stimulus, records the person's words and starts the turns
-    /// that answer it. Answers whether a companion took it up: `false` when a
-    /// hook dropped it or every companion was busy.
+    /// Accepts one stimulus, records the person's words and starts the turns that
+    /// answer it. Answers whether a companion took it up.
     ///
-    /// The stimulus id of `user.text` is the utterance the client made, so a
-    /// resend is answered here without running again, even after a restart.
-    ///
-    /// Only `user.text` is the person speaking: it is saved as typed, before any
-    /// hook, and counts as received once it is saved. Nothing else enters the
-    /// history as their words, which could answer a confirmation.
-    ///
-    /// The images of the stimulus travel as its `blob_ids`: the plan names them
-    /// and the model router reads the bytes right before the call.
+    /// Only `user.text` is the person speaking, and its stimulus id is their
+    /// utterance, so a resend is answered once even after a restart. Nothing else
+    /// enters the history as their words. The images travel as its `blob_ids`.
     pub async fn submit_stimulus(
         &self,
         client_id: &ClientId,
@@ -928,18 +803,13 @@ impl Kernel {
         {
             return Err(KernelError::not_found(format!("companion {missing}")));
         }
-        // The attention hooks read the companion a stimulus is for: its own
-        // frequency, limits and unanswered count hang off that field, and what
-        // the person says resets the count of the companion that answers it. The
-        // choice is fixed here, before any hook sees the stimulus.
+        // The hooks read the companion a stimulus is for, so the choice is fixed
+        // here, before any hook sees it.
         stimulus.target_companion_id = targets.first().cloned();
         let person = stimulus.kind == StimulusKind::UserText;
-        // What the person says is numbered after the reply it cut off, so every
-        // loop settles its turn before the words are saved and then waits for
-        // the plan that answers them. Nothing here holds a loop while it waits
-        // for a lock, and no lock is held while it waits for a loop, so two
-        // submits, a hook, an erasure and a deletion never wait on each other.
-        // Dropping the senders below releases the loops on every other path.
+        // What the person says is numbered after the reply it cut off: every loop
+        // settles its turn before the words are saved. No lock is held while
+        // waiting for a loop, and no wait holds a loop.
         let mut yielded = Vec::new();
         if person {
             for companion_id in &targets {
@@ -982,7 +852,7 @@ impl Kernel {
         if self
             .inner
             .plugins
-            .run_on_stimulus(&mut stimulus, &cancel)
+            .run_on_stimulus(&mut stimulus, &cancel, false)
             .await
             == OnStimulusOutcome::Drop
         {
@@ -991,19 +861,23 @@ impl Kernel {
             return Ok(false);
         }
         if person {
-            let record = StimulusRecord {
-                client_id,
-                stimulus: &stimulus,
-                said,
-            };
-            // Every plan is built before any is handed over: once the record
-            // lets go, the plan one loop runs is the last owner of the words, so
+            // Every plan is built before any is handed over: once the words are
+            // dropped here, the plan one loop runs is the last owner of them, so
             // a failed turn can still take them back.
             let plans: Vec<(oneshot::Sender<TurnPlan>, TurnPlan)> = yielded
                 .into_iter()
-                .map(|(companion_id, words, _)| (words, record.plan(companion_id)))
+                .map(|(companion_id, words, _)| {
+                    let mut plan = TurnPlan::from_stimulus(
+                        companion_id,
+                        client_id.clone(),
+                        UtteranceId::from(stimulus.id.clone()),
+                        &stimulus,
+                    );
+                    plan.said = said.clone();
+                    (words, plan)
+                })
                 .collect();
-            drop(record);
+            drop(said);
             for (words, plan) in plans {
                 words.send(plan).ok();
             }
@@ -1020,44 +894,43 @@ impl Kernel {
         stimulus: &Stimulus,
         targets: Vec<CompanionId>,
     ) -> KernelResult<bool> {
-        let record = StimulusRecord {
-            client_id,
-            stimulus,
-            said: None,
-        };
-        let plans: Vec<TurnPlan> = targets
-            .into_iter()
-            .map(|companion_id| record.plan(companion_id))
-            .collect();
-        // Only the plans a loop accepted may still answer, so this one lets go
-        // before any of them is handed over.
-        drop(record);
         let mut taken = false;
-        for plan in plans {
-            let companion_id = plan.companion_id.clone();
-            if stimulus.urgency == Urgency::Queue {
-                self.enqueue_stimulus(&companion_id, stimulus).await?;
-                if self.send_order(&companion_id, Order::Inbox) {
-                    taken = true;
-                }
-                continue;
-            }
-            let (accepted, answer) = oneshot::channel();
-            if !self.send_order(
-                &companion_id,
-                Order::Stimulus {
-                    plan,
-                    urgency: stimulus.urgency,
-                    accepted,
-                },
-            ) {
-                continue;
-            }
-            if let Ok(true) = answer.await {
-                taken = true;
-            }
+        for companion_id in targets {
+            taken |= self.offer(&companion_id, client_id, stimulus).await?;
         }
         Ok(taken)
+    }
+
+    /// Offers one stimulus to one companion's loop, or writes it into the inbox
+    /// that loop reads when it may wait, and answers whether it was taken.
+    async fn offer(
+        &self,
+        companion_id: &CompanionId,
+        client_id: &ClientId,
+        stimulus: &Stimulus,
+    ) -> KernelResult<bool> {
+        if stimulus.urgency == Urgency::Queue {
+            self.enqueue_stimulus(companion_id, stimulus).await?;
+            return Ok(self.send_order(companion_id, Order::Inbox));
+        }
+        let plan = TurnPlan::from_stimulus(
+            companion_id.clone(),
+            client_id.clone(),
+            UtteranceId::new_uuid(),
+            stimulus,
+        );
+        let (accepted, answer) = oneshot::channel();
+        if !self.send_order(
+            companion_id,
+            Order::Stimulus {
+                plan,
+                urgency: stimulus.urgency,
+                accepted,
+            },
+        ) {
+            return Ok(false);
+        }
+        Ok(matches!(answer.await, Ok(true)))
     }
 
     /// Whether one plugin may raise stimuli: it is loaded, the person left it
@@ -1067,14 +940,9 @@ impl Kernel {
     }
 
     /// Holds back what the person asked not to hear, and answers whether the
-    /// stimulus may still go on to the hooks.
-    ///
-    /// A quiet window only holds back the noise the host makes on its own: a
-    /// proactive schedule becomes a background note for the next turn instead of
-    /// waking one, and an observation, a device event or an idle moment is
-    /// dropped before any hook hears it. The person's own words, their touches,
-    /// their own schedules and the reports of work they asked for all still
-    /// arrive ([core-concepts](docs/design/core-concepts.md) 3).
+    /// stimulus may still go on to the hooks: only noise the host makes on its
+    /// own is held back
+    /// ([core-concepts](docs/design/core-concepts.md) 3).
     async fn apply_quiet(&self, companion_id: &CompanionId, stimulus: &mut Stimulus) -> bool {
         if !self.inner.is_quiet(companion_id).await {
             return true;
@@ -1092,7 +960,7 @@ impl Kernel {
             }
             // A schedule the companion set for itself is news, not a reason to
             // talk over the silence: the next turn carries it instead.
-            StimulusKind::ScheduleDue if is_proactive(stimulus) => {
+            StimulusKind::ScheduleDue if flag(stimulus, PROACTIVE) => {
                 stimulus.urgency = Urgency::Background;
                 true
             }
@@ -1103,13 +971,9 @@ impl Kernel {
     /// Accepts one stimulus a plugin raised: the `on_stimulus` chain hears it
     /// first, then the one companion it is for takes it.
     ///
-    /// A switch that fires while the person is away has no presence to arrive
-    /// on, so it is delivered as the host's own notice and the inbox keeps it
-    /// for the next turn instead of being lost.
-    ///
     /// One stimulus is answered by one companion, never by every companion at
-    /// once, for the same reason the person's own words pick one target: a house
-    /// with three companions must not answer one alarm three times.
+    /// once. A switch that fires while the person is away arrives as the host's
+    /// own notice and is kept in the inbox for the next turn.
     pub(crate) async fn emit_plugin_stimulus(
         &self,
         plugin_id: &PluginId,
@@ -1136,7 +1000,7 @@ impl Kernel {
         if self
             .inner
             .plugins
-            .run_on_stimulus(&mut stimulus, &cancel)
+            .run_on_stimulus(&mut stimulus, &cancel, false)
             .await
             == OnStimulusOutcome::Drop
         {
@@ -1147,11 +1011,9 @@ impl Kernel {
             );
             return Ok(());
         }
-        // The erasure slot is held while the stimulus is handed over, so nothing
-        // lands in a conversation that is being erased or deleted. A plugin that
-        // raises one from a hook such an erasure is running would wait for a loop
-        // that erasure has paused, so it is refused instead: failing at once
-        // beats timing out into a partial erase.
+        // Nothing lands in a conversation being erased: a plugin that raises one
+        // from a hook such an erasure runs is refused at once, rather than timing
+        // out into a partial erase.
         let _guard = self.inner.accepting.try_lock().map_err(|_| {
             KernelError::unavailable(
                 "cannot emit a stimulus while conversation data is being erased",
@@ -1194,11 +1056,6 @@ impl Kernel {
         companion_id: &CompanionId,
         stimulus: &Stimulus,
     ) -> KernelResult<()> {
-        if stimulus.urgency == Urgency::Queue {
-            self.enqueue_stimulus(companion_id, stimulus).await?;
-            self.send_order(companion_id, Order::Inbox);
-            return Ok(());
-        }
         let client_id = self
             .inner
             .with_state(|state| {
@@ -1207,31 +1064,13 @@ impl Kernel {
                     .and_then(|residency| residency.presence_client_id.clone())
             })
             .unwrap_or_else(|| ClientId::from(HOST_CLIENT));
-        let plan = StimulusRecord {
-            client_id: &client_id,
-            stimulus,
-            said: None,
-        }
-        .plan(companion_id.clone());
-        let (accepted, answer) = oneshot::channel();
-        if self.send_order(
-            companion_id,
-            Order::Stimulus {
-                plan,
-                urgency: stimulus.urgency,
-                accepted,
-            },
-        ) {
-            answer.await.ok();
-        }
+        self.offer(companion_id, &client_id, stimulus).await?;
         Ok(())
     }
 
-    /// Writes one queued stimulus into the inbox its loop reads, before the
-    /// loop is nudged, and keeps the blobs it names alive while it waits.
-    ///
-    /// A stimulus that names an expiry keeps it as the row's own deadline, so a
-    /// queued one that waited past it is dropped instead of answered late.
+    /// Writes one queued stimulus into the inbox its loop reads, and keeps the
+    /// blobs it names alive. Its expiry becomes the row's own deadline, so one
+    /// that waited past it is dropped instead of answered late.
     async fn enqueue_stimulus(
         &self,
         companion_id: &CompanionId,
@@ -1272,7 +1111,7 @@ impl Kernel {
             turn_id: None,
             origin_utterance_id: Some(UtteranceId::from(stimulus.id.clone())),
             origin_client_id: Some(client_id.clone()),
-            input: message_input(stimulus),
+            input: word(stimulus, "input"),
             text: stimulus.text.clone().unwrap_or_default(),
             attachments_json: serde_json::to_string(&stimulus.attachments)
                 .unwrap_or_else(|_| "[]".to_owned()),
@@ -1350,19 +1189,12 @@ impl Kernel {
         let report = self.erase_rows(companion_id).await;
         resume_loops(paused);
         drop(accepting);
-        let report = report?;
-        if report.is_empty() {
-            return Ok(());
-        }
-        Err(KernelError::partial_erase(format!(
-            "the history is gone, but {}",
-            report.summary()
-        )))
+        erase_outcome("the history is gone", &report?)
     }
 
     /// Erases the rows, the plugins' own files and tells the plugins, answering
     /// what could not be finished.
-    async fn erase_rows(&self, companion_id: Option<&CompanionId>) -> KernelResult<EraseReport> {
+    async fn erase_rows(&self, companion_id: Option<&CompanionId>) -> KernelResult<Vec<String>> {
         // A compaction already running must not write back the history that is
         // about to go.
         self.inner.bump_erase_generation();
@@ -1380,12 +1212,13 @@ impl Kernel {
         }
         // What each plugin had been handed of this history is gone with it, and
         // so is the prefix it built from it.
-        self.inner.plugins.forget_cursors(companion_id, None).await;
+        compact::forget_cursors(&self.inner.store, companion_id, None).await;
         self.inner.plugins.forget_companion_prefixes(companion_id);
         let plugins = self
             .inner
             .plugins
             .run_on_history_erased(
+                None,
                 &ene_plugin_abi::hooks::OnHistoryErasedInput {
                     scope: ene_plugin_abi::hooks::EraseScope::Conversation,
                     companion_id: companion_id.cloned(),
@@ -1403,16 +1236,15 @@ impl Kernel {
         };
         self.inner
             .with_state(|state| state.history_erased(companion_id));
-        Ok(EraseReport { plugins, files })
+        let mut left = plugins_left(&plugins);
+        left.extend(files_left(&files));
+        Ok(left)
     }
 
     /// Removes the conversation-derived files of every plugin that keeps any,
     /// leaving each plugin's `settings/` where the person's own edits live
-    /// ([plugins](docs/design/plugins.md) 4).
-    ///
-    /// The plugins are the ones the host knows, whether or not the person left
-    /// them on: a plugin that is off this run still kept files last run, and an
-    /// erase it cannot be asked about must still reach them.
+    /// ([plugins](docs/design/plugins.md) 4). Every plugin is included, on or
+    /// not: one that is off this run still kept files last run.
     fn erase_plugin_conversation_files(&self) -> Vec<String> {
         let mut failures = Vec::new();
         for plugin_id in self.inner.plugins.conversation_data_stores() {
@@ -1472,76 +1304,9 @@ impl Kernel {
             .await)
     }
 
-    /// Whether one answer to a confirmation may pass. A `user` confirmation
-    /// needs the person's own card answer, or their own words sent after it was
-    /// asked.
-    pub async fn validate_user_interaction_answer(
-        &self,
-        request: &InteractionRequest,
-        opened_at: &str,
-        answer: &InteractionAnswer,
-    ) -> KernelResult<()> {
-        if request.answerer == Answerer::Companion {
-            // The head may absorb what the conversation already authorizes.
-            return Ok(());
-        }
-        match answer {
-            InteractionAnswer::Card { choice_id } => {
-                let offered = request.choices.is_empty()
-                    || request.choices.iter().any(|choice| &choice.id == choice_id);
-                if offered {
-                    Ok(())
-                } else {
-                    Err(KernelError::invalid(
-                        "choice_id",
-                        "the confirmation does not offer that choice",
-                    ))
-                }
-            }
-            InteractionAnswer::Message { message_id } => {
-                self.check_user_words(opened_at, message_id).await
-            }
-        }
-    }
-
-    /// Confirms the cited message is the person's own, and newer than the
-    /// confirmation.
-    async fn check_user_words(&self, opened_at: &str, message_id: &MessageId) -> KernelResult<()> {
-        let asked = parse_instant(opened_at)?;
-        let page = self
-            .inner
-            .store
-            .list_history(None, None, None, EVIDENCE_PAGE)
-            .await?;
-        let evidence = page
-            .messages
-            .iter()
-            .find(|message| &message.id == message_id)
-            .ok_or_else(|| {
-                KernelError::forbidden(format!(
-                    "{message_id} is not in the recent history, so it cannot be the answer"
-                ))
-            })?;
-        if evidence.speaker_kind != SpeakerKind::User {
-            return Err(KernelError::forbidden(
-                "only the person's own words may answer this confirmation",
-            ));
-        }
-        let said = parse_instant(&evidence.created_at)?;
-        if said <= asked {
-            return Err(KernelError::forbidden(
-                "that message was sent before the confirmation was asked",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Which companion answers one stimulus (Principle 5 pre-routing).
-    ///
-    /// When multiple companions share a presence and no target is named, at
-    /// most ONE companion is selected — by explicit name/id mention on
-    /// `user.text`, or round-robin otherwise — while `witnesses()` still
-    /// records the message in every co-present companion's timeline.
+    /// Which companion answers one stimulus (Principle 5 pre-routing): at most
+    /// one, by name or id mention on `user.text`, or round-robin otherwise, while
+    /// `witnesses()` records the message for every co-present companion.
     async fn targets(
         &self,
         client_id: &ClientId,
@@ -1592,22 +1357,21 @@ impl Kernel {
     ) -> Option<CompanionId> {
         let companions = self.inner.store.list_companions().await.ok()?;
         let lower = text.to_lowercase();
-        let mut matched = Vec::new();
-        for id in present {
-            let name = companions
-                .iter()
-                .find(|c| &c.id == id)
-                .map(|c| c.profile.name.to_lowercase());
-            let hit = lower.contains(&id.as_str().to_lowercase())
-                || name.is_some_and(|n| !n.is_empty() && lower.contains(&n));
-            if hit {
-                matched.push(id.clone());
-            }
-        }
-        if matched.len() == 1 {
-            matched.into_iter().next()
-        } else {
-            None
+        let matched: Vec<&CompanionId> = present
+            .iter()
+            .filter(|id| {
+                let name = companions
+                    .iter()
+                    .find(|companion| &companion.id == *id)
+                    .map(|companion| companion.profile.name.to_lowercase());
+                lower.contains(&id.as_str().to_lowercase())
+                    || name.is_some_and(|name| !name.is_empty() && lower.contains(&name))
+            })
+            .collect();
+        // Zero or several mentions name nobody.
+        match matched.as_slice() {
+            [only] => Some((*only).clone()),
+            _ => None,
         }
     }
 
@@ -1624,55 +1388,29 @@ impl Kernel {
     }
 }
 
-/// What one stimulus asks for: a gesture with no words, or an ordinary turn.
-///
-/// Only what something other than the person raises may be shown that way: the
-/// person's own words are never answered with a gesture alone, whatever a hook
-/// puts in the stimulus.
+/// Whether one stimulus asks for a gesture with no words. Only what something
+/// other than the person raises may be: their own words are never answered with
+/// a gesture alone, whatever a hook puts in the stimulus.
 pub(crate) fn gesture_only(stimulus: &Stimulus) -> bool {
-    stimulus.kind != StimulusKind::UserText
-        && stimulus
-            .metadata
-            .get(GESTURE_ONLY)
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
+    stimulus.kind != StimulusKind::UserText && flag(stimulus, GESTURE_ONLY)
 }
 
-/// Whether one stimulus says it is a proactive one, whose news may be kept for
-/// a later turn instead of waking the companion now.
-fn is_proactive(stimulus: &Stimulus) -> bool {
+/// A switch a hook set on one stimulus.
+pub(crate) fn flag(stimulus: &Stimulus, key: &str) -> bool {
     stimulus
         .metadata
-        .get(PROACTIVE)
+        .get(key)
         .and_then(Value::as_bool)
         .unwrap_or(false)
 }
 
-/// What one accepted stimulus is made of, so one plan per answering companion
-/// can be fixed from it.
-struct StimulusRecord<'a> {
-    client_id: &'a ClientId,
-    stimulus: &'a Stimulus,
-    said: Option<Arc<StoredMessage>>,
-}
-
-impl StimulusRecord<'_> {
-    fn plan(&self, companion_id: CompanionId) -> TurnPlan {
-        TurnPlan {
-            companion_id,
-            client_id: self.client_id.clone(),
-            utterance_id: UtteranceId::from(self.stimulus.id.clone()),
-            said: self.said.clone(),
-            text: stimulus_text(self.stimulus, None),
-            blob_ids: self.stimulus.blob_ids.clone(),
-            local_only: self.stimulus.local_only,
-            gesture_only: gesture_only(self.stimulus),
-            cause_kind: stimulus_kind_name(self.stimulus.kind).to_owned(),
-            cause_label: stimulus_label(self.stimulus),
-            notes: Vec::new(),
-            redelivery: false,
-        }
-    }
+/// A word a hook set on one stimulus.
+pub(crate) fn word(stimulus: &Stimulus, key: &str) -> Option<String> {
+    stimulus
+        .metadata
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 /// What one stimulus says, with the files it came with. Anything but the
@@ -1705,50 +1443,44 @@ fn resume_loops(paused: Vec<oneshot::Sender<()>>) {
     }
 }
 
-/// What one erasure could not finish: the plugins that never confirmed, and the
-/// files that could not be removed.
-#[derive(Debug, Default)]
-struct EraseReport {
-    plugins: Vec<PluginId>,
-    files: Vec<String>,
+/// `Ok` when the erasure is complete, else the typed error naming what is gone
+/// and what is left.
+fn erase_outcome(gone: &str, left: &[String]) -> KernelResult<()> {
+    if left.is_empty() {
+        return Ok(());
+    }
+    Err(KernelError::partial_erase(format!(
+        "{gone}, but {}",
+        left.join("; ")
+    )))
 }
 
-impl EraseReport {
-    /// Whether everything the erasure promised is done.
-    fn is_empty(&self) -> bool {
-        self.plugins.is_empty() && self.files.is_empty()
+/// The sentence naming the plugins that never confirmed an erasure.
+fn plugins_left(plugins: &[PluginId]) -> Vec<String> {
+    if plugins.is_empty() {
+        return Vec::new();
     }
+    vec![format!(
+        "these plugins did not confirm: {}",
+        plugin_list(plugins)
+    )]
+}
 
-    /// One sentence naming what is left, for the person or the log.
-    fn summary(&self) -> String {
-        let mut left = Vec::new();
-        if !self.plugins.is_empty() {
-            left.push(format!(
-                "these plugins did not confirm: {}",
-                plugin_list(&self.plugins)
-            ));
-        }
-        if !self.files.is_empty() {
-            left.push(format!(
-                "these files could not be removed: {}",
-                self.files.join(", ")
-            ));
-        }
-        left.join("; ")
+/// The sentence naming the files that could not be removed.
+fn files_left(failures: &[String]) -> Vec<String> {
+    if failures.is_empty() {
+        return Vec::new();
     }
+    vec![format!(
+        "these files could not be removed: {}",
+        failures.join(", ")
+    )]
 }
 
 /// Removes every child of one plugin's own folder except `settings/`, and
-/// answers what could not be removed.
-///
-/// A folder that does not exist holds nothing conversation-derived, and a child
-/// that cannot be deleted does not stop the rest: what is left is reported as a
-/// partial erase instead of a complete one.
-///
-/// The person's `settings/` folder is recognised whatever its case, because a
-/// file system that is not case-sensitive wrote it back as it felt; the report
-/// names the plugin and the kind of failure, never the host's own paths, so a
-/// client is told what was left without being told where this machine keeps it.
+/// answers what could not be removed. One child that cannot be deleted does not
+/// stop the rest: what is left is a partial erase, named by plugin and kind of
+/// failure and never by the host's own paths.
 fn erase_conversation_files(plugin_id: &PluginId, directory: &Path) -> Vec<String> {
     let mut failures = Vec::new();
     let entries = match std::fs::read_dir(directory) {
@@ -1794,11 +1526,9 @@ fn erase_conversation_files(plugin_id: &PluginId, directory: &Path) -> Vec<Strin
 }
 
 /// Recomputes the blobs kept alive for one companion from what is stored: the
-/// images its turns since the summary replay, and the ones the stimuli in its
-/// inbox still carry. After an erasure that is nothing.
-///
-/// An error keeps the previous set: a store that cannot be read must never cost
-/// the person an image they already sent.
+/// images its turns since the summary replay and the ones its inbox carries. An
+/// error keeps the previous set, so a store that cannot be read never costs the
+/// person an image they already sent.
 pub(crate) async fn refresh_blobs(inner: &Arc<KernelInner>, companion_id: &CompanionId) {
     let Some(blobs) = inner.blobs.as_ref() else {
         return;
@@ -1854,60 +1584,17 @@ fn keep_step_references(parts_json: &str, kept: &mut BTreeSet<BlobId>) {
     kept.extend(content.iter().filter_map(blob_reference_id));
 }
 
-/// How the person's words arrived, when the stimulus declares it.
-fn message_input(stimulus: &Stimulus) -> Option<String> {
-    stimulus
-        .metadata
-        .get("input")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-}
-
-/// The small heading a turn is shown under, when its cause carries one.
-pub(crate) fn stimulus_label(stimulus: &Stimulus) -> Option<String> {
-    stimulus
-        .metadata
-        .get("label")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-}
-
-/// The stored name of one stimulus kind, as the turn record keeps it.
-pub(crate) fn stimulus_kind_name(kind: StimulusKind) -> &'static str {
-    match kind {
-        StimulusKind::UserText => "user.text",
-        StimulusKind::PresenceTouch => "presence.touch",
-        StimulusKind::PresenceObservation => "presence.observation",
-        StimulusKind::PresenceReturned => "presence.returned",
-        StimulusKind::NodeEvent => "node.event",
-        StimulusKind::TimeIdle => "time.idle",
-        StimulusKind::ScheduleDue => "schedule.due",
-        StimulusKind::WorkFinished => "work.finished",
-        StimulusKind::WorkProgress => "work.progress",
-        StimulusKind::WorkAsked => "work.asked",
-        StimulusKind::InteractionOpened => "interaction.opened",
-        StimulusKind::CompanionRelay => "companion.relay",
-        StimulusKind::PluginEvent => "plugin.event",
+/// The stored name of one stimulus kind, as its own serde name: the turn record
+/// and the stored message read the same word.
+pub(crate) fn stimulus_kind_name(kind: StimulusKind) -> String {
+    match serde_json::to_value(kind) {
+        Ok(Value::String(name)) => name,
+        _ => String::new(),
     }
 }
 
 pub(crate) fn stimulus_kind_from_name(name: &str) -> Option<StimulusKind> {
-    match name {
-        "user.text" => Some(StimulusKind::UserText),
-        "presence.touch" => Some(StimulusKind::PresenceTouch),
-        "presence.observation" => Some(StimulusKind::PresenceObservation),
-        "presence.returned" => Some(StimulusKind::PresenceReturned),
-        "node.event" => Some(StimulusKind::NodeEvent),
-        "time.idle" => Some(StimulusKind::TimeIdle),
-        "schedule.due" => Some(StimulusKind::ScheduleDue),
-        "work.finished" => Some(StimulusKind::WorkFinished),
-        "work.progress" => Some(StimulusKind::WorkProgress),
-        "work.asked" => Some(StimulusKind::WorkAsked),
-        "interaction.opened" => Some(StimulusKind::InteractionOpened),
-        "companion.relay" => Some(StimulusKind::CompanionRelay),
-        "plugin.event" => Some(StimulusKind::PluginEvent),
-        _ => None,
-    }
+    serde_json::from_value(Value::String(name.to_owned())).ok()
 }
 
 fn plugin_list(plugins: &[PluginId]) -> String {
@@ -1916,40 +1603,4 @@ fn plugin_list(plugins: &[PluginId]) -> String {
         .map(PluginId::as_str)
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// One stored message as a `before_tool` hook reads the recent conversation.
-fn conversation_turn(message: StoredMessage) -> ConversationTurn {
-    ConversationTurn {
-        speaker_kind: message.speaker_kind,
-        speaker_name: message.speaker_name,
-        text: message.text,
-    }
-}
-
-fn parse_instant(text: &str) -> KernelResult<jiff::Timestamp> {
-    text.parse()
-        .map_err(|_| KernelError::invalid("opened_at", format!("{text} is not an ISO instant")))
-}
-
-/// Builds one plugin's callback surface without knowing which plugin it is.
-struct KernelEnvironment {
-    store: CoreStore,
-    router: Arc<ModelRouter>,
-    blobs: Option<Arc<dyn BlobReader>>,
-    stimuli: StimulusHandle,
-    erasures: EraseGeneration,
-}
-
-impl HostContextFactory for KernelEnvironment {
-    fn context_for(&self, plugin_id: &PluginId) -> Arc<dyn HostContext> {
-        Arc::new(KernelHostContext::new(
-            self.store.clone(),
-            self.router.clone(),
-            self.blobs.clone(),
-            plugin_id.clone(),
-            self.stimuli.clone(),
-            self.erasures.clone(),
-        ))
-    }
 }

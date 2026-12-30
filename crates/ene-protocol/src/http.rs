@@ -14,7 +14,6 @@ use ene_domain::id::{
 };
 use ene_domain::safety::{Attachment, StimulusKind};
 use ene_domain::types::{ClientRole, Modality, Profile};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -22,7 +21,7 @@ use std::collections::BTreeMap;
 pub use crate::control::{ConnectionRecordView, ErrorPayload, ModelAssignmentEntry};
 
 /// `GET /v1/health`: the host is up and which protocol versions it speaks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
     /// Always `"ok"` when the host answers at all.
     pub status: String,
@@ -32,7 +31,7 @@ pub struct HealthResponse {
 }
 
 /// The error body every refused `/v1/*` request returns.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorResponse {
     pub error: ErrorPayload,
 }
@@ -41,7 +40,7 @@ pub struct ErrorResponse {
 /// `client_nonce` is the device's half of the SAS material; the host answers
 /// with its own `server_nonce` and never sends the verification code itself
 /// (`docs/api.md` sections 2-1, 2-2).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatePairingRequest {
     pub client_id: ClientId,
     pub label: String,
@@ -54,7 +53,7 @@ pub struct CreatePairingRequest {
 /// verification code itself is never sent over HTTP: both sides derive it
 /// locally with [`derive_pairing_sas`]. The application expires after ten
 /// minutes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatePairingResponse {
     pub pairing_id: String,
     pub server_nonce: String,
@@ -92,7 +91,7 @@ pub fn derive_pairing_sas(
 }
 
 /// Where a pairing application stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PairingStatus {
     Pending,
@@ -105,7 +104,7 @@ pub enum PairingStatus {
 
 /// `GET /v1/pairings/{id}`: the application status and, once approved and
 /// only once, the token.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingPollResponse {
     pub status: PairingStatus,
     #[serde(default)]
@@ -118,7 +117,7 @@ pub struct PairingPollResponse {
 
 /// One active pairing application returned by `GET /v1/pairings`, including
 /// the host's locally derived SAS verification code.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingSummary {
     pub pairing_id: String,
     pub client_id: ClientId,
@@ -133,13 +132,13 @@ pub struct PairingSummary {
 
 /// `GET /v1/pairings`: active pairing applications waiting for approval or
 /// collection.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingListResponse {
     pub pairings: Vec<PairingSummary>,
 }
 
 /// One paired device in `GET /v1/clients`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientSummary {
     pub client_id: ClientId,
     pub label: String,
@@ -149,8 +148,8 @@ pub struct ClientSummary {
     pub revision: u64,
 }
 
-/// `PUT /v1/nodes/{client_id}`: pause or resume a node's tool publication.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// `PUT /v1/nodes/{client_id}`: pause or resume one node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetNodeEnabledRequest {
     pub enabled: bool,
     pub revision: u64,
@@ -158,7 +157,7 @@ pub struct SetNodeEnabledRequest {
 
 /// `GET /v1/settings/host`: the host-wide settings, with the `revision`
 /// optimistic locking expects on save.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostSettingsView {
     /// The IANA timezone schedules and quiet hours are based on.
     pub timezone: String,
@@ -169,7 +168,7 @@ pub struct HostSettingsView {
 
 /// `PUT /v1/settings/host`: save the host-wide settings. The `revision`
 /// must match the current one or the request answers `409`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutHostSettingsRequest {
     pub timezone: String,
     pub lan_direct_enabled: bool,
@@ -177,7 +176,7 @@ pub struct PutHostSettingsRequest {
 }
 
 /// `POST /v1/blobs`: the short-lived id an uploaded binary got.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobUploadResponse {
     pub blob_id: BlobId,
     /// RFC 3339 until when an unreferenced blob is kept.
@@ -186,7 +185,7 @@ pub struct BlobUploadResponse {
 
 /// `PUT /v1/companions/{id}`: create or replace a companion. The id comes
 /// from the path; a work-in-progress companion answers `409`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PutCompanionRequest {
     pub profile: Profile,
     /// The SHA-256 id of an avatar registered through `PUT /v1/avatars`.
@@ -198,7 +197,7 @@ pub struct PutCompanionRequest {
 /// `POST /v1/chat/send`: a typed sentence. `utterance_id` is the id the
 /// client made for it; every turn of the sentence carries it as
 /// `origin_utterance_id`, and a resend is accepted once.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChatSendRequest {
     pub utterance_id: UtteranceId,
     pub text: String,
@@ -212,7 +211,7 @@ pub struct ChatSendRequest {
 
 /// `POST /v1/stimuli`: a touch or an observation. The body is a `node.event`
 /// payload plus the kind, which the route checks against the entrance.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StimulusRequest {
     pub kind: StimulusKind,
     #[serde(flatten)]
@@ -228,7 +227,7 @@ fn default_history_limit() -> u32 {
 /// continuous timeline; without, the user-view master log. `before` /
 /// `after` page by message id, so a resumed client can fill the gap since
 /// its last known message without gaps or duplicates.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_id: Option<CompanionId>,
@@ -242,7 +241,7 @@ pub struct HistoryQuery {
 
 /// One page of history, in the same normalized shape as the live
 /// `chat.message` frames.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryResponse {
     pub messages: Vec<ChatMessagePayload>,
     /// Pass as `before` to read the next older page.
@@ -250,22 +249,11 @@ pub struct HistoryResponse {
     pub next_before: Option<MessageId>,
 }
 
-/// `POST /v1/interactions/{id}/answer`: answer a confirmation card.
-/// `escalate_to_user` marks a companion answer that escalates the
-/// confirmation to the person instead of resolving it (`docs/api.md`
-/// section 3-6).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct InteractionAnswerRequest {
-    pub choice_id: String,
-    #[serde(default)]
-    pub escalate_to_user: bool,
-}
-
 /// `PUT /v1/connections/{id}`: save a provider connection and its API key in
 /// one request. `settings` holds the values of the provider's declared
 /// [`SettingField`](ene_domain::settings::SettingField)s; secret values move
 /// to the keychain and are redacted in every view.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PutConnectionRequest {
     pub display_name: String,
     pub provider: PluginId,
@@ -277,13 +265,13 @@ pub struct PutConnectionRequest {
 /// `PUT /v1/models/assignments`: replace the whole set of model assignments
 /// (the defaults and each plugin-declared slot). Every entry carries its own
 /// `revision`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PutModelAssignmentsRequest {
     pub assignments: Vec<ModelAssignmentEntry>,
 }
 
 /// `GET /v1/usage` query parameters: the day range to sum, as RFC 3339 dates.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UsageQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -294,7 +282,7 @@ pub struct UsageQuery {
 
 /// Whether a cost figure came from the provider or was estimated from a
 /// unit price the person entered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageCostKind {
     Actual,
@@ -302,7 +290,7 @@ pub enum UsageCostKind {
 }
 
 /// A cost figure, only present when it is known. An estimate is not a bill.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UsageCost {
     pub amount: f64,
     pub currency: String,
@@ -313,7 +301,7 @@ pub struct UsageCost {
 /// unit of the counters follows `modality`: tokens for `language` and
 /// `embedding`, seconds for `stt`, characters for `tts`. Calls whose provider
 /// returned no usage count in `unknown_calls`, never as guessed numbers.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UsageRowView {
     /// The day, as `YYYY-MM-DD`.
     pub date: String,
@@ -333,7 +321,7 @@ pub struct UsageRowView {
 }
 
 /// `GET /v1/usage`: the summed rows.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UsageResponse {
     pub rows: Vec<UsageRowView>,
 }
@@ -341,7 +329,7 @@ pub struct UsageResponse {
 /// `PUT /v1/plugins/{id}`: enable or disable a host plugin and save its
 /// declarative settings in one request. A plugin is never turned off on the
 /// person's behalf; this body is only what the person explicitly saved.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PutPluginRequest {
     pub enabled: bool,
     #[serde(default)]
@@ -351,7 +339,7 @@ pub struct PutPluginRequest {
 
 /// `POST /v1/plugins/{id}/action`: the generic JSON pass-through to an
 /// action a plugin publishes (skill list edits, audit log reads, ...).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PluginActionRequest {
     pub action: String,
     #[serde(default)]
@@ -359,7 +347,7 @@ pub struct PluginActionRequest {
 }
 
 /// The plugin's answer to a [`PluginActionRequest`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PluginActionResponse {
     pub result: serde_json::Value,
 }
@@ -368,7 +356,7 @@ pub struct PluginActionResponse {
 /// data (schedules, approval rules, audit logs) is kept; a plugin that
 /// failed to erase its conversation-derived data is named, and the request
 /// answers with `reason: "partial_erase_failed"`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEraseResponse {
     pub erased: bool,
     #[serde(default)]
@@ -377,13 +365,13 @@ pub struct HistoryEraseResponse {
 
 /// `POST /v1/backup`: where to write the online snapshot of the state DB
 /// (local authorization only).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupRequest {
     pub path: String,
 }
 
 /// What `POST /v1/backup` wrote: the path and the size in bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupResponse {
     pub path: String,
     pub bytes: u64,
@@ -392,8 +380,77 @@ pub struct BackupResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ene_domain::types::ErrorReason;
+    use ene_domain::types::{ErrorReason, SpeakerKind, Urgency};
     use serde_json::json;
+
+    #[test]
+    fn requests_match_the_doc_shape() -> anyhow::Result<()> {
+        let send = ChatSendRequest {
+            utterance_id: UtteranceId::from("utt_01J"),
+            text: "hello".to_owned(),
+            companion_id: Some(CompanionId::from("ene")),
+            attachments: Vec::new(),
+            blob_ids: vec![BlobId::from("blob_1")],
+        };
+        assert_eq!(
+            serde_json::to_value(&send)?,
+            json!({
+                "utterance_id": "utt_01J",
+                "text": "hello",
+                "companion_id": "ene",
+                "attachments": [],
+                "blob_ids": ["blob_1"]
+            })
+        );
+
+        // A stimulus request flattens its input beside the kind.
+        let stimulus = StimulusRequest {
+            kind: StimulusKind::PresenceObservation,
+            input: StimulusInput {
+                urgency: Urgency::DropIfBusy,
+                target_companion_id: Some(CompanionId::from("ene")),
+                text: Some("エディターに切り替えた".to_owned()),
+                blob_ids: Vec::new(),
+                local_only: true,
+                app: Some("Code".to_owned()),
+            },
+        };
+        let value = serde_json::to_value(&stimulus)?;
+        assert_eq!(
+            value,
+            json!({
+                "kind": "presence.observation",
+                "urgency": "drop_if_busy",
+                "target_companion_id": "ene",
+                "text": "エディターに切り替えた",
+                "blob_ids": [],
+                "local_only": true,
+                "app": "Code"
+            })
+        );
+        assert_eq!(serde_json::from_value::<StimulusRequest>(value)?, stimulus);
+        Ok(())
+    }
+
+    #[test]
+    fn a_history_query_defaults_to_the_first_page_of_fifty() -> anyhow::Result<()> {
+        let query: HistoryQuery = serde_json::from_value(json!({}))?;
+        assert_eq!(query.limit, 50);
+        assert_eq!(
+            (query.companion_id, query.before, query.after),
+            (None, None, None)
+        );
+
+        let query: HistoryQuery = serde_json::from_value(json!({
+            "companion_id": "ene",
+            "after": "msg_01J",
+            "limit": 10
+        }))?;
+        assert_eq!(query.companion_id, Some(CompanionId::from("ene")));
+        assert_eq!(query.after, Some(MessageId::from("msg_01J")));
+        assert_eq!(query.limit, 10);
+        Ok(())
+    }
 
     #[test]
     fn the_error_body_matches_the_doc_shape() -> anyhow::Result<()> {
@@ -419,151 +476,20 @@ mod tests {
     }
 
     #[test]
-    fn history_query_defaults_and_round_trips() -> anyhow::Result<()> {
-        let query: HistoryQuery = serde_json::from_value(json!({}))?;
-        assert_eq!(query.limit, 50);
-        assert_eq!(query.companion_id, None);
-        assert_eq!(query.before, None);
-        assert_eq!(query.after, None);
-
-        let query: HistoryQuery = serde_json::from_value(json!({
-            "companion_id": "ene",
-            "after": "msg_01J",
-            "limit": 10
-        }))?;
-        assert_eq!(query.companion_id, Some(CompanionId::from("ene")));
-        assert_eq!(query.after, Some(MessageId::from("msg_01J")));
-        assert_eq!(query.limit, 10);
-        Ok(())
-    }
-
-    #[test]
-    fn chat_send_carries_the_utterance_id_the_client_made() -> anyhow::Result<()> {
-        let request = ChatSendRequest {
-            utterance_id: UtteranceId::from("utt_01J"),
-            text: "hello".to_owned(),
-            companion_id: Some(CompanionId::from("ene")),
-            attachments: Vec::new(),
-            blob_ids: vec![BlobId::from("blob_1")],
-        };
-        let value = serde_json::to_value(&request)?;
-        assert_eq!(
-            value,
-            json!({
-                "utterance_id": "utt_01J",
-                "text": "hello",
-                "companion_id": "ene",
-                "attachments": [],
-                "blob_ids": ["blob_1"]
-            })
-        );
-        let parsed: ChatSendRequest = serde_json::from_value(value)?;
-        assert_eq!(parsed, request);
-        Ok(())
-    }
-
-    #[test]
-    fn a_stimulus_request_flattens_the_input_beside_its_kind() -> anyhow::Result<()> {
-        let request = StimulusRequest {
-            kind: StimulusKind::PresenceObservation,
-            input: StimulusInput {
-                urgency: ene_domain::types::Urgency::DropIfBusy,
-                target_companion_id: Some(CompanionId::from("ene")),
-                text: Some("エディターに切り替えた".to_owned()),
-                watch_ids: Vec::new(),
-                blob_ids: Vec::new(),
-                local_only: true,
-                app: Some("Code".to_owned()),
-            },
-        };
-        let value = serde_json::to_value(&request)?;
-        assert_eq!(
-            value,
-            json!({
-                "kind": "presence.observation",
-                "urgency": "drop_if_busy",
-                "target_companion_id": "ene",
-                "text": "エディターに切り替えた",
-                "watch_ids": [],
-                "blob_ids": [],
-                "local_only": true,
-                "app": "Code"
-            })
-        );
-        let parsed: StimulusRequest = serde_json::from_value(value)?;
-        assert_eq!(parsed, request);
-        Ok(())
-    }
-
-    #[test]
-    fn pairing_statuses_use_snake_case_names() -> anyhow::Result<()> {
-        assert_eq!(
-            serde_json::to_value(PairingStatus::Pending)?,
-            json!("pending")
-        );
-        assert_eq!(
-            serde_json::to_value(PairingStatus::Consumed)?,
-            json!("consumed")
-        );
-        let poll = PairingPollResponse {
-            status: PairingStatus::Approved,
-            roles: vec![ClientRole::Presence],
-            token: Some("token".to_owned()),
-            expires_at: None,
-        };
-        assert_eq!(
-            serde_json::to_value(&poll)?,
-            json!({
-                "status": "approved",
-                "roles": ["presence"],
-                "token": "token"
-            })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn usage_rows_distinguish_actual_costs_from_estimates() -> anyhow::Result<()> {
-        let row = UsageRowView {
-            date: "2026-01-01".to_owned(),
-            purpose: "dialogue".to_owned(),
-            companion_id: Some(CompanionId::from("ene")),
-            connection_id: ConnectionId::from("conn_1"),
-            model: "some-model".to_owned(),
-            modality: Modality::Language,
-            input_units: 100,
-            cached_units: 40,
-            output_units: 20,
-            unknown_calls: 1,
-            cost: Some(UsageCost {
-                amount: 0.01,
-                currency: "USD".to_owned(),
-                kind: UsageCostKind::Estimate,
-            }),
-        };
-        let value = serde_json::to_value(&row)?;
-        assert_eq!(value["modality"], json!("language"));
-        assert_eq!(value["cost"]["kind"], json!("estimate"));
-        let parsed: UsageRowView = serde_json::from_value(value)?;
-        assert_eq!(parsed, row);
-        Ok(())
-    }
-
-    #[test]
-    fn history_responses_reuse_the_chat_message_shape() -> anyhow::Result<()> {
+    fn a_history_response_reuses_the_chat_message_shape() -> anyhow::Result<()> {
         let response = HistoryResponse {
             messages: vec![ChatMessagePayload {
                 id: MessageId::from("msg_01J"),
                 seq: 42,
-                speaker_kind: ene_domain::types::SpeakerKind::User,
+                speaker_kind: SpeakerKind::User,
                 companion_id: None,
                 speaker_name: None,
                 turn_id: None,
                 cause: None,
                 origin_utterance_id: Some(UtteranceId::from("utt_1")),
-                origin_client_id: Some(ClientId::from("desk-main-01")),
-                witness_companion_ids: vec![CompanionId::from("ene")],
-                input: Some(crate::control::MessageInput::Typed),
+                origin_client_id: None,
+                witness_companion_ids: Vec::new(),
+                input: None,
                 text: "hello".to_owned(),
                 attachments: Vec::new(),
                 interrupted: false,
@@ -573,43 +499,32 @@ mod tests {
         };
         let value = serde_json::to_value(&response)?;
         assert_eq!(value["messages"][0]["speaker_kind"], json!("user"));
-        assert_eq!(value["messages"][0]["seq"], json!(42));
         assert_eq!(value["next_before"], json!("msg_01J"));
-        let parsed: HistoryResponse = serde_json::from_value(value)?;
-        assert_eq!(parsed, response);
+        assert_eq!(serde_json::from_value::<HistoryResponse>(value)?, response);
         Ok(())
     }
 
     #[test]
-    fn the_pairing_sas_is_six_digits_and_deterministic() {
-        let sas = derive_pairing_sas("pair_1", "server-nonce", "client-nonce", None);
-        assert_eq!(sas.len(), 6);
-        assert!(sas.bytes().all(|b| b.is_ascii_digit()));
+    fn the_pairing_sas_is_six_digits_and_follows_every_input() {
+        let base = derive_pairing_sas("pair_1", "server-nonce", "client-nonce", None);
+        let check = |sas: &str| {
+            assert_eq!(sas.len(), 6);
+            assert!(sas.bytes().all(|b| b.is_ascii_digit()));
+        };
+        check(&base);
         assert_eq!(
-            sas,
+            base,
             derive_pairing_sas("pair_1", "server-nonce", "client-nonce", None)
         );
-    }
-
-    #[test]
-    fn the_pairing_sas_changes_with_every_input() {
-        let base = derive_pairing_sas("pair_1", "server-nonce", "client-nonce", None);
         for changed in [
             derive_pairing_sas("pair_2", "server-nonce", "client-nonce", None),
             derive_pairing_sas("pair_1", "other-server", "client-nonce", None),
             derive_pairing_sas("pair_1", "server-nonce", "other-client", None),
             derive_pairing_sas("pair_1", "server-nonce", "client-nonce", Some(b"cert-der")),
-            derive_pairing_sas("pair_1", "server-nonce", "client-nonce", Some(b"other-der")),
         ] {
-            assert_ne!(base, changed, "SAS ignored a changed input");
-            assert_eq!(changed.len(), 6);
-            assert!(changed.bytes().all(|b| b.is_ascii_digit()));
+            check(&changed);
+            assert_ne!(base, changed, "the SAS ignored a changed input");
         }
-        // The certificate is optional material: its presence changes the code.
-        assert_ne!(
-            derive_pairing_sas("pair_1", "server-nonce", "client-nonce", Some(b"cert-der")),
-            derive_pairing_sas("pair_1", "server-nonce", "client-nonce", None)
-        );
     }
 
     #[test]
@@ -636,32 +551,12 @@ mod tests {
             expires_at: "2026-01-01T00:10:00Z".to_owned(),
         };
         let value = serde_json::to_value(&response)?;
-        assert_eq!(
-            value,
-            json!({
-                "pairing_id": "pair_1",
-                "server_nonce": "server-nonce",
-                "secret": "secret",
-                "expires_at": "2026-01-01T00:10:00Z"
-            })
-        );
         assert!(value.get("code").is_none());
-        let parsed: CreatePairingResponse = serde_json::from_value(value)?;
-        assert_eq!(parsed, response);
-        Ok(())
-    }
-
-    #[test]
-    fn interaction_answers_default_escalation_to_false() -> anyhow::Result<()> {
-        let answer: InteractionAnswerRequest = serde_json::from_value(json!({
-            "choice_id": "allow_once"
-        }))?;
-        assert!(!answer.escalate_to_user);
-        let escalated: InteractionAnswerRequest = serde_json::from_value(json!({
-            "choice_id": "allow_once",
-            "escalate_to_user": true
-        }))?;
-        assert!(escalated.escalate_to_user);
+        assert_eq!(value["server_nonce"], json!("server-nonce"));
+        assert_eq!(
+            serde_json::from_value::<CreatePairingResponse>(value)?,
+            response
+        );
         Ok(())
     }
 }

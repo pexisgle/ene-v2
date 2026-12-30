@@ -3,33 +3,19 @@
 //! ```text
 //! 1. System  : base rules + Profile + plugin static_prefix + optional summary (cached)
 //! 2. history : the projected history                                          (cached)
-//! 3. User    : [runtime context: timestamp + Body + SpeechGuide + plugin dynamic_tail]
+//! 3. User    : [runtime context: timestamp + Body + plugin dynamic_tail]
 //!              + the latest input
 //! ```
 //!
-//! Layers 1 and 2 are the only stable prefix and never mention anything that
-//! changes with the device, voice or wall clock. Layer 3 rides as the leading
-//! text part of the final `Message::User` rather than as a mid-conversation
-//! `Message::System`, so providers without mid-conversation system roles
-//! (Anthropic, Gemini) never hoist dynamic text into the top-level system
-//! prompt and bust the prefix KV cache.
-//!
-//! Layer 2 is built in [`history`](crate::history) from one order, the message
-//! sequence: the recorded turns are replayed as `rig-core`'s own messages
-//! where they belong in it — the user input, the model's `AssistantMessage`
-//! with its reasoning, its signatures and its `origin`, and the tool results —
-//! and the rest of the timeline is projected as text. This module only places
-//! that history between the single leading `System` message and the final
-//! `User` message.
-//!
-//! Layer 3 is this turn's `dynamic_tail` and is never written back into
-//! `turn_steps`, so a past turn stays exactly what it was and a corrected old
-//! memory never lingers inside it ([models](docs/design/models.md) 7-2,
-//! [plugins](docs/design/plugins.md) 3-4).
+//! Layers 1 and 2 are the stable prefix and never mention anything that changes
+//! with the device or the wall clock. Layer 3 rides as the leading text part of
+//! the final `Message::User`, so a provider without mid-conversation system
+//! roles never hoists dynamic text into the top-level system prompt and busts
+//! the prefix KV cache. It is never written back into `turn_steps`
+//! ([models](docs/design/models.md) 7-2, [plugins](docs/design/plugins.md) 3-4).
 
 use ene_domain::{
     id::PluginId,
-    speech::SpeechGuide,
     types::{BodyCatalog, Profile},
 };
 use ene_plugin_abi::model::{AssistantContent, Message, UserContent};
@@ -38,24 +24,13 @@ use ene_plugin_abi::model::{AssistantContent, Message, UserContent};
 /// device's name says where they are, not who they are.
 pub const USER_NAME: &str = "ユーザー";
 
-/// What the presence the companion is on can do.
-#[derive(Clone, Copy, Debug)]
-pub struct PresenceView<'a> {
-    /// The expressions the device declared; empty means it shows nothing.
-    pub body: &'a BodyCatalog,
-    /// What the reading voice expects to read.
-    pub speech: &'a SpeechGuide,
-    /// Whether the reply is spoken aloud.
-    pub audio_output: bool,
-}
-
-/// Everything the prompt reads about one companion's world.
+/// Everything one turn's prompt is built from: the companion's world, what the
+/// hooks added, and the input being answered.
 #[derive(Clone, Copy, Debug)]
 pub struct DialoguePrompt<'a> {
     pub profile: &'a Profile,
-    pub presence: PresenceView<'a>,
-    /// How the person is labelled in the history.
-    pub user_name: &'a str,
+    /// The expressions the device declared; empty means it shows nothing.
+    pub body: &'a BodyCatalog,
     /// The current instant, in the person's own timezone, so the model knows
     /// when "now" is.
     pub now: &'a str,
@@ -64,32 +39,25 @@ pub struct DialoguePrompt<'a> {
     /// The projected history: the timeline with the recorded turns replayed in
     /// place, oldest first.
     pub history: &'a [Message],
-}
-
-/// What the plugin hooks add to one turn.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PromptContext<'a> {
-    /// `before_turn` contributions, already sorted by plugin id.
+    /// `before_turn` contributions, in any order.
     pub static_prefixes: &'a [(PluginId, String)],
-    /// `before_turn` contributions, already sorted by plugin id.
+    /// `before_turn` contributions, in any order.
     pub dynamic_tails: &'a [(PluginId, String)],
+    /// The input this turn answers.
+    pub latest: &'a str,
 }
 
 /// Projects one turn into the four layers the model sees:
 /// - index `0`: one stable `Message::System` (rules, profile, static prefixes, optional summary)
 /// - `1..len-1`: projected history
 /// - `len-1`: one `Message::User` with the runtime context part first and `latest` second
-pub fn build_dialogue_messages(
-    prompt: &DialoguePrompt<'_>,
-    context: &PromptContext<'_>,
-    latest: &str,
-) -> Vec<Message> {
+pub fn build_dialogue_messages(prompt: &DialoguePrompt<'_>) -> Vec<Message> {
     let mut messages = vec![system(format!(
         "{}\n\n{}",
-        base_instructions(prompt.user_name),
+        base_instructions(USER_NAME),
         profile_block(prompt.profile)
     ))];
-    push_static_prefixes(&mut messages, context.static_prefixes);
+    push_static_prefixes(&mut messages, prompt.static_prefixes);
 
     if let Some(summary) = prompt.summary.filter(|text| !text.trim().is_empty())
         && let Some(first) = messages.first_mut()
@@ -102,16 +70,10 @@ pub fn build_dialogue_messages(
     messages.extend(prompt.history.iter().cloned());
 
     let mut dynamic = vec![format!("現在の日時: {}", prompt.now)];
-    if let Some(body) = body_instructions(prompt.presence.body) {
+    if let Some(body) = body_instructions(prompt.body) {
         dynamic.push(body);
     }
-    if prompt.presence.audio_output && !prompt.presence.speech.instructions.trim().is_empty() {
-        dynamic.push(format!(
-            "この返答は音声で読み上げられます。{}",
-            prompt.presence.speech.instructions.trim()
-        ));
-    }
-    let mut sorted_tails: Vec<&(PluginId, String)> = context.dynamic_tails.iter().collect();
+    let mut sorted_tails: Vec<&(PluginId, String)> = prompt.dynamic_tails.iter().collect();
     sorted_tails.sort_by(|left, right| left.0.cmp(&right.0));
     for (_, tail) in sorted_tails {
         if !tail.trim().is_empty() {
@@ -122,7 +84,7 @@ pub fn build_dialogue_messages(
     messages.push(Message::User {
         content: vec![
             UserContent::text(runtime_context),
-            UserContent::text(latest),
+            UserContent::text(prompt.latest),
         ],
     });
     messages
@@ -307,38 +269,21 @@ mod tests {
         ]
     }
 
-    fn presence<'a>(
-        body: &'a BodyCatalog,
-        speech: &'a SpeechGuide,
-        audio_output: bool,
-    ) -> PresenceView<'a> {
-        PresenceView {
-            body,
-            speech,
-            audio_output,
-        }
-    }
-
     /// One full turn: every layer present, and both plugin slots filled.
     fn layered_messages() -> Vec<Message> {
-        let (profile, body, speech, history) =
-            (profile(), catalog(), SpeechGuide::default(), history());
+        let (profile, body, history) = (profile(), catalog(), history());
+        let company = ene_domain::id::PluginId::from("ene.memory");
         let prompt = DialoguePrompt {
             profile: &profile,
-            presence: presence(&body, &speech, true),
-            user_name: "ユーザー",
+            body: &body,
             now: "2026-01-01T09:00:00+09:00[Asia/Tokyo]",
             summary: Some("enjoying a quiet morning"),
             history: &history,
+            static_prefixes: &[(company.clone(), "育った距離感: 近い".to_owned())],
+            dynamic_tails: &[(company, "いまは機嫌がいい".to_owned())],
+            latest: "今日なにする？",
         };
-        let company = ene_domain::id::PluginId::from("ene.memory");
-        let prefixes = [(company.clone(), "育った距離感: 近い".to_owned())];
-        let tails = [(company, "いまは機嫌がいい".to_owned())];
-        let context = PromptContext {
-            static_prefixes: &prefixes,
-            dynamic_tails: &tails,
-        };
-        build_dialogue_messages(&prompt, &context, "今日なにする？")
+        build_dialogue_messages(&prompt)
     }
 
     #[test]
@@ -415,57 +360,38 @@ mod tests {
             "[[expr:<name>]]",
             "happy",
             "wave",
-            "音声で読み上げられます",
             "いまは機嫌がいい",
         ] {
             assert!(dynamic.contains(expected), "{expected}\n{dynamic}");
         }
+        assert!(
+            !dynamic.contains("音声で読み上げられます"),
+            "the prompt asks nothing about a reading voice:\n{dynamic}"
+        );
     }
 
     #[test]
     fn an_empty_body_catalog_adds_no_tag_instructions() {
-        let (profile, empty, speech) = (profile(), BodyCatalog::default(), SpeechGuide::default());
+        let (profile, empty) = (profile(), BodyCatalog::default());
         let prompt = DialoguePrompt {
             profile: &profile,
-            presence: presence(&empty, &speech, false),
-            user_name: "ユーザー",
+            body: &empty,
             now: "2026-01-01T09:00:00Z",
             summary: None,
             history: &[],
+            static_prefixes: &[],
+            dynamic_tails: &[],
+            latest: "やあ",
         };
-        let messages = build_dialogue_messages(&prompt, &PromptContext::default(), "やあ");
+        let messages = build_dialogue_messages(&prompt);
         let dynamic = text_of(&messages[1]);
         assert!(!dynamic.contains("[[expr:<name>]]"), "{dynamic}");
-        assert!(!dynamic.contains("音声で読み上げられます"));
         assert_eq!(messages.len(), 2);
     }
 
     #[test]
-    fn switching_the_reading_voice_off_drops_only_the_speech_guide() {
-        let (profile, body, history) = (profile(), catalog(), history());
-        let wide = SpeechGuide::new("ゆっくり朗読します", "square");
-        let prompt_on = DialoguePrompt {
-            profile: &profile,
-            presence: presence(&body, &wide, true),
-            user_name: "ユーザー",
-            now: "2026-01-01T09:00:00Z",
-            summary: None,
-            history: &history,
-        };
-        let prompt_off = DialoguePrompt {
-            presence: presence(&body, &wide, false),
-            ..prompt_on
-        };
-        let on = build_dialogue_messages(&prompt_on, &PromptContext::default(), "やあ");
-        let off = build_dialogue_messages(&prompt_off, &PromptContext::default(), "やあ");
-        assert!(text_of(on.last().expect("last")).contains("ゆっくり朗読します"));
-        assert!(!text_of(off.last().expect("last")).contains("ゆっくり朗読します"));
-        assert_eq!(on[0], off[0]);
-    }
-
-    #[test]
     fn a_device_change_keeps_the_cached_layers_byte_identical() {
-        let (profile, speech, history) = (profile(), SpeechGuide::default(), history());
+        let (profile, history) = (profile(), history());
         let small = BodyCatalog {
             expressions: vec!["happy".to_owned()],
             ..BodyCatalog::default()
@@ -473,19 +399,21 @@ mod tests {
         let large = catalog();
         let prompt = DialoguePrompt {
             profile: &profile,
-            presence: presence(&small, &speech, true),
-            user_name: "ユーザー",
+            body: &small,
             now: "2026-01-01T09:00:00Z",
             summary: Some("a morning chat"),
             history: &history,
+            static_prefixes: &[],
+            dynamic_tails: &[],
+            latest: "やあ",
         };
-        let first = build_dialogue_messages(&prompt, &PromptContext::default(), "やあ");
+        let first = build_dialogue_messages(&prompt);
         let moved = DialoguePrompt {
-            presence: presence(&large, &speech, false),
+            body: &large,
             now: "2026-01-01T18:30:00Z",
             ..prompt
         };
-        let second = build_dialogue_messages(&moved, &PromptContext::default(), "やあ");
+        let second = build_dialogue_messages(&moved);
 
         let split = first.len() - 1;
         assert_eq!(first[..split], second[..split], "layers 1 and 2 are cached");
@@ -497,16 +425,18 @@ mod tests {
 
     #[test]
     fn an_empty_summary_leaves_no_block() {
-        let (profile, body, speech) = (profile(), catalog(), SpeechGuide::default());
+        let (profile, body) = (profile(), catalog());
         let prompt = DialoguePrompt {
             profile: &profile,
-            presence: presence(&body, &speech, false),
-            user_name: "ユーザー",
+            body: &body,
             now: "2026-01-01T09:00:00Z",
             summary: Some("   "),
             history: &[],
+            static_prefixes: &[],
+            dynamic_tails: &[],
+            latest: "やあ",
         };
-        let messages = build_dialogue_messages(&prompt, &PromptContext::default(), "やあ");
+        let messages = build_dialogue_messages(&prompt);
         assert_eq!(messages.len(), 2);
         assert!(
             !messages

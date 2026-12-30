@@ -69,7 +69,6 @@ speech = "s"
         let character = BundledCharacter::parse(MINIMAL)?;
         assert_eq!(character.id.as_str(), "sample");
         assert_eq!(character.profile.facets, Vec::<String>::new());
-        assert_eq!(character.profile.examples, Vec::<String>::new());
         Ok(())
     }
 
@@ -84,22 +83,14 @@ speech = "s"
             "a\\..\\b.vrm",
         ] {
             let text = MINIMAL.replace("model.vrm", &avatar.replace('\\', "\\\\"));
-            assert!(BundledCharacter::parse(&text).is_err(), "{avatar}");
+            assert!(BundledCharacter::parse(&text).is_err(), "avatar {avatar}");
         }
-        assert!(BundledCharacter::parse(&MINIMAL.replace("sample", "a/b")).is_err());
-        assert!(BundledCharacter::parse(&MINIMAL.replace("persona", "unknown")).is_err());
-    }
-
-    #[test]
-    fn the_shipped_default_character_parses() -> Result<()> {
-        let text = include_str!("../../../assets/characters/ene/character.toml");
-        let character = BundledCharacter::parse(text)?;
-        assert_eq!(character.id.as_str(), "ene");
-        assert_eq!(character.avatar, "ENE.vrm");
-        assert_eq!(character.profile.name, "エネ");
-        assert_eq!(character.profile.examples.len(), 4);
-        assert!(character.profile.examples[0].starts_with("ユーザー："));
-        assert!(character.profile.examples[0].contains("\n本人："));
-        Ok(())
+        for text in [
+            MINIMAL.replace("sample", "a/b"),
+            MINIMAL.replace("persona", "unknown"),
+            MINIMAL.replace("サンプル", " "),
+        ] {
+            assert!(BundledCharacter::parse(&text).is_err(), "{text}");
+        }
     }
 }

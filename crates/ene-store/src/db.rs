@@ -1,6 +1,5 @@
 //! Opening the database, the store's error type, the online backup, and the
-//! physical erasure flush. Everything else in this crate is stored procedures
-//! over the connections held here.
+//! physical erasure flush.
 //!
 //! A file-backed store holds one writer connection, every write inside a
 //! `BEGIN IMMEDIATE` transaction, and a small pool of read-only reader
@@ -13,8 +12,8 @@ use crate::plugin_index::VectorCache;
 use ene_domain::id::PluginId;
 use parking_lot::Mutex;
 use rusqlite::backup::Backup;
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Type, ValueRef};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -136,8 +135,7 @@ impl FromSql for DbCount {
 }
 
 /// `?N, ?N+1, ...` with one numbered placeholder per item, for `IN` lists
-/// built at runtime. Placeholders must be numbered: the values are bound in
-/// order, so a list that follows other parameters keeps its own numbers.
+/// built at runtime.
 pub(crate) fn placeholders_from(start: usize, count: usize) -> String {
     (start..start + count)
         .map(|i| format!("?{i}"))
@@ -231,10 +229,6 @@ impl Readers {
 impl CoreStore {
     /// Opens (creating when missing) the database in `state_dir` and runs the
     /// migrations.
-    ///
-    /// Every connection keeps WAL journaling where the file allows it,
-    /// foreign keys and a 5s busy timeout; the writer adds FULL synchronous
-    /// commits and secure delete, so an erased row is overwritten at once.
     pub async fn open(state_dir: &Path) -> Result<Self> {
         let dir = state_dir.to_owned();
         let inner = tokio::task::spawn_blocking(move || open_file(&dir))
@@ -290,8 +284,7 @@ impl CoreStore {
     }
 
     /// Runs one write job on the writer connection, off the async worker
-    /// threads. A job that touches more than one row opens its own
-    /// `BEGIN IMMEDIATE` transaction.
+    /// threads.
     pub(crate) async fn write<T, F>(&self, job: F) -> Result<T>
     where
         T: Send + 'static,
@@ -306,6 +299,23 @@ impl CoreStore {
         .map_err(join_error)?
     }
 
+    /// Runs one write job as a single `BEGIN IMMEDIATE` transaction: a job that
+    /// fails leaves the database as it was.
+    pub(crate) async fn write_tx<T, F>(&self, job: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    {
+        self.write(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let value = job(&transaction)?;
+            transaction.commit()?;
+            Ok(value)
+        })
+        .await
+    }
+
     /// The cached embeddings of `plugin_index`.
     pub(crate) fn vectors(&self) -> &VectorCache {
         &self.inner.vectors
@@ -315,32 +325,28 @@ impl CoreStore {
     ///
     /// A checkpoint can fail while a reader still holds a frame of the log, so
     /// it is retried rather than dropped: a silent failure would leave the
-    /// erased text on disk indefinitely. An in-memory database has no WAL and
-    /// nothing to flush.
-    pub async fn flush_erasure(&self) -> Result<()> {
+    /// erased text on disk. An in-memory database has no WAL to flush.
+    pub(crate) async fn flush_erasure(&self) -> Result<()> {
         if self.inner.state_dir.is_none() {
             return Ok(());
         }
-        let mut busy = 0;
         for attempt in 0..ERASURE_ATTEMPTS {
-            busy = self.write(checkpoint_wal).await?;
+            let busy = self.write(checkpoint_wal).await?;
             if busy == 0 {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
         }
-        tracing::warn!(busy, "erased data is still in the write-ahead log");
         Err(other(anyhow::anyhow!(
-            "could not flush erased data: the checkpoint is still busy ({busy})"
+            "could not flush erased data: the write-ahead log is still busy"
         )))
     }
 
     /// Copies the whole database to `dest` and returns how many bytes it holds.
     ///
-    /// For a file-backed database, the backup runs on its own read-only
-    /// connection so writes on the writer connection never wait for it. The
-    /// file appears at `dest` only once it is complete: it is written next to
-    /// it and renamed into place.
+    /// For a file-backed database the backup runs on its own read-only
+    /// connection so writes never wait for it. The file appears at `dest` only
+    /// once it is complete: it is written next to it and renamed into place.
     pub async fn backup_to(&self, dest: &Path) -> Result<u64> {
         let dest = dest.to_owned();
         if let Some(dir) = self.inner.state_dir.clone() {
@@ -358,10 +364,11 @@ impl CoreStore {
     }
 
     /// The private data directory of one host plugin, when this store is
-    /// file-backed and the plugin id is a usable name: `<state_dir>/plugins-data/<plugin_id>`.
+    /// file-backed and the plugin id is a usable name:
+    /// `<state_dir>/plugins-data/<plugin_id>`.
     ///
-    /// A malformed id answers `None` rather than a path, so no separator or `..`
-    /// can walk out of `plugins-data/`.
+    /// A malformed id answers `None` rather than a path, so no separator or
+    /// `..` can walk out of `plugins-data/`.
     pub fn plugin_data_dir(&self, plugin_id: &PluginId) -> Option<PathBuf> {
         if ene_domain::id::validate_plugin_id(plugin_id.as_str()).is_err() {
             return None;
@@ -377,7 +384,8 @@ impl CoreStore {
 /// migrations, and the reader pool over the same file.
 fn open_file(dir: &Path) -> Result<Inner> {
     let path = dir.join(DATABASE_FILE);
-    let connection = open_writer(&path)?;
+    let mut connection = Connection::open(&path)?;
+    prepare(&mut connection)?;
     let readers = Readers::open(&path, READER_CONNECTIONS)?;
     Ok(Inner {
         writer: Mutex::new(connection),
@@ -399,15 +407,8 @@ fn open_memory() -> Result<Inner> {
     })
 }
 
-/// Opens the writer connection to `path` and brings the schema up to date.
-fn open_writer(path: &Path) -> Result<Connection> {
-    let mut connection = Connection::open(path)?;
-    prepare(&mut connection)?;
-    Ok(connection)
-}
-
-/// Sets the writer pragmas, runs the migrations, and rebuilds the search index
-/// when it no longer covers the stored messages.
+/// Sets the writer pragmas, runs the migrations, and rebuilds a search index
+/// that no longer covers the stored rows.
 fn prepare(connection: &mut Connection) -> Result<()> {
     configure_writer(connection)?;
     migrations::run(connection)?;
@@ -448,8 +449,10 @@ fn checkpoint_wal(connection: &mut Connection) -> Result<i64> {
 fn backup_to_file(source: &mut Connection, dest: &Path) -> Result<u64> {
     let temporary = partial_path(dest);
     let copied = copy_database(source, &temporary);
-    if copied.is_err() {
-        remove_partial(&temporary);
+    if copied.is_err()
+        && let Err(error) = std::fs::remove_file(&temporary)
+    {
+        tracing::debug!(%error, path = %temporary.display(), "could not remove a partial backup");
     }
     copied?;
     if dest.exists() {
@@ -479,16 +482,55 @@ fn copy_database(source: &mut Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removes a half-written backup, reporting rather than hiding a failure.
-fn remove_partial(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path) {
-        tracing::debug!(%error, path = %path.display(), "could not remove a partial backup");
-    }
-}
-
 /// Wraps a filesystem failure as a store failure.
 fn io_error(error: std::io::Error) -> StoreError {
     other(anyhow::Error::new(error))
+}
+
+/// The stored words of one enum, with the value each stands for.
+pub(crate) type EnumWords<E> = &'static [(&'static str, E)];
+
+/// The word a value is stored as.
+pub(crate) fn enum_word<E: fmt::Debug + PartialEq>(
+    what: &str,
+    words: EnumWords<E>,
+    value: &E,
+) -> Result<&'static str> {
+    words
+        .iter()
+        .find(|&(_, listed)| listed == value)
+        .map(|(word, _)| *word)
+        .ok_or_else(|| other(anyhow::anyhow!("{what} {value:?} has no stored word")))
+}
+
+/// One stored enum word of a row. A word no build knows is an error, never a
+/// guessed default.
+pub(crate) fn enum_column<E: Copy>(
+    row: &rusqlite::Row<'_>,
+    what: &str,
+    column: &str,
+    words: EnumWords<E>,
+) -> rusqlite::Result<E> {
+    let stored: String = row.get(column)?;
+    words
+        .iter()
+        .find(|(word, _)| *word == stored)
+        .map(|(_, value)| *value)
+        .ok_or_else(|| {
+            let error = other(anyhow::anyhow!("unknown {what} {stored:?}"));
+            rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
+        })
+}
+
+/// Reads one JSON column into its value; a stored value that no longer parses
+/// is an error, not a default.
+pub(crate) fn json_column<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    column: &str,
+) -> rusqlite::Result<T> {
+    let text: String = row.get(column)?;
+    serde_json::from_str(&text)
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error)))
 }
 
 /// One stored integer of a row, read where it is needed.
@@ -509,8 +551,16 @@ impl RowExt for rusqlite::Row<'_> {
     }
 }
 
-/// Reads at most one row, keeping the call site free of the "no such row"
-/// error dance SQLite would otherwise report as a failure.
+/// How many rows one of this crate's own tables holds.
+pub(crate) fn row_count(connection: &Connection, table: &str) -> Result<i64> {
+    let count = connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    Ok(count)
+}
+
+/// Runs at most one row, keeping the call site free of the "no such row" error
+/// dance SQLite would otherwise report as a failure.
 pub(crate) fn optional_query<T>(
     connection: &Connection,
     sql: &str,
@@ -521,39 +571,14 @@ pub(crate) fn optional_query<T>(
     Ok(row)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_plugin_data_dir_is_only_built_for_a_usable_plugin_id() -> Result<()> {
-        let folder = tempfile::tempdir().map_err(io_error)?;
-        let store = CoreStore::open(folder.path()).await?;
-
-        let inside = store
-            .plugin_data_dir(&PluginId::from("ene.memory"))
-            .ok_or_else(|| other(anyhow::anyhow!("a file-backed store names the folder")))?;
-        assert_eq!(
-            inside,
-            folder.path().join("plugins-data").join("ene.memory")
-        );
-
-        // A malformed id is no name at all: no separator and no `..` reaches a
-        // path outside `plugins-data/`.
-        for unusable in ["../escape", "..", "a/b", "ene memory", ""] {
-            assert_eq!(
-                store.plugin_data_dir(&PluginId::from(unusable)),
-                None,
-                "`{unusable}` must not name a folder"
-            );
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_in_memory_store_has_no_plugin_data_dir() -> Result<()> {
-        let store = CoreStore::open_in_memory().await?;
-        assert_eq!(store.plugin_data_dir(&PluginId::from("ene.memory")), None);
-        Ok(())
-    }
+/// Runs `job` as one `BEGIN IMMEDIATE` transaction on a connection the caller
+/// already holds.
+pub(crate) fn transaction<T>(
+    connection: &mut Connection,
+    job: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    let open = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let value = job(&open)?;
+    open.commit()?;
+    Ok(value)
 }

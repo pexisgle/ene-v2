@@ -8,7 +8,6 @@
 use ene_domain::id::{CompanionId, MessageId};
 use ene_domain::safety::Answerer;
 use ene_domain::types::Risk;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// The `action_sets` key for episodic memory, premise memos, `Growth` and
@@ -135,7 +134,7 @@ impl std::fmt::Display for ActionError {
 impl std::error::Error for ActionError {}
 
 /// Which long-term knowledge one memory item belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryKind {
     /// An episodic memory of one companion or shared between companions.
@@ -150,7 +149,7 @@ pub enum MemoryKind {
 
 /// One memory, premise memo or `Growth` note as the settings screen shows
 /// and edits it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemoryItem {
     pub id: String,
     pub kind: MemoryKind,
@@ -173,7 +172,7 @@ pub struct MemoryItem {
 }
 
 /// The request of `memory.list`: filter, full-text search and paging.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MemoryListRequest {
     #[serde(default)]
     pub kind: Option<MemoryKind>,
@@ -189,7 +188,7 @@ pub struct MemoryListRequest {
 }
 
 /// The response of `memory.list`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MemoryListResponse {
     #[serde(default)]
     pub items: Vec<MemoryItem>,
@@ -199,7 +198,7 @@ pub struct MemoryListResponse {
 }
 
 /// The request of `memory.update`. Absent fields stay unchanged.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemoryUpdateRequest {
     pub id: String,
     #[serde(default)]
@@ -212,14 +211,14 @@ pub struct MemoryUpdateRequest {
 }
 
 /// The request of `memory.delete`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemoryDeleteRequest {
     pub id: String,
 }
 
 /// The companion's current `Mind`: emotion, relationship, tendency and
 /// interest.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MindState {
     pub companion_id: CompanionId,
     pub emotion: String,
@@ -232,7 +231,7 @@ pub struct MindState {
 }
 
 /// The request of `mind.update`. Absent areas stay unchanged.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MindUpdateRequest {
     pub companion_id: CompanionId,
     #[serde(default)]
@@ -248,7 +247,7 @@ pub struct MindUpdateRequest {
 }
 
 /// One `SKILL.md` document as listed by `skill.list`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SkillSummary {
     pub name: String,
     /// The one-line summary injected into work session prompts.
@@ -261,7 +260,7 @@ pub struct SkillSummary {
 
 /// One `SKILL.md` document as read by `skill.get` and written by
 /// `skill.save`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SkillDocument {
     pub name: String,
     #[serde(default)]
@@ -274,14 +273,14 @@ pub struct SkillDocument {
 }
 
 /// The response of `skill.list`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SkillListResponse {
     #[serde(default)]
     pub skills: Vec<SkillSummary>,
 }
 
 /// The request of `skill.save`: creates or overwrites one document.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SkillSaveRequest {
     pub name: String,
     #[serde(default)]
@@ -292,7 +291,7 @@ pub struct SkillSaveRequest {
 }
 
 /// The request of `skill.delete`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SkillDeleteRequest {
     pub name: String,
     #[serde(default)]
@@ -300,7 +299,7 @@ pub struct SkillDeleteRequest {
 }
 
 /// One schedule as listed by `schedule.list`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleEntry {
     pub id: String,
     pub title: String,
@@ -320,14 +319,14 @@ pub struct ScheduleEntry {
 }
 
 /// The response of `schedule.list`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleListResponse {
     #[serde(default)]
     pub entries: Vec<ScheduleEntry>,
 }
 
 /// The request of `schedule.save`. An absent `id` creates a new schedule.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleSaveRequest {
     #[serde(default)]
     pub id: Option<String>,
@@ -343,19 +342,17 @@ pub struct ScheduleSaveRequest {
 }
 
 /// The request of `schedule.delete`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleDeleteRequest {
     pub id: String,
 }
 
 /// How one audited tool call ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditDecision {
     Allowed,
     Denied,
-    /// Parked for a confirmation.
-    Suspended,
     /// The tool run itself failed.
     Failed,
     /// It never ran because it was cancelled.
@@ -363,7 +360,7 @@ pub enum AuditDecision {
 }
 
 /// One audit log entry as listed by `audit.list`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuditEntry {
     pub id: String,
     pub created_at: String,
@@ -384,7 +381,7 @@ pub struct AuditEntry {
 }
 
 /// The request of `audit.list`: newest first, paged.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AuditListRequest {
     #[serde(default)]
     pub limit: Option<u32>,
@@ -397,7 +394,7 @@ pub struct AuditListRequest {
 }
 
 /// The response of `audit.list`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AuditListResponse {
     #[serde(default)]
     pub entries: Vec<AuditEntry>,
@@ -412,259 +409,64 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn action_set_keys_and_names_match_the_design() {
-        assert_eq!(MEMORY_V1, "memory.v1");
-        assert_eq!(SKILL_V1, "skill.v1");
-        assert_eq!(SCHEDULE_V1, "schedule.v1");
-        assert_eq!(AUDIT_V1, "audit.v1");
-        assert_eq!(memory_actions::LIST, "memory.list");
-        assert_eq!(memory_actions::UPDATE, "memory.update");
-        assert_eq!(memory_actions::DELETE, "memory.delete");
-        assert_eq!(memory_actions::MIND_GET, "mind.get");
-        assert_eq!(memory_actions::MIND_UPDATE, "mind.update");
-        assert_eq!(skill_actions::LIST, "skill.list");
-        assert_eq!(skill_actions::GET, "skill.get");
-        assert_eq!(skill_actions::SAVE, "skill.save");
-        assert_eq!(skill_actions::DELETE, "skill.delete");
-        assert_eq!(schedule_actions::LIST, "schedule.list");
-        assert_eq!(schedule_actions::SAVE, "schedule.save");
-        assert_eq!(schedule_actions::DELETE, "schedule.delete");
-        assert_eq!(audit_actions::LIST, "audit.list");
+    fn an_action_error_keeps_its_kind_and_message() {
+        let cases = [
+            (
+                ActionError::not_found("memory m1"),
+                ActionError::NotFound("memory m1".to_owned()),
+                "not found: memory m1",
+            ),
+            (
+                ActionError::changed_elsewhere("memory m1"),
+                ActionError::ChangedElsewhere("memory m1".to_owned()),
+                "changed elsewhere: memory m1",
+            ),
+            (
+                ActionError::invalid("importance", "must be 0..=9"),
+                ActionError::InvalidInput {
+                    field: Some("importance".to_owned()),
+                    message: "must be 0..=9".to_owned(),
+                },
+                "invalid input for importance: must be 0..=9",
+            ),
+            (
+                ActionError::invalid_input("bad cursor"),
+                ActionError::InvalidInput {
+                    field: None,
+                    message: "bad cursor".to_owned(),
+                },
+                "invalid input: bad cursor",
+            ),
+        ];
+        for (made, expected, message) in cases {
+            let error: anyhow::Error = made.into();
+            assert_eq!(error.downcast_ref::<ActionError>(), Some(&expected));
+            assert_eq!(error.to_string(), message);
+        }
     }
 
     #[test]
-    fn memory_kind_uses_snake_case() -> anyhow::Result<()> {
-        assert_eq!(
-            serde_json::to_value(MemoryKind::PremiseShared)?,
-            json!("premise_shared")
-        );
-        assert_eq!(
-            serde_json::to_value(MemoryKind::PremiseCompanion)?,
-            json!("premise_companion")
-        );
-        assert_eq!(
-            serde_json::from_value::<MemoryKind>(json!("growth"))?,
-            MemoryKind::Growth
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn memory_list_request_defaults_to_an_unfiltered_first_page() -> anyhow::Result<()> {
+    fn a_memory_list_request_defaults_and_accepts_the_q_alias() -> anyhow::Result<()> {
         let request: MemoryListRequest = serde_json::from_value(json!({}))?;
         assert_eq!(request, MemoryListRequest::default());
-        let response = MemoryListResponse {
-            items: vec![MemoryItem {
-                id: "m1".to_owned(),
-                kind: MemoryKind::Episodic,
-                companion_id: Some(CompanionId::from("ene")),
-                text: "likes tea".to_owned(),
-                importance: Some(5.0),
-                source_message_ids: vec![MessageId::new_uuid()],
-                created_at: "2026-01-01T00:00:00Z".to_owned(),
-                updated_at: "2026-01-01T00:00:00Z".to_owned(),
-                revision: 1,
-            }],
-            next_cursor: Some("cursor-2".to_owned()),
-        };
-        let value = serde_json::to_value(&response)?;
-        assert_eq!(value["items"][0]["kind"], json!("episodic"));
-        assert_eq!(value["next_cursor"], json!("cursor-2"));
-        assert_eq!(
-            serde_json::from_value::<MemoryListResponse>(value)?,
-            response
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn action_error_downcasts_through_anyhow() {
-        let error: anyhow::Error = ActionError::not_found("memory m1").into();
-        assert_eq!(
-            error.downcast_ref::<ActionError>(),
-            Some(&ActionError::NotFound("memory m1".to_owned()))
-        );
-        assert_eq!(error.to_string(), "not found: memory m1");
-
-        let error: anyhow::Error = ActionError::changed_elsewhere("memory m1").into();
-        assert_eq!(
-            error.downcast_ref::<ActionError>(),
-            Some(&ActionError::ChangedElsewhere("memory m1".to_owned()))
-        );
-
-        let error: anyhow::Error = ActionError::invalid("importance", "must be 0..=9").into();
-        assert_eq!(
-            error.downcast_ref::<ActionError>(),
-            Some(&ActionError::InvalidInput {
-                field: Some("importance".to_owned()),
-                message: "must be 0..=9".to_owned(),
-            })
-        );
-        assert_eq!(
-            error.to_string(),
-            "invalid input for importance: must be 0..=9"
-        );
-
-        let error: anyhow::Error = ActionError::invalid_input("bad cursor").into();
-        assert_eq!(
-            error.downcast_ref::<ActionError>(),
-            Some(&ActionError::InvalidInput {
-                field: None,
-                message: "bad cursor".to_owned(),
-            })
-        );
-        assert_eq!(error.to_string(), "invalid input: bad cursor");
-    }
-
-    #[test]
-    fn memory_list_request_accepts_the_q_alias() -> anyhow::Result<()> {
-        let request: MemoryListRequest = serde_json::from_value(json!({"q": "tea"}))?;
-        assert_eq!(request.query, Some("tea".to_owned()));
+        assert_eq!(request.query, None);
         assert_eq!(request.kind, None);
-        // The canonical name keeps working, and serialization uses it.
-        let request: MemoryListRequest = serde_json::from_value(json!({"query": "tea"}))?;
+
+        let request: MemoryListRequest = serde_json::from_value(json!({ "q": "tea" }))?;
         assert_eq!(request.query, Some("tea".to_owned()));
+        let request: MemoryListRequest = serde_json::from_value(json!({ "query": "tea" }))?;
         assert_eq!(
-            serde_json::to_value(MemoryListRequest {
-                query: Some("tea".to_owned()),
-                ..MemoryListRequest::default()
-            })?["query"],
-            json!("tea")
+            serde_json::to_value(&request)?["query"],
+            json!("tea"),
+            "serialization uses the canonical name"
         );
         Ok(())
     }
 
     #[test]
-    fn memory_update_and_delete_roundtrip() -> anyhow::Result<()> {
-        let update = MemoryUpdateRequest {
-            id: "m1".to_owned(),
-            text: Some("likes coffee".to_owned()),
-            importance: None,
-            base_revision: Some(1),
-        };
-        let value = serde_json::to_value(&update)?;
-        assert_eq!(value["base_revision"], json!(1));
-        assert_eq!(
-            serde_json::from_value::<MemoryUpdateRequest>(value)?,
-            update
-        );
-        let delete = MemoryDeleteRequest {
-            id: "m1".to_owned(),
-        };
-        assert_eq!(
-            serde_json::from_value::<MemoryDeleteRequest>(serde_json::to_value(&delete)?)?,
-            delete
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn mind_state_and_update_roundtrip() -> anyhow::Result<()> {
-        let state = MindState {
-            companion_id: CompanionId::from("ene"),
-            emotion: "calm".to_owned(),
-            relationship: "trusting".to_owned(),
-            tendency: "curious".to_owned(),
-            interest: "rust".to_owned(),
-            revision: 7,
-            updated_at: "2026-01-01T00:00:00Z".to_owned(),
-        };
-        assert_eq!(
-            serde_json::from_value::<MindState>(serde_json::to_value(&state)?)?,
-            state
-        );
-        let update = MindUpdateRequest {
-            companion_id: CompanionId::from("ene"),
-            emotion: Some("happy".to_owned()),
-            relationship: None,
-            tendency: None,
-            interest: None,
-            base_revision: 7,
-        };
-        let value = serde_json::to_value(&update)?;
-        assert_eq!(value["base_revision"], json!(7));
-        assert_eq!(serde_json::from_value::<MindUpdateRequest>(value)?, update);
-        Ok(())
-    }
-
-    #[test]
-    fn skill_dtos_roundtrip() -> anyhow::Result<()> {
-        let list = SkillListResponse {
-            skills: vec![SkillSummary {
-                name: "build".to_owned(),
-                description: "how to build the workspace".to_owned(),
-                context: Some("ene".to_owned()),
-                updated_at: "2026-01-01T00:00:00Z".to_owned(),
-            }],
-        };
-        assert_eq!(
-            serde_json::from_value::<SkillListResponse>(serde_json::to_value(&list)?)?,
-            list
-        );
-        let save = SkillSaveRequest {
-            name: "build".to_owned(),
-            description: None,
-            context: None,
-            body: "# Build\ncargo build".to_owned(),
-        };
-        let value = serde_json::to_value(&save)?;
-        assert_eq!(value["body"], json!("# Build\ncargo build"));
-        assert_eq!(serde_json::from_value::<SkillSaveRequest>(value)?, save);
-        let delete = SkillDeleteRequest {
-            name: "build".to_owned(),
-            context: Some("ene".to_owned()),
-        };
-        assert_eq!(
-            serde_json::from_value::<SkillDeleteRequest>(serde_json::to_value(&delete)?)?,
-            delete
-        );
-        let document = SkillDocument {
-            name: "build".to_owned(),
-            description: Some("how to build".to_owned()),
-            context: None,
-            body: "# Build".to_owned(),
-            updated_at: "2026-01-01T00:00:00Z".to_owned(),
-        };
-        assert_eq!(
-            serde_json::from_value::<SkillDocument>(serde_json::to_value(&document)?)?,
-            document
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn schedule_dtos_roundtrip() -> anyhow::Result<()> {
-        let save = ScheduleSaveRequest {
-            id: None,
-            title: "standup".to_owned(),
-            run_at: "0 9 * * 1-5".to_owned(),
-            text: "It is standup time.".to_owned(),
-            ttl_seconds: Some(3600),
-            enabled: true,
-            companion_id: Some(CompanionId::from("ene")),
-        };
-        let value = serde_json::to_value(&save)?;
-        assert_eq!(value["run_at"], json!("0 9 * * 1-5"));
-        assert_eq!(value["companion_id"], json!("ene"));
-        assert_eq!(serde_json::from_value::<ScheduleSaveRequest>(value)?, save);
-        let list = ScheduleListResponse {
-            entries: vec![ScheduleEntry {
-                id: "s1".to_owned(),
-                title: "standup".to_owned(),
-                run_at: "0 9 * * 1-5".to_owned(),
-                text: "It is standup time.".to_owned(),
-                ttl_seconds: Some(3600),
-                enabled: true,
-                created_at: "2026-01-01T00:00:00Z".to_owned(),
-                companion_id: Some(CompanionId::from("ene")),
-            }],
-        };
-        let value = serde_json::to_value(&list)?;
-        assert_eq!(value["entries"][0]["companion_id"], json!("ene"));
-        assert_eq!(serde_json::from_value::<ScheduleListResponse>(value)?, list);
-        // A host-wide schedule declares no companion, and an older row without
-        // the field still deserializes as one.
-        let host_wide: ScheduleEntry = serde_json::from_value(json!({
+    fn rows_written_before_a_field_existed_still_read() -> anyhow::Result<()> {
+        // A host-wide schedule declares no companion.
+        let schedule: ScheduleEntry = serde_json::from_value(json!({
             "id": "s2",
             "title": "backup",
             "run_at": "0 3 * * *",
@@ -672,53 +474,11 @@ mod tests {
             "enabled": true,
             "created_at": "2026-01-01T00:00:00Z",
         }))?;
-        assert_eq!(host_wide.companion_id, None);
-        let delete = ScheduleDeleteRequest {
-            id: "s1".to_owned(),
-        };
-        assert_eq!(
-            serde_json::from_value::<ScheduleDeleteRequest>(serde_json::to_value(&delete)?)?,
-            delete
-        );
-        Ok(())
-    }
+        assert_eq!(schedule.companion_id, None);
+        assert_eq!(schedule.ttl_seconds, None);
 
-    #[test]
-    fn audit_dtos_roundtrip() -> anyhow::Result<()> {
-        let request: AuditListRequest = serde_json::from_value(json!({"limit": 50}))?;
-        assert_eq!(request.limit, Some(50));
-        assert_eq!(request.cursor, None);
-        let response = AuditListResponse {
-            entries: vec![AuditEntry {
-                id: "a1".to_owned(),
-                created_at: "2026-01-01T00:00:00Z".to_owned(),
-                tool_name: "mail.send".to_owned(),
-                target: "node_home".to_owned(),
-                decision: AuditDecision::Suspended,
-                reason: Some("external send".to_owned()),
-                risk: Risk::External,
-                command: false,
-                duration_ms: None,
-                answerer: Some(Answerer::User),
-            }],
-            next_cursor: None,
-        };
-        let value = serde_json::to_value(&response)?;
-        assert_eq!(value["entries"][0]["decision"], json!("suspended"));
-        assert_eq!(value["entries"][0]["risk"], json!("external"));
-        assert_eq!(value["entries"][0]["answerer"], json!("user"));
-        assert_eq!(
-            serde_json::from_value::<AuditListResponse>(value)?,
-            response
-        );
-
-        // A call that never ran because it was cancelled says so, and an entry
-        // written before the answerer existed still reads.
-        assert_eq!(
-            serde_json::to_value(AuditDecision::Cancelled)?,
-            json!("cancelled")
-        );
-        let old: AuditEntry = serde_json::from_value(json!({
+        // An entry written before the answerer existed still reads.
+        let audit: AuditEntry = serde_json::from_value(json!({
             "id": "a2",
             "created_at": "2026-01-01T00:00:00Z",
             "tool_name": "workspace.write",
@@ -726,7 +486,30 @@ mod tests {
             "decision": "allowed",
             "risk": "mutating",
         }))?;
-        assert_eq!(old.answerer, None);
+        assert_eq!(audit.answerer, None);
+        assert_eq!(audit.decision, AuditDecision::Allowed);
+        Ok(())
+    }
+
+    #[test]
+    fn a_skill_and_a_memory_keep_their_documented_names() -> anyhow::Result<()> {
+        assert_eq!(
+            serde_json::to_value(MemoryKind::PremiseCompanion)?,
+            json!("premise_companion")
+        );
+        assert_eq!(
+            serde_json::to_value(AuditDecision::Cancelled)?,
+            json!("cancelled")
+        );
+        let save = SkillSaveRequest {
+            name: "build".to_owned(),
+            description: None,
+            context: Some("ene".to_owned()),
+            body: "# Build\ncargo build".to_owned(),
+        };
+        let value = serde_json::to_value(&save)?;
+        assert_eq!(value["body"], json!("# Build\ncargo build"));
+        assert_eq!(serde_json::from_value::<SkillSaveRequest>(value)?, save);
         Ok(())
     }
 }

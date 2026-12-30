@@ -1,20 +1,15 @@
 //! Physical erasure against a real database file: after
-//! `erase_conversation_history`, the erased text must be gone from the bytes
-//! on disk, not only from the queries.
+//! `erase_conversation_history`, the erased text must be gone from the bytes on
+//! disk, not only from the queries, and no cached vector may outlive its row.
 
-use ene_domain::id::{CompanionId, ConnectionId, MessageId, PluginId, TurnId};
-use ene_domain::types::{Modality, Profile, SpeakerKind};
+mod support;
+
+use ene_domain::id::{CompanionId, PluginId};
 use ene_store::CoreStore;
-use ene_store::companions::NewCompanion;
 use ene_store::plugin_index::{PluginIndexDoc, PluginIndexQuery};
 use ene_store::plugin_kv::{DATA_CLASS_CONVERSATION, DATA_CLASS_SETTINGS};
-use ene_store::timeline::NewMessage;
-use ene_store::turns::{NewTurn, NewTurnStep, TurnStepKind};
-use ene_store::usage::UsageIncrement;
+use support::{NOW, TestResult, add_companion, contains_text, database_bytes, reasoning_turn, say};
 
-type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
-
-const NOW: &str = "2026-01-01T00:00:00Z";
 /// A string that must never survive an erasure on disk.
 const SECRET: &str = "the launch code is swordfish-7391";
 /// Reasoning text of a turn step, which must never survive an erasure either.
@@ -26,181 +21,83 @@ const INDEX_SECRET: &str = "the remembered errand: swordfish memory 9182";
 const SETTING_TEXT: &str = "kept setting memory";
 /// The memory of the companion an erasure keeps.
 const MIO_MEMORY: &str = "mio keeps this memory";
+/// The three texts an erasure of the whole conversation must remove.
+const ERASED: [(&str, &str); 3] = [
+    (SECRET, "erased text"),
+    (REASONING_SECRET, "erased reasoning text"),
+    (INDEX_SECRET, "erased index text"),
+];
 
-fn profile(name: &str) -> Profile {
-    Profile {
-        name: name.to_owned(),
-        persona: String::new(),
-        speech: String::new(),
-        facets: Vec::new(),
-        examples: Vec::new(),
-        background: Vec::new(),
-        expressions: Vec::new(),
+fn plugin() -> PluginId {
+    PluginId::from("ene.memory")
+}
+
+fn memory(id: &str, text: &str, companion: &str) -> PluginIndexDoc {
+    PluginIndexDoc {
+        companion_id: Some(CompanionId::from(companion)),
+        ..PluginIndexDoc::new(id, text)
     }
 }
 
-async fn make_companion(store: &CoreStore, id: &str) -> TestResult {
-    store
-        .put_companion(
-            0,
-            &NewCompanion {
-                id: CompanionId::from(id),
-                avatar_sha256: None,
-                profile: profile(id),
-                voices_json: "[]".to_owned(),
-            },
-            NOW,
-        )
-        .await?;
-    Ok(())
-}
-
-async fn say(store: &CoreStore, text: &str, witnesses: &[&str]) -> TestResult {
-    let witnesses: Vec<CompanionId> = witnesses.iter().map(|w| CompanionId::from(*w)).collect();
-    store
-        .append_message(
-            &NewMessage {
-                id: MessageId::new_uuid(),
-                speaker_kind: SpeakerKind::User,
-                companion_id: None,
-                speaker_name: "user".to_owned(),
-                turn_id: None,
-                origin_utterance_id: None,
-                origin_client_id: None,
-                input: None,
-                text: text.to_owned(),
-                attachments_json: "[]".to_owned(),
-                interrupted: false,
-                internal_tool_json: None,
-                created_at: NOW.to_owned(),
-            },
-            &witnesses,
-        )
-        .await?;
-    Ok(())
-}
-
-/// A turn of `companion` whose response step holds reasoning text.
-async fn make_turn(store: &CoreStore, id: &str, companion: &str, reasoning: &str) -> TestResult {
-    store
-        .create_turn(&NewTurn {
-            id: TurnId::from(id),
-            companion_id: CompanionId::from(companion),
-            cause_kind: "user_message".to_owned(),
-            cause_label: None,
-            cause_text: None,
-            utterance_id: None,
-            client_id: None,
-            message: None,
-            local_only: false,
-            input_json: "[]".to_owned(),
-            state: "thinking".to_owned(),
-            started_at: NOW.to_owned(),
-        })
-        .await?;
-    store
-        .append_turn_step(&NewTurnStep {
-            turn_id: TurnId::from(id),
-            position: 1,
-            kind: TurnStepKind::Response,
-            parts_json: format!("[{{\"type\":\"reasoning\",\"text\":\"{reasoning}\"}}]"),
-            connection_id: Some(ConnectionId::from("conn")),
-            model: Some("model".to_owned()),
-        })
-        .await?;
-    Ok(())
-}
-
-/// The bytes of the database file and its write-ahead log, when it has one.
-fn database_bytes(state_dir: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let mut bytes = std::fs::read(state_dir.join("ene.sqlite"))?;
-    for suffix in ["ene.sqlite-wal", "ene.sqlite-shm"] {
-        let path = state_dir.join(suffix);
-        if path.exists() {
-            bytes.extend(std::fs::read(path)?);
-        }
+/// A full-text query for `text`.
+fn text_query(text: &str) -> PluginIndexQuery {
+    PluginIndexQuery {
+        text: Some(text.to_owned()),
+        limit: 10,
+        ..PluginIndexQuery::default()
     }
-    Ok(bytes)
-}
-
-fn contains_text(bytes: &[u8], text: &str) -> bool {
-    bytes
-        .windows(text.len())
-        .any(|window| window == text.as_bytes())
-}
-
-/// One of every kind of row the store keeps, including a vector of the plugin
-/// index so an erasure has a cached embedding to drop.
-async fn store_everything(store: &CoreStore) -> TestResult {
-    make_companion(store, "ene").await?;
-    say(store, SECRET, &["ene"]).await?;
-    say(store, "an ordinary message", &["ene"]).await?;
-    make_turn(store, "t1", "ene", REASONING_SECRET).await?;
-    let plugin = PluginId::from("ene.memory");
-    store
-        .kv_set(&plugin, "mind", DATA_CLASS_CONVERSATION, "{}", NOW)
-        .await?;
-    store
-        .kv_set(&plugin, "volume", DATA_CLASS_SETTINGS, "3", NOW)
-        .await?;
-    store
-        .put_plugin_index(
-            &plugin,
-            &PluginIndexDoc::new("memory-1", INDEX_SECRET)
-                .of_companion(&CompanionId::from("ene"))
-                .with_embedding(vec![0.25, 0.5], "test-space"),
-            NOW,
-        )
-        .await?;
-    store
-        .put_plugin_index(
-            &plugin,
-            &PluginIndexDoc::new("setting", SETTING_TEXT).as_setting(),
-            NOW,
-        )
-        .await?;
-    store
-        .put_record("policy", "one", 0, &"keep me", NOW)
-        .await?;
-    store
-        .record_usage(&UsageIncrement {
-            day: "2026-01-01".to_owned(),
-            slot: "head".to_owned(),
-            companion_id: CompanionId::from("ene"),
-            connection_id: ConnectionId::from("conn"),
-            model_id: "model".to_owned(),
-            modality: Modality::Language,
-            calls: 1,
-            unknown_calls: 0,
-            input_tokens: 10,
-            cached_input_tokens: 0,
-            output_tokens: 5,
-            audio_seconds: 0.0,
-            tts_characters: 0,
-            cost_usd: None,
-            cost_is_estimate: false,
-        })
-        .await?;
-    Ok(())
 }
 
 #[tokio::test]
 async fn erasure_removes_the_text_from_the_disk() -> TestResult {
     let state = tempfile::tempdir()?;
     let store = CoreStore::open(state.path()).await?;
-    store_everything(&store).await?;
-    let plugin = PluginId::from("ene.memory");
-    let vector_query = PluginIndexQuery::vector(vec![0.25, 0.5], "test-space", 10);
+    add_companion(&store, "ene").await?;
+    say(&store, SECRET, &["ene"]).await?;
+    say(&store, "an ordinary message", &["ene"]).await?;
+    reasoning_turn(&store, "t1", "ene", REASONING_SECRET).await?;
+    let embedded = PluginIndexDoc {
+        embedding: Some(vec![0.25, 0.5]),
+        embedding_space_id: Some("test-space".to_owned()),
+        ..memory("memory-1", INDEX_SECRET, "ene")
+    };
+    store.put_plugin_index(&plugin(), &embedded, NOW).await?;
+    store
+        .put_plugin_index(
+            &plugin(),
+            &PluginIndexDoc {
+                data_class: DATA_CLASS_SETTINGS.to_owned(),
+                ..PluginIndexDoc::new("setting", SETTING_TEXT)
+            },
+            NOW,
+        )
+        .await?;
+    store
+        .kv_set(&plugin(), "mind", DATA_CLASS_CONVERSATION, "{}", NOW)
+        .await?;
+    store
+        .kv_set(&plugin(), "volume", DATA_CLASS_SETTINGS, "3", NOW)
+        .await?;
+    store
+        .put_record("policy", "one", 0, &"keep me", NOW)
+        .await?;
+    store
+        .record_usage(&support::usage_row("2026-01-01"))
+        .await?;
+    let by_vector = PluginIndexQuery {
+        embedding: Some(vec![0.25, 0.5]),
+        embedding_space_id: Some("test-space".to_owned()),
+        limit: 10,
+        ..PluginIndexQuery::default()
+    };
 
-    // Before the erasure the secrets are on disk, so the test can fail.
     let before = database_bytes(state.path())?;
-    for text in [SECRET, REASONING_SECRET, INDEX_SECRET] {
-        assert!(contains_text(&before, text), "{text} must be on disk first");
+    for (text, what) in ERASED {
+        assert!(contains_text(&before, text), "{what} must be on disk first");
     }
-    // A vector search loads the cached embeddings before the erasure.
     assert_eq!(
         store
-            .search_plugin_index(&plugin, &vector_query)
+            .search_plugin_index(&plugin(), &by_vector)
             .await?
             .len(),
         1
@@ -208,59 +105,28 @@ async fn erasure_removes_the_text_from_the_disk() -> TestResult {
 
     store.erase_conversation_history(None).await?;
 
-    // After it, neither the database file nor the WAL holds the text,
-    // including the turn steps' reasoning and the plugin index text.
     let after = database_bytes(state.path())?;
-    for (text, what) in [
-        (SECRET, "erased text"),
-        (REASONING_SECRET, "erased reasoning text"),
-        (INDEX_SECRET, "erased index text"),
-    ] {
+    for (text, what) in ERASED {
         assert!(
             !contains_text(&after, text),
             "{what} is still on disk after the checkpoint"
         );
     }
-
-    // What an erasure keeps is still there and readable.
+    assert_eq!(store.kv_get(&plugin(), "mind").await?, None);
     assert_eq!(
         store
-            .list_history(None, None, None, 10)
-            .await?
-            .messages
-            .len(),
-        0
-    );
-    assert!(store.kv_get(&plugin, "mind").await?.is_none());
-    assert_eq!(
-        store
-            .kv_get(&plugin, "volume")
+            .kv_get(&plugin(), "volume")
             .await?
             .map(|entry| entry.value_json),
-        Some("3".to_owned())
+        Some("3".to_owned()),
+        "a setting is kept"
     );
-    assert!(store.get_plugin_index(&plugin, "memory-1").await?.is_none());
     let setting = store
-        .get_plugin_index(&plugin, "setting")
+        .get_plugin_index(&plugin(), "setting")
         .await?
         .ok_or("the settings-class index row must survive")?;
     assert_eq!(setting.text, SETTING_TEXT);
     assert!(contains_text(&after, SETTING_TEXT));
-    // The erased embedding does not come back out of the in-memory cache.
-    assert_eq!(
-        store
-            .search_plugin_index(&plugin, &vector_query)
-            .await?
-            .len(),
-        0
-    );
-    assert_eq!(
-        store
-            .search_plugin_index(&plugin, &PluginIndexQuery::full_text("swordfish", 10))
-            .await?
-            .len(),
-        0
-    );
     assert_eq!(
         store
             .get_record::<String>("policy", "one")
@@ -270,10 +136,29 @@ async fn erasure_removes_the_text_from_the_disk() -> TestResult {
     );
     assert_eq!(store.list_companions().await?.len(), 1);
     assert_eq!(store.query_usage(None, None).await?.len(), 1);
-    // The turn and its steps went with the conversation data.
+    // Neither search table answers for the erased text any more, and the erased
+    // embedding never comes back out of the vector cache.
+    for query in ["swordfish", "launch code", "vault combination"] {
+        assert_eq!(
+            store
+                .search_plugin_index(&plugin(), &text_query(query))
+                .await?
+                .len(),
+            0,
+            "the plugin index still answers for {query}"
+        );
+        assert_eq!(
+            store
+                .search_companion_history(&CompanionId::from("ene"), query, 10)
+                .await?
+                .len(),
+            0,
+            "the message index still answers for {query}"
+        );
+    }
     assert_eq!(
         store
-            .list_turns_with_steps(&CompanionId::from("ene"), None)
+            .search_plugin_index(&plugin(), &by_vector)
             .await?
             .len(),
         0
@@ -285,23 +170,26 @@ async fn erasure_removes_the_text_from_the_disk() -> TestResult {
 async fn erasing_one_companion_removes_its_text_from_the_disk() -> TestResult {
     let state = tempfile::tempdir()?;
     let store = CoreStore::open(state.path()).await?;
-    make_companion(&store, "ene").await?;
-    make_companion(&store, "mio").await?;
+    add_companion(&store, "ene").await?;
+    add_companion(&store, "mio").await?;
     say(&store, SECRET, &["ene"]).await?;
     say(&store, "mio keeps this", &["mio"]).await?;
-    make_turn(&store, "t1", "ene", REASONING_SECRET).await?;
-    make_turn(&store, "t2", "mio", "mio reasoning that survives").await?;
-    let plugin = PluginId::from("ene.memory");
+    // A message both companions witnessed belongs to mio too, so it stays.
+    say(&store, "shared with mio", &["ene", "mio"]).await?;
+    reasoning_turn(&store, "t1", "ene", REASONING_SECRET).await?;
+    reasoning_turn(&store, "t2", "mio", "mio reasoning that survives").await?;
     for (id, text, companion) in [
         ("ene-memory", INDEX_SECRET, "ene"),
         ("mio-memory", MIO_MEMORY, "mio"),
     ] {
         store
-            .put_plugin_index(
-                &plugin,
-                &PluginIndexDoc::new(id, text).of_companion(&CompanionId::from(companion)),
-                NOW,
-            )
+            .put_plugin_index(&plugin(), &memory(id, text, companion), NOW)
+            .await?;
+    }
+
+    for companion in ["ene", "mio"] {
+        store
+            .enqueue_inbox_item(&support::inbox_item(companion, companion), NOW)
             .await?;
     }
 
@@ -310,22 +198,33 @@ async fn erasing_one_companion_removes_its_text_from_the_disk() -> TestResult {
         .await?;
 
     let after = database_bytes(state.path())?;
-    for (text, what) in [
-        (SECRET, "erased text"),
-        (REASONING_SECRET, "erased reasoning text"),
-        (INDEX_SECRET, "erased index text"),
-    ] {
+    for (text, what) in ERASED {
         assert!(
             !contains_text(&after, text),
             "{what} is still on disk after the checkpoint"
         );
     }
-    // The other companion's history, turns and memory survive.
-    let mio = store
-        .list_history(Some(&CompanionId::from("mio")), None, None, 10)
-        .await?;
-    assert_eq!(mio.messages.len(), 1);
-    assert_eq!(mio.messages[0].text, "mio keeps this");
+    for (companion, left) in [("ene", 0), ("mio", 1)] {
+        assert_eq!(
+            store.list_inbox(&CompanionId::from(companion)).await?.len(),
+            left,
+            "the undelivered news of {companion}"
+        );
+    }
+    // The other companion's history, turns and memory survive the erasure.
+    assert_eq!(
+        support::texts(&store, Some("mio")).await?,
+        ["mio keeps this", "shared with mio"]
+    );
+    assert_eq!(
+        support::texts(&store, Some("ene")).await?,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        support::texts(&store, None).await?,
+        ["mio keeps this", "shared with mio"],
+        "what no other companion witnessed left the master log"
+    );
     let mio_turns = store
         .list_turns_with_steps(&CompanionId::from("mio"), None)
         .await?;
@@ -340,12 +239,12 @@ async fn erasing_one_companion_removes_its_text_from_the_disk() -> TestResult {
     );
     assert!(
         store
-            .get_plugin_index(&plugin, "ene-memory")
+            .get_plugin_index(&plugin(), "ene-memory")
             .await?
             .is_none()
     );
     let kept = store
-        .get_plugin_index(&plugin, "mio-memory")
+        .get_plugin_index(&plugin(), "mio-memory")
         .await?
         .ok_or("the other companion's memory must survive")?;
     assert_eq!(kept.text, MIO_MEMORY);

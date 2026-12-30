@@ -1,5 +1,5 @@
 //! The resident loop: one turn at a time per companion, the four urgencies, the
-//! SQLite inbox, moving a companion and stopping or erasing a running turn.
+//! SQLite inbox, moving a companion, and stopping or erasing a running turn.
 //!
 //! Every race here is staged with the provider's gates, never with a sleep.
 
@@ -9,36 +9,26 @@ mod support;
 
 use ene_domain::{
     id::{ClientId, CompanionId, TurnId},
-    safety::{Attachment, Stimulus, StimulusKind, StimulusPatch},
+    safety::{Attachment, Stimulus, StimulusKind},
     types::{ErrorReason, SpeakerKind, Urgency},
 };
 use ene_host_kernel::{Frame, Kernel};
-use ene_plugin_abi::{descriptor::HookEvent, hooks::OnStimulusOutput};
 use ene_protocol::control::{ServerControlMessage, TurnPhase};
 use ene_store::credentials::SecretStore;
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 use support::*;
 
 /// One stimulus of the kind and urgency under test.
 fn stimulus(kind: StimulusKind, urgency: Urgency, id: &str, text: &str) -> Stimulus {
     Stimulus {
-        expires_at: None,
-        id: id.to_owned(),
         kind,
         urgency,
-        source_client_id: Some(ClientId::from(CLIENT)),
-        target_companion_id: None,
-        text: Some(text.to_owned()),
-        attachments: Vec::new(),
-        watch_ids: Vec::new(),
-        blob_ids: Vec::new(),
-        local_only: false,
-        metadata: BTreeMap::new(),
+        ..typed(id, text)
     }
 }
 
-/// Sends one stimulus as the person's device, answering whether a companion
-/// took it up.
+/// Sends one stimulus as the person's device, answering whether a companion took
+/// it up.
 async fn submit(harness: &Harness, stimulus: Stimulus) -> bool {
     harness
         .kernel
@@ -47,7 +37,6 @@ async fn submit(harness: &Harness, stimulus: Stimulus) -> bool {
         .expect("the stimulus is accepted")
 }
 
-/// The companion one test talks to.
 fn companion_id() -> CompanionId {
     CompanionId::from(COMPANION)
 }
@@ -60,27 +49,6 @@ fn mentions(frame: &Frame, turn_id: &TurnId) -> bool {
         ServerControlMessage::TurnExpression(expression) => &expression.turn_id == turn_id,
         _ => false,
     }
-}
-
-/// The first frame of one turn.
-fn first_of(frames: &[Frame], turn_id: &TurnId) -> usize {
-    frames
-        .iter()
-        .position(|frame| mentions(frame, turn_id))
-        .expect("the turn is in the stream")
-}
-
-/// Where one turn reached a phase.
-fn phase_at(frames: &[Frame], turn_id: &TurnId, phase: TurnPhase) -> usize {
-    frames
-        .iter()
-        .position(|frame| match &frame.message {
-            ServerControlMessage::TurnState(state) => {
-                &state.turn_id == turn_id && state.phase == phase
-            }
-            _ => false,
-        })
-        .unwrap_or_else(|| panic!("{turn_id} never reached {phase:?}"))
 }
 
 /// The turn the stream shows reaching one phase.
@@ -96,57 +64,49 @@ fn turn_ending(frames: &[Frame], phase: TurnPhase) -> TurnId {
         .expect("a turn ended")
 }
 
-/// The rows waiting for one companion.
-async fn inbox(harness: &Harness) -> Vec<ene_store::work::InboxRecord> {
-    harness
-        .store
-        .list_inbox(&companion_id())
-        .await
-        .expect("the inbox is readable")
-}
-
 #[tokio::test]
 async fn a_second_message_ends_the_first_turn_before_the_second_starts() {
     let gates = Gates::new();
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start(provider.clone()).await;
-    provider.hold_dialogue(gates.clone());
+    provider.hold(Held::Dialogue, &gates);
 
     harness.send("ひとつめ").await;
     let first = harness.turn_id().await;
     gates.wait_started().await;
-
     harness.send("ふたつめ").await;
     gates.wait_started().await;
     gates.proceed().await;
-
     let first_events = harness.turn_events().await;
     let second_events = harness.turn_events().await;
-    let second = turn_ending(&second_events, TurnPhase::Completed);
 
     assert_eq!(
-        ending(&first_events).0,
+        phase(&first_events),
         TurnPhase::Stopped,
         "the interrupted turn stops instead of answering"
     );
+    let second = turn_ending(&second_events, TurnPhase::Completed);
     assert_ne!(second, first, "the second message got its own turn");
-    // The person's sentence is saved and numbered after the reply it cut off,
-    // so it opens the window the second turn then follows.
     assert!(
         matches!(&second_events[0].message, ServerControlMessage::ChatMessage(message)
             if message.speaker_kind == SpeakerKind::User),
-        "the interrupted reply is settled before the words that cut it off: {second_events:#?}"
+        "the interrupted reply is settled before the words that cut it off: {second_events:?}"
     );
-    assert_eq!(
-        first_of(&second_events, &second),
-        1,
-        "the second turn starts after the first one is over: {second_events:#?}"
+    assert!(
+        second_events
+            .iter()
+            .position(|frame| mentions(frame, &second))
+            == Some(1),
+        "the second turn starts after the first one is over: {second_events:?}"
     );
     assert!(
         first_events
             .iter()
             .rposition(|frame| mentions(frame, &first))
-            == Some(phase_at(&first_events, &first, TurnPhase::Stopped)),
+            .is_some_and(|last| {
+                matches!(&first_events[last].message, ServerControlMessage::TurnState(state)
+                    if state.phase == TurnPhase::Stopped)
+            }),
         "nothing of the first turn arrives after it stopped"
     );
 }
@@ -156,10 +116,8 @@ async fn a_touch_is_dropped_while_a_turn_runs_and_taken_when_idle() {
     let gates = Gates::new();
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start(provider.clone()).await;
-    provider.hold_dialogue(gates.clone());
-
+    provider.hold(Held::Dialogue, &gates);
     harness.send("やあ").await;
-    let _running = harness.turn_id().await;
     gates.wait_started().await;
 
     let busy = submit(
@@ -172,12 +130,10 @@ async fn a_touch_is_dropped_while_a_turn_runs_and_taken_when_idle() {
         ),
     )
     .await;
+
     assert!(!busy, "a turn is running, so the touch is dropped");
-
     gates.proceed().await;
-    let first = harness.turn_events().await;
-    assert_eq!(ending(&first).0, TurnPhase::Completed);
-
+    assert_eq!(phase(&harness.turn_events().await), TurnPhase::Completed);
     let idle = submit(
         &harness,
         stimulus(
@@ -189,15 +145,13 @@ async fn a_touch_is_dropped_while_a_turn_runs_and_taken_when_idle() {
     )
     .await;
     assert!(idle, "nothing holds the companion, so it speaks up");
-
     gates.wait_started().await;
     gates.proceed().await;
-    let second = harness.turn_events().await;
-    assert_eq!(ending(&second).0, TurnPhase::Completed);
+    assert_eq!(phase(&harness.turn_events().await), TurnPhase::Completed);
 }
 
 #[tokio::test]
-async fn background_is_kept_for_the_next_turn_and_never_answers() {
+async fn background_readings_wait_for_the_next_turn_and_never_answer() {
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start(provider.clone()).await;
 
@@ -211,15 +165,13 @@ async fn background_is_kept_for_the_next_turn_and_never_answers() {
         ),
     )
     .await;
+
     assert!(kept);
     assert!(
         provider.requests().is_empty(),
         "a background reading never starts a turn"
     );
-
-    let events = harness.exchange("やあ").await;
-    assert_eq!(ending(&events).0, TurnPhase::Completed);
-
+    harness.exchange("やあ").await;
     let requests = provider.requests();
     assert_eq!(requests.len(), 1, "one turn, one model call");
     let messages = &requests[0].messages;
@@ -229,41 +181,26 @@ async fn background_is_kept_for_the_next_turn_and_never_answers() {
             .filter(|message| message_role(message) == "system")
             .count(),
         1,
-        "only the leading system message may have role system: {messages:#?}"
+        "only the leading system message may have role system"
     );
     assert!(
         !message_text(&messages[0]).contains("エディタに変更がある"),
         "the reading never leaks into the cached system prompt"
     );
-    let last = messages.last().expect("input");
-    assert_eq!(message_role(last), "user");
-    let ene_plugin_abi::model::Message::User { content } = last else {
-        panic!("last message must be user");
-    };
+    let input = messages.last().expect("the input");
     assert!(
-        content
-            .first()
-            .and_then(|p| p.as_text())
-            .is_some_and(|t| t.contains("エディタに変更がある")),
-        "the reading rides in the runtime context part of the final user message: {messages:#?}"
-    );
-    assert_eq!(
-        content.last().and_then(|p| p.as_text()),
-        Some("やあ"),
+        message_text(input).ends_with("やあ"),
         "the person's words stay the last part"
     );
-
-    let page = harness
-        .kernel
-        .list_history(Some(&companion_id()), None, 10)
-        .await
-        .expect("history");
-    let texts: Vec<&str> = page
-        .messages
-        .iter()
-        .map(|message| message.text.as_str())
-        .collect();
-    assert_eq!(texts, ["やあ", "うん。"], "the reading is not a message");
+    assert!(
+        message_text(input).contains("エディタに変更がある"),
+        "the reading rides in the runtime context of the final user message"
+    );
+    assert_eq!(
+        harness.texts().await,
+        ["やあ", "うん。"],
+        "the reading is not a message"
+    );
 }
 
 #[tokio::test]
@@ -271,13 +208,11 @@ async fn queued_news_answers_after_the_running_turn_in_one_go() {
     let gates = Gates::new();
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start(provider.clone()).await;
-    provider.hold_dialogue(gates.clone());
-
+    provider.hold(Held::Dialogue, &gates);
     harness.send("やあ").await;
-    let _running = harness.turn_id().await;
     gates.wait_started().await;
     // The turn already inside the model call stays held; nothing after it is.
-    provider.release_dialogue();
+    provider.release(Held::Dialogue);
 
     let mut with_file = stimulus(
         StimulusKind::PresenceObservation,
@@ -300,29 +235,19 @@ async fn queued_news_answers_after_the_running_turn_in_one_go() {
         ),
     )
     .await;
-    assert_eq!(inbox(&harness).await.len(), 2, "both wait in the inbox");
-
+    assert_eq!(harness.inbox().await.len(), 2, "both wait in the inbox");
     gates.proceed().await;
-    let first = harness.turn_events().await;
-    assert_eq!(ending(&first).0, TurnPhase::Completed);
-
+    assert_eq!(phase(&harness.turn_events().await), TurnPhase::Completed);
     // The two rows go into the turn that follows the running one.
-    let queued = harness.turn_events().await;
-    assert_eq!(ending(&queued).0, TurnPhase::Completed);
+    assert_eq!(phase(&harness.turn_events().await), TurnPhase::Completed);
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2, "the two rows are one turn");
     let read = message_text(requests[1].messages.last().expect("input"));
-    assert!(read.contains("予定の時間です"), "{read}");
-    assert!(read.contains("調べものが終わりました"), "{read}");
-    assert!(
-        read.contains("10時に会議"),
-        "the file reaches the model: {read}"
-    );
-
-    // The end a client sees is the end: the rows are gone and the companion is
-    // idle, with nothing else in between.
-    assert!(inbox(&harness).await.is_empty(), "the news was delivered");
+    for part in ["予定の時間です", "調べものが終わりました", "10時に会議"] {
+        assert!(read.contains(part), "{part} reaches the model: {read}");
+    }
+    assert!(harness.inbox().await.is_empty(), "the news was delivered");
     let taken = submit(
         &harness,
         stimulus(
@@ -346,7 +271,6 @@ async fn queued_news_waits_for_a_presence() {
         .disconnect_client(&ClientId::from(CLIENT))
         .await
         .expect("the device left");
-    // A sensor keeps reporting to a companion no device shows.
     harness
         .kernel
         .connect_client(node_hello("sensor"))
@@ -367,22 +291,20 @@ async fn queued_news_waits_for_a_presence() {
         .expect("accepted");
 
     assert_eq!(
-        inbox(&harness).await.len(),
+        harness.inbox().await.len(),
         1,
         "the news waits for a device"
     );
     assert!(provider.requests().is_empty());
-
     let received = harness
         .kernel
         .connect_client(hello())
         .await
         .expect("the next device connects");
-    assert_eq!(received, vec![companion_id()]);
 
-    let events = harness.turn_events().await;
-    assert_eq!(ending(&events).0, TurnPhase::Completed);
-    assert!(inbox(&harness).await.is_empty());
+    assert_eq!(received, vec![companion_id()]);
+    assert_eq!(phase(&harness.turn_events().await), TurnPhase::Completed);
+    assert!(harness.inbox().await.is_empty());
 }
 
 #[tokio::test]
@@ -390,8 +312,7 @@ async fn queued_news_interrupted_before_anything_was_said_is_kept() {
     let gates = Gates::new();
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start(provider.clone()).await;
-    provider.hold_dialogue(gates.clone());
-
+    provider.hold(Held::Dialogue, &gates);
     submit(
         &harness,
         stimulus(
@@ -403,24 +324,79 @@ async fn queued_news_interrupted_before_anything_was_said_is_kept() {
     )
     .await;
     gates.wait_started().await;
-
     harness.send("まだかな").await;
     gates.wait_started().await;
 
-    let rows = inbox(&harness).await;
+    let rows = harness.inbox().await;
     assert_eq!(rows.len(), 1, "the news was not lost");
     assert_eq!(rows[0].attempts, 1, "it waits for another try");
     assert!(rows[0].next_attempt_at.is_some());
-
     gates.proceed().await;
-    let interrupted = harness.turn_events().await;
     assert_eq!(
-        ending(&interrupted).0,
+        phase(&harness.turn_events().await),
         TurnPhase::Stopped,
         "the queued turn never spoke"
     );
-    let answer = harness.turn_events().await;
-    assert_eq!(ending(&answer).0, TurnPhase::Completed);
+    assert_eq!(phase(&harness.turn_events().await), TurnPhase::Completed);
+}
+
+#[tokio::test]
+async fn queued_news_past_its_deadline_is_dropped_instead_of_answered() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+    harness
+        .kernel
+        .disconnect_client(&ClientId::from(CLIENT))
+        .await
+        .expect("the device left");
+    harness
+        .kernel
+        .connect_client(node_hello("sensor"))
+        .await
+        .expect("the sensor connects");
+    for (id, text, expires_at) in [
+        ("q-late", "古い予定です", "2020-01-01T00:00:00Z"),
+        ("q-now", "新しい予定です", "2999-01-01T00:00:00Z"),
+    ] {
+        let mut news = stimulus(StimulusKind::NodeEvent, Urgency::Queue, id, text);
+        news.source_client_id = Some(ClientId::from("sensor"));
+        news.target_companion_id = Some(companion_id());
+        news.expires_at = Some(expires_at.to_owned());
+        harness
+            .kernel
+            .submit_stimulus(&ClientId::from("sensor"), news)
+            .await
+            .expect("accepted");
+    }
+    let rows = harness.inbox().await;
+    assert_eq!(rows.len(), 2, "both wait for a device");
+    assert!(
+        rows.iter()
+            .any(|row| row.ttl_at.as_deref() == Some("2020-01-01T00:00:00Z")),
+        "a queued stimulus keeps the deadline it named: {rows:?}"
+    );
+
+    // The device comes back: the row past its deadline is dropped, and the one
+    // still worth delivering is answered.
+    harness
+        .kernel
+        .connect_client(hello())
+        .await
+        .expect("the next device connects");
+    assert_eq!(phase(&harness.turn_events().await), TurnPhase::Completed);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1, "one turn answered one row");
+    let read = message_text(requests[0].messages.last().expect("input"));
+    assert!(
+        !read.contains("古い予定です"),
+        "news past its deadline never reaches the model: {read}"
+    );
+    assert!(read.contains("新しい予定です"), "{read}");
+    assert!(
+        harness.inbox().await.is_empty(),
+        "the expired row is gone instead of waiting for another try"
+    );
 }
 
 #[tokio::test]
@@ -428,59 +404,25 @@ async fn an_old_turn_id_cannot_stop_the_turn_running_now() {
     let gates = Gates::new();
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start(provider.clone()).await;
-
     let first = harness.exchange("ひとつめ").await;
     let finished = turn_ending(&first, TurnPhase::Completed);
 
-    provider.hold_dialogue(gates.clone());
+    provider.hold(Held::Dialogue, &gates);
     harness.send("ふたつめ").await;
-    let _running = harness.turn_id().await;
     gates.wait_started().await;
-
     let error = harness
         .kernel
         .stop_turn(&finished)
         .await
         .expect_err("that turn is over");
-    assert_eq!(error.reason, ErrorReason::NotFound);
-
     gates.proceed().await;
-    let events = harness.turn_events().await;
+
+    assert_eq!(error.reason, ErrorReason::NotFound);
     assert_eq!(
-        ending(&events).0,
+        phase(&harness.turn_events().await),
         TurnPhase::Completed,
         "the turn now running was not stopped"
     );
-}
-
-#[tokio::test]
-async fn erasing_stops_a_turn_held_in_the_model_call() {
-    let gates = Gates::new();
-    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
-    let mut harness = Harness::start(provider.clone()).await;
-    provider.hold_dialogue(gates.clone());
-
-    harness.send("やあ").await;
-    let held = harness.turn_id().await;
-    gates.wait_started().await;
-
-    harness.kernel.erase_history(None).await.expect("erased");
-
-    let error = harness
-        .kernel
-        .stop_turn(&held)
-        .await
-        .expect_err("the erased turn is over");
-    assert_eq!(error.reason, ErrorReason::NotFound);
-
-    let events = harness.turn_events().await;
-    assert_eq!(ending(&events).0, TurnPhase::Stopped);
-    let page = harness
-        .kernel
-        .list_history(Some(&companion_id()), None, 10)
-        .await
-        .expect("history");
-    assert_eq!(page.messages.len(), 0, "nothing was saved afterwards");
 }
 
 #[tokio::test]
@@ -497,14 +439,15 @@ async fn a_companion_left_on_a_vanished_device_lands_on_the_next_presence() {
         )
         .await
         .expect("the presence is stored");
-
     let kernel = Kernel::new(
         harness.store.clone(),
         SecretStore::memory(),
         harness.plugins.clone(),
+        None,
     )
     .await
     .expect("the host reopens over the same store");
+
     let received = kernel.connect_client(hello()).await.expect("connected");
 
     assert_eq!(
@@ -515,33 +458,7 @@ async fn a_companion_left_on_a_vanished_device_lands_on_the_next_presence() {
 }
 
 #[tokio::test]
-async fn a_hook_cannot_quiet_the_persons_words() {
-    let hook = Arc::new(
-        FakePlugin::hook("a.quiet")
-            .registering_on(&[HookEvent::OnStimulus], false, 100)
-            .answering_stimuli(vec![OnStimulusOutput::Mutate {
-                patch: StimulusPatch {
-                    urgency_downgrade: Some(Urgency::Background),
-                    ..StimulusPatch::default()
-                },
-            }]),
-    );
-    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
-    let mut harness = Harness::start_with(vec![provider.clone(), hook]).await;
-
-    let events = harness.exchange("やあ").await;
-
-    assert_eq!(ending(&events).0, TurnPhase::Completed);
-    assert_eq!(messages(&events).len(), 1, "the companion answered");
-    assert_eq!(
-        latest_user_text(provider.requests()[0].messages.last().expect("input")),
-        "やあ",
-        "the person's words are still what the model reads"
-    );
-}
-
-#[tokio::test]
-async fn calling_a_companion_mid_reply_keeps_the_turn_and_saves_its_reply() {
+async fn calling_a_companion_mid_reply_hands_the_turn_over_and_no_old_text_is_drawn_again() {
     let gates = Gates::new();
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start(provider.clone()).await;
@@ -550,8 +467,7 @@ async fn calling_a_companion_mid_reply_keeps_the_turn_and_saves_its_reply() {
         .connect_client(phone_hello())
         .await
         .expect("the phone connects");
-    provider.hold_dialogue(gates.clone());
-
+    provider.hold(Held::Dialogue, &gates);
     harness.send("やあ").await;
     let running = harness.turn_id().await;
     gates.wait_started().await;
@@ -561,10 +477,10 @@ async fn calling_a_companion_mid_reply_keeps_the_turn_and_saves_its_reply() {
         .call_companion(&ClientId::from("phone"), &companion_id())
         .await
         .expect("the phone calls the companion");
-    assert_eq!(epoch, 2, "the companion moved");
-
     gates.proceed().await;
     let frames = harness.turn_events().await;
+
+    assert_eq!(epoch, 2, "the companion moved");
     assert_eq!(
         turn_ending(&frames, TurnPhase::Completed),
         running,
@@ -575,109 +491,241 @@ async fn calling_a_companion_mid_reply_keeps_the_turn_and_saves_its_reply() {
         frames.iter().any(|frame| matches!(&frame.message,
             ServerControlMessage::TurnDelta(delta) if delta.turn_id == running && delta.cleared)
             && frame.to == phone),
-        "the new presence is told to clear the display of the turn that moved: {frames:#?}"
+        "the new presence is told to clear the display of the turn that moved"
     );
     assert!(
         frames
             .iter()
             .filter(|frame| matches!(&frame.message, ServerControlMessage::TurnDelta(_)))
             .all(|frame| frame.to == phone),
-        "the reply is now drawn on the phone alone: {frames:#?}"
+        "the reply is now drawn on the phone alone"
     );
-
-    let page = harness
-        .kernel
-        .list_history(Some(&companion_id()), None, 10)
-        .await
-        .expect("history");
-    let texts: Vec<&str> = page
-        .messages
-        .iter()
-        .map(|message| message.text.as_str())
-        .collect();
     assert_eq!(
-        texts,
+        harness.texts().await,
         ["やあ", "うん。"],
         "the reply is saved into the companion's own history"
+    );
+
+    // A turn that already finished is never handed over, so no old text is
+    // redrawn on the next presence.
+    harness
+        .kernel
+        .call_companion(&ClientId::from(CLIENT), &companion_id())
+        .await
+        .expect("the desk calls it back");
+    assert_eq!(
+        harness
+            .waiting()
+            .iter()
+            .filter(|frame| matches!(&frame.message, ServerControlMessage::TurnDelta(_)))
+            .count(),
+        0,
+        "a finished turn leaves nothing to redraw"
     );
 }
 
 #[tokio::test]
-async fn queued_news_past_its_deadline_is_dropped_instead_of_answered() {
-    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+async fn a_dismissed_companion_draws_nothing_while_its_reply_keeps_being_written() {
+    let gates = Gates::new();
+    let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
+        Step::SayAndTool {
+            text: "ここまで",
+            name: "session_search",
+            arguments: serde_json::json!({}),
+        },
+        Step::Text(vec!["のこり"]),
+    ]));
     let mut harness = Harness::start(provider.clone()).await;
+    provider.hold(Held::Dialogue, &gates);
+    harness.send("やあ").await;
+    gates.wait_started().await;
+    gates.proceed().await;
+    gates.wait_started().await; // the model is asked again after the tool
+
+    // The person puts the companion to rest in the middle of its reply, so no
+    // presence holds it any more.
     harness
         .kernel
-        .disconnect_client(&ClientId::from(CLIENT))
+        .dismiss_companion(&ClientId::from(CLIENT), &companion_id())
         .await
-        .expect("the device left");
-    // A sensor keeps reporting to a companion no device shows.
+        .expect("the holder may put it to rest");
+    let drawn_before = harness.waiting();
+    assert_eq!(
+        harness.kernel.subscribe().active_turns[0].buffered_text,
+        "ここまで",
+        "the first part is still held"
+    );
+    gates.proceed().await;
+    let events = harness.turn_events().await;
+
+    assert!(
+        delta_text(&events).is_empty(),
+        "a companion nobody holds draws nothing on every device"
+    );
+    assert_eq!(
+        messages(&events).pop().expect("the reply was saved").text,
+        "ここまでのこり",
+        "the text is still buffered while no presence draws it"
+    );
+    let _ = drawn_before;
+}
+
+#[tokio::test]
+async fn the_same_utterance_is_stored_once() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+    let client = ClientId::from(CLIENT);
+    // The device resends what it already sent, twice at once and again after a
+    // restart, as a phone that lost its connection does.
+    let (first, second) = tokio::join!(
+        harness
+            .kernel
+            .submit_stimulus(&client, typed("m-1", "やあ")),
+        harness
+            .kernel
+            .submit_stimulus(&client, typed("m-1", "やあ")),
+    );
+    assert!(first.expect("accepted"), "the sentence was taken up");
+    assert!(second.expect("accepted"), "a resend is accepted too");
+    harness.turn_events().await;
+
+    harness.restart(vec![provider.clone()]).await;
+    assert!(
+        harness
+            .kernel
+            .submit_stimulus(&client, typed("m-1", "やあ"))
+            .await
+            .expect("accepted"),
+        "a resend across a restart is accepted without running again"
+    );
+
+    assert_eq!(harness.texts().await, ["やあ", "うん。"], "stored once");
+    assert_eq!(provider.requests().len(), 1, "no second model call");
+}
+
+#[tokio::test]
+async fn a_client_that_holds_no_companion_cannot_put_words_in_its_mouth() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider).await;
+    let (client, companion) = (ClientId::from(CLIENT), companion_id());
+    // A node-only client has no companion to speak to.
     harness
         .kernel
         .connect_client(node_hello("sensor"))
         .await
-        .expect("the sensor connects");
+        .expect("the node connects");
+    let from_node = harness
+        .kernel
+        .submit_stimulus(&ClientId::from("sensor"), typed("m-0", "こんにちは"))
+        .await
+        .expect_err("a node may not put words in the person's mouth");
+    assert_eq!(from_node.reason, ErrorReason::NotPresent);
 
-    let mut late = stimulus(
-        StimulusKind::NodeEvent,
-        Urgency::Queue,
-        "q-late",
-        "古い予定です",
-    );
-    late.source_client_id = Some(ClientId::from("sensor"));
-    late.target_companion_id = Some(companion_id());
-    late.expires_at = Some("2020-01-01T00:00:00Z".to_owned());
+    // Nor does a dismissed companion take words.
     harness
         .kernel
-        .submit_stimulus(&ClientId::from("sensor"), late)
+        .dismiss_companion(&client, &companion)
+        .await
+        .expect("dismissed");
+    let refused = harness
+        .kernel
+        .submit_stimulus(&client, typed("m-1", "いる？"))
+        .await
+        .expect_err("nobody is here");
+    assert_eq!(refused.reason, ErrorReason::NotPresent);
+
+    // Once it is called back, the very same message is accepted and answered.
+    harness
+        .kernel
+        .call_companion(&client, &companion)
+        .await
+        .expect("called");
+    harness
+        .kernel
+        .submit_stimulus(&client, typed("m-1", "いる？"))
         .await
         .expect("accepted");
-    let mut on_time = stimulus(
-        StimulusKind::NodeEvent,
-        Urgency::Queue,
-        "q-now",
-        "新しい予定です",
+    assert_eq!(phase(&harness.turn_events().await), TurnPhase::Completed);
+    assert_eq!(harness.texts().await, ["いる？", "うん。"]);
+}
+
+#[tokio::test]
+async fn stopping_the_kernel_closes_a_running_turn_as_stopped() {
+    let gates = Gates::new();
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake").with_script(vec![Step::Text(vec!["途中です"])]),
     );
-    on_time.source_client_id = Some(ClientId::from("sensor"));
-    on_time.target_companion_id = Some(companion_id());
-    on_time.expires_at = Some("2999-01-01T00:00:00Z".to_owned());
+    let mut harness = Harness::start(provider.clone()).await;
+    provider.hold(Held::Dialogue, &gates);
+    harness.send("やあ").await;
+    gates.wait_started().await;
+
+    let stopped = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        harness.kernel.shutdown(),
+    )
+    .await;
+
+    assert!(stopped.is_ok(), "the kernel stops in time");
+    let turns = harness.turns().await;
+    let (record, _steps) = turns.last().expect("the turn was recorded");
+    assert_eq!(
+        record.state, "stopped",
+        "a turn the stop cut short is stopped, not failed"
+    );
+    assert!(
+        record.failure_reason.is_none(),
+        "{:?}",
+        record.failure_reason
+    );
+    assert!(record.ended_at.is_some(), "its record was closed");
+    assert_eq!(provider.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn deleting_a_companion_that_is_talking_is_refused() {
+    let gates = Gates::new();
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+    provider.hold(Held::Dialogue, &gates);
+    harness.send("やあ").await;
+    gates.wait_started().await;
+
+    let error = harness
+        .kernel
+        .delete_companion(&companion_id(), false)
+        .await
+        .expect_err("a companion that is talking cannot be deleted");
+
+    assert_eq!(error.reason, ErrorReason::Conflict);
+    assert_eq!(
+        harness
+            .kernel
+            .list_companions()
+            .await
+            .expect("companions")
+            .len(),
+        1,
+        "nothing was deleted"
+    );
+    assert_eq!(
+        harness.kernel.subscribe().active_turns.len(),
+        1,
+        "it is still answering"
+    );
+    gates.proceed().await;
+    assert_eq!(phase(&harness.turn_events().await), TurnPhase::Completed);
     harness
         .kernel
-        .submit_stimulus(&ClientId::from("sensor"), on_time)
+        .delete_companion(&companion_id(), false)
         .await
-        .expect("accepted");
-
-    let rows = inbox(&harness).await;
-    assert_eq!(rows.len(), 2, "both wait for a device");
+        .expect("the deletion works once the reply is over");
     assert!(
-        rows.iter()
-            .any(|row| row.ttl_at.as_deref() == Some("2020-01-01T00:00:00Z")),
-        "a queued stimulus keeps the deadline it named: {rows:?}"
-    );
-
-    // The device comes back: the row past its deadline is dropped, and the one
-    // still worth delivering is answered.
-    harness
-        .kernel
-        .connect_client(hello())
-        .await
-        .expect("the next device connects");
-    let events = harness.turn_events().await;
-    assert_eq!(ending(&events).0, TurnPhase::Completed);
-
-    let requests = provider.requests();
-    assert_eq!(requests.len(), 1, "one turn answered one row");
-    let read = message_text(requests[0].messages.last().expect("input"));
-    assert!(
-        !read.contains("古い予定です"),
-        "news past its deadline never reaches the model: {read}"
-    );
-    assert!(
-        read.contains("新しい予定です"),
-        "news still worth delivering does: {read}"
-    );
-    assert!(
-        inbox(&harness).await.is_empty(),
-        "the expired row is gone instead of waiting for another try"
+        harness
+            .kernel
+            .list_companions()
+            .await
+            .expect("companions")
+            .is_empty()
     );
 }

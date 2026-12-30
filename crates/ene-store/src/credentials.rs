@@ -195,14 +195,14 @@ fn put(secrets: &mut HashMap<String, String>, account: String, secret: Option<St
 mod tests {
     use super::*;
 
-    /// Whichever store it is, a secret stays until it is forgotten, and
-    /// forgetting one that is not there is no error.
+    /// Whichever store it is, a secret stays until it is forgotten, a file store
+    /// keeps it across reopens, and forgetting one that is not there is no error.
     #[tokio::test]
     async fn a_secret_stays_until_it_is_forgotten() -> Result<()> {
         let state = tempfile::tempdir().map_err(other)?;
         // The host makes the folder of the file, which is private to the person.
         let path = state.path().join("private").join("credentials.json");
-        for store in [SecretStore::memory(), SecretStore::file(path)] {
+        for store in [SecretStore::memory(), SecretStore::file(path.clone())] {
             store.delete("key").await?;
             assert!(matches!(
                 store.get("key").await,
@@ -219,14 +219,7 @@ mod tests {
             ));
             store.delete("key").await?;
         }
-        Ok(())
-    }
-
-    /// A file store keeps its secrets across reopens of the same file.
-    #[tokio::test]
-    async fn a_file_store_outlives_its_store() -> Result<()> {
-        let state = tempfile::tempdir().map_err(other)?;
-        let path = state.path().join("private").join("credentials.json");
+        // A file store outlives its own store: another one reads the same file.
         SecretStore::file(path.clone())
             .set("key", Some("secret"))
             .await?;

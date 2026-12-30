@@ -2,10 +2,8 @@
 //! stimuli it waits on and where it lives.
 //!
 //! The loop never awaits a model or the network. A turn runs in a cancellable
-//! job, and the loop keeps reading orders while it runs, so a stop, a call or
-//! an erasure still arrives in the middle of a reply. The job fixes how the turn
-//! ended; the loop tells the clients, once it has done everything that end
-//! implies, so a client that sees an end never finds work the turn left behind.
+//! job while the loop keeps reading orders, and the loop tells the clients once
+//! it has done everything the end of that turn implies.
 
 use crate::{
     KernelInner,
@@ -13,7 +11,7 @@ use crate::{
     gesture_only, idle,
     plugins::OnStimulusOutcome,
     state::RunningTurn,
-    stimulus_kind_name, stimulus_label, stimulus_text,
+    stimulus_text, word,
 };
 use ene_domain::{
     id::{ClientId, CompanionId, TurnId, UtteranceId},
@@ -22,7 +20,7 @@ use ene_domain::{
 };
 use ene_plugin_abi::descriptor::HookEvent;
 use ene_protocol::control::{ActiveTurnState, TurnFailure, TurnPhase};
-use ene_store::work::InboxRecord;
+use ene_store::inbox::InboxRecord;
 use jiff::{SignedDuration, Timestamp};
 use std::{
     collections::VecDeque,
@@ -54,10 +52,8 @@ pub(crate) enum Order {
         accepted: oneshot::Sender<bool>,
     },
     /// The person's words are about to be saved: settle the running turn, say
-    /// when that is done, and then take the plan that answers them.
-    ///
-    /// The reply they cut off is written and numbered before their sentence,
-    /// which is why their words wait for `settled`.
+    /// when that is done, and then take the plan that answers them. The reply
+    /// they cut off is numbered before their sentence, hence `settled`.
     Yield {
         settled: oneshot::Sender<()>,
         words: oneshot::Receiver<TurnPlan>,
@@ -118,10 +114,8 @@ struct Resident {
     idle_job: Option<IdleJob>,
 }
 
-/// One idle moment being judged by the hooks, in a job of its own.
-///
-/// A hook may call a model, so it is never awaited by the loop itself: the
-/// person's own message must not wait for it.
+/// One idle moment being judged by the hooks, in a job of its own: a hook may
+/// call a model, and the person's own message must not wait for that.
 struct IdleJob {
     /// The moment the idle moment was raised. An answer that comes back after
     /// the companion spoke again belongs to a quiet that is already over.
@@ -259,25 +253,21 @@ impl Resident {
                 // person, so it is kept as a note rather than dropped.
                 self.keep_waiting();
                 self.next = Some(plan);
-                self.interrupt();
+                // The running turn is dropped, so the waiting one answers both.
+                if let Some(running) = &mut self.running {
+                    running.cancel.cancel();
+                }
                 true
             }
         };
         accepted.send(taken).ok();
     }
 
-    /// Settles the running turn for the person's words, then takes them.
-    ///
-    /// The turn is cut off but not stopped by the person: `stopped` stays
-    /// false, so queued news is still handed over as it always was. Nothing
-    /// here waits on a lock the caller may hold while it waits on this loop, so
-    /// a submit, a pause and an erasure can never wait on each other.
+    /// Settles the running turn for the person's words, then takes them. The
+    /// turn is cut off but not stopped, so queued news is still handed over as it
+    /// always was.
     async fn on_yield(&mut self, settled: oneshot::Sender<()>, words: oneshot::Receiver<TurnPlan>) {
-        if let Some(mut running) = self.running.take() {
-            running.cancel.cancel();
-            let joined = (&mut running.job).await;
-            self.end_turn(running, joined).await;
-        }
+        self.stop_running().await;
         // The reply the person talked over is settled and numbered now, before
         // the sentence that interrupted it is saved.
         settled.send(()).ok();
@@ -288,6 +278,15 @@ impl Resident {
         };
         self.keep_waiting();
         self.next = Some(plan);
+    }
+
+    /// Cancels the running turn, waits for its job and applies its end.
+    async fn stop_running(&mut self) {
+        if let Some(mut running) = self.running.take() {
+            running.cancel.cancel();
+            let joined = (&mut running.job).await;
+            self.end_turn(running, joined).await;
+        }
     }
 
     /// Keeps a plan that was waiting for its turn as a note, so a plan another
@@ -320,11 +319,7 @@ impl Resident {
     /// Stops everything for an erasure, answers when stopped, and reads nothing
     /// until it is let go.
     async fn pause(&mut self, stopped: oneshot::Sender<()>, resume: oneshot::Receiver<()>) {
-        if let Some(mut running) = self.running.take() {
-            running.cancel.cancel();
-            let joined = (&mut running.job).await;
-            self.end_turn(running, joined).await;
-        }
+        self.stop_running().await;
         self.next = None;
         self.notes.clear();
         self.due = None;
@@ -415,12 +410,9 @@ impl Resident {
     }
 
     /// Offers the companion an idle moment, when there is anyone to judge it.
-    ///
     /// The clock starts again whether or not anything is said, because nothing
     /// else limits how often the host would ask
-    /// ([core-concepts](docs/design/core-concepts.md) 3). The hooks judge it in
-    /// a job of their own: a slow one must not hold the loop that answers the
-    /// person.
+    /// ([core-concepts](docs/design/core-concepts.md) 3).
     async fn on_idle(&mut self) {
         let quiet_for = self.quiet_since.elapsed();
         self.quiet_since = tokio::time::Instant::now();
@@ -458,11 +450,9 @@ impl Resident {
         });
     }
 
-    /// Applies what the hooks answered about one idle moment.
-    ///
-    /// An answer belongs to the quiet it was asked about: once the companion has
-    /// spoken, another stimulus is waiting, or the person asked for silence, the
-    /// moment is over and nothing is said.
+    /// Applies what the hooks answered about one idle moment. An answer belongs
+    /// to the quiet it was asked about: once the companion has spoken or another
+    /// stimulus waits, the moment is over and nothing is said.
     async fn on_idle_judged(&mut self, stimulus: Option<Stimulus>) {
         let Some(judged) = self.idle_job.take() else {
             return;
@@ -484,7 +474,12 @@ impl Resident {
             return;
         };
         self.keep_waiting();
-        self.next = Some(plan_for(&self.companion_id, client_id, &stimulus));
+        self.next = Some(TurnPlan::from_stimulus(
+            self.companion_id.clone(),
+            client_id,
+            UtteranceId::new_uuid(),
+            &stimulus,
+        ));
     }
 
     /// Stops the hooks judging an idle moment, if any still are.
@@ -583,18 +578,14 @@ impl Resident {
             // The flag a hook set before the news was queued still asks for a
             // gesture with no words.
             gesture &= gesture_only(&stimulus);
-            cause.get_or_insert_with(|| {
-                (
-                    stimulus_kind_name(stimulus.kind).to_owned(),
-                    stimulus_label(&stimulus),
-                )
-            });
+            cause.get_or_insert_with(|| (stimulus.kind, word(&stimulus, "label")));
             carried.push(Carried {
                 id: row.id,
                 attempts: row.attempts,
             });
         }
-        let (cause_kind, cause_label) = cause.unwrap_or_default();
+        // The first row that counts names the cause of the whole turn.
+        let (cause_kind, cause_label) = cause.unwrap_or((StimulusKind::UserText, None));
         Some((
             TurnPlan {
                 companion_id: self.companion_id.clone(),
@@ -700,13 +691,6 @@ impl Resident {
         self.notes = kept;
         taken
     }
-
-    /// Drops the running turn, so the waiting one answers both.
-    fn interrupt(&mut self) {
-        if let Some(running) = &mut self.running {
-            running.cancel.cancel();
-        }
-    }
 }
 
 /// What one companion's loop was waiting for when something arrived.
@@ -739,29 +723,11 @@ async fn idle_chain(
 ) -> Option<Stimulus> {
     match inner
         .plugins
-        .run_on_stimulus_strictly(&mut stimulus, &cancel)
+        .run_on_stimulus(&mut stimulus, &cancel, true)
         .await
     {
         OnStimulusOutcome::Continue => Some(stimulus),
         OnStimulusOutcome::Drop => None,
-    }
-}
-
-/// The plan one stimulus the loop raises itself hands to a turn.
-fn plan_for(companion_id: &CompanionId, client_id: ClientId, stimulus: &Stimulus) -> TurnPlan {
-    TurnPlan {
-        companion_id: companion_id.clone(),
-        client_id,
-        utterance_id: UtteranceId::new_uuid(),
-        said: None,
-        text: stimulus_text(stimulus, None),
-        blob_ids: stimulus.blob_ids.clone(),
-        local_only: stimulus.local_only,
-        gesture_only: gesture_only(stimulus),
-        cause_kind: stimulus_kind_name(stimulus.kind).to_owned(),
-        cause_label: stimulus_label(stimulus),
-        notes: Vec::new(),
-        redelivery: false,
     }
 }
 

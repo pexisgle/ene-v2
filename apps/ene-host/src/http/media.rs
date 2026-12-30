@@ -7,7 +7,7 @@
 //! (`docs/api.md` section 1); a `presence` may read any live blob and a `node`
 //! only the ones it uploaded or one `node.invoke` opened for it.
 
-use super::{AvatarResponse, SharedMessagesQuery};
+use super::SharedMessagesQuery;
 use crate::auth::AuthPrincipal;
 use crate::blobs::OCTET_STREAM;
 use crate::error::ApiResult;
@@ -38,7 +38,7 @@ pub async fn upload_blob(
         .to_owned();
     let uploaded = state
         .blobs
-        .put(body.to_vec(), &content_type, &principal.client_id)?;
+        .put(&body, &content_type, &principal.client_id)?;
     Ok(Json(uploaded))
 }
 
@@ -62,9 +62,10 @@ pub async fn download_blob(
 pub async fn put_avatar(
     State(state): State<Arc<HostState>>,
     body: Bytes,
-) -> ApiResult<Json<AvatarResponse>> {
-    let sha256 = state.avatars.put(&body)?;
-    Ok(Json(AvatarResponse { sha256 }))
+) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(serde_json::json!({
+        "sha256": state.avatars.put(&body)?,
+    })))
 }
 
 /// `GET /v1/avatars/{sha256}`: fetch an avatar's bytes.
@@ -86,8 +87,7 @@ pub async fn get_avatar(
     Ok(response)
 }
 
-/// `PUT /v1/companions/{id}`: create or replace a companion. The request names
-/// no voices, so the kernel keeps any previously saved ones intact.
+/// `PUT /v1/companions/{id}`: create or replace a companion.
 pub async fn put_companion(
     State(state): State<Arc<HostState>>,
     Path(companion_id): Path<CompanionId>,
@@ -97,7 +97,6 @@ pub async fn put_companion(
         id: companion_id,
         avatar_sha256: request.avatar_sha256,
         profile: request.profile,
-        voices_json: String::new(),
     };
     state
         .kernel

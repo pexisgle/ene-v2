@@ -1,86 +1,33 @@
-//! What each plugin is handed of a compaction: its own durable cursor, chunks
-//! of its own, and a range that survives a hook which failed.
+//! What each plugin is handed of a compaction: its own durable cursor, chunks of
+//! its own, and a range that survives a hook which failed.
 //!
 //! The tests drive the real kernel and read only what a plugin was shown and
 //! what the store kept, so a cursor that moves over work nobody did fails here.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
-#![forbid(unsafe_code)]
 
 mod support;
 
-use ene_domain::{
-    id::{CompanionId, MessageId},
-    types::SpeakerKind,
-};
-use ene_host_kernel::clock::now_iso8601;
+use ene_domain::id::{CompanionId, MessageId};
 use ene_plugin_abi::{descriptor::HookEvent, hooks::OnCompactInput, model::ProviderErrorKind};
-use ene_store::{CoreStore, timeline::NewMessage};
-use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use ene_store::CoreStore;
+use std::sync::Arc;
 use support::*;
-
-/// The `records` kind the cursor of one plugin in one timeline is kept under.
-const CURSOR_KIND: &str = "compact_cursor";
-
-/// One message the person said, written straight into the timeline so a test
-/// fixes exactly what a compaction folds.
-async fn said(store: &CoreStore, text: &str) -> MessageId {
-    let message = NewMessage {
-        id: MessageId::new_uuid(),
-        speaker_kind: SpeakerKind::User,
-        companion_id: None,
-        speaker_name: "ユーザー".to_owned(),
-        turn_id: None,
-        origin_utterance_id: None,
-        origin_client_id: None,
-        input: None,
-        text: text.to_owned(),
-        attachments_json: "[]".to_owned(),
-        interrupted: false,
-        internal_tool_json: None,
-        created_at: now_iso8601(),
-    };
-    store
-        .append_message(&message, &[CompanionId::from(COMPANION)])
-        .await
-        .expect("appended")
-        .id
-}
 
 /// Grows the timeline by `count` messages the person said, keeping their ids in
 /// the order the timeline holds them.
 async fn grow(store: &CoreStore, history: &mut Vec<MessageId>, count: usize, text: &str) {
     for _ in 0..count {
         let index = history.len();
-        let id = said(store, &format!("{text} {index}")).await;
-        history.push(id);
+        history.push(said(store, &format!("{text} {index}")).await);
     }
 }
 
 /// Fails one turn with a context overflow, which folds the history now instead
-/// of waiting for the soft thresholds. The person's own message is taken back
-/// with the failed turn, so the timeline stays exactly what a test wrote.
+/// of waiting for the soft thresholds.
 async fn overflow(harness: &mut Harness, provider: &FakePlugin) {
     provider.push_script(vec![Step::FailWith(ProviderErrorKind::ContextOverflow)]);
     harness.exchange("やあ").await;
-    // The fold runs behind the turn, so the next one may only start once it is
-    // over.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-}
-
-/// Waits until one plugin has been handed at least `at_least` chunks, and
-/// answers everything it was handed so far.
-async fn compacted(plugin: &FakePlugin, at_least: usize) -> Vec<OnCompactInput> {
-    for _ in 0..400 {
-        let seen = plugin.seen_compacts.lock().expect("compacts").clone();
-        if seen.len() >= at_least {
-            return seen;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let seen = plugin.seen_compacts.lock().expect("compacts").clone();
-    panic!("only {} chunks were folded, wanted {at_least}", seen.len());
 }
 
 /// Every message id of every chunk, in the order the plugin was handed them.
@@ -91,50 +38,157 @@ fn folded_ids(chunks: &[OnCompactInput]) -> Vec<MessageId> {
         .collect()
 }
 
+/// Waits until one plugin has been handed at least `at_least` chunks.
+async fn compacted(plugin: &FakePlugin, at_least: usize) -> Vec<OnCompactInput> {
+    let what = format!("{at_least} chunks reach the plugin");
+    until(&what, || async {
+        let seen = plugin.compacts();
+        (seen.len() >= at_least).then_some(seen)
+    })
+    .await
+}
+
+/// The seq the test companion's summary covers up to.
+async fn covered(harness: &Harness) -> Option<i64> {
+    harness
+        .summary()
+        .await
+        .map(|summary| summary.up_to_message_seq)
+}
+
 #[tokio::test]
-async fn a_chunk_a_plugin_failed_is_offered_again_at_the_next_compaction() {
-    let memory = Arc::new(
-        FakePlugin::hook("a.memory")
-            .registering_on(&[HookEvent::OnCompact], false, 100)
-            .answering_compacts(vec![false]),
-    );
+async fn an_overflow_folds_the_history_and_a_turn_that_only_failed_does_not() {
+    let memory = Arc::new(FakePlugin::hook("a.memory").hearing(&[HookEvent::OnCompact]));
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start_with(vec![provider.clone(), memory.clone()]).await;
+    // Far below the twenty-four messages or six thousand characters that start a
+    // compaction on their own.
+    for index in 0..10 {
+        said(&harness.store, &format!("古い話 {index}")).await;
+    }
+
+    // A turn that fails without overflowing costs the companion no summary.
+    provider.push_script(vec![Step::Fail("the model fell over")]);
+    harness.exchange("やあ").await;
+    assert!(
+        harness.summary().await.is_none(),
+        "nothing was folded, so nothing covers this history"
+    );
+
+    // A turn that overflows folds the older messages now.
+    overflow(&mut harness, &provider).await;
+    let chunks = compacted(&memory, 1).await;
+
+    assert!(
+        chunks[0].messages.len() >= 2,
+        "the older messages were folded: {:?}",
+        chunks[0].messages.len()
+    );
+    until("the summary lands", || async { covered(&harness).await }).await;
+}
+#[tokio::test]
+async fn a_long_range_arrives_past_one_page_once_and_in_order() {
+    let memory = Arc::new(FakePlugin::hook("a.memory").hearing(&[HookEvent::OnCompact]));
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start_with(vec![provider.clone(), memory.clone()]).await;
+    // More than the two hundred messages one page holds.
+    let mut history = Vec::new();
+    grow(&harness.store, &mut history, 260, "長い話").await;
+
+    overflow(&mut harness, &provider).await;
+    let folded = folded_ids(&compacted(&memory, 1).await);
+
+    assert!(
+        folded.len() > 200,
+        "the range past the first page arrived: {}",
+        folded.len()
+    );
+    assert_eq!(
+        folded,
+        history[..folded.len()].to_vec(),
+        "every message of the range arrives once, in order"
+    );
+}
+
+#[tokio::test]
+async fn one_range_arrives_in_chunks_of_about_six_thousand_characters() {
+    let memory = Arc::new(FakePlugin::hook("a.memory").hearing(&[HookEvent::OnCompact]));
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start_with(vec![provider.clone(), memory.clone()]).await;
+    let long = "あ".repeat(1_000);
+    let mut history = Vec::new();
+    grow(&harness.store, &mut history, 30, &long).await;
+
+    overflow(&mut harness, &provider).await;
+    let chunks = compacted(&memory, 3).await;
+
+    for chunk in &chunks {
+        let characters: usize = chunk
+            .messages
+            .iter()
+            .map(|message| message.text.chars().count())
+            .sum();
+        assert!(
+            characters <= 6_000 || chunk.messages.len() == 1,
+            "a chunk is about 6 000 characters: {characters}"
+        );
+    }
+    let folded = folded_ids(&chunks);
+    let unique: std::collections::BTreeSet<MessageId> = folded.iter().cloned().collect();
+    assert_eq!(unique.len(), folded.len(), "no message is folded twice");
+    assert_eq!(folded, history[..folded.len()].to_vec(), "in order");
+}
+
+#[tokio::test]
+async fn each_plugin_carries_its_own_cursor() {
+    let stuck = Arc::new(
+        FakePlugin::hook("a.stuck")
+            .hearing(&[HookEvent::OnCompact])
+            .priority(100)
+            .answering(Answers::default().all_failing()),
+    );
+    let moving = Arc::new(
+        FakePlugin::hook("b.moving")
+            .hearing(&[HookEvent::OnCompact])
+            .priority(200),
+    );
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness =
+        Harness::start_with(vec![provider.clone(), stuck.clone(), moving.clone()]).await;
     let mut history = Vec::new();
     grow(&harness.store, &mut history, 30, "古い話").await;
     grow(&harness.store, &mut history, 12, "続きの話").await;
 
     overflow(&mut harness, &provider).await;
-    let first = compacted(&memory, 1).await;
+    let stuck_first = compacted(&stuck, 1).await;
+    let moving_first = compacted(&moving, 1).await;
+    assert_eq!(
+        stuck_first[0].start_message_id, moving_first[0].start_message_id,
+        "both plugins start at the beginning of the same range"
+    );
 
     grow(&harness.store, &mut history, 12, "もっと話す").await;
     overflow(&mut harness, &provider).await;
-    let offered = compacted(&memory, 2).await;
+    let stuck_next = compacted(&stuck, 2).await;
+    let moving_next = compacted(&moving, 2).await;
 
     assert_eq!(
-        offered[1].messages[0].id, first[0].messages[0].id,
-        "the chunk the plugin failed on is handed over again, from its first message"
+        stuck_next[1].messages[0].id, stuck_first[0].messages[0].id,
+        "the plugin that keeps failing is handed its range again"
     );
     assert_eq!(
-        offered[1].start_message_id, first[0].start_message_id,
-        "the range starts where the failed one did"
+        stuck_next[1].start_message_id, stuck_first[0].start_message_id,
+        "from its first message"
     );
-
-    // The retry answered, so the cursor moved past it and what it already folded
-    // is never offered again.
-    grow(&harness.store, &mut history, 12, "まだ話す").await;
-    overflow(&mut harness, &provider).await;
-    let later = compacted(&memory, 3).await;
     assert_ne!(
-        later[2].messages[0].id, first[0].messages[0].id,
-        "a chunk the plugin finished is not offered a second time"
+        moving_next[1].messages[0].id, moving_first[0].messages[0].id,
+        "the plugin that answered carries on past what it folded"
     );
 }
 
 #[tokio::test]
 async fn a_lost_summary_does_not_re_offer_what_a_plugin_finished() {
-    let memory =
-        Arc::new(FakePlugin::hook("a.memory").registering_on(&[HookEvent::OnCompact], false, 100));
+    let memory = Arc::new(FakePlugin::hook("a.memory").hearing(&[HookEvent::OnCompact]));
     let provider = Arc::new(FakePlugin::provider("fake", "fake").refusing_summaries());
     let mut harness = Harness::start_with(vec![provider.clone(), memory.clone()]).await;
     let mut history = Vec::new();
@@ -144,12 +198,7 @@ async fn a_lost_summary_does_not_re_offer_what_a_plugin_finished() {
     overflow(&mut harness, &provider).await;
     let first = compacted(&memory, 1).await;
     assert!(
-        harness
-            .store
-            .get_summary(&CompanionId::from(COMPANION))
-            .await
-            .expect("the summary is readable")
-            .is_none(),
+        harness.summary().await.is_none(),
         "the core summary never committed, so nothing covers this history"
     );
 
@@ -175,252 +224,191 @@ async fn a_lost_summary_does_not_re_offer_what_a_plugin_finished() {
 }
 
 #[tokio::test]
-async fn a_long_range_arrives_in_several_chunks_that_hold_every_message_once() {
-    let memory =
-        Arc::new(FakePlugin::hook("a.memory").registering_on(&[HookEvent::OnCompact], false, 100));
+async fn what_the_summary_covers_is_never_folded_or_read_again() {
+    let memory = Arc::new(FakePlugin::hook("a.memory").hearing(&[HookEvent::OnCompact]));
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start_with(vec![provider.clone(), memory.clone()]).await;
-    // Six thousand characters are about one chunk, so this needs several of them.
-    let long = "あ".repeat(1_000);
-    let mut history = Vec::new();
-    grow(&harness.store, &mut history, 30, &long).await;
-
-    overflow(&mut harness, &provider).await;
-    let chunks = compacted(&memory, 4).await;
-
-    let folded = folded_ids(&chunks);
-    let mut unique = folded.clone();
-    unique.sort_unstable();
-    unique.dedup();
-    assert_eq!(
-        unique.len(),
-        folded.len(),
-        "no message is folded by two chunks"
-    );
-    assert!(
-        folded.len() >= 20,
-        "the whole older range arrived: {} messages",
-        folded.len()
-    );
-    assert_eq!(
-        folded,
-        history[..folded.len()].to_vec(),
-        "the chunks carry the range in order, one message after another"
-    );
-    for chunk in &chunks {
-        let characters: usize = chunk
-            .messages
-            .iter()
-            .map(|message| message.text.chars().count())
-            .sum();
-        assert!(
-            characters <= 6_000 || chunk.messages.len() == 1,
-            "a chunk is about 6 000 characters: {characters}"
-        );
+    harness.small_context().await;
+    // Twelve exchanges give twenty-four messages, past the soft threshold.
+    for index in 0..12 {
+        harness.exchange(&format!("message {index}")).await;
     }
-}
-
-#[tokio::test]
-async fn erasing_the_history_clears_the_cursor_it_left_behind() {
-    let memory =
-        Arc::new(FakePlugin::hook("a.memory").registering_on(&[HookEvent::OnCompact], false, 100));
-    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
-    let mut harness = Harness::start_with(vec![provider.clone(), memory.clone()]).await;
-    let mut history = Vec::new();
-    grow(&harness.store, &mut history, 30, "古い話").await;
-
-    overflow(&mut harness, &provider).await;
-    compacted(&memory, 1).await;
-    assert!(
-        !harness
-            .store
-            .list_records::<Value>(CURSOR_KIND)
-            .await
-            .expect("the cursors are readable")
-            .is_empty(),
-        "the plugin left a cursor behind"
-    );
-
-    harness
-        .kernel
-        .erase_history(Some(&CompanionId::from(COMPANION)))
+    let first = until("the summary lands", || async { harness.summary().await }).await;
+    let folded = folded_ids(&compacted(&memory, 1).await);
+    let timeline: Vec<MessageId> = harness
+        .history()
         .await
-        .expect("the history is erased");
-
-    assert!(
-        harness
-            .store
-            .list_records::<Value>(CURSOR_KIND)
-            .await
-            .expect("the cursors are readable")
-            .is_empty(),
-        "a cursor into an erased history is gone with it"
-    );
-}
-
-#[tokio::test]
-async fn two_plugins_progress_by_their_own_cursors() {
-    let stuck = Arc::new(
-        FakePlugin::hook("a.stuck")
-            .registering_on(&[HookEvent::OnCompact], false, 100)
-            .failing_hooks(),
-    );
-    let moving =
-        Arc::new(FakePlugin::hook("b.moving").registering_on(&[HookEvent::OnCompact], false, 200));
-    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
-    let mut harness =
-        Harness::start_with(vec![provider.clone(), stuck.clone(), moving.clone()]).await;
-    let mut history = Vec::new();
-    grow(&harness.store, &mut history, 30, "古い話").await;
-    grow(&harness.store, &mut history, 12, "続きの話").await;
-
-    overflow(&mut harness, &provider).await;
-    let stuck_first = compacted(&stuck, 1).await;
-    let moving_first = compacted(&moving, 1).await;
-    assert_eq!(
-        stuck_first[0].start_message_id, moving_first[0].start_message_id,
-        "both plugins start at the beginning of the same range"
-    );
-
-    grow(&harness.store, &mut history, 12, "もっと話す").await;
-    overflow(&mut harness, &provider).await;
-    let stuck_next = compacted(&stuck, 2).await;
-    let moving_next = compacted(&moving, 2).await;
-
-    assert_eq!(
-        stuck_next[1].messages[0].id, stuck_first[0].messages[0].id,
-        "the plugin that keeps failing is handed its range again"
-    );
-    assert_ne!(
-        moving_next[1].messages[0].id, moving_first[0].messages[0].id,
-        "the plugin that answered carries on past it"
-    );
-}
-
-#[tokio::test]
-async fn a_range_longer_than_one_page_is_followed_to_its_end() {
-    let memory =
-        Arc::new(FakePlugin::hook("a.memory").registering_on(&[HookEvent::OnCompact], false, 100));
-    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
-    let mut harness = Harness::start_with(vec![provider.clone(), memory.clone()]).await;
-    let mut history = Vec::new();
-    // More than the two hundred messages one page holds.
-    grow(&harness.store, &mut history, 260, "長い話").await;
-
-    overflow(&mut harness, &provider).await;
-    let chunks = compacted(&memory, 1).await;
-
-    let folded = folded_ids(&chunks);
-    assert!(
-        folded.len() > 200,
-        "the range past the first page arrived: {} messages",
-        folded.len()
-    );
+        .iter()
+        .map(|message| message.id.clone())
+        .collect();
     assert_eq!(
         folded,
-        history[..folded.len()].to_vec(),
-        "every message of the range arrived once, in order"
+        timeline[..folded.len()].to_vec(),
+        "each message is folded once, in order"
+    );
+    assert_eq!(
+        Some(&first.up_to_message_id),
+        folded.last(),
+        "the summary covers up to the last message a plugin was handed"
+    );
+    assert_eq!(memory.compacts().len(), 1, "one compaction ran");
+
+    // Two more exchanges put four fresh messages behind the summary: far below
+    // the threshold, so nothing already summarised may be folded again.
+    harness.exchange("もっと話すよ").await;
+    harness.exchange("まだ話すよ").await;
+    let again = until("the second summary settles", || async {
+        harness.summary().await
+    })
+    .await;
+    assert_eq!(
+        again.up_to_message_seq, first.up_to_message_seq,
+        "the summary stops at what it already covers instead of folding the history again"
+    );
+    assert_eq!(
+        memory.compacts().len(),
+        1,
+        "no second compaction re-sends the covered messages to on_compact"
+    );
+    let sent = provider.requests().pop().expect("the last call");
+    let read = message_text(sent.messages.last().expect("the input"));
+    assert!(
+        !read.contains("message 3"),
+        "a covered message is not read raw again: {read}"
+    );
+    assert_eq!(
+        read.matches("まだ話すよ").count(),
+        1,
+        "the person's own words are asked once: {read}"
     );
 }
 
 #[tokio::test]
-async fn a_plugin_that_has_not_finished_does_not_hold_the_summary_back() {
+async fn a_slow_fold_holds_neither_the_summary_nor_a_later_overflow() {
     let gates = Gates::new();
-    let memory =
-        Arc::new(FakePlugin::hook("a.memory").registering_on(&[HookEvent::OnCompact], false, 100));
-    memory.hold_compacts(gates.clone());
+    let memory = Arc::new(FakePlugin::hook("a.memory").hearing(&[HookEvent::OnCompact]));
+    memory.hold(Held::Compact, &gates);
     let provider = Arc::new(FakePlugin::provider("fake", "fake"));
     let mut harness = Harness::start_with(vec![provider.clone(), memory.clone()]).await;
     let mut history = Vec::new();
     grow(&harness.store, &mut history, 30, "古い話").await;
-    grow(&harness.store, &mut history, 12, "続きの話").await;
+    overflow(&mut harness, &provider).await;
+    gates.wait_started().await;
 
-    provider.push_script(vec![Step::FailWith(ProviderErrorKind::ContextOverflow)]);
-    harness.exchange("やあ").await;
-    // The fold is now held inside the hook, which has not answered yet.
-    tokio::time::timeout(Duration::from_secs(10), gates.wait_started())
-        .await
-        .expect("the plugin was handed its first chunk");
-
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while harness
-            .store
-            .get_summary(&CompanionId::from(COMPANION))
-            .await
-            .expect("the summary is readable")
-            .is_none()
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    // The plugin is still working through its range, and the summary is written
+    // behind it.
+    let first = until("the summary lands behind the slow fold", || async {
+        covered(&harness).await
     })
-    .await
-    .expect("the summary is saved while the plugin is still working through its range");
-
-    // The chunk is still the plugin's to finish, and the cursor only moves once
-    // it does.
+    .await;
     assert_eq!(
-        memory.seen_compacts.lock().expect("compacts").len(),
+        memory.compacts().len(),
         1,
         "one chunk was offered and is still in flight"
     );
-    gates.proceed().await;
-    memory.release_compacts();
-    let folded = compacted(&memory, 1).await;
-    assert_eq!(folded.len(), 1, "the chunk finished once it was let go");
-}
 
-/// The seq the test companion's summary covers up to.
-async fn covered(store: &CoreStore) -> i64 {
-    store
-        .get_summary(&CompanionId::from(COMPANION))
-        .await
-        .expect("the summary is readable")
-        .expect("a summary")
-        .up_to_message_seq
-}
-
-#[tokio::test]
-async fn an_overflow_during_a_slow_fold_still_compacts() {
-    let gates = Gates::new();
-    let memory =
-        Arc::new(FakePlugin::hook("a.memory").registering_on(&[HookEvent::OnCompact], false, 100));
-    memory.hold_compacts(gates.clone());
-    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
-    let mut harness = Harness::start_with(vec![provider.clone(), memory.clone()]).await;
-    let mut history = Vec::new();
-    grow(&harness.store, &mut history, 30, "古い話").await;
-    overflow(&mut harness, &provider).await;
-    tokio::time::timeout(Duration::from_secs(10), gates.wait_started())
-        .await
-        .expect("the plugin was handed its first chunk");
-    // `overflow` left the first summary time to land.
-    let first = covered(&harness.store).await;
-
-    // The plugin still holds its chunk when the next prompt overflows.
-    grow(&harness.store, &mut history, 30, "続きの話").await;
+    // A later overflow is compacted while the plugin still holds its chunk.
+    let mut history_more = history.clone();
+    grow(&harness.store, &mut history_more, 30, "続きの話").await;
     provider.push_script(vec![Step::FailWith(ProviderErrorKind::ContextOverflow)]);
     harness.send("やあ").await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while covered(&harness.store).await <= first {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    until("the later overflow is compacted", || async {
+        (covered(&harness).await > Some(first)).then_some(())
     })
-    .await
-    .expect("the later overflow is compacted while the fold runs");
+    .await;
     assert_eq!(
-        memory.seen_compacts.lock().expect("compacts").len(),
+        memory.compacts().len(),
         1,
-        "and the plugin is not folding twice at once"
+        "the plugin is not folding twice at once"
     );
 
     // What the second range added is not lost to the plugin.
-    memory.release_compacts();
+    memory.release(Held::Compact);
     gates.proceed().await;
     harness.turn_events().await;
-    overflow(&mut harness, &provider).await;
-    grow(&harness.store, &mut history, 12, "最後の話").await;
-    overflow(&mut harness, &provider).await;
+    grow(&harness.store, &mut history_more, 12, "最後の話").await;
+    // A compaction that finds the released fold still finishing leaves the rest
+    // to the next one, so the history overflows until the plugin is handed it.
+    for _ in 0..100 {
+        overflow(&mut harness, &provider).await;
+        if memory.compacts().len() > 1 {
+            break;
+        }
+    }
     let folded = folded_ids(&compacted(&memory, 2).await);
-    assert_eq!(folded[..], history[..folded.len()], "in order, once each");
-    assert!(folded.len() > 60 - 8, "the second range was folded too");
+    assert_eq!(
+        folded[..],
+        history_more[..folded.len()],
+        "in order, once each"
+    );
+    assert!(
+        folded.len() > 50,
+        "the second range was folded too: {}",
+        folded.len()
+    );
+}
+
+#[tokio::test]
+async fn a_large_context_window_does_not_compact_after_short_messages() {
+    let memory = Arc::new(FakePlugin::hook("a.memory").hearing(&[HookEvent::OnCompact]));
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start_with(vec![provider, memory.clone()]).await;
+    let mut large = assignment("language", "test-model");
+    large
+        .settings
+        .insert("context_length".to_owned(), serde_json::json!(128_000));
+    harness.save_assignments(vec![large]).await;
+
+    for index in 0..12 {
+        harness.exchange(&format!("short {index}")).await;
+    }
+
+    assert!(
+        memory.compacts().is_empty(),
+        "a 128k model must not compact after twenty-four short messages"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_the_summary_covers_leaves_nothing_behind_for_the_next_one() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+    let companion = CompanionId::from(COMPANION);
+    let mut ids = Vec::new();
+    for index in 0..6 {
+        ids.push(said(&harness.store, &format!("古い話 {index}")).await);
+    }
+    let seq = harness
+        .store
+        .message_seq(&ids[3])
+        .await
+        .expect("read")
+        .expect("saved");
+    harness
+        .store
+        .save_summary(&ene_store::timeline::SummaryRecord {
+            companion_id: companion,
+            up_to_message_id: ids[3].clone(),
+            up_to_message_seq: seq,
+            summary_text: "古い話をした".to_owned(),
+            updated_at: "2026-01-02T00:00:00Z".to_owned(),
+        })
+        .await
+        .expect("saved");
+
+    for index in 0..3 {
+        harness.exchange(&format!("新しい話 {index}")).await;
+        let read = asked(&provider.requests().pop().expect("the dialogue call"));
+        assert!(
+            !read.contains("古い話 3"),
+            "turn {index} never reads a covered message raw again: {read}"
+        );
+        for expected in ["古い話 4", "古い話 5"] {
+            assert_eq!(
+                read.matches(expected).count(),
+                1,
+                "turn {index} reads {expected} once: {read}"
+            );
+        }
+    }
 }

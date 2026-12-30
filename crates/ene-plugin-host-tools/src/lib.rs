@@ -1,19 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! The built-in Host tools plugin (`ene.host-tools`): IANA-timezone one-shot
-//! and repeating schedules (`schedule.v1`), the head-pinned `schedule` tool
-//! the dialogue head uses to manage the calling companion's schedules, and
-//! the background ticker that turns a due schedule into a `schedule.due`
-//! stimulus.
-//!
-//! The ticker sleeps until the earliest due or retry time and is woken by every
-//! save and delete, with a safety re-check of at most [`SAFETY_RECHECK`] so a
-//! clock change or a machine that was suspended is noticed.
+//! The built-in Host tools plugin (`ene.host-tools`): IANA-timezone schedules
+//! (`schedule.v1`), the head-pinned `schedule` tool, and the ticker that turns a
+//! due schedule into a `schedule.due` stimulus.
 //!
 //! The crate depends only on `ene-plugin-abi`, `ene-domain` and general
-//! ecosystem crates — never on the kernel, the store or another plugin, so
-//! the person can turn it off or replace it without touching anything else
-//! ([plugins](docs/design/plugins.md) 5-1).
+//! ecosystem crates, so the person can turn it off or replace it without
+//! touching anything else ([plugins](docs/design/plugins.md) 5-1).
 
 pub mod schedule;
 
@@ -41,11 +34,10 @@ pub const PLUGIN_ID: &str = "ene.host-tools";
 pub const SCHEDULE_TOOL: &str = "schedule";
 
 /// The longest the ticker sleeps without looking again, so a clock change or a
-/// suspended machine is noticed instead of a due schedule waiting for hours.
+/// suspended machine is noticed.
 pub const SAFETY_RECHECK: Duration = Duration::from_secs(10 * 60);
 
-/// The shortest the ticker sleeps, so a record it could not finish does not
-/// spin the loop.
+/// The shortest the ticker sleeps, so a schedule one instant away does not spin.
 const MIN_TICK: Duration = Duration::from_millis(250);
 
 /// The ticker task running while the plugin is initialized.
@@ -55,8 +47,7 @@ struct TickerTask {
     join: JoinHandle<()>,
 }
 
-/// The clock the ticker reads: the system time in the host, a test's own in a
-/// deterministic test.
+/// The clock the ticker reads: the system time, or a test's own.
 #[derive(Clone)]
 struct Clock(Arc<dyn Fn() -> Timestamp + Send + Sync>);
 
@@ -81,18 +72,15 @@ impl std::fmt::Debug for Clock {
 
 /// The built-in host tools plugin: schedules and their ticker.
 ///
-/// The ticker lives behind an async mutex so `initialize` and `shutdown`
-/// serialize: two concurrent initializes can never leave two tickers firing
-/// the same schedules. The create gate serializes the `schedule` tool's count
-/// check and save, so two concurrent self-schedules cannot exceed the limit.
+/// The ticker mutex makes `initialize` and `shutdown` serialize, so two
+/// concurrent initializes never leave two tickers. The create gate holds the
+/// `schedule` tool's count check with the save it guards.
 #[derive(Debug)]
 pub struct HostToolsPlugin {
     context: HostSlot,
     ticker: Mutex<Option<TickerTask>>,
-    /// Wakes the ticker after a save or delete, so a new firing is picked up
-    /// without waiting for the safety re-check.
+    /// Wakes the ticker after a save or delete, without waiting for the re-check.
     wake: Arc<Notify>,
-    /// Serializes the self-schedule count check with the save it guards.
     create_gate: Mutex<()>,
     clock: Clock,
     /// Whether `initialize` starts the ticker.
@@ -118,9 +106,8 @@ impl HostToolsPlugin {
         Self::default()
     }
 
-    /// The same plugin without its ticker, for a test that reads the store
-    /// itself and for an embedder that drives the due pass with
-    /// [`Self::check_due_at`].
+    /// The same plugin without its ticker, for a caller that drives
+    /// [`Self::check_due_at`] itself.
     pub fn detached() -> Self {
         Self {
             ticker_enabled: false,
@@ -128,8 +115,7 @@ impl HostToolsPlugin {
         }
     }
 
-    /// The same plugin reading `clock` instead of the system time, so a test
-    /// can move time forward without waiting for it.
+    /// The same plugin reading `clock`, so a test moves time without waiting.
     pub fn with_clock(clock: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
         Self {
             clock: Clock(Arc::new(clock)),
@@ -137,19 +123,14 @@ impl HostToolsPlugin {
         }
     }
 
-    /// Fires every schedule due by `now`: the deterministic-clock entry the
-    /// ticker and the tests share.
+    /// Fires every schedule due by `now`: the ticker's own entry.
     pub async fn check_due_at(&self, now: Timestamp) -> anyhow::Result<usize> {
         let context = self.context.get()?;
         schedule::check_due_at(&context, now).await
     }
 
-    /// Stores the context and spawns the ticker, cancelling any previous one
-    /// first. The whole replacement is serialized, so a second caller waits
-    /// and then replaces the ticker instead of leaving two running.
-    ///
-    /// The ticker's first pass is a full due check, which also resumes a firing
-    /// a crash left in flight.
+    /// Stores the context and replaces the ticker, so a second caller waits and
+    /// then replaces it instead of leaving two running.
     async fn start_ticker(&self, context: Arc<dyn HostContext>) -> anyhow::Result<()> {
         let mut ticker = self.ticker.lock().await;
         stop_locked(&mut ticker, &self.context).await;
@@ -175,8 +156,7 @@ impl HostToolsPlugin {
     }
 }
 
-/// Cancels the ticker held, waits for it to exit and lets go of the context it
-/// ran with.
+/// Cancels the ticker held, waits for it and lets go of the context it ran with.
 async fn stop_locked(ticker: &mut Option<TickerTask>, context: &HostSlot) {
     if let Some(task) = ticker.take() {
         task.cancel.cancel();
@@ -189,10 +169,8 @@ async fn stop_locked(ticker: &mut Option<TickerTask>, context: &HostSlot) {
     context.clear();
 }
 
-/// Spawns the cancellable ticker: it fires what is due, then sleeps until the
-/// earliest due or retry time — never longer than [`SAFETY_RECHECK`] and never
-/// less than [`MIN_TICK`] — and wakes at once when a save or delete says the
-/// records moved.
+/// Spawns the cancellable ticker: fire what is due, then sleep until the next
+/// one or until a save or delete wakes it.
 fn spawn_ticker(
     context: Arc<dyn HostContext>,
     wake: Arc<Notify>,
@@ -205,25 +183,24 @@ fn spawn_ticker(
                 Ok(_) => {}
                 Err(error) => tracing::warn!(%error, "the schedule tick failed"),
             }
-            let sleep = match schedule::next_wake_in(&context, clock.now()).await {
-                Ok(Some(remaining)) => remaining.clamp(MIN_TICK, SAFETY_RECHECK),
-                Ok(None) => SAFETY_RECHECK,
+            let waiting = match schedule::next_wake_in(&context, clock.now()).await {
+                Ok(waiting) => waiting,
                 Err(error) => {
                     tracing::warn!(%error, "the schedule tick could not read its next waking");
-                    SAFETY_RECHECK
+                    None
                 }
             };
             tokio::select! {
                 () = cancel.cancelled() => break,
-                () = tokio::time::sleep(sleep) => {}
+                () = tokio::time::sleep(waiting.unwrap_or(SAFETY_RECHECK).clamp(MIN_TICK, SAFETY_RECHECK)) => {}
                 () = wake.notified() => {}
             }
         }
     })
 }
 
-/// The descriptor the host registers: the `schedule.v1` action set, the
-/// head-pinned `schedule` tool and the one hook a deleted companion needs.
+/// The descriptor the host registers: the `schedule.v1` actions, the head-pinned
+/// tool and the hook a deleted companion needs.
 fn descriptor() -> PluginDescriptor {
     let mut descriptor = PluginDescriptor::new(
         PluginId::from(PLUGIN_ID),
@@ -254,13 +231,7 @@ fn descriptor() -> PluginDescriptor {
     descriptor
 }
 
-/// The head-pinned `schedule` tool: the dialogue head keeps it pinned to
-/// manage the calling companion's schedules without blocking the turn.
-///
-/// A schedule the person asked for in the conversation is theirs, so it may
-/// repeat, lie further ahead and be any number. One the companion makes on its
-/// own is a self-schedule: one-shot, within 24 hours, and at most three active
-/// per companion.
+/// The head-pinned `schedule` tool: pinned, so it never blocks a turn.
 fn schedule_tool() -> ToolDef {
     ToolDef {
         name: SCHEDULE_TOOL.to_owned(),
@@ -339,8 +310,7 @@ impl HostPlugin for HostToolsPlugin {
 }
 
 impl Extension for HostToolsPlugin {
-    /// Deletes every schedule bound to the deleted companion, a claimed firing
-    /// included, so nothing is ever delivered to a companion that is gone.
+    /// Deletes every schedule bound to the deleted companion.
     fn on_companion_deleted(
         &self,
         input: OnCompanionDeletedInput,
@@ -350,8 +320,7 @@ impl Extension for HostToolsPlugin {
             let Ok(context) = self.context.get() else {
                 return Ok(());
             };
-            let deleted = schedule::delete_for_companion(&context, &input.companion_id).await?;
-            if deleted > 0 {
+            if schedule::delete_for_companion(&context, &input.companion_id).await? > 0 {
                 self.wake.notify_one();
             }
             Ok(())
@@ -361,11 +330,11 @@ impl Extension for HostToolsPlugin {
     fn call_tool(&self, call: PluginToolCall) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
         Box::pin(async move {
             let context = self.context.get()?;
-            let changes = call
-                .arguments
-                .get("action")
-                .and_then(Value::as_str)
-                .is_some_and(|action| action == "create" || action == "delete");
+            // A create or a cancel moves the records the ticker waits on.
+            let changes = matches!(
+                call.arguments.get("action").and_then(Value::as_str),
+                Some("create" | "delete")
+            );
             let output = schedule::handle_tool_call(&context, &call, &self.create_gate).await?;
             if changes {
                 self.wake.notify_one();
@@ -379,8 +348,7 @@ impl Extension for HostToolsPlugin {
         let action = action.to_owned();
         let changes = action == schedule_actions::SAVE || action == schedule_actions::DELETE;
         Box::pin(async move {
-            let context = context?;
-            let value = schedule::invoke_action(&context, &action, params).await?;
+            let value = schedule::invoke_action(&context?, &action, params).await?;
             if changes {
                 self.wake.notify_one();
             }

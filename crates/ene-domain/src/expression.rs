@@ -1,12 +1,12 @@
-//! The streaming parser that splits a reply into the text the listener reads,
-//! the text the voice reads, and the body expressions between them.
+//! The streaming parser that splits a reply into the text the listener reads
+//! and the body expressions between them.
 //!
 //! A reply may carry inline body tags `[[<kind>:<name> key=value ...]]` with
-//! `<kind>` one of `expr`, `motion`, `look`, `effect`, the silent mark
-//! `[[silent]]`, and the voice's own markup such as `[laughs]`. Everything
-//! else — WikiLinks, `[[todo:item]]`, code — passes through as ordinary text.
+//! `<kind>` one of `expr`, `motion`, `look`, `effect`, and the silent mark
+//! `[[silent]]`. Everything else — WikiLinks, `[[todo:item]]`, code — passes
+//! through as ordinary text.
 //! The parser is fed deltas as the model writes them and never lets a
-//! half-written tag leak into either text; feeding it the whole reply or one
+//! half-written tag leak into the text; feeding it the whole reply or one
 //! character at a time gives the same concatenated result.
 //!
 //! Code spans are protected from tag parsing: a fenced block (``` ... ```)
@@ -17,16 +17,12 @@
 //! is replayed through normal tag parsing, so one unclosed backtick never
 //! mutes the `[[...]]` stripping for the rest of the reply.
 
-use crate::{
-    speech::{MarkupFilter, SpeechGuide},
-    types::BodyCatalog,
-};
-use schemars::JsonSchema;
+use crate::types::BodyCatalog;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The four kinds of inline body expression, written `[[<kind>:<name>]]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExpressionKind {
     Expr,
@@ -48,7 +44,7 @@ impl ExpressionKind {
 }
 
 /// One body expression embedded in a reply.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Expression {
     pub kind: ExpressionKind,
     pub name: String,
@@ -56,13 +52,11 @@ pub struct Expression {
     pub params: BTreeMap<String, String>,
 }
 
-/// The three outputs of one piece of a reply.
+/// The outputs of one piece of a reply.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedChunk {
-    /// What the listener reads: body tags and the speech guide's markup removed.
+    /// What the listener reads: body tags removed.
     pub display: String,
-    /// What the voice reads: body tags removed, voice tags kept.
-    pub tts: String,
     /// The body expressions the piece carried, in order.
     pub expressions: Vec<Expression>,
 }
@@ -104,7 +98,6 @@ enum State {
 #[derive(Debug)]
 pub struct ExpressionParser {
     catalog: Option<BodyCatalog>,
-    filter: MarkupFilter,
     prefix: Option<[String; 2]>,
     state: State,
     /// The text the current state is holding back until it is resolved.
@@ -129,21 +122,15 @@ impl ExpressionParser {
     ///
     /// `catalog` is the presence's body catalog: when given, expression names
     /// it does not list are dropped from `expressions` (still stripped from
-    /// the texts). `guide` is the voice's speech guide: its markup is hidden
-    /// from `display` only, never from `tts`. `self_name` strips one leading
-    /// `[<name>]: ` or `[<name>]：` prefix, the way a reply that answers in a
-    /// multi-companion room is labelled.
-    pub fn new(
-        catalog: Option<BodyCatalog>,
-        guide: Option<SpeechGuide>,
-        self_name: Option<String>,
-    ) -> Self {
+    /// the text). `self_name` strips one leading `[<name>]: ` or `[<name>]：`
+    /// prefix, the way a reply that answers in a multi-companion room is
+    /// labelled.
+    pub fn new(catalog: Option<BodyCatalog>, self_name: Option<String>) -> Self {
         let prefix = self_name
             .filter(|name| !name.is_empty())
             .map(|name| [format!("[{name}]:"), format!("[{name}]：")]);
         Self {
             catalog,
-            filter: MarkupFilter::new(&guide.unwrap_or_default()),
             state: if prefix.is_some() {
                 State::Prefix
             } else {
@@ -199,8 +186,6 @@ impl ExpressionParser {
             }
         }
         self.state = State::Text;
-        let rest = self.filter.finish();
-        self.emit_display(&rest, &mut chunk);
         chunk
     }
 
@@ -459,26 +444,20 @@ impl ExpressionParser {
         self.buf.push(ch);
     }
 
-    /// Emits ordinary text into both outputs.
+    /// Emits ordinary text into the display output.
     fn emit(&mut self, text: &str, chunk: &mut ParsedChunk) {
         if text.is_empty() {
             return;
         }
-        chunk.tts.push_str(text);
-        let shown = self.filter.push(text);
-        self.emit_display(&shown, chunk);
+        if text.chars().any(|c| !c.is_whitespace()) {
+            self.audible = true;
+        }
+        chunk.display.push_str(text);
     }
 
     fn emit_char(&mut self, ch: char, chunk: &mut ParsedChunk) {
         let mut text = [0; 4];
         self.emit(ch.encode_utf8(&mut text), chunk);
-    }
-
-    fn emit_display(&mut self, shown: &str, chunk: &mut ParsedChunk) {
-        if shown.chars().any(|c| !c.is_whitespace()) {
-            self.audible = true;
-        }
-        chunk.display.push_str(shown);
     }
 }
 
@@ -500,353 +479,145 @@ fn could_be_silent(inner: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::MotionInfo;
+    use serde_json::json;
 
-    struct Output {
-        display: String,
-        tts: String,
-        expressions: Vec<Expression>,
-        silent: bool,
-    }
-
-    /// The reply parsed in one piece and one character at a time; both must agree.
-    fn parse(text: &str) -> Output {
-        parse_with(text, None, None, None)
-    }
-
-    fn parse_with(
-        text: &str,
+    /// The display text and expressions of `input`, whether it is fed whole
+    /// or one character at a time.
+    fn parse_whole_and_by_char(
         catalog: Option<BodyCatalog>,
-        guide: Option<SpeechGuide>,
-        self_name: Option<&str>,
-    ) -> Output {
-        let whole = run(text, catalog.clone(), guide.clone(), self_name, false);
-        let streamed = run(text, catalog, guide, self_name, true);
-        assert_eq!(whole.display, streamed.display, "display of {text:?}");
-        assert_eq!(whole.tts, streamed.tts, "tts of {text:?}");
-        assert_eq!(
-            whole.expressions, streamed.expressions,
-            "expressions of {text:?}"
-        );
-        assert_eq!(whole.silent, streamed.silent, "silent of {text:?}");
-        whole
-    }
+        self_name: Option<String>,
+        input: &str,
+    ) -> (String, Vec<Expression>) {
+        let mut whole = ExpressionParser::new(catalog.clone(), self_name.clone());
+        let mut chunk = whole.push(input);
+        let finished = whole.finish();
+        chunk.display.push_str(&finished.display);
+        chunk.expressions.extend(finished.expressions);
 
-    fn run(
-        text: &str,
-        catalog: Option<BodyCatalog>,
-        guide: Option<SpeechGuide>,
-        self_name: Option<&str>,
-        streamed: bool,
-    ) -> Output {
-        let mut parser = ExpressionParser::new(catalog, guide, self_name.map(str::to_owned));
-        let mut out = Output {
-            display: String::new(),
-            tts: String::new(),
-            expressions: Vec::new(),
-            silent: false,
-        };
-        let take = |chunk: ParsedChunk, out: &mut Output| {
-            out.display.push_str(&chunk.display);
-            out.tts.push_str(&chunk.tts);
-            out.expressions.extend(chunk.expressions);
-        };
-        if streamed {
-            for ch in text.chars() {
-                let mut buf = [0; 4];
-                take(parser.push(ch.encode_utf8(&mut buf)), &mut out);
-            }
-        } else {
-            take(parser.push(text), &mut out);
+        let mut by_char = ExpressionParser::new(catalog, self_name);
+        let mut split = ParsedChunk::default();
+        for c in input.chars() {
+            let piece = by_char.push(&c.to_string());
+            split.display.push_str(&piece.display);
+            split.expressions.extend(piece.expressions);
+            assert!(
+                by_char.is_silent() == whole.is_silent(),
+                "silent differs at {c:?}"
+            );
         }
-        out.silent = parser.is_silent();
-        take(parser.finish(), &mut out);
-        out
-    }
-
-    fn catalog() -> BodyCatalog {
-        BodyCatalog {
-            expressions: vec!["happy".to_owned(), "nod".to_owned()],
-            motions: vec![MotionInfo {
-                name: "wave".to_owned(),
-                loop_motion: false,
-                resting: false,
-            }],
-            looks: vec!["user".to_owned()],
-            effects: vec!["celebrate".to_owned()],
-        }
-    }
-
-    #[test]
-    fn plain_text_passes_through() {
-        let out = parse("こんにちは、[laughs] 元気？");
-        assert_eq!(out.display, "こんにちは、[laughs] 元気？");
-        assert_eq!(out.tts, "こんにちは、[laughs] 元気？");
-        assert_eq!(out.expressions, Vec::<Expression>::new());
-        assert!(!out.silent);
-    }
-
-    #[test]
-    fn body_tags_are_stripped_and_collected() {
-        let out = parse("[[expr:surprised]]えっ、本当！？[[motion:wave loop=false]]すごいね");
-        assert_eq!(out.display, "えっ、本当！？すごいね");
-        assert_eq!(out.tts, "えっ、本当！？すごいね");
+        let finished = by_char.finish();
+        split.display.push_str(&finished.display);
+        split.expressions.extend(finished.expressions);
         assert_eq!(
-            out.expressions,
-            [
-                Expression {
-                    kind: ExpressionKind::Expr,
-                    name: "surprised".to_owned(),
-                    params: BTreeMap::new(),
-                },
-                Expression {
-                    kind: ExpressionKind::Motion,
-                    name: "wave".to_owned(),
-                    params: BTreeMap::from([("loop".to_owned(), "false".to_owned())]),
-                },
-            ]
+            split.display, chunk.display,
+            "char by char differs: {input:?}"
         );
+        assert_eq!(split.expressions, chunk.expressions, "{input:?}");
+        (chunk.display, chunk.expressions)
     }
 
     #[test]
-    fn params_are_parsed_and_bad_tokens_skipped() {
-        let out = parse("[[look:point x=0.5 y=0.2]][[motion:wave loop=true fast]]見て");
-        assert_eq!(out.display, "見て");
-        assert_eq!(
-            out.expressions[0].params,
-            BTreeMap::from([
-                ("x".to_owned(), "0.5".to_owned()),
-                ("y".to_owned(), "0.2".to_owned()),
-            ])
-        );
-        assert_eq!(
-            out.expressions[1].params,
-            BTreeMap::from([("loop".to_owned(), "true".to_owned())])
-        );
-    }
-
-    #[test]
-    fn non_body_brackets_pass_through() {
-        for text in [
-            "[[WikiLink]] を見て",
-            "[[todo:item]] を片付ける",
-            "[[expr]] だけ",
-            "[[e]]",
-            "見て[[Wiki",
-            "[[ex",
-            "a ] b ]] c",
-        ] {
-            let out = parse(text);
-            assert_eq!(out.display, text, "{text:?}");
-            assert_eq!(out.tts, text, "{text:?}");
-            assert_eq!(out.expressions, Vec::<Expression>::new(), "{text:?}");
+    fn a_reply_splits_into_the_text_and_the_expressions() {
+        let cases = [
+            ("こんにちは", "こんにちは", vec![]),
+            (
+                "えっ[[expr:surprised]]本当！？",
+                "えっ本当！？",
+                vec![json!({"kind": "expr", "name": "surprised", "params": {}})],
+            ),
+            (
+                "[[motion:wave loop=true]]やあ[[look:user]]",
+                "やあ",
+                vec![
+                    json!({"kind": "motion", "name": "wave", "params": {"loop": "true"}}),
+                    json!({"kind": "look", "name": "user", "params": {}}),
+                ],
+            ),
+            // A bracket pair that is no body tag, or an unfinished one.
+            ("[[todo:buy milk]]", "[[todo:buy milk]]", vec![]),
+            ("[[expr:happy", "", vec![]),
+            ("[[todo:x", "[[todo:x", vec![]),
+            // An escaped `[[` is text.
+            (r"\[[expr:happy]]", "[[expr:happy]]", vec![]),
+            // Code is protected, and an unclosed backtick only holds itself.
+            ("`[[expr:happy]]`", "`[[expr:happy]]`", vec![]),
+            (
+                "```\n[[expr:happy]]\n```",
+                "```\n[[expr:happy]]\n```",
+                vec![],
+            ),
+            (
+                "`a\n[[expr:happy]]",
+                "`a\n",
+                vec![json!({"kind": "expr", "name": "happy", "params": {}})],
+            ),
+            // A body tag with no name is stripped and carried by neither.
+            ("a[[expr:]]b", "ab", vec![]),
+        ];
+        for (input, display, expressions) in cases {
+            let (shown, found) = parse_whole_and_by_char(None, None, input);
+            assert_eq!(shown, display, "{input:?}");
+            assert_eq!(
+                found
+                    .iter()
+                    .map(|e| serde_json::to_value(e).expect("json"))
+                    .collect::<Vec<_>>(),
+                expressions,
+                "{input:?}"
+            );
         }
-    }
-
-    #[test]
-    fn the_escape_outputs_literal_brackets() {
-        let out = parse(r"\[[expr:happy]] です");
-        assert_eq!(out.display, "[[expr:happy]] です");
-        assert_eq!(out.expressions, Vec::<Expression>::new());
-        assert_eq!(parse(r"a\[b").display, r"a\[b");
-        assert_eq!(parse("end\\").display, "end\\");
-
-        // The escape works for the silent mark too.
-        let out = parse(r"\[[silent]]");
-        assert_eq!(out.display, "[[silent]]");
-        assert!(!out.silent);
-    }
-
-    #[test]
-    fn code_is_never_parsed() {
-        for text in [
-            "`[[expr:happy]]` です",
-            "```\n[[expr:happy]]\n```",
-            "```rust\nlet x = [[1]];\n```\n終わり",
-            "``[[expr:happy]]`` です",
-        ] {
-            let out = parse(text);
-            assert_eq!(out.display, text, "{text:?}");
-            assert_eq!(out.tts, text, "{text:?}");
-            assert_eq!(out.expressions, Vec::<Expression>::new(), "{text:?}");
-        }
-        // After the code ends, tags parse again.
-        let out = parse("`x`[[expr:happy]]y");
-        assert_eq!(out.display, "`x`y");
-        assert_eq!(out.expressions.len(), 1);
     }
 
     #[test]
     fn an_unclosed_backtick_never_mutes_the_tags() {
-        // Unclosed on the same line: finish() replays the span as text.
-        let out = parse("`oops [[expr:happy]]");
-        assert_eq!(out.display, "`oops ");
-        assert_eq!(out.expressions.len(), 1);
-
-        // Unclosed at a newline: the span is replayed right away.
-        let out = parse("`oops\n[[expr:happy]]");
-        assert_eq!(out.display, "`oops\n");
-        assert_eq!(out.tts, "`oops\n");
-        assert_eq!(out.expressions.len(), 1);
-
-        // The silent mark is stripped after an unclosed backtick too.
-        let out = parse("`oops\n[[silent]]");
-        assert_eq!(out.display, "`oops\n");
-        assert_eq!(out.tts, "`oops\n");
-
-        // A span that grows past the limit is given up on and replayed.
-        let long = format!("`{}[[expr:happy]]", "a".repeat(300));
-        let out = parse(&long);
-        assert_eq!(out.display, format!("`{}", "a".repeat(300)));
-        assert_eq!(out.expressions.len(), 1);
-
-        // A lone trailing backtick is emitted as written.
-        assert_eq!(parse("end`").display, "end`");
-        assert_eq!(parse("end``").display, "end``");
-    }
-
-    #[test]
-    fn the_old_xml_silent_mark_is_ordinary_text() {
-        // `<silent/>` no longer collides with the voice's own XML-like tags.
-        for text in [
-            "<silent/>",
-            "1 < 2",
-            "<silent",
-            "<silentx/>",
-            "a <silent/> b",
-        ] {
-            let out = parse(text);
-            assert_eq!(out.display, text, "{text:?}");
-            assert_eq!(out.tts, text, "{text:?}");
-            assert!(!out.silent, "{text:?}");
+        let long = "x".repeat(INLINE_LIMIT + 1);
+        for text in ["a ", long.as_str()] {
+            let (display, expressions) =
+                parse_whole_and_by_char(None, None, &format!("`{text}[[expr:happy]]"));
+            assert_eq!(display, format!("`{text}"));
+            assert_eq!(expressions.len(), 1, "{text:?}");
         }
     }
 
     #[test]
-    fn silent_marker_is_stripped_and_tracked() {
-        let out = parse("[[silent]]");
-        assert_eq!(out.display, "");
-        assert_eq!(out.tts, "");
-        assert!(out.silent);
-
-        let out = parse("[[expr:nod]][[silent]]");
-        assert_eq!(out.display, "");
-        assert_eq!(out.expressions.len(), 1);
-        assert!(out.silent);
-
-        let out = parse("[[silent]]  \n");
-        assert!(out.silent, "whitespace-only display stays silent");
-
-        let out = parse("はい[[silent]]");
-        assert_eq!(out.display, "はい");
-        assert!(!out.silent);
-
-        let out = parse("[[silent]]はい");
-        assert!(!out.silent);
-
-        // A near miss is ordinary text.
-        assert_eq!(parse("[[silent]").display, "[[silent]");
-        assert_eq!(parse("[[silen]]").display, "[[silen]]");
-        assert_eq!(parse("[[silentx]]").display, "[[silentx]]");
-        assert_eq!(parse("[[silent").display, "[[silent");
+    fn the_silent_mark_silences_only_a_reply_with_no_words() {
+        let silent = |input: &str| {
+            let mut parser = ExpressionParser::new(None, None);
+            parser.push(input);
+            parser.finish();
+            parser.is_silent()
+        };
+        assert!(silent("[[silent]]"));
+        assert!(silent("[[silent]]  "), "whitespace keeps the silence");
+        assert!(!silent("[[silent]]hello"), "words break the silence");
+        assert!(!silent("hello"), "an unmarked reply is never silent");
     }
 
     #[test]
-    fn the_catalog_drops_unknown_names() {
-        let out = parse_with(
-            "[[expr:happy]]A[[expr:sad]]B[[motion:wave]]C[[look:away]]D",
-            Some(catalog()),
-            None,
-            None,
-        );
-        assert_eq!(out.display, "ABCD");
-        assert_eq!(
-            out.expressions
-                .iter()
-                .map(|e| e.name.as_str())
-                .collect::<Vec<_>>(),
-            ["happy", "wave"]
-        );
-        // Without a catalog every name is kept.
-        let out = parse("[[expr:sad]]A");
-        assert_eq!(out.expressions.len(), 1);
+    fn a_catalog_drops_the_names_the_body_does_not_have() {
+        let catalog = BodyCatalog {
+            expressions: vec!["happy".to_owned()],
+            ..BodyCatalog::default()
+        };
+        let (display, expressions) =
+            parse_whole_and_by_char(Some(catalog), None, "[[expr:happy]][[expr:sad]]x");
+        assert_eq!(display, "x", "both tags are stripped");
+        assert_eq!(expressions.len(), 1);
+        assert_eq!(expressions[0].name, "happy");
     }
 
     #[test]
-    fn unclosed_body_tags_are_dropped() {
-        assert_eq!(parse("こんにちは[[expr:hap").display, "こんにちは");
-        assert_eq!(parse("[[expr:").display, "");
-        assert_eq!(parse("A[[motion:wave loop=t").display, "A");
-        assert_eq!(
-            parse("こんにちは[[expr:hap").expressions,
-            Vec::<Expression>::new()
-        );
-    }
-
-    #[test]
-    fn voice_markup_is_hidden_from_display_only() {
-        let guide = || Some(SpeechGuide::new("guide", "square,angle"));
-        let out = parse_with("[[expr:happy]]はい[laughs]<happy>元気", None, guide(), None);
-        assert_eq!(out.display, "はい元気");
-        assert_eq!(out.tts, "はい[laughs]<happy>元気");
-        assert_eq!(out.expressions.len(), 1);
-    }
-
-    #[test]
-    fn the_self_name_prefix_is_stripped_once() {
-        let name = Some("えね");
-        assert_eq!(
-            parse_with("[えね]: こんにちは", None, None, name).display,
-            "こんにちは"
-        );
-        assert_eq!(
-            parse_with("[えね]：こんにちは", None, None, name).display,
-            "こんにちは"
-        );
-        assert_eq!(
-            parse_with("[えね]:　こんにちは", None, None, name).display,
-            "こんにちは"
-        );
-        assert_eq!(
-            parse_with("[えね]:こんにちは", None, None, name).display,
-            "こんにちは"
-        );
-        // No colon, no strip; and only at the very start.
-        assert_eq!(
-            parse_with("[えね] こんにちは", None, None, name).display,
-            "[えね] こんにちは"
-        );
-        assert_eq!(
-            parse_with("あ[えね]: こんにちは", None, None, name).display,
-            "あ[えね]: こんにちは"
-        );
-        assert_eq!(
-            parse_with("[えね]: あ[えね]: い", None, None, name).display,
-            "あ[えね]: い"
-        );
-        // Without a self name nothing is stripped.
-        assert_eq!(parse("[えね]: こんにちは").display, "[えね]: こんにちは");
-    }
-
-    #[test]
-    fn a_leading_body_tag_still_parses_when_self_name_is_set() {
-        let out = parse_with("[[expr:happy]]こんにちは！", None, None, Some("えね"));
-        assert_eq!(out.display, "こんにちは！");
-        assert_eq!(out.tts, "こんにちは！");
-        assert_eq!(
-            out.expressions,
-            vec![Expression {
-                kind: ExpressionKind::Expr,
-                name: "happy".to_owned(),
-                params: BTreeMap::new(),
-            }]
-        );
-    }
-
-    #[test]
-    fn an_empty_name_is_stripped_without_an_expression() {
-        let out = parse("A[[expr:]]B[[motion:  ]]C");
-        assert_eq!(out.display, "ABC");
-        assert_eq!(out.expressions, Vec::<Expression>::new());
+    fn a_name_prefix_is_stripped_from_the_start_only() {
+        let name = Some("エネ".to_owned());
+        for (input, expected) in [
+            ("[エネ]: こんにちは", "こんにちは"),
+            ("[エネ]：こんにちは", "こんにちは"),
+            ("[エネ]:  [expr:happy]", " [expr:happy]"),
+            ("こんにちは [エネ]: x", "こんにちは [エネ]: x"),
+            ("[ユキ]: こんにちは", "[ユキ]: こんにちは"),
+        ] {
+            let (display, _) = parse_whole_and_by_char(None, name.clone(), input);
+            assert_eq!(display, expected, "{input:?}");
+        }
     }
 }

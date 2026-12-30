@@ -1,21 +1,14 @@
 //! One companion's prompt history: the timeline, with the recorded turns
 //! replayed in place.
 //!
-//! The message sequence is the one order the history has. A turn replays
-//! natively only where its place in that order is known — right after the
-//! message it answers, or after the message it followed when something else
-//! woke the companion — and then its steps come back exactly as they were
-//! sent, with the model's own reasoning and provider items. Everything else is
-//! projected from the timeline as plain text, so nothing the person said is
-//! ever lost to the prompt.
-//!
-//! A turn marked `local_only` is replayed only into a local connection, so an
-//! observation a local model was trusted with never reaches a cloud one.
+//! A turn replays natively only where its place in the message sequence is
+//! known, and then exactly as it was sent; everything else is projected as plain
+//! text, so nothing the person said is lost. A `local_only` turn replays only
+//! into a local connection.
 
 use crate::models::{ResolvedModel, is_local_connection};
 use ene_domain::{
     id::{CompanionId, MessageId, TurnId},
-    safety::Attachment,
     types::SpeakerKind,
 };
 use ene_plugin_abi::model::{AssistantContent, AssistantMessage, CallId, Message, UserContent};
@@ -34,12 +27,8 @@ pub(crate) struct ProjectedHistory {
     pub local_only: bool,
 }
 
-/// Projects one companion's history for one model call.
-///
-/// `timeline` holds the messages after `covered_up_to`, oldest first.
-/// `older_messages_missing` says the page was cut off by its limit, so a turn
-/// that answers nothing and comes before the first loaded message has lost its
-/// place: it is left out rather than replayed in the wrong order.
+/// Projects one companion's history for one model call. `timeline` holds the
+/// messages after `covered_up_to`, oldest first.
 pub(crate) fn project(
     companion_id: &CompanionId,
     timeline: &[StoredMessage],
@@ -49,36 +38,18 @@ pub(crate) fn project(
     model: &ResolvedModel,
 ) -> ProjectedHistory {
     let local = is_local_connection(&model.connection);
-    let first_seq = timeline.first().map(|message| message.seq);
     let mut answering: BTreeMap<&MessageId, Replay<'_>> = BTreeMap::new();
     let mut unprompted: VecDeque<Replay<'_>> = VecDeque::new();
     for (turn, steps) in turns {
-        // A failed turn may have had its message taken back out of the
-        // timeline, and a running one has not spoken yet.
-        if turn.state == "failed" || turn.ended_at.is_none() {
+        if !replays(
+            turn,
+            steps,
+            timeline,
+            covered_up_to,
+            older_messages_missing,
+            local,
+        ) {
             continue;
-        }
-        if turn.local_only && !local {
-            continue;
-        }
-        match turn.message_id.as_ref() {
-            Some(answered) => {
-                if covered_up_to.is_some_and(|up_to| turn.after_seq <= up_to)
-                    || !timeline.iter().any(|message| &message.id == answered)
-                {
-                    continue;
-                }
-            }
-            None => {
-                let answered = steps.iter().any(|step| step.kind == TurnStepKind::Response);
-                if !answered
-                    || covered_up_to.is_some_and(|up_to| turn.after_seq < up_to)
-                    || (older_messages_missing
-                        && first_seq.is_some_and(|first| turn.after_seq < first))
-                {
-                    continue;
-                }
-            }
         }
         let messages = replay_steps(steps, model);
         if messages.is_empty() {
@@ -124,6 +95,40 @@ pub(crate) fn project(
     }
 }
 
+/// Whether one recorded turn is replayed in place, or left out.
+fn replays(
+    turn: &TurnRecord,
+    steps: &[TurnStepRecord],
+    timeline: &[StoredMessage],
+    covered_up_to: Option<i64>,
+    older_messages_missing: bool,
+    local: bool,
+) -> bool {
+    // A failed turn may have had its message taken back out of the timeline, a
+    // running one has not spoken yet, and a local-only one never leaves the
+    // machine it was produced on.
+    if turn.state == "failed" || turn.ended_at.is_none() || (turn.local_only && !local) {
+        return false;
+    }
+    match turn.message_id.as_ref() {
+        // The answer replays only where its question is still in the page.
+        Some(answered) => {
+            !covered_up_to.is_some_and(|up_to| turn.after_seq <= up_to)
+                && timeline.iter().any(|message| &message.id == answered)
+        }
+        // A turn that answers nothing comes before the first message said after
+        // it, and has lost its place when the page was cut off before it.
+        None => {
+            steps.iter().any(|step| step.kind == TurnStepKind::Response)
+                && !covered_up_to.is_some_and(|up_to| turn.after_seq < up_to)
+                && !(older_messages_missing
+                    && timeline
+                        .first()
+                        .is_some_and(|first| turn.after_seq < first.seq))
+        }
+    }
+}
+
 /// One turn whose recorded steps are sent again as they were.
 struct Replay<'a> {
     turn: &'a TurnRecord,
@@ -166,22 +171,14 @@ fn plain_message(companion_id: &CompanionId, message: &StoredMessage) -> Message
 /// sent.
 fn labelled(message: &StoredMessage) -> String {
     let mut text = format!("[{}]: {}", message.speaker_name, message.text);
-    for file in attachments(&message.attachments_json) {
+    for file in crate::state::attachments_of(&message.attachments_json) {
         text.push_str(&crate::attachment_text(&file));
     }
     text
 }
 
-/// The files one message carries, as stored.
-fn attachments(attachments_json: &str) -> Vec<Attachment> {
-    serde_json::from_str(attachments_json).unwrap_or_default()
-}
-
-/// One turn's steps as the model reads them, in position order.
-///
-/// Steps written by another connection or model keep their readable text but
-/// lose their `native` items, which only the provider that produced them may
-/// read.
+/// One turn's steps as the model reads them, in position order. Steps of another
+/// connection or model keep their text but lose their `native` items.
 fn replay_steps(steps: &[TurnStepRecord], current: &ResolvedModel) -> Vec<Message> {
     let mut messages = Vec::new();
     for step in steps {
@@ -200,7 +197,7 @@ fn replay_steps(steps: &[TurnStepRecord], current: &ResolvedModel) -> Vec<Messag
                     continue;
                 };
                 let assistant = if foreign {
-                    without_native(assistant)
+                    without_native(&assistant)
                 } else {
                     assistant
                 };
@@ -216,24 +213,22 @@ fn replay_steps(steps: &[TurnStepRecord], current: &ResolvedModel) -> Vec<Messag
 
 /// The same answer without the provider items it was decoded from: what a
 /// different wire, provider or model may still read.
-fn without_native(assistant: AssistantMessage) -> AssistantMessage {
+pub(crate) fn without_native(assistant: &AssistantMessage) -> AssistantMessage {
     AssistantMessage::new(
         assistant
             .content
-            .into_iter()
+            .iter()
+            .cloned()
             .map(AssistantContent::into_canonical)
             .collect(),
     )
-    .with_origin(assistant.origin)
-    .with_stop(assistant.stop)
+    .with_origin(assistant.origin.clone())
+    .with_stop(assistant.stop.clone())
 }
 
 /// Removes tool calls that never got a result, and the messages left empty by
-/// it.
-///
-/// A round that hit the tool limit, or a turn the person stopped, may have
-/// recorded a call the head never ran. Sending it back would hand the provider a
-/// call with no answer, which several of them refuse outright.
+/// it: a round that hit the tool limit or a turn the person stopped may have
+/// recorded a call the head never ran, which several providers refuse.
 fn drop_dangling_tool_calls(messages: &mut Vec<Message>) {
     let answered: BTreeSet<CallId> = messages
         .iter()
@@ -295,7 +290,7 @@ fn tool_results(message: &Message) -> Option<&[UserContent]> {
 mod tests {
     use super::*;
     use crate::models::StoredConnection;
-    use ene_domain::{id::ConnectionId, types::Modality};
+    use ene_domain::{id::ConnectionId, safety::Attachment, types::Modality};
 
     const NOW: &str = "2026-01-01T00:00:00Z";
 
@@ -614,64 +609,44 @@ mod tests {
         );
     }
 
+    /// A turn that cannot be replayed leaves the person's message in plain text:
+    /// a failed turn, one still running, and one whose steps no longer decode.
     #[test]
-    fn a_failed_turn_leaves_its_message_as_plain_text() {
-        let message = said(1, "答えてほしかった");
-        let (mut record, steps) = answered("t1", &message, "答えてほしかった", "ごめん");
-        record.state = "failed".to_owned();
-
-        let history = project(
-            &CompanionId::from("ene"),
-            std::slice::from_ref(&message),
-            &[(record, steps)],
-            None,
-            false,
-            &model(false),
-        );
-
-        assert_eq!(texts(&history), ["[ユーザー]: 答えてほしかった"]);
-    }
-
-    #[test]
-    fn a_running_turn_is_not_replayed_yet() {
-        let message = said(1, "まだ考えている");
-        let (mut record, steps) = answered("t1", &message, "まだ考えている", "");
-        record.ended_at = None;
-
-        let history = project(
-            &CompanionId::from("ene"),
-            std::slice::from_ref(&message),
-            &[(record, steps)],
-            None,
-            false,
-            &model(false),
-        );
-
-        assert_eq!(texts(&history), ["[ユーザー]: まだ考えている"]);
-    }
-
-    #[test]
-    fn a_turn_with_unreadable_steps_leaves_its_message_in_plain_text() {
-        let message = said(1, "こわれた記録");
-        let (record, _) = answered("t1", &message, "こわれた記録", "");
-        let broken = vec![TurnStepRecord {
+    fn a_turn_that_cannot_be_replayed_leaves_its_message_in_plain_text() {
+        let broken = TurnStepRecord {
             turn_id: TurnId::from("t1"),
             position: 0,
             kind: TurnStepKind::Input,
             parts_json: "not json".to_owned(),
             connection_id: None,
             model: None,
-        }];
+        };
+        for (case, ended, steps) in [
+            ("a failed turn", "failed", None),
+            ("a running turn", "completed", None),
+            ("steps that no longer decode", "completed", Some(broken)),
+        ] {
+            let message = said(1, "答えてほしかった");
+            let (mut record, recorded) = answered("t1", &message, "答えてほしかった", "ごめん");
+            record.state = ended.to_owned();
+            if case == "a running turn" {
+                record.ended_at = None;
+            }
+            let steps = match steps {
+                Some(broken) => vec![broken.clone()],
+                None => recorded,
+            };
 
-        let history = project(
-            &CompanionId::from("ene"),
-            std::slice::from_ref(&message),
-            &[(record, broken)],
-            None,
-            false,
-            &model(false),
-        );
+            let history = project(
+                &CompanionId::from("ene"),
+                std::slice::from_ref(&message),
+                &[(record, steps)],
+                None,
+                false,
+                &model(false),
+            );
 
-        assert_eq!(texts(&history), ["[ユーザー]: こわれた記録"]);
+            assert_eq!(texts(&history), ["[ユーザー]: 答えてほしかった"], "{case}");
+        }
     }
 }

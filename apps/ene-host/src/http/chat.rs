@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Dialogue and work routes: sending text and stimuli, stopping a turn, reading
-//! history, answering a card, and listing or stopping work.
+//! Dialogue routes: sending text and stimuli, stopping a turn, and reading
+//! history.
 //!
 //! Everything the person does on a `presence` device enters here, and the host
 //! stamps the stimulus kind from the route it arrived on (`docs/api.md` 3-4), so
@@ -9,22 +9,19 @@
 //! id the device made for the sentence: a resend is accepted once, and the turns
 //! that sentence started carry it as their `origin_utterance_id`.
 
-use super::WorkSessionListResponse;
 use crate::auth::AuthPrincipal;
 use crate::error::{ApiError, ApiResult};
-use crate::state::{Area, HostState};
+use crate::state::HostState;
 use axum::{
     Json,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
 };
-use ene_domain::id::{InteractionId, MessageId, TurnId, UtteranceId, WorkSessionId};
+use ene_domain::id::{MessageId, TurnId, UtteranceId};
 use ene_domain::safety::{Attachment, Stimulus, StimulusKind};
 use ene_domain::types::Urgency;
 use ene_protocol::control::StimulusInput;
-use ene_protocol::http::{
-    ChatSendRequest, HistoryQuery, HistoryResponse, InteractionAnswerRequest, StimulusRequest,
-};
+use ene_protocol::http::{ChatSendRequest, HistoryQuery, HistoryResponse, StimulusRequest};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -52,7 +49,6 @@ pub async fn send_chat(
         urgency: Urgency::Interrupt,
         target_companion_id: request.companion_id,
         text: Some(request.text),
-        watch_ids: Vec::new(),
         blob_ids: request.blob_ids,
         local_only: false,
         app: None,
@@ -114,15 +110,14 @@ pub(crate) async fn submit(
 ) -> ApiResult<()> {
     // The application a stimulus is about rides in its metadata, which the
     // hooks and the recall read; the person's own words name none.
-    let mut metadata = BTreeMap::new();
-    if let Some(app) = input
+    let app = input
         .app
         .as_deref()
         .map(str::trim)
-        .filter(|app| !app.is_empty())
-    {
-        metadata.insert("app".to_owned(), Value::String(app.to_owned()));
-    }
+        .filter(|app| !app.is_empty());
+    let metadata = app.map_or_else(BTreeMap::new, |app| {
+        BTreeMap::from([("app".to_owned(), Value::String(app.to_owned()))])
+    });
     let stimulus = Stimulus {
         id: utterance_id.map_or_else(
             || uuid::Uuid::new_v4().to_string(),
@@ -134,7 +129,6 @@ pub(crate) async fn submit(
         target_companion_id: input.target_companion_id,
         text: input.text,
         attachments,
-        watch_ids: input.watch_ids,
         blob_ids: input.blob_ids,
         local_only: input.local_only,
         expires_at: None,
@@ -217,47 +211,4 @@ async fn resolve_cursor(
                 "message {message_id} is no longer in this host's history"
             ))
         })
-}
-
-/// `POST /v1/interactions/{id}/answer`: answer a confirmation card.
-///
-/// This host runs no work engine, so no confirmation is ever open here; an
-/// answer to one is a `404` rather than a silent success.
-pub async fn answer_interaction(
-    State(_state): State<Arc<HostState>>,
-    Path(interaction_id): Path<InteractionId>,
-    Json(_request): Json<InteractionAnswerRequest>,
-) -> ApiResult<StatusCode> {
-    Err(ApiError::not_found(format!(
-        "interaction {interaction_id} is not waiting on this host"
-    )))
-}
-
-/// `GET /v1/work/sessions`: the work sessions this host knows.
-pub async fn list_work_sessions(
-    State(state): State<Arc<HostState>>,
-) -> ApiResult<Json<WorkSessionListResponse>> {
-    Ok(Json(WorkSessionListResponse {
-        work_sessions: state.work_sessions().await?,
-    }))
-}
-
-/// `POST /v1/work/sessions/{id}/stop`: interrupt one work session.
-///
-/// Nothing executes work in this wiring yet, so stopping marks the session
-/// `cancelled` while keeping its record intact.
-pub async fn stop_work_session(
-    State(state): State<Arc<HostState>>,
-    Path(session_id): Path<WorkSessionId>,
-) -> ApiResult<StatusCode> {
-    let mut known = state
-        .store
-        .get_work_session(&session_id)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("work session {session_id}")))?;
-    known.status = "cancelled".to_owned();
-    known.updated_at = jiff::Timestamp::now().to_string();
-    state.store.put_work_session(&known).await?;
-    state.announce(Area::WorkSessions).await;
-    Ok(StatusCode::NO_CONTENT)
 }

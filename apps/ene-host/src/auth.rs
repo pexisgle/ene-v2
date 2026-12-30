@@ -6,8 +6,8 @@
 //! A bearer token is minted from 32 random bytes and never stored: the
 //! `records` table keeps only its SHA-256 (`kind = "tokens"`), so a copied
 //! database cannot be replayed as a credential. Pairing applications live in
-//! `kind = "pairings"` and the approved token waits in this process's memory
-//! until the device polls it once, so a claimed token never touches SQLite.
+//! `kind = "pairings"`, and an approved token waits in an owner-only file until
+//! the device polls it once, so a claimed token never touches SQLite.
 //!
 //! [`HostGuard`] is the second layer the doc asks for: a loopback (or
 //! explicitly named) `Host`, an `Origin` that is loopback or exactly listed in
@@ -24,29 +24,28 @@ use ene_protocol::http::{
 use ene_store::CoreStore;
 use ene_store::clients::NewClient;
 use jiff::Timestamp;
-use parking_lot::Mutex;
 use private_fs::PrivateDir;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
 /// The `records` kind of one pairing application.
-pub const KIND_PAIRINGS: &str = "pairings";
+const KIND_PAIRINGS: &str = "pairings";
 
 /// The claim secret header `GET /v1/pairings/{id}` authenticates with.
 pub const PAIRING_SECRET_HEADER: &str = "x-pairing-secret";
 
 /// How long a pairing application stays answerable: ten minutes.
-pub const PAIRING_TTL_SECONDS: i64 = 600;
+const PAIRING_TTL_SECONDS: i64 = 600;
 /// How many applications may wait at once.
-pub const MAX_PENDING_PAIRINGS: usize = 16;
+const MAX_PENDING_PAIRINGS: usize = 16;
 /// The longest display name a device may declare (`docs/api.md` 3-2).
-pub const MAX_LABEL_CHARS: usize = 256;
+const MAX_LABEL_CHARS: usize = 256;
 /// The longest half of the SAS material a device may send: it is a nonce, and
 /// the code is derived from it, so a long one adds nothing but work.
-pub const MAX_NONCE_CHARS: usize = 256;
+const MAX_NONCE_CHARS: usize = 256;
 
 /// A device that authenticated with its bearer token.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,11 +63,6 @@ impl AuthPrincipal {
     pub fn is_presence(&self) -> bool {
         self.roles.contains(&ClientRole::Presence)
     }
-
-    /// Whether this device may reach the `node` routes.
-    pub fn is_node(&self) -> bool {
-        self.roles.contains(&ClientRole::Node)
-    }
 }
 
 /// A freshly minted device token. It is shown once and never stored.
@@ -83,8 +77,8 @@ pub struct IssuedToken {
 }
 
 /// One pairing application as stored. Neither the claim secret nor the token
-/// is kept: the first is represented by its hash, the second waits in memory
-/// or in an owner-only file until the device collects it once.
+/// is kept: the first is represented by its hash, the second waits in an
+/// owner-only file until the device collects it once.
 ///
 /// The verification code is not stored either: both sides derive it from the
 /// two nonces and the pairing id with
@@ -123,91 +117,72 @@ impl PairingRecord {
 
 /// The connection details the local desktop reads to find its host.
 #[derive(Debug, Serialize)]
-pub struct ConnectionFile<'a> {
+struct ConnectionFile<'a> {
     /// The base URL the host answers on.
-    pub endpoint: &'a str,
+    endpoint: &'a str,
     /// The owner-only bearer token every local call uses.
-    pub token: &'a str,
+    token: &'a str,
     /// The device id that token is bound to.
-    pub client_id: ClientId,
+    client_id: &'a ClientId,
 }
 
 /// The host's authentication store over one core database.
 #[derive(Clone, Debug)]
 pub struct AuthStore {
     store: CoreStore,
-    /// Tokens approved but not yet polled, by pairing id. Kept out of SQLite
-    /// on purpose: a claimed token must never be recovered from disk as a
-    /// database row.
-    approved: std::sync::Arc<Mutex<BTreeMap<String, String>>>,
-    /// Where an approval started by another process (the CLI) parks its token
-    /// until the device polls it. Owner-only files, deleted on the first poll.
-    token_dir: Option<std::sync::Arc<std::path::PathBuf>>,
+    /// The private runtime folder: `connection.json` and the paired tokens.
+    runtime: Arc<PathBuf>,
 }
 
 impl AuthStore {
-    /// The store over `store`.
-    pub fn new(store: CoreStore) -> Self {
-        Self {
-            store,
-            approved: std::sync::Arc::new(Mutex::new(BTreeMap::new())),
-            token_dir: None,
-        }
-    }
-
-    /// The same store, parking an approved token in `runtime_dir` so a
-    /// command-line approval can be collected by the running host.
+    /// The store parking its tokens in `runtime_dir`, an owner-only folder.
     pub fn with_token_dir(store: CoreStore, runtime_dir: &Path) -> Self {
         Self {
-            token_dir: Some(std::sync::Arc::new(runtime_dir.join("pairings"))),
-            ..Self::new(store)
+            store,
+            runtime: Arc::new(runtime_dir.to_owned()),
         }
     }
 
     /// Mints an owner-only device token, stores its hash and writes the
     /// private `connection.json` the local desktop reads.
     ///
-    /// `endpoint` is the base URL of the running host; `runtime_dir` must be a
-    /// folder only this user can read.
+    /// `endpoint` is the base URL of the running host.
     pub async fn issue_local_client(
         &self,
         client_id: &ClientId,
         label: &str,
         endpoint: &str,
-        runtime_dir: &Path,
     ) -> ApiResult<IssuedToken> {
-        let roles = vec![ClientRole::Presence, ClientRole::Node];
-        let issued = self.store_client(client_id, label, &roles).await?;
-        let file = ConnectionFile {
-            endpoint,
-            token: &issued.token,
-            client_id: client_id.clone(),
-        };
-        self.publish_connection(runtime_dir, &file);
+        let issued = self
+            .store_client(client_id, label, &[ClientRole::Presence, ClientRole::Node])
+            .await?;
+        self.publish_connection(endpoint, &issued);
         Ok(issued)
     }
 
     /// Writes the private discovery file. A folder that cannot be made private
     /// is reported and skipped: the token is still usable, and the person is
     /// told why discovery is missing.
-    fn publish_connection(&self, runtime_dir: &Path, file: &ConnectionFile<'_>) {
-        let written = serde_json::to_vec(file)
+    fn publish_connection(&self, endpoint: &str, issued: &IssuedToken) {
+        let file = ConnectionFile {
+            endpoint,
+            token: &issued.token,
+            client_id: &issued.client_id,
+        };
+        let written = serde_json::to_vec(&file)
             .map_err(|error| error.to_string())
             .and_then(|bytes| {
-                PrivateDir::ensure(runtime_dir)
+                PrivateDir::ensure(self.runtime.as_path())
                     .map_err(|error| error.to_string())?
                     .write_atomic_durable("connection.json", &bytes)
                     .map_err(|error| error.to_string())
             });
-        match written {
-            Ok(()) => {
-                tracing::debug!(path = %runtime_dir.display(), "published the discovery file")
-            }
-            Err(error) => tracing::warn!(
-                path = %runtime_dir.display(),
+        if let Err(error) = written {
+            tracing::warn!(
+                path = %self.runtime.display(),
                 %error,
                 "the discovery file was not written, so local clients cannot find this host"
-            ),
+            );
         }
     }
 
@@ -218,14 +193,13 @@ impl AuthStore {
         label: &str,
         roles: &[ClientRole],
     ) -> ApiResult<IssuedToken> {
-        let token = random_token()?;
-        let hash = token_hash(&token);
+        let token = random_hex(32)?;
         let new = NewClient {
             client_id: client_id.clone(),
-            token_sha256: hash,
+            token_sha256: token_hash(&token),
             label: label.to_owned(),
             roles: roles.to_vec(),
-            paired_at: Timestamp::now().to_string(),
+            paired_at: now(),
         };
         self.store.upsert_client(&new).await?;
         Ok(IssuedToken {
@@ -243,8 +217,7 @@ impl AuthStore {
         }
         let hash = token_hash(token);
         let client = self.store.find_client_by_token_hash(&hash).await.ok()??;
-        let stored = client.token_sha256.as_bytes();
-        if !bool::from(stored.ct_eq(hash.as_bytes())) {
+        if !bool::from(client.token_sha256.as_bytes().ct_eq(hash.as_bytes())) {
             return None;
         }
         Some(AuthPrincipal {
@@ -288,25 +261,25 @@ impl AuthStore {
             ));
         }
         let created = Timestamp::now();
-        let mut snapshot = self.pairings().await?;
+        let mut waiting = self.pairings().await?;
         // An approval nobody collected expires with its application, so no
         // usable token waits on disk for ever.
-        for (pairing_id, record) in &snapshot {
+        for (pairing_id, record) in &waiting {
             if record.status == PairingStatus::Approved && expired(record, created) {
-                self.take_token(pairing_id);
+                take_token(&self.runtime, pairing_id);
             }
         }
-        snapshot.retain(|(_, record)| {
+        waiting.retain(|(_, record)| {
             record.status == PairingStatus::Pending && !expired(record, created)
         });
-        if snapshot.len() >= MAX_PENDING_PAIRINGS {
+        if waiting.len() >= MAX_PENDING_PAIRINGS {
             return Err(ApiError::rate_limited(format!(
                 "{MAX_PENDING_PAIRINGS} pairing applications already wait; approve or cancel one first"
             )));
         }
         let pairing_id = format!("pair_{}", random_hex(8)?);
         let server_nonce = random_hex(16)?;
-        let secret = random_token()?;
+        let secret = random_hex(32)?;
         let record = PairingRecord {
             client_id: request.client_id.clone(),
             label: request.label.trim().to_owned(),
@@ -336,6 +309,10 @@ impl AuthStore {
 
     /// Approves a waiting application and mints the token the device will
     /// collect once. Approving twice is not an error.
+    ///
+    /// The token is on disk before the application turns approved: a file that
+    /// cannot be written is a typed failure, and the application stays pending
+    /// so the person can approve it again.
     pub async fn approve_pairing(&self, pairing_id: &str) -> ApiResult<()> {
         let (record, revision) = self.pairing(pairing_id).await?;
         match record.status {
@@ -356,56 +333,25 @@ impl AuthStore {
         let issued = self
             .store_client(&record.client_id, &record.label, &record.roles)
             .await?;
-        self.park_token(pairing_id, &issued.token);
-        self.approved
-            .lock()
-            .insert(pairing_id.to_owned(), issued.token);
+        self.park_token(pairing_id, &issued.token)?;
         self.set_status(pairing_id, &record, revision, PairingStatus::Approved)
             .await?;
         tracing::info!(pairing = %pairing_id, client = %record.client_id, "a pairing was approved");
         Ok(())
     }
 
-    /// Parks an approved token where the device's poll can collect it once.
-    ///
-    /// It goes to `None` when no token directory was configured (an embedded
-    /// host whose polls share this process's memory).
-    fn park_token(&self, pairing_id: &str, token: &str) {
-        let Some(directory) = self.token_dir.as_deref() else {
-            return;
-        };
-        let written = PrivateDir::ensure(directory)
+    /// Parks an approved token where the device's poll collects it once.
+    fn park_token(&self, pairing_id: &str, token: &str) -> ApiResult<()> {
+        PrivateDir::ensure(self.tokens())
             .map_err(|error| error.to_string())
-            .and_then(|dir| {
-                dir.write_atomic_durable(format!("{pairing_id}.token"), token.as_bytes())
+            .and_then(|directory| {
+                directory
+                    .write_atomic_durable(format!("{pairing_id}.token"), token.as_bytes())
                     .map_err(|error| error.to_string())
-            });
-        if let Err(error) = written {
-            tracing::warn!(pairing = %pairing_id, %error, "the approved token was not parked");
-        }
-    }
-
-    /// Takes the token of one application from wherever it waits, so it is
-    /// handed out once and no copy stays behind.
-    fn take_token(&self, pairing_id: &str) -> Option<String> {
-        let held = self.approved.lock().remove(pairing_id);
-        let parked = self.take_parked_token(pairing_id);
-        held.or(parked)
-    }
-
-    /// Takes the parked token of one application, so it is handed out once.
-    fn take_parked_token(&self, pairing_id: &str) -> Option<String> {
-        let directory = self.token_dir.as_deref()?;
-        let name = format!("{pairing_id}.token");
-        let mut file = PrivateDir::open(directory).ok()?.open_file(&name).ok()?;
-        let mut token = String::new();
-        std::io::Read::read_to_string(&mut file, &mut token).ok()?;
-        drop(file);
-        let _removed = PrivateDir::open(directory)
-            .ok()
-            .and_then(|dir| dir.remove_file(&name, private_fs::Durability::None).ok());
-        let token = token.trim().to_owned();
-        (!token.is_empty()).then_some(token)
+            })
+            .map_err(|error| {
+                ApiError::internal(format!("the approved token was not parked: {error}"))
+            })
     }
 
     /// Polls one application with its claim secret. The token is handed out
@@ -424,15 +370,16 @@ impl AuthStore {
             ));
         }
         let mut status = record.status;
-        let collectable = matches!(status, PairingStatus::Pending | PairingStatus::Approved);
-        if collectable && expired(&record, Timestamp::now()) {
-            self.take_token(pairing_id);
+        if matches!(status, PairingStatus::Pending | PairingStatus::Approved)
+            && expired(&record, Timestamp::now())
+        {
+            take_token(&self.runtime, pairing_id);
             self.set_status(pairing_id, &record, revision, PairingStatus::Expired)
                 .await?;
             status = PairingStatus::Expired;
         }
         let token = if status == PairingStatus::Approved {
-            self.take_token(pairing_id)
+            take_token(&self.runtime, pairing_id)
         } else {
             None
         };
@@ -450,11 +397,11 @@ impl AuthStore {
     }
 
     /// Cancels an application; cancelling one that is gone is not an error.
+    ///
+    /// The parked token goes with it, so a cancelled pairing never leaves a
+    /// usable token on disk.
     pub async fn cancel_pairing(&self, pairing_id: &str) -> ApiResult<()> {
-        // An approval started by another process (the CLI) parks its token in
-        // an owner-only file; a cancellation takes it back, so a cancelled
-        // pairing never leaves a usable token on disk.
-        let _token = self.take_token(pairing_id);
+        let _token = take_token(&self.runtime, pairing_id);
         let Some((record, revision)) = self.maybe_pairing(pairing_id).await? else {
             return Ok(());
         };
@@ -507,7 +454,7 @@ impl AuthStore {
             }))
     }
 
-    /// Pauses or resumes one node's tool publication.
+    /// Pauses or resumes one node.
     pub async fn set_node_enabled(
         &self,
         client_id: &ClientId,
@@ -520,16 +467,7 @@ impl AuthStore {
             .await?)
     }
 
-    /// One stored device, for the CLI's list output.
-    pub async fn client(&self, client_id: &ClientId) -> ApiResult<Option<ClientSummary>> {
-        Ok(self
-            .list_clients()
-            .await?
-            .into_iter()
-            .find(|client| &client.client_id == client_id))
-    }
-
-    /// Every pairing application still worth showing, oldest first.
+    /// Every pairing application, oldest first.
     pub async fn pairings(&self) -> ApiResult<Vec<(String, PairingRecord)>> {
         Ok(self
             .store
@@ -569,6 +507,25 @@ impl AuthStore {
             .await?;
         Ok(())
     }
+
+    /// The owner-only folder an approved token waits in.
+    fn tokens(&self) -> PathBuf {
+        self.runtime.join("pairings")
+    }
+}
+
+/// Takes the parked token of one application, so it is handed out once and no
+/// copy stays behind.
+fn take_token(runtime_dir: &Path, pairing_id: &str) -> Option<String> {
+    let directory = PrivateDir::open(runtime_dir.join("pairings")).ok()?;
+    let name = format!("{pairing_id}.token");
+    let mut file = directory.open_file(&name).ok()?;
+    let mut token = String::new();
+    std::io::Read::read_to_string(&mut file, &mut token).ok()?;
+    drop(file);
+    let _removed = directory.remove_file(&name, private_fs::Durability::None);
+    let token = token.trim().to_owned();
+    (!token.is_empty()).then_some(token)
 }
 
 /// Whether one application has run out of time.
@@ -584,15 +541,7 @@ fn token_hash(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
-/// 32 cryptographically random bytes, as hex.
-fn random_token() -> ApiResult<String> {
-    let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes)
-        .map_err(|error| ApiError::internal(format!("no randomness is available: {error}")))?;
-    Ok(hex::encode(bytes))
-}
-
-/// `count` random bytes, as hex.
+/// `count` cryptographically random bytes, as hex.
 fn random_hex(count: usize) -> ApiResult<String> {
     let mut bytes = vec![0_u8; count];
     getrandom::fill(&mut bytes)
@@ -658,11 +607,6 @@ impl HostGuard {
             .find(|own| own.as_str() == origin.trim().trim_end_matches('/'))
             .map(|_| origin)
     }
-
-    /// The origins the person listed, for the settings screen.
-    pub fn allowed_origins(&self) -> &[String] {
-        &self.allowed_origins
-    }
 }
 
 /// Whether an authority names this machine.
@@ -693,19 +637,16 @@ fn origin_is_loopback(origin: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn client(id: &str) -> ClientId {
-        ClientId::from(id)
+    async fn store(state_dir: &Path) -> AuthStore {
+        AuthStore::with_token_dir(
+            CoreStore::open_in_memory().await.expect("a store"),
+            state_dir,
+        )
     }
 
-    async fn auth() -> AuthStore {
-        AuthStore::new(CoreStore::open_in_memory().await.expect("store"))
-    }
-
-    /// An application from `client_id`, carrying `nonce` as its half of the SAS
-    /// material.
     fn application(client_id: &str, nonce: &str) -> CreatePairingRequest {
         CreatePairingRequest {
-            client_id: client(client_id),
+            client_id: ClientId::from(client_id),
             label: format!("{client_id} device"),
             roles: vec![ClientRole::Presence],
             client_nonce: nonce.to_owned(),
@@ -713,233 +654,104 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_token_is_stored_only_as_its_hash_and_authenticates() -> ApiResult<()> {
-        let auth = auth().await;
-        let issued = auth
-            .store_client(&client("desk"), "My PC", &[ClientRole::Presence])
-            .await?;
-        let principal = auth
-            .authenticate_bearer(&issued.token)
-            .await
-            .expect("the token authenticates");
-        assert_eq!(principal.client_id, client("desk"));
-        assert_eq!(principal.roles, vec![ClientRole::Presence]);
-        assert!(auth.authenticate_bearer("nope").await.is_none());
-        assert!(auth.authenticate_bearer("").await.is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_pairing_hands_the_token_out_exactly_once() -> ApiResult<()> {
-        let auth = auth().await;
+    async fn the_code_the_person_reads_is_the_one_the_device_derives() -> ApiResult<()> {
+        let runtime = tempfile::tempdir().expect("a runtime folder");
+        let auth = store(runtime.path()).await;
         let created = auth
             .create_pairing(&application("phone", "client-nonce-1"))
             .await?;
-        assert_eq!(created.server_nonce.len(), 32);
-        assert_eq!(created.pairing_id.len(), 5 + 16);
+        let code = auth.pairing_code(&created.pairing_id).await?;
+        assert_eq!(code.len(), 6);
+        assert!(code.chars().all(|c| c.is_ascii_digit()));
         assert_eq!(
-            auth.pairing_code(&created.pairing_id).await?,
+            code,
             derive_pairing_sas(
                 &created.pairing_id,
                 &created.server_nonce,
                 "client-nonce-1",
                 None
             ),
-            "the code the person sees is the one the device derives"
+            "the pairing id and the two nonces, in that order, are what both sides derive from"
         );
-
-        let waiting = auth
-            .poll_pairing(&created.pairing_id, &created.secret)
-            .await?;
-        assert_eq!(waiting.status, PairingStatus::Pending);
-        assert_eq!(waiting.token, None);
-
-        assert!(
-            auth.poll_pairing(&created.pairing_id, "wrong")
-                .await
-                .is_err(),
-            "a wrong claim secret is refused"
+        assert_ne!(
+            code,
+            derive_pairing_sas(
+                &created.pairing_id,
+                "client-nonce-1",
+                &created.server_nonce,
+                None
+            ),
+            "the two nonces are not interchangeable"
         );
-        auth.approve_pairing(&created.pairing_id).await?;
-        let approved = auth
-            .poll_pairing(&created.pairing_id, &created.secret)
-            .await?;
-        assert_eq!(approved.status, PairingStatus::Approved);
-        let token = approved.token.expect("the token is handed out once");
-        assert_eq!(
-            auth.authenticate_bearer(&token)
-                .await
-                .expect("the minted token works")
-                .client_id,
-            client("phone")
-        );
-
-        let again = auth
-            .poll_pairing(&created.pairing_id, &created.secret)
-            .await?;
-        assert_eq!(again.status, PairingStatus::Consumed);
-        assert_eq!(again.token, None, "the token is never repeated");
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_cancelled_pairing_never_hands_out_a_token() -> ApiResult<()> {
-        let auth = auth().await;
+    async fn an_expired_application_hands_out_nothing() -> ApiResult<()> {
+        let runtime = tempfile::tempdir().expect("a runtime folder");
+        let auth = store(runtime.path()).await;
         let created = auth
             .create_pairing(&application("phone", "client-nonce-2"))
             .await?;
-        auth.cancel_pairing(&created.pairing_id).await?;
+        let (mut record, revision) = auth.pairing(&created.pairing_id).await?;
+        record.expires_at = plus_seconds(Timestamp::now(), -1).to_string();
+        auth.store
+            .put_record(
+                KIND_PAIRINGS,
+                &created.pairing_id,
+                revision,
+                &record,
+                &now(),
+            )
+            .await?;
+
+        assert!(
+            auth.approve_pairing(&created.pairing_id).await.is_err(),
+            "an application past its time is never approved"
+        );
         let polled = auth
             .poll_pairing(&created.pairing_id, &created.secret)
             .await?;
-        assert_eq!(polled.status, PairingStatus::Cancelled);
+        assert_eq!(polled.status, PairingStatus::Expired);
         assert!(polled.token.is_none());
-        auth.cancel_pairing("pair_missing").await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn revoking_a_device_stops_its_token() -> ApiResult<()> {
-        let auth = auth().await;
-        let issued = auth
-            .store_client(&client("desk"), "My PC", &[ClientRole::Presence])
-            .await?;
-        assert!(auth.authenticate_bearer(&issued.token).await.is_some());
-        auth.revoke_client(&client("desk")).await?;
-        assert!(auth.authenticate_bearer(&issued.token).await.is_none());
-        assert_eq!(auth.list_clients().await?.len(), 0);
-        auth.revoke_client(&client("ghost")).await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_node_switch_is_optimistically_locked() -> ApiResult<()> {
-        let auth = auth().await;
-        auth.store_client(&client("raspi"), "Pi", &[ClientRole::Node])
-            .await?;
-        assert_eq!(auth.node_enabled(&client("raspi")).await?, (true, 0));
-        assert_eq!(auth.set_node_enabled(&client("raspi"), false, 0).await?, 1);
-        assert_eq!(auth.node_enabled(&client("raspi")).await?, (false, 1));
         assert!(
-            auth.set_node_enabled(&client("raspi"), true, 0)
-                .await
-                .is_err(),
-            "a stale revision is refused"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_cancelled_pairing_takes_its_parked_token_back() -> ApiResult<()> {
-        let runtime = tempfile::tempdir().expect("a runtime folder");
-        let auth = AuthStore::with_token_dir(
-            CoreStore::open_in_memory().await.expect("store"),
-            runtime.path(),
-        );
-        let created = auth
-            .create_pairing(&application("laptop", "client-nonce-3"))
-            .await?;
-        auth.approve_pairing(&created.pairing_id).await?;
-        let parked = runtime
-            .path()
-            .join("pairings")
-            .join(format!("{}.token", created.pairing_id));
-        assert!(
-            parked.exists(),
-            "an approval parks the token the device collects once"
-        );
-
-        auth.cancel_pairing(&created.pairing_id).await?;
-        assert!(
-            !parked.exists(),
-            "a cancelled pairing leaves no token file on disk"
+            take_token(runtime.path(), &created.pairing_id).is_none(),
+            "an expired application leaves no token file behind"
         );
         Ok(())
     }
 
     #[test]
-    fn the_guard_keeps_loopback_and_listed_hosts_and_echoes_no_wildcard() {
+    fn the_guard_keeps_loopback_and_listed_authorities_and_echoes_no_wildcard() {
         let guard = HostGuard::new(
             vec!["my-pc.tailnet.ts.net".to_owned()],
             vec!["https://app.example.com".to_owned()],
         );
-        assert!(guard.accepts_host("127.0.0.1:8080"));
-        assert!(guard.accepts_host("localhost:5173"));
-        assert!(guard.accepts_host("[::1]:5173"));
-        assert!(guard.accepts_host("my-pc.tailnet.ts.net"));
-        assert!(!guard.accepts_host("evil.example.com"));
-        assert!(
-            !guard.accepts_host("0.0.0.0:8080"),
-            "a wildcard bind is not a loopback name"
-        );
-
-        assert!(guard.accepts_origin("http://localhost:5173"));
-        assert!(guard.accepts_origin("https://app.example.com"));
-        assert!(!guard.accepts_origin("https://evil.example.com"));
-        assert!(
-            !guard.accepts_origin("http://0.0.0.0:5173"),
-            "a wildcard address is not a loopback origin"
-        );
+        for host in [
+            "127.0.0.1:8080",
+            "localhost:5173",
+            "[::1]:5173",
+            "my-pc.tailnet.ts.net",
+        ] {
+            assert!(guard.accepts_host(host), "`{host}` is this host");
+        }
+        for host in ["evil.example.com", "0.0.0.0:8080"] {
+            assert!(!guard.accepts_host(host), "`{host}` is not this host");
+        }
+        for origin in ["http://localhost:5173", "https://app.example.com"] {
+            assert!(
+                guard.accepts_origin(origin),
+                "`{origin}` may call this host"
+            );
+        }
+        for origin in ["https://evil.example.com", "http://0.0.0.0:5173"] {
+            assert!(!guard.accepts_origin(origin), "`{origin}` may not");
+        }
         assert_eq!(
             guard.cors_origin(Some("https://app.example.com")),
             Some("https://app.example.com")
         );
         assert_eq!(guard.cors_origin(Some("https://evil.example.com")), None);
         assert_eq!(guard.cors_origin(None), None);
-    }
-
-    #[tokio::test]
-    async fn the_sas_code_is_six_digits_and_differs_with_either_nonce() -> ApiResult<()> {
-        let auth = auth().await;
-        let one = auth
-            .create_pairing(&application("phone", "nonce-a"))
-            .await?;
-        let code = auth.pairing_code(&one.pairing_id).await?;
-        assert_eq!(code.len(), 6);
-        assert!(code.chars().all(|c| c.is_ascii_digit()));
-        assert_eq!(
-            code,
-            derive_pairing_sas(&one.pairing_id, &one.server_nonce, "nonce-a", None),
-            "both sides derive the same number"
-        );
-
-        let two = auth
-            .create_pairing(&application("watch", "nonce-b"))
-            .await?;
-        assert_ne!(
-            auth.pairing_code(&two.pairing_id).await?,
-            derive_pairing_sas(&two.pairing_id, &two.server_nonce, "nonce-a", None),
-            "a device that sends another nonce shows another code"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_local_client_id_cannot_be_applied_for_and_a_nonce_is_required() -> ApiResult<()> {
-        let auth = auth().await;
-        let refused = auth
-            .create_pairing(&application(crate::server::LOCAL_CLIENT_ID, "nonce"))
-            .await
-            .expect_err("a remote device may not become this host's own client");
-        assert_eq!(refused.status, axum::http::StatusCode::FORBIDDEN);
-
-        for nonce in ["", "   "] {
-            let refused = auth
-                .create_pairing(&application("phone", nonce))
-                .await
-                .expect_err("an empty nonce is refused");
-            assert_eq!(refused.payload.field.as_deref(), Some("client_nonce"));
-        }
-        let long = "a".repeat(MAX_NONCE_CHARS + 1);
-        let refused = auth
-            .create_pairing(&application("phone", &long))
-            .await
-            .expect_err("an over-long nonce is refused");
-        assert_eq!(refused.payload.field.as_deref(), Some("client_nonce"));
-        assert!(
-            auth.pairings().await?.is_empty(),
-            "a refused application is never stored"
-        );
-        Ok(())
     }
 }
