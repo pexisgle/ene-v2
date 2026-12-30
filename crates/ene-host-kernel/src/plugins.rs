@@ -28,7 +28,7 @@ use crate::{
 use ene_domain::{
     id::{BlobId, CompanionId, PluginId},
     safety::{
-        Answerer, ApprovalAnswer, CallScope, FrozenCall, InteractionChoice, Stimulus,
+        Answerer, ApprovalAnswer, FrozenCall, InteractionChoice, Stimulus, StimulusKind,
         ToolApprovalContext,
     },
     settings::{keep_secrets, merge_secrets, split_secrets, validate_settings},
@@ -44,7 +44,7 @@ use ene_plugin_abi::{
     },
     host::{
         BlobData, BlobReader, BoxFuture, Extension, HistorySearchHit, HostContext, HostPlugin,
-        IndexDocument, IndexHit, IndexQuery,
+        IndexDocument, IndexHit, IndexQuery, PluginToolCall,
     },
     model::{EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse},
 };
@@ -71,6 +71,10 @@ use tokio_util::sync::CancellationToken;
 /// The `records` kind of one plugin's saved state.
 pub const KIND_PLUGIN_STATE: &str = "plugin_state";
 
+/// How long one `POST /v1/plugins/{id}/action` action may take: a person is
+/// waiting on the screen that asked for it.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Whether a plugin is answering.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,6 +96,15 @@ pub struct StoredPluginState {
     /// The `head_pinned` tools the person approved by name.
     #[serde(default)]
     pub approved_tools: Vec<String>,
+    /// The tool names the host has already met this plugin with.
+    ///
+    /// A bundled plugin is approved once, the first time its tool is seen, and
+    /// never again: what the person removes stays removed across a restart. A
+    /// record written before this list existed carries none, so its
+    /// `approved_tools` are taken as the names already met, and a tool removed
+    /// before the upgrade is approved one last time.
+    #[serde(default)]
+    pub met_tools: Vec<String>,
     /// The `critical` hooks the plugin declared the last time it loaded.
     #[serde(default)]
     pub critical_hooks: Vec<HookEvent>,
@@ -110,6 +123,7 @@ impl StoredPluginState {
             enabled: true,
             settings: Map::new(),
             approved_tools: Vec::new(),
+            met_tools: Vec::new(),
             critical_hooks: Vec::new(),
             stores_conversation_data: keeps_conversation_data(),
         }
@@ -172,6 +186,14 @@ pub struct PluginRegistry {
     secrets: SecretStore,
     loaded: RwLock<BTreeMap<PluginId, LoadedPlugin>>,
     persisted: RwLock<BTreeMap<PluginId, (StoredPluginState, u64)>>,
+    /// The `static_prefix` each plugin last gave each companion.
+    ///
+    /// It is kept in memory only, and it is what a failing `before_turn` hook
+    /// is answered with: the model's prompt then opens exactly as it did before,
+    /// so the provider's prefix cache is not thrown away by one slow hook. It
+    /// is forgotten by every change that would make it describe a history or a
+    /// setting that is gone.
+    prefixes: RwLock<BTreeMap<(PluginId, CompanionId), String>>,
     host: RwLock<Option<Arc<dyn HostContextFactory>>>,
 }
 
@@ -180,7 +202,7 @@ impl std::fmt::Debug for PluginRegistry {
         f.debug_struct("PluginRegistry")
             .field("loaded", &self.loaded.read().len())
             .field("persisted", &self.persisted.read().len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -219,6 +241,7 @@ impl PluginRegistry {
             secrets,
             loaded: RwLock::new(BTreeMap::new()),
             persisted: RwLock::new(persisted),
+            prefixes: RwLock::new(BTreeMap::new()),
             host: RwLock::new(None),
         })
     }
@@ -262,7 +285,8 @@ impl PluginRegistry {
     }
 
     /// Registers one plugin, recording the hooks it declares as critical and
-    /// the `head_pinned` tools a bundled plugin may show without asking.
+    /// the `head_pinned` tools a bundled plugin shows without asking the first
+    /// time the host meets them.
     pub async fn register(
         &self,
         plugin: Arc<dyn HostPlugin>,
@@ -295,6 +319,13 @@ impl PluginRegistry {
                 .iter()
                 .filter(|tool| tool.exposure == ToolExposure::HeadPinned)
             {
+                // The person approves a bundled tool once, the first time the
+                // host meets its name; a name met before is left exactly as
+                // they left it, so a removed approval survives the next start.
+                if state.met_tools.iter().any(|name| name == &tool.name) {
+                    continue;
+                }
+                state.met_tools.push(tool.name.clone());
                 if !state.approved_tools.iter().any(|name| name == &tool.name) {
                     state.approved_tools.push(tool.name.clone());
                 }
@@ -353,6 +384,9 @@ impl PluginRegistry {
                 expected_revision,
             )
             .await?;
+        // New settings mean the prefix this plugin gave last describes settings
+        // that are gone.
+        self.forget_plugin_prefixes(plugin_id);
         let Some(loaded) = self.loaded.read().get(plugin_id).cloned() else {
             // The plugin is not loaded this run; its saved state still rules.
             return Ok(revision);
@@ -381,42 +415,29 @@ impl PluginRegistry {
             .get(plugin_id)
             .cloned()
             .ok_or_else(|| KernelError::not_found(format!("plugin {plugin_id}")))?;
-        let existing_secrets = self.load_plugin_secrets(plugin_id).await;
-        let runtime_settings = if let Some(descriptor) = &descriptor {
-            let merged_saved =
-                merge_secrets(&descriptor.settings, &state.settings, &existing_secrets);
-            let resolved = keep_secrets(&descriptor.settings, &merged_saved, settings);
-            if !resolved.is_empty() {
-                validate_settings(&descriptor.settings, &resolved, false).map_err(|error| {
-                    KernelError::invalid(error.path.clone(), error.message.clone())
-                })?;
+        // A plugin that loaded this run is validated against what it declares;
+        // one that is off or failed to load keeps the settings it has, because
+        // there is nothing to check them against.
+        let (runtime_settings, new_secrets) = match &descriptor {
+            Some(descriptor) => {
+                let existing_secrets = self.load_plugin_secrets(plugin_id).await;
+                let merged_saved =
+                    merge_secrets(&descriptor.settings, &state.settings, &existing_secrets);
+                let resolved = keep_secrets(&descriptor.settings, &merged_saved, settings);
+                if !resolved.is_empty() {
+                    validate_settings(&descriptor.settings, &resolved, false).map_err(|error| {
+                        KernelError::invalid(error.path.clone(), error.message.clone())
+                    })?;
+                }
+                let (sanitized, extracted) = split_secrets(&descriptor.settings, &resolved);
+                state.settings = sanitized;
+                (resolved, Some(extracted))
             }
-            let (sanitized, new_secrets) = split_secrets(&descriptor.settings, &resolved);
-            state.settings = sanitized;
-            let expected = expected_revision.unwrap_or(current_revision);
-            state.enabled = enabled;
-            state.approved_tools = approved_tools;
-            let new_revision = self
-                .store
-                .put_record(
-                    KIND_PLUGIN_STATE,
-                    plugin_id.as_str(),
-                    expected,
-                    &state,
-                    &now_iso8601(),
-                )
-                .await?;
-            self.save_plugin_secrets(plugin_id, &new_secrets).await?;
-            self.persisted
-                .write()
-                .insert(plugin_id.clone(), (state, new_revision));
-            return Ok((new_revision, resolved));
-        } else {
-            state.settings.clone()
+            None => (state.settings.clone(), None),
         };
-        let expected = expected_revision.unwrap_or(current_revision);
         state.enabled = enabled;
         state.approved_tools = approved_tools;
+        let expected = expected_revision.unwrap_or(current_revision);
         let new_revision = self
             .store
             .put_record(
@@ -427,6 +448,9 @@ impl PluginRegistry {
                 &now_iso8601(),
             )
             .await?;
+        if let Some(secrets) = new_secrets {
+            self.save_plugin_secrets(plugin_id, &secrets).await?;
+        }
         self.persisted
             .write()
             .insert(plugin_id.clone(), (state, new_revision));
@@ -584,6 +608,32 @@ impl PluginRegistry {
         stimulus: &mut Stimulus,
         cancel: &CancellationToken,
     ) -> OnStimulusOutcome {
+        self.stimulus_chain(stimulus, cancel, false).await
+    }
+
+    /// Runs the `on_stimulus` chain for the `time.idle` the host raises on a
+    /// timer, and answers what the chain decided.
+    ///
+    /// Nothing else limits how often the companion would speak up, so a hook
+    /// that fails or times out drops the stimulus here: a watcher that cannot
+    /// judge an idle moment must not let the companion talk into it
+    /// ([core-concepts](docs/design/core-concepts.md)).
+    pub async fn run_on_stimulus_strictly(
+        &self,
+        stimulus: &mut Stimulus,
+        cancel: &CancellationToken,
+    ) -> OnStimulusOutcome {
+        self.stimulus_chain(stimulus, cancel, true).await
+    }
+
+    /// Runs the `on_stimulus` chain, answering `Drop` when a hook that failed
+    /// leaves the stimulus unsaid as well as when one asked for it to go.
+    async fn stimulus_chain(
+        &self,
+        stimulus: &mut Stimulus,
+        cancel: &CancellationToken,
+        drop_on_failure: bool,
+    ) -> OnStimulusOutcome {
         if stimulus.kind.can_drop()
             && let Some(gap) = self.fail_closed(HookEvent::OnStimulus)
         {
@@ -606,7 +656,9 @@ impl PluginRegistry {
             let answer = self
                 .run_hook(&run, cancel, |extension| extension.on_stimulus(input))
                 .await;
-            if apply_stimulus_answer(stimulus, &run, answer) == OnStimulusOutcome::Drop {
+            if apply_stimulus_answer(stimulus, &run, answer, drop_on_failure)
+                == OnStimulusOutcome::Drop
+            {
                 return OnStimulusOutcome::Drop;
             }
         }
@@ -614,6 +666,10 @@ impl PluginRegistry {
     }
 
     /// Runs the `before_turn` chain and answers its two slots, sorted by id.
+    ///
+    /// A hook that fails or times out contributes the prefix it gave this
+    /// companion last, so the prompt still opens exactly as the provider cached
+    /// it: one slow hook does not throw the prefix cache away.
     pub async fn run_before_turn(
         &self,
         input: &BeforeTurnInput,
@@ -632,17 +688,72 @@ impl PluginRegistry {
                     static_prefix,
                     dynamic_tail,
                 }) => {
+                    self.remember_prefix(
+                        &run.plugin_id,
+                        &input.companion_id,
+                        static_prefix.as_deref(),
+                    );
                     push_text(&mut prefixes, &run.plugin_id, static_prefix);
                     push_text(&mut tails, &run.plugin_id, dynamic_tail);
                 }
                 Err(error) => {
                     tracing::warn!(%error, plugin = %run.plugin_id, "a before_turn hook failed");
+                    let last = self.recall_prefix(&run.plugin_id, &input.companion_id);
+                    push_text(&mut prefixes, &run.plugin_id, last);
                 }
             }
         }
         prefixes.sort_by(|left, right| left.0.cmp(&right.0));
         tails.sort_by(|left, right| left.0.cmp(&right.0));
         (prefixes, tails)
+    }
+
+    /// Keeps the prefix one plugin gave one companion, or forgets the one it
+    /// gave before when it now says nothing.
+    fn remember_prefix(
+        &self,
+        plugin_id: &PluginId,
+        companion_id: &CompanionId,
+        prefix: Option<&str>,
+    ) {
+        let key = (plugin_id.clone(), companion_id.clone());
+        match prefix.filter(|text| !text.trim().is_empty()) {
+            Some(text) => {
+                self.prefixes.write().insert(key, text.to_owned());
+            }
+            None => {
+                self.prefixes.write().remove(&key);
+            }
+        }
+    }
+
+    /// The prefix one plugin gave one companion last, while it still describes
+    /// a history that exists.
+    fn recall_prefix(&self, plugin_id: &PluginId, companion_id: &CompanionId) -> Option<String> {
+        self.prefixes
+            .read()
+            .get(&(plugin_id.clone(), companion_id.clone()))
+            .cloned()
+    }
+
+    /// Forgets the kept prefixes of one companion, or of every companion when
+    /// none is named: the history they describe is gone.
+    pub fn forget_companion_prefixes(&self, companion_id: Option<&CompanionId>) {
+        match companion_id {
+            Some(companion_id) => self
+                .prefixes
+                .write()
+                .retain(|(_, companion), _| companion != companion_id),
+            None => self.prefixes.write().clear(),
+        }
+    }
+
+    /// Forgets the prefixes one plugin gave, because its own data or its own
+    /// settings changed under them.
+    fn forget_plugin_prefixes(&self, plugin_id: &PluginId) {
+        self.prefixes
+            .write()
+            .retain(|(plugin, _), _| plugin != plugin_id);
     }
 
     /// Runs the `before_tool` pipeline: fail-closed first, then the veto chain.
@@ -735,6 +846,10 @@ impl PluginRegistry {
     }
 
     /// Runs the `after_tool` audit hooks, best effort.
+    ///
+    /// The turn hands over a token of its own rather than the one that stops
+    /// it, so an audit entry is still written when the person stops the turn the
+    /// call belonged to.
     pub async fn run_after_tool(&self, input: &AfterToolInput, cancel: &CancellationToken) {
         for run in self.subscribers(HookEvent::AfterTool) {
             if let Err(error) = self
@@ -748,25 +863,56 @@ impl PluginRegistry {
         }
     }
 
-    /// Runs the `on_compact` hooks and answers the plugins that failed.
-    pub async fn run_on_compact(
+    /// The enabled, healthy plugins whose `on_compact` hook hears a compaction,
+    /// in id order.
+    pub fn on_compact_plugins(&self) -> Vec<PluginId> {
+        self.subscribers(HookEvent::OnCompact)
+            .into_iter()
+            .map(|run| run.plugin_id)
+            .collect()
+    }
+
+    /// Runs one plugin's `on_compact` hook over one chunk, and answers whether
+    /// it finished it: a plugin that is off, down or failing has finished
+    /// nothing, and what it was handed is offered again next time.
+    pub async fn run_on_compact_for(
         &self,
+        plugin_id: &PluginId,
         input: &OnCompactInput,
         cancel: &CancellationToken,
-    ) -> Vec<PluginId> {
-        let mut failed = Vec::new();
-        for run in self.subscribers(HookEvent::OnCompact) {
-            if let Err(error) = self
-                .run_hook(&run, cancel, |extension| {
-                    extension.on_compact(input.clone())
-                })
-                .await
-            {
-                tracing::warn!(%error, plugin = %run.plugin_id, "an on_compact hook failed");
-                failed.push(run.plugin_id);
+    ) -> bool {
+        let Some(run) = self
+            .subscribers(HookEvent::OnCompact)
+            .into_iter()
+            .find(|run| &run.plugin_id == plugin_id)
+        else {
+            return false;
+        };
+        match self
+            .run_hook(&run, cancel, |extension| {
+                extension.on_compact(input.clone())
+            })
+            .await
+        {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    plugin = %plugin_id,
+                    "an on_compact hook did not finish, so its range is offered again"
+                );
+                false
             }
         }
-        failed
+    }
+
+    /// Forgets the compaction cursors that point into data which is gone.
+    pub async fn forget_cursors(
+        &self,
+        companion_id: Option<&CompanionId>,
+        plugin_id: Option<&PluginId>,
+    ) {
+        crate::compact::forget_cursors(&self.store, companion_id, plugin_id).await;
     }
 
     /// Tells every plugin that conversation data was erased and answers the
@@ -776,19 +922,10 @@ impl PluginRegistry {
         input: &OnHistoryErasedInput,
         cancel: &CancellationToken,
     ) -> Vec<PluginId> {
-        let mut failed = Vec::new();
-        for run in self.subscribers(HookEvent::OnHistoryErased) {
-            if let Err(error) = self
-                .run_hook(&run, cancel, |extension| {
-                    extension.on_history_erased(input.clone())
-                })
-                .await
-            {
-                tracing::warn!(%error, plugin = %run.plugin_id, "an on_history_erased hook failed");
-                failed.push(run.plugin_id);
-            }
-        }
-        failed
+        self.notify(HookEvent::OnHistoryErased, None, cancel, |extension| {
+            extension.on_history_erased(input.clone())
+        })
+        .await
     }
 
     /// Tells one plugin that its own data was erased, and no other: resetting
@@ -799,23 +936,13 @@ impl PluginRegistry {
         input: &OnHistoryErasedInput,
         cancel: &CancellationToken,
     ) -> Vec<PluginId> {
-        let mut failed = Vec::new();
-        for run in self
-            .subscribers(HookEvent::OnHistoryErased)
-            .into_iter()
-            .filter(|run| &run.plugin_id == plugin_id)
-        {
-            if let Err(error) = self
-                .run_hook(&run, cancel, |extension| {
-                    extension.on_history_erased(input.clone())
-                })
-                .await
-            {
-                tracing::warn!(%error, plugin = %run.plugin_id, "an on_history_erased hook failed");
-                failed.push(run.plugin_id);
-            }
-        }
-        failed
+        self.notify(
+            HookEvent::OnHistoryErased,
+            Some(plugin_id),
+            cancel,
+            |extension| extension.on_history_erased(input.clone()),
+        )
+        .await
     }
 
     /// Tells every plugin one companion was deleted, and answers the failures.
@@ -827,15 +954,47 @@ impl PluginRegistry {
         let input = OnCompanionDeletedInput {
             companion_id: companion_id.clone(),
         };
+        self.notify(HookEvent::OnCompanionDeleted, None, cancel, |extension| {
+            extension.on_companion_deleted(input.clone())
+        })
+        .await
+    }
+
+    /// Whether an enabled, healthy plugin hears `event` for `kind` right now.
+    ///
+    /// A subscription that declares no `kinds` hears every one, exactly as the
+    /// chain runs it.
+    pub fn subscribes_to(&self, event: HookEvent, kind: StimulusKind) -> bool {
+        self.subscribers(event)
+            .into_iter()
+            .any(|run| run.subscription.kinds.is_empty() || run.subscription.kinds.contains(&kind))
+    }
+
+    /// Tells the plugins that subscribe to one notification, and answers the
+    /// plugins that did not confirm.
+    ///
+    /// `only` names the single plugin a reset of its own data concerns; every
+    /// other plugin is left alone.
+    async fn notify(
+        &self,
+        event: HookEvent,
+        only: Option<&PluginId>,
+        cancel: &CancellationToken,
+        hook: impl Fn(&dyn Extension) -> BoxFuture<'_, anyhow::Result<()>>,
+    ) -> Vec<PluginId> {
         let mut failed = Vec::new();
-        for run in self.subscribers(HookEvent::OnCompanionDeleted) {
-            if let Err(error) = self
-                .run_hook(&run, cancel, |extension| {
-                    extension.on_companion_deleted(input.clone())
-                })
-                .await
-            {
-                tracing::warn!(%error, plugin = %run.plugin_id, "an on_companion_deleted hook failed");
+        for run in self
+            .subscribers(event)
+            .into_iter()
+            .filter(|run| only.is_none_or(|only| &run.plugin_id == only))
+        {
+            if let Err(error) = self.run_hook(&run, cancel, &hook).await {
+                tracing::warn!(
+                    %error,
+                    plugin = %run.plugin_id,
+                    event = ?event,
+                    "a notification hook failed"
+                );
                 failed.push(run.plugin_id);
             }
         }
@@ -844,28 +1003,22 @@ impl PluginRegistry {
 
     /// Runs one of a plugin's own tools and answers which plugin ran it.
     ///
-    /// `companion_id` travels with the call, so a `head_pinned` tool acts for
-    /// the companion whose turn asked for it instead of guessing.
+    /// The call travels as the plugin's own [`PluginToolCall`]: its
+    /// `companion_id` lets a `head_pinned` tool act for the companion whose turn
+    /// asked for it instead of guessing, and its `asked_by_person` says whether
+    /// that turn answers the person's own words.
     pub async fn call_tool(
         &self,
-        tool_name: &str,
-        arguments: Value,
-        scope: Option<CallScope>,
-        companion_id: Option<CompanionId>,
+        call: PluginToolCall,
         cancel: &CancellationToken,
     ) -> KernelResult<(PluginId, ToolCallOutput)> {
-        let owner = self.owner_of(tool_name).ok_or_else(|| {
+        let tool_name = call.name.clone();
+        let owner = self.owner_of(&tool_name).ok_or_else(|| {
             KernelError::not_found(format!("no enabled plugin offers the tool `{tool_name}`"))
         })?;
         let extension = owner.plugin.extension().ok_or_else(|| {
             KernelError::unavailable(format!("`{tool_name}` has no extension to run in"))
         })?;
-        let call = ene_plugin_abi::host::PluginToolCall {
-            name: tool_name.to_owned(),
-            arguments,
-            scope,
-            companion_id,
-        };
         let timeout = Duration::from_millis(u64::from(owner.timeout_ms.unwrap_or(120_000).max(1)));
         let execution = tokio::select! {
             result = tokio::time::timeout(timeout, extension.call_tool(call)) => result,
@@ -957,10 +1110,15 @@ impl PluginRegistry {
         let extension = plugin
             .extension()
             .ok_or_else(|| KernelError::unavailable(format!("{plugin_id} offers no actions")))?;
-        extension
-            .invoke_action(action, params)
-            .await
-            .map_err(|error| action_failure(plugin_id, action, &error))
+        // A page a person is waiting on may not hang on a plugin that never
+        // answers: the wait is bounded and the timeout says so.
+        match tokio::time::timeout(ACTION_TIMEOUT, extension.invoke_action(action, params)).await {
+            Ok(answer) => answer.map_err(|error| action_failure(plugin_id, action, &error)),
+            Err(_) => Err(KernelError::timeout(format!(
+                "{plugin_id} did not answer `{action}` within {} seconds",
+                ACTION_TIMEOUT.as_secs()
+            ))),
+        }
     }
 
     /// Runs one typed standard resource route against the plugin that declares
@@ -1008,6 +1166,10 @@ impl PluginRegistry {
         self.store.erase_plugin_kv(plugin_id, false).await?;
         self.store.erase_plugin_index(plugin_id, true).await?;
         self.secrets.delete(&plugin_secret_slot(plugin_id)).await?;
+        // What the plugin was handed of any timeline describes data it no longer
+        // keeps, and the prefix it gave describes data it no longer has.
+        self.forget_cursors(None, Some(plugin_id)).await;
+        self.forget_plugin_prefixes(plugin_id);
         if let Some(directory) = self.store.plugin_data_dir(plugin_id) {
             match std::fs::remove_dir_all(&directory) {
                 Ok(()) => {}
@@ -1260,6 +1422,7 @@ fn apply_stimulus_answer(
     stimulus: &mut Stimulus,
     run: &HookRun,
     answer: anyhow::Result<OnStimulusOutput>,
+    drop_on_failure: bool,
 ) -> OnStimulusOutcome {
     match answer {
         Ok(OnStimulusOutput::Mutate { patch }) => {
@@ -1268,7 +1431,7 @@ fn apply_stimulus_answer(
         }
         Ok(OnStimulusOutput::Drop) => dropped(stimulus, run),
         Ok(OnStimulusOutput::Continue) => OnStimulusOutcome::Continue,
-        Err(error) => failed_hook(stimulus, run, &error),
+        Err(error) => failed_hook(stimulus, run, &error, drop_on_failure),
     }
 }
 
@@ -1286,10 +1449,22 @@ fn dropped(stimulus: &Stimulus, run: &HookRun) -> OnStimulusOutcome {
 }
 
 /// What a failing hook does: a critical one still drops a kind that may be
-/// dropped, so a privacy watcher that is down cannot leak what it protects.
-fn failed_hook(stimulus: &Stimulus, run: &HookRun, error: &anyhow::Error) -> OnStimulusOutcome {
-    if run.subscription.critical && stimulus.kind.can_drop() {
-        tracing::warn!(%error, plugin = %run.plugin_id, "a critical stimulus hook failed");
+/// dropped, so a privacy watcher that is down cannot leak what it protects. The
+/// `time.idle` the host raises on a timer goes for the same reason whichever
+/// hook failed.
+fn failed_hook(
+    stimulus: &Stimulus,
+    run: &HookRun,
+    error: &anyhow::Error,
+    drop_on_failure: bool,
+) -> OnStimulusOutcome {
+    if (run.subscription.critical || drop_on_failure) && stimulus.kind.can_drop() {
+        tracing::warn!(
+            %error,
+            plugin = %run.plugin_id,
+            kind = ?stimulus.kind,
+            "a stimulus hook failed, so a stimulus that may be withheld is"
+        );
         return OnStimulusOutcome::Drop;
     }
     tracing::warn!(
@@ -1470,6 +1645,43 @@ impl HostContext for KernelHostContext {
         })
     }
 
+    /// One compare and set over the plugin's own KV area, done by the store in
+    /// a single writer transaction, so two writers that compared against the
+    /// same value cannot both apply.
+    fn storage_compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<Value>,
+        new: Option<Value>,
+        data_class: DataClass,
+    ) -> BoxFuture<'_, anyhow::Result<bool>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            let expected = expected.as_ref().map(serde_json::to_string).transpose()?;
+            let new = new
+                .as_ref()
+                .map(|value| {
+                    Ok::<_, serde_json::Error>((
+                        data_class_name(data_class),
+                        serde_json::to_string(value)?,
+                    ))
+                })
+                .transpose()?;
+            let applied = self
+                .store
+                .kv_compare_and_set(
+                    &self.plugin_id,
+                    &key,
+                    expected.as_deref(),
+                    new.as_ref()
+                        .map(|(data_class, value)| (*data_class, value.as_str())),
+                    &now_iso8601(),
+                )
+                .await?;
+            Ok(applied)
+        })
+    }
+
     fn storage_list(&self, prefix: Option<&str>) -> BoxFuture<'_, anyhow::Result<Vec<String>>> {
         let prefix = prefix.map(str::to_owned);
         Box::pin(async move {
@@ -1494,12 +1706,17 @@ impl HostContext for KernelHostContext {
             };
             let call = LanguageCall {
                 slot: &slot,
-                companion_id: None,
+                // The companion the plugin named, so its own model overrides
+                // and its usage row apply; a plugin that names none is the
+                // host's own call.
+                companion_id: request.companion_id.as_ref(),
                 messages: request.messages,
                 tools: request.tools,
                 tool_choice: request.tool_choice,
+                output_schema: request.output_schema.clone(),
                 reasoning: request.reasoning,
                 max_tokens: request.max_tokens,
+                temperature: request.temperature,
                 priority: request.priority,
                 local_only: request.local_only,
                 cache_prefix_end: request.cache_prefix_end,
@@ -1675,6 +1892,7 @@ impl HostContext for KernelHostContext {
                         include_shared: query.include_shared,
                         data_class: None,
                         limit,
+                        offset: query.offset,
                     },
                 )
                 .await?;

@@ -6,6 +6,7 @@
 //! `PluginDescriptor.action_sets`.
 
 use ene_domain::id::{CompanionId, MessageId};
+use ene_domain::safety::Answerer;
 use ene_domain::types::Risk;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -313,6 +314,9 @@ pub struct ScheduleEntry {
     pub ttl_seconds: Option<u64>,
     pub enabled: bool,
     pub created_at: String,
+    /// The companion the schedule fires for; absent for a host-wide one.
+    #[serde(default)]
+    pub companion_id: Option<CompanionId>,
 }
 
 /// The response of `schedule.list`.
@@ -333,6 +337,9 @@ pub struct ScheduleSaveRequest {
     #[serde(default)]
     pub ttl_seconds: Option<u64>,
     pub enabled: bool,
+    /// The companion the schedule is for; absent keeps the stored binding.
+    #[serde(default)]
+    pub companion_id: Option<CompanionId>,
 }
 
 /// The request of `schedule.delete`.
@@ -351,6 +358,8 @@ pub enum AuditDecision {
     Suspended,
     /// The tool run itself failed.
     Failed,
+    /// It never ran because it was cancelled.
+    Cancelled,
 }
 
 /// One audit log entry as listed by `audit.list`.
@@ -369,6 +378,9 @@ pub struct AuditEntry {
     pub command: bool,
     #[serde(default)]
     pub duration_ms: Option<u64>,
+    /// Who answered the confirmation the call waited on, when it waited on one.
+    #[serde(default)]
+    pub answerer: Option<Answerer>,
 }
 
 /// The request of `audit.list`: newest first, paged.
@@ -629,9 +641,11 @@ mod tests {
             text: "It is standup time.".to_owned(),
             ttl_seconds: Some(3600),
             enabled: true,
+            companion_id: Some(CompanionId::from("ene")),
         };
         let value = serde_json::to_value(&save)?;
         assert_eq!(value["run_at"], json!("0 9 * * 1-5"));
+        assert_eq!(value["companion_id"], json!("ene"));
         assert_eq!(serde_json::from_value::<ScheduleSaveRequest>(value)?, save);
         let list = ScheduleListResponse {
             entries: vec![ScheduleEntry {
@@ -642,12 +656,23 @@ mod tests {
                 ttl_seconds: Some(3600),
                 enabled: true,
                 created_at: "2026-01-01T00:00:00Z".to_owned(),
+                companion_id: Some(CompanionId::from("ene")),
             }],
         };
-        assert_eq!(
-            serde_json::from_value::<ScheduleListResponse>(serde_json::to_value(&list)?)?,
-            list
-        );
+        let value = serde_json::to_value(&list)?;
+        assert_eq!(value["entries"][0]["companion_id"], json!("ene"));
+        assert_eq!(serde_json::from_value::<ScheduleListResponse>(value)?, list);
+        // A host-wide schedule declares no companion, and an older row without
+        // the field still deserializes as one.
+        let host_wide: ScheduleEntry = serde_json::from_value(json!({
+            "id": "s2",
+            "title": "backup",
+            "run_at": "0 3 * * *",
+            "text": "Back up now.",
+            "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z",
+        }))?;
+        assert_eq!(host_wide.companion_id, None);
         let delete = ScheduleDeleteRequest {
             id: "s1".to_owned(),
         };
@@ -674,16 +699,34 @@ mod tests {
                 risk: Risk::External,
                 command: false,
                 duration_ms: None,
+                answerer: Some(Answerer::User),
             }],
             next_cursor: None,
         };
         let value = serde_json::to_value(&response)?;
         assert_eq!(value["entries"][0]["decision"], json!("suspended"));
         assert_eq!(value["entries"][0]["risk"], json!("external"));
+        assert_eq!(value["entries"][0]["answerer"], json!("user"));
         assert_eq!(
             serde_json::from_value::<AuditListResponse>(value)?,
             response
         );
+
+        // A call that never ran because it was cancelled says so, and an entry
+        // written before the answerer existed still reads.
+        assert_eq!(
+            serde_json::to_value(AuditDecision::Cancelled)?,
+            json!("cancelled")
+        );
+        let old: AuditEntry = serde_json::from_value(json!({
+            "id": "a2",
+            "created_at": "2026-01-01T00:00:00Z",
+            "tool_name": "workspace.write",
+            "target": "core",
+            "decision": "allowed",
+            "risk": "mutating",
+        }))?;
+        assert_eq!(old.answerer, None);
         Ok(())
     }
 }

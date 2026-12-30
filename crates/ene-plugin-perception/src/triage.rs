@@ -85,6 +85,7 @@ pub async fn run_triage(
 /// tools, and the JSON schema of the expected answer.
 fn build_request(stimulus: &Stimulus, text: &str) -> LanguageRequest {
     LanguageRequest {
+        companion_id: None,
         model: TRIAGE_SLOT.to_owned(),
         messages: vec![Message::system(SYSTEM_PROMPT), Message::user(text)],
         tools: Vec::new(),

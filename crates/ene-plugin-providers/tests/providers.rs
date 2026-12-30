@@ -78,6 +78,7 @@ fn language_request(text: &str) -> LanguageRequest {
         priority: default_model_priority(),
         local_only: false,
         cache_prefix_end: None,
+        companion_id: None,
     }
 }
 
@@ -903,6 +904,7 @@ async fn anthropic_places_cache_control_at_cache_prefix_end() -> anyhow::Result<
         priority: default_model_priority(),
         local_only: false,
         cache_prefix_end: Some(2),
+        companion_id: None,
     };
     provider.language(&conn, request, None).await?;
     let sent = captured.lock().unwrap().pop().expect("request captured");

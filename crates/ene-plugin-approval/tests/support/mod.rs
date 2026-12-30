@@ -137,6 +137,16 @@ impl MockHost {
 }
 
 impl HostContext for MockHost {
+    fn storage_compare_and_set(
+        &self,
+        _key: &str,
+        _expected: Option<Value>,
+        _new: Option<Value>,
+        _data_class: DataClass,
+    ) -> BoxFuture<'_, anyhow::Result<bool>> {
+        Box::pin(async { Err(anyhow::anyhow!("this plugin compares and sets nothing yet")) })
+    }
+
     fn storage_get(&self, key: &str) -> BoxFuture<'_, anyhow::Result<Option<Value>>> {
         let found = Self::lock(&self.storage).get(key).cloned();
         Box::pin(async move { Ok(found) })
@@ -245,6 +255,8 @@ pub(crate) fn call_in(session: &WorkSessionId, tool: &str, arguments: Value) -> 
 /// One approval context of one work session.
 pub(crate) fn context_of(session: WorkSessionId, origin: WorkOrigin) -> ToolApprovalContext {
     ToolApprovalContext {
+        work_folders: Vec::new(),
+        tool: None,
         work_session_id: session,
         goal: "tidy the report folder".to_owned(),
         origin,

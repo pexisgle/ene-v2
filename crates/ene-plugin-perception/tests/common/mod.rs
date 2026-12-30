@@ -64,6 +64,16 @@ impl StubContext {
 }
 
 impl HostContext for StubContext {
+    fn storage_compare_and_set(
+        &self,
+        _key: &str,
+        _expected: Option<Value>,
+        _new: Option<Value>,
+        _data_class: DataClass,
+    ) -> BoxFuture<'_, anyhow::Result<bool>> {
+        Box::pin(async { Err(anyhow::anyhow!("this plugin compares and sets nothing yet")) })
+    }
+
     fn storage_get(&self, _key: &str) -> BoxFuture<'_, anyhow::Result<Option<Value>>> {
         Box::pin(async { Err(anyhow::anyhow!("stub")) })
     }
@@ -144,6 +154,7 @@ pub(crate) fn language_response(text: &str) -> LanguageResponse {
 /// One stimulus of `kind` carrying `text`, with one blob attached.
 pub(crate) fn stimulus(kind: StimulusKind, text: &str) -> Stimulus {
     Stimulus {
+        expires_at: None,
         id: "stim-1".to_owned(),
         kind,
         urgency: Urgency::Queue,

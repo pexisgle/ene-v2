@@ -39,7 +39,7 @@ use ene_domain::{
 };
 use ene_plugin_abi::{
     hooks::{AfterToolInput, ToolCallOutput, ToolOutcome},
-    host::LanguageDeltaSink,
+    host::{LanguageDeltaSink, PluginToolCall},
     model::{
         AssistantContent, AssistantMessage, FinishReason, LanguageDelta, Message, ToolCall,
         ToolChoice, ToolResult, ToolResultContent, UserContent, blob_reference,
@@ -52,6 +52,7 @@ use ene_store::{
         NewTurn, NewTurnStep, TurnEnding, TurnMessage, TurnRecord, TurnStepKind, TurnStepRecord,
     },
 };
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -63,13 +64,14 @@ use std::{
     },
 };
 use tokio_util::sync::CancellationToken;
-
 /// How many messages of the timeline one turn is shown at most.
 const HISTORY_MESSAGES: u32 = 200;
 /// How many tool round trips a turn may take before it must answer.
 const MAX_TOOL_ROUNDS: u32 = 8;
 /// The built-in past-conversation search the head always keeps.
 const SESSION_SEARCH: &str = "session_search";
+/// The built-in quiet deadline the head always keeps.
+const QUIET: &str = "quiet";
 /// The plugin id the loop's own notes are labelled with.
 const KERNEL_NOTES: &str = "ene.kernel";
 
@@ -92,6 +94,9 @@ pub(crate) struct TurnPlan {
     pub cause_kind: String,
     /// The heading the answer is shown under, when the cause has one.
     pub cause_label: Option<String>,
+    /// This turn shows a gesture and no words, as a stimulus a hook marked
+    /// `gesture_only` asks for.
+    pub gesture_only: bool,
     /// What the loop kept for this turn, added as one more `dynamic_tail`.
     pub notes: Vec<String>,
     /// This turn retries news the person already saw fail.
@@ -197,6 +202,9 @@ struct TurnContext<'a> {
     prepared: &'a PreparedTurn,
     state: &'a Arc<Mutex<StreamState>>,
     turn_id: &'a TurnId,
+    /// Whether this turn answers the person's own words. It is read before the
+    /// turn takes those words, which is why it travels on its own.
+    answering: bool,
     /// The token that stops this turn.
     cancel: &'a CancellationToken,
 }
@@ -216,6 +224,9 @@ pub(crate) async fn run_turn(
     cancel: CancellationToken,
 ) -> TurnEnd {
     let said = plan.said.take();
+    // Whether the person is the one being answered, read before their words
+    // leave the plan: a tool that acts for them must know.
+    let answering = said.is_some();
     let input = input_message(&plan.text, &plan.blob_ids);
     // A turn that could not be recorded has no place in the history, so it
     // fails like any other error instead of going on unrecorded.
@@ -244,6 +255,7 @@ pub(crate) async fn run_turn(
         prepared: &prepared,
         state: &state,
         turn_id: &turn_id,
+        answering,
         cancel: &cancel,
     };
     let (mut messages, sink) = open_stream(&inner, &context);
@@ -447,8 +459,21 @@ async fn prepare(
         work_session_id: None,
         user_text: said.is_some().then(|| plan.text.clone()),
         recent_summary: summary.clone(),
+        // What woke the companion when it was not the person, for recall only:
+        // a stimulus that only reaches a local model is not news to keep.
+        stimulus_text: (said.is_none() && !plan.local_only).then(|| plan.text.clone()),
+        // The head acts on nothing but the conversation itself.
+        context_scopes: Vec::new(),
     };
     let (static_prefixes, mut dynamic_tails) = inner.plugins.run_before_turn(&input, cancel).await;
+    if plan.gesture_only {
+        // Only a gesture will be shown, so the model is told before it answers
+        // rather than after its words were thrown away.
+        dynamic_tails.push((
+            PluginId::from(KERNEL_NOTES),
+            "（今回は言葉を出さず、仕草だけで応えます）".to_owned(),
+        ));
+    }
     if !plan.notes.is_empty() {
         // What the loop kept for this turn is neither the person's words nor a
         // plugin's, so it carries its own label.
@@ -472,10 +497,10 @@ async fn prepare(
     }))
 }
 
-/// The tools the head keeps: the built-in search and the approved pinned ones,
-/// with the plugin that owns each pinned one.
+/// The tools the head keeps: the built-in search and quiet deadline, and the
+/// approved pinned ones, with the plugin that owns each pinned one.
 fn head_tools(inner: &Arc<KernelInner>) -> (Vec<ToolDef>, BTreeMap<String, PluginId>) {
-    let mut tools = vec![session_search_tool()];
+    let mut tools = vec![session_search_tool(), quiet_tool()];
     let mut owners = BTreeMap::new();
     for (plugin_id, tool) in inner.plugins.head_pinned_tools() {
         owners.insert(tool.name.clone(), plugin_id);
@@ -501,6 +526,38 @@ fn session_search_tool() -> ToolDef {
         exposure: ToolExposure::HeadPinned,
         risk: Risk::ReadOnly,
         annotations: Some(Risk::ReadOnly.default_annotations()),
+        command: false,
+        external_io: false,
+        timeout_ms: Some(3_000),
+        subjects: Vec::new(),
+        immediate: true,
+    }
+}
+
+/// The deadline a companion stays quiet until, read from the person's words.
+fn quiet_tool() -> ToolDef {
+    ToolDef {
+        name: QUIET.to_owned(),
+        title: LocalizedText::Plain("静かにしておく期限".to_owned()),
+        description: "利用者が「静かにして」「しばらく話しかけないで」など、自分から声をかけられるのを止めてほしいと言ったときに使います。期限までは、見守りや時間経過からの声かけを止めます。期限を言われなければ 2 時間にします。"
+            .to_owned(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "until": {
+                    "type": "string",
+                    "description": "静かにしておく期限。RFC 3339（例: 2026-01-02T21:00:00+09:00）か、ホストのタイムゾーンでの日時（例: 2026-01-02T21:00）"
+                },
+                "cancel": {
+                    "type": "boolean",
+                    "description": "true なら、静かにしておく期限を取り消す"
+                }
+            },
+            "required": []
+        }),
+        exposure: ToolExposure::HeadPinned,
+        risk: Risk::Mutating,
+        annotations: Some(Risk::Mutating.default_annotations()),
         command: false,
         external_io: false,
         timeout_ms: Some(3_000),
@@ -551,6 +608,9 @@ struct TurnSink {
     state: Arc<Mutex<StreamState>>,
     turn_id: TurnId,
     audio_output: bool,
+    /// Only a gesture is shown: the text the model writes goes nowhere, while
+    /// the expressions it asks for still reach the presence.
+    gesture_only: bool,
     seen_text: AtomicBool,
     /// Whether the person has been shown anything yet, so the phase is told
     /// once and before the frame that shows it.
@@ -572,16 +632,19 @@ impl LanguageDeltaSink for TurnSink {
 
 impl TurnSink {
     fn publish(&self, chunk: ParsedChunk) {
+        // Nothing is read aloud in a turn that only shows a gesture, so its
+        // expressions travel on the Control WS whatever the presence can play.
+        let speaks = self.audio_output && !self.gesture_only;
         // Something is about to be shown, so the turn is talking rather than
         // thinking: the phase frame goes first.
-        let shows =
-            !chunk.display.is_empty() || (!chunk.expressions.is_empty() && !self.audio_output);
+        let shows = (!chunk.display.is_empty() && !self.gesture_only)
+            || (!chunk.expressions.is_empty() && !speaks);
         if shows && !self.speaking.swap(true, Ordering::SeqCst) {
             let turn_id = self.turn_id.clone();
             self.inner
                 .with_state(|state| state.set_turn_phase(&turn_id, TurnPhase::Speaking));
         }
-        if !chunk.display.is_empty() {
+        if !chunk.display.is_empty() && !self.gesture_only {
             {
                 let mut state = self.state.lock();
                 state.display.push_str(&chunk.display);
@@ -592,7 +655,7 @@ impl TurnSink {
             self.inner
                 .with_state(|state| state.turn_text(&turn_id, &text));
         }
-        if !chunk.expressions.is_empty() && !self.audio_output {
+        if !chunk.expressions.is_empty() && !speaks {
             let turn_id = self.turn_id.clone();
             let expressions = chunk.expressions;
             self.inner
@@ -635,6 +698,7 @@ fn open_stream(
         state: context.state.clone(),
         turn_id: context.turn_id.clone(),
         audio_output: prepared.audio_output,
+        gesture_only: plan.gesture_only,
         seen_text: AtomicBool::new(false),
         speaking: AtomicBool::new(false),
     });
@@ -679,8 +743,10 @@ async fn stream_reply(
                     } else {
                         ToolChoice::Auto
                     },
+                    output_schema: None,
                     reasoning: None,
                     max_tokens: None,
+                    temperature: None,
                     priority: ModelPriority::Interactive,
                     local_only,
                     cache_prefix_end,
@@ -866,15 +932,29 @@ async fn run_tool(
         call.function.arguments_value(),
         scope,
     );
-    let refused = owner.is_none() && name != SESSION_SEARCH;
+    let refused = owner.is_none() && name != SESSION_SEARCH && name != QUIET;
+    // Whether this turn answers the person's own words, which is what tells a
+    // tool whether it acts for them.
+    let asked_by_person = context.answering;
+    // The definition the head was shown, so the audit of the run reads the call
+    // that ran against the tool the model picked.
+    let tool = context
+        .prepared
+        .tools
+        .iter()
+        .find(|tool| tool.name == name)
+        .cloned();
     let outcome = match &owner {
         Some(_) => match inner
             .plugins
             .call_tool(
-                name,
-                call.function.arguments_value(),
-                Some(frozen.scope().clone()),
-                Some(context.plan.companion_id.clone()),
+                PluginToolCall {
+                    name: name.to_owned(),
+                    arguments: call.function.arguments_value(),
+                    scope: Some(frozen.scope().clone()),
+                    companion_id: Some(context.plan.companion_id.clone()),
+                    asked_by_person,
+                },
                 cancel,
             )
             .await
@@ -882,11 +962,13 @@ async fn run_tool(
             Ok((_, output)) => output,
             Err(error) => failed(&error),
         },
-        None if name == SESSION_SEARCH => core_call(inner, context, call).await,
+        None if name == SESSION_SEARCH || name == QUIET => core_call(inner, context, call).await,
         None => failed(&KernelError::not_found(format!(
             "`{name}` is not a tool the head may call"
         ))),
     };
+    // The audit outlives the turn: a stop that lands now must not lose the
+    // entry of a call that already ran, so the hook is handed its own token.
     inner
         .plugins
         .run_after_tool(
@@ -894,6 +976,8 @@ async fn run_tool(
                 call: frozen,
                 outcome: if refused {
                     ToolOutcome::Denied
+                } else if outcome.is_error && cancel.is_cancelled() {
+                    ToolOutcome::Cancelled
                 } else if outcome.is_error {
                     ToolOutcome::Failed
                 } else {
@@ -901,8 +985,10 @@ async fn run_tool(
                 },
                 duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 summary: Some(outcome.text.chars().take(200).collect()),
+                tool,
+                answer: None,
             },
-            cancel,
+            &CancellationToken::new(),
         )
         .await;
     outcome
@@ -914,7 +1000,11 @@ async fn core_call(
     context: &TurnContext<'_>,
     call: &ToolCall,
 ) -> ToolCallOutput {
-    let output = session_search(inner, context.plan, &call.function.arguments_value()).await;
+    let arguments = call.function.arguments_value();
+    let output = match call.function.name.as_str() {
+        QUIET => quiet(inner, context, &arguments).await,
+        _ => session_search(inner, context.plan, &arguments).await,
+    };
     match output {
         Ok(text) => ToolCallOutput {
             text,
@@ -961,6 +1051,42 @@ async fn session_search(
         .map(|hit| format!("{} {}: {}", hit.created_at, hit.speaker_name, hit.text))
         .collect::<Vec<_>>()
         .join("\n"))
+}
+
+/// Sets or clears how long this companion stays quiet.
+///
+/// Only a turn that answers the person's own words may do this: a schedule or an
+/// observation must never decide on its own that the proactive side stops.
+async fn quiet(
+    inner: &Arc<KernelInner>,
+    context: &TurnContext<'_>,
+    arguments: &Value,
+) -> KernelResult<String> {
+    let plan = context.plan;
+    if !context.answering {
+        return Err(KernelError::forbidden(
+            "静かにする期限は、利用者本人の発言に答えるターンでだけ決められます。",
+        ));
+    }
+    let now = Timestamp::now();
+    if arguments
+        .get("cancel")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        crate::quiet::set(&inner.store, &plan.companion_id, None).await?;
+        return Ok("静かにしておく期限を取り消しました。".to_owned());
+    }
+    let timezone = settings::load(&inner.store).await?.timezone;
+    let until = match arguments.get("until").and_then(Value::as_str) {
+        Some(until) => crate::quiet::deadline(until, &timezone, now)?,
+        None => crate::quiet::default_deadline(now),
+    };
+    crate::quiet::set(&inner.store, &plan.companion_id, Some(until)).await?;
+    Ok(format!(
+        "{} までは静かにしています。",
+        crate::quiet::show_in(&timezone, until)
+    ))
 }
 
 /// Ends one turn: the text it showed, its record and its reply, in one place.

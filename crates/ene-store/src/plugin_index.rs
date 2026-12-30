@@ -121,6 +121,10 @@ pub struct PluginIndexQuery {
     pub data_class: Option<String>,
     /// How many hits to return, clamped to 1..=250; 0 reads as 1.
     pub limit: u32,
+    /// How many documents of a plain listing to skip. It is honoured when the
+    /// query has neither text nor embedding, so paging through unchanged
+    /// documents never repeats or skips one; a search ranks from the start.
+    pub offset: u32,
 }
 
 impl PluginIndexQuery {
@@ -442,7 +446,8 @@ impl CoreStore {
     }
 
     /// List mode: no search side ran, so the documents the filters allow come
-    /// straight from `plugin_index`, newest first, each scoring 1.0.
+    /// straight from `plugin_index`, newest first and then by id, each scoring
+    /// 1.0. `offset` skips the documents a previous page already showed.
     async fn list_plugin_index(
         &self,
         plugin_id: &PluginId,
@@ -454,6 +459,7 @@ impl CoreStore {
         let include_shared = query.include_shared;
         let data_class = query.data_class.clone();
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::from(query.offset);
         self.read(move |connection| {
             let mut statement = connection.prepare(LIST_SEARCH)?;
             let hits = statement
@@ -463,7 +469,8 @@ impl CoreStore {
                         companion,
                         include_shared,
                         data_class,
-                        limit
+                        limit,
+                        offset
                     ],
                     hit_from_row,
                 )?
@@ -521,7 +528,8 @@ const TEXT_SEARCH: &str = "SELECT i.id
     LIMIT ?6";
 
 /// List mode: every document of one plugin the companion, `include_shared`
-/// and data class filters allow, newest first.
+/// and data class filters allow, newest first and then by id, skipping the
+/// `offset` documents a previous page already showed.
 const LIST_SEARCH: &str = "SELECT id, companion_id, data_class, text, metadata_json,
         embedding_space_id, updated_at
     FROM plugin_index
@@ -529,7 +537,7 @@ const LIST_SEARCH: &str = "SELECT id, companion_id, data_class, text, metadata_j
       AND (?2 IS NULL OR companion_id = ?2 OR (?3 AND companion_id IS NULL))
       AND (?4 IS NULL OR data_class = ?4)
     ORDER BY updated_at DESC, id ASC
-    LIMIT ?5";
+    LIMIT ?5 OFFSET ?6";
 
 /// The search rows of every plugin, and of one plugin, for an erasure.
 const FTS_OF_EVERY_CONVERSATION: &str = "DELETE FROM plugin_index_fts WHERE EXISTS (
@@ -1216,6 +1224,18 @@ mod tests {
             hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
             ["c", "a"]
         );
+
+        // Paging by offset walks that same order, so a page that reads the
+        // unchanged documents again neither repeats nor skips one.
+        let mut page = PluginIndexQuery::new(2);
+        page.offset = 2;
+        assert_eq!(ids_of(&store, &page).await, strings(&["b"]));
+        page.offset = 3;
+        assert_eq!(ids_of(&store, &page).await, Vec::<String>::new());
+        // A search ranks from the start, so the offset is only a listing's.
+        let mut searching = PluginIndexQuery::full_text("最も新しい", 10);
+        searching.offset = 1;
+        assert_eq!(ids_of(&store, &searching).await, strings(&["c"]));
         Ok(())
     }
 

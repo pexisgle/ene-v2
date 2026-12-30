@@ -274,6 +274,7 @@ async fn http_json_and_blob_bodies_round_trip() {
                 watch_ids: Vec::new(),
                 blob_ids: Vec::new(),
                 local_only: false,
+                app: Some("Code".to_owned()),
             },
         })
         .await
@@ -980,6 +981,7 @@ async fn control_reply_frames_correlate_by_id_and_carry_ok_and_error() {
                 watch_ids: Vec::new(),
                 blob_ids: Vec::new(),
                 local_only: false,
+                app: None,
             }),
             Some("msg_1".to_owned()),
         )

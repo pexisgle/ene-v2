@@ -429,6 +429,7 @@ pub(crate) async fn search_memories(
         None => (None, None),
     };
     let query = IndexQuery {
+        offset: 0,
         companion_id: Some(companion.clone()),
         include_shared: true,
         text,

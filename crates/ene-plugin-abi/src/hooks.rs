@@ -5,9 +5,10 @@
 
 use ene_domain::id::{BlobId, CompanionId, MessageId, WorkSessionId};
 use ene_domain::safety::{
-    Answerer, FrozenCall, InteractionChoice, Stimulus, StimulusPatch, ToolApprovalContext,
+    Answerer, ApprovalAnswer, FrozenCall, InteractionChoice, Stimulus, StimulusPatch,
+    ToolApprovalContext,
 };
-use ene_domain::types::{LocalizedText, SpeakerKind};
+use ene_domain::types::{LocalizedText, SpeakerKind, ToolDef};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +41,14 @@ pub struct BeforeTurnInput {
     pub user_text: Option<String>,
     #[serde(default)]
     pub recent_summary: Option<String>,
+    /// What woke the companion, when it was not the person: a schedule, an
+    /// observation, a work run. Recall reads it; it is never the person's words.
+    #[serde(default)]
+    pub stimulus_text: Option<String>,
+    /// The workspace paths and node ids this work session acts on, so a
+    /// contribution can be about what the session is working with.
+    #[serde(default)]
+    pub context_scopes: Vec<String>,
 }
 
 /// The only two slots a `before_turn` hook may write into. Contributions are
@@ -101,6 +110,14 @@ pub struct AfterToolInput {
     pub duration_ms: u64,
     #[serde(default)]
     pub summary: Option<String>,
+    /// The definition of the tool that ran, as the head was shown it; `None`
+    /// when the caller does not know it.
+    #[serde(default)]
+    pub tool: Option<ToolDef>,
+    /// Who answered the confirmation this call waited on, when it waited on
+    /// one, so a hook can save the permission the person gave.
+    #[serde(default)]
+    pub answer: Option<ApprovalAnswer>,
 }
 
 /// One message of the raw log fragment an `on_compact` hook receives.
@@ -233,6 +250,8 @@ mod tests {
             outcome: ToolOutcome::Denied,
             duration_ms: 3,
             summary: None,
+            tool: None,
+            answer: None,
         };
         let value = serde_json::to_value(&input)?;
         assert_eq!(value["outcome"], json!("denied"));
@@ -295,10 +314,28 @@ mod tests {
             work_session_id: None,
             user_text: Some("hello".to_owned()),
             recent_summary: None,
+            stimulus_text: None,
+            context_scopes: Vec::new(),
         };
         let value = serde_json::to_value(&input)?;
         assert_eq!(value["is_work_session"], json!(false));
         assert_eq!(serde_json::from_value::<BeforeTurnInput>(value)?, input);
+
+        // A turn a stimulus woke says what woke it, and what the session acts
+        // on, without either being the person's words.
+        let woken = BeforeTurnInput {
+            companion_id: CompanionId::from("ene"),
+            is_work_session: true,
+            work_session_id: Some(WorkSessionId::new_uuid()),
+            user_text: None,
+            recent_summary: None,
+            stimulus_text: Some("予定の時間です".to_owned()),
+            context_scopes: vec!["/v/dev/ene-v2".to_owned(), "node_home".to_owned()],
+        };
+        let value = serde_json::to_value(&woken)?;
+        assert_eq!(value["stimulus_text"], json!("予定の時間です"));
+        assert_eq!(value["context_scopes"][1], json!("node_home"));
+        assert_eq!(serde_json::from_value::<BeforeTurnInput>(value)?, woken);
 
         let contribution = PromptContribution {
             static_prefix: Some("prefix".to_owned()),

@@ -178,6 +178,15 @@ pub enum LocalizedText {
 }
 
 impl LocalizedText {
+    /// One text in Japanese and English, the two locales the settings screens
+    /// render.
+    pub fn ja_en(ja: impl Into<String>, en: impl Into<String>) -> Self {
+        Self::ByLocale(BTreeMap::from([
+            ("ja".to_owned(), ja.into()),
+            ("en".to_owned(), en.into()),
+        ]))
+    }
+
     /// The text for `locale`: the exact locale, then its primary language
     /// subtag (`ja-JP` -> `ja`), then `"en"`, then `"ja"`, then the first
     /// entry, then `""`.
@@ -514,10 +523,7 @@ mod tests {
 
     #[test]
     fn localized_text_resolves_in_order() {
-        let text = LocalizedText::ByLocale(BTreeMap::from([
-            ("ja".to_owned(), "確認モード".to_owned()),
-            ("en".to_owned(), "Approval mode".to_owned()),
-        ]));
+        let text = LocalizedText::ja_en("確認モード", "Approval mode");
         assert_eq!(text.resolve("ja"), "確認モード");
         assert_eq!(text.resolve("ja-JP"), "確認モード");
         assert_eq!(text.resolve("en-US"), "Approval mode");

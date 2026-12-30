@@ -21,9 +21,11 @@ mod compact;
 mod dialogue;
 pub mod error;
 mod history;
+mod idle;
 pub mod models;
 pub mod plugins;
 pub mod prompt;
+mod quiet;
 mod resident;
 pub mod settings;
 pub mod state;
@@ -72,7 +74,10 @@ use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -96,6 +101,12 @@ const EVIDENCE_PAGE: u32 = 200;
 /// no presence is holding the companion: the host's own notice.
 const HOST_CLIENT: &str = "host";
 
+/// The stimulus metadata a hook sets to ask for a gesture with no words.
+pub(crate) const GESTURE_ONLY: &str = "gesture_only";
+
+/// The stimulus metadata a scheduler sets on the news it raises on its own.
+const PROACTIVE: &str = "proactive";
+
 /// The one directory inside a plugin's own folder that belongs to the person's
 /// settings rather than to conversation data.
 const SETTINGS_DIR: &str = "settings";
@@ -112,7 +123,11 @@ pub(crate) struct KernelInner {
     /// The host's blob store, when it has one: the turn that names a blob keeps
     /// it alive until no history still replays it.
     blobs: Option<Arc<dyn BlobKeeper>>,
+    /// The companions whose summary is being written.
     compacting: Mutex<BTreeSet<CompanionId>>,
+    /// The companions whose plugins are folding their backlog, which may take
+    /// minutes and holds up no later summary.
+    folding: Mutex<BTreeSet<CompanionId>>,
     /// Counts every erase of conversation data, so a summary computed before one
     /// is thrown away instead of describing a history that no longer exists, and
     /// a plugin's background hook can discard a write that is about to be stale.
@@ -124,6 +139,9 @@ pub(crate) struct KernelInner {
     /// Held while the kept blobs are recomputed, so the last write is always the
     /// one that read the newest rows.
     keeping: tokio::sync::Mutex<()>,
+    /// How long one companion may hear nothing before it is offered an idle
+    /// moment, in milliseconds ([`idle`]).
+    idle_period_ms: AtomicU64,
 }
 
 impl KernelInner {
@@ -141,9 +159,28 @@ impl KernelInner {
         self.compacting.lock().remove(companion_id);
     }
 
+    fn claim_folding(&self, companion_id: &CompanionId) -> bool {
+        self.folding.lock().insert(companion_id.clone())
+    }
+
+    fn release_folding(&self, companion_id: &CompanionId) {
+        self.folding.lock().remove(companion_id);
+    }
+
     /// The generation of the conversation data: every erase moves it on.
     pub(crate) fn erase_generation(&self) -> u64 {
         self.erase_generation.get()
+    }
+
+    /// How long one companion may hear nothing before it is offered an idle
+    /// moment.
+    pub(crate) fn idle_period(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.idle_period_ms.load(Ordering::Relaxed).max(1))
+    }
+
+    /// Whether the companion is being kept quiet right now.
+    pub(crate) async fn is_quiet(&self, companion_id: &CompanionId) -> bool {
+        quiet::is_quiet(&self.store, companion_id).await
     }
 
     /// Records that conversation data was erased, so work computed over the old
@@ -296,9 +333,11 @@ impl Kernel {
             loops: Mutex::new(BTreeMap::new()),
             blobs,
             compacting: Mutex::new(BTreeSet::new()),
+            folding: Mutex::new(BTreeSet::new()),
             erase_generation: erasures,
             accepting: tokio::sync::Mutex::new(()),
             keeping: tokio::sync::Mutex::new(()),
+            idle_period_ms: AtomicU64::new(idle::PERIOD.as_secs().saturating_mul(1_000)),
         });
         // Nothing else sets it, so the handle takes the kernel exactly once.
         stimuli.attach(&inner);
@@ -311,6 +350,14 @@ impl Kernel {
     /// The four-modality router, for the host app to reach directly.
     pub fn router(&self) -> Arc<ModelRouter> {
         self.inner.router.clone()
+    }
+
+    /// Changes how long a companion may hear nothing before it is offered an
+    /// idle moment, in place of the default of twenty minutes. A test uses it to
+    /// watch the wait without sleeping for twenty minutes.
+    pub fn set_idle_period(&self, period: std::time::Duration) {
+        let millis = u64::try_from(period.as_millis()).unwrap_or(u64::MAX).max(1);
+        self.inner.idle_period_ms.store(millis, Ordering::Relaxed);
     }
 
     /// Registers one plugin. A bundled plugin starts with its `head_pinned`
@@ -610,6 +657,15 @@ impl Kernel {
             .store
             .delete_companion(companion_id, delete_shared_messages, &now_iso8601())
             .await?;
+        // What a plugin was handed of this timeline, and the prefix it last gave
+        // it, describe a companion that is gone.
+        self.inner
+            .plugins
+            .forget_cursors(Some(companion_id), None)
+            .await;
+        self.inner
+            .plugins
+            .forget_companion_prefixes(Some(companion_id));
         refresh_blobs(&self.inner, companion_id).await;
         self.inner
             .with_state(|state| state.delete_companion(companion_id));
@@ -872,6 +928,11 @@ impl Kernel {
         {
             return Err(KernelError::not_found(format!("companion {missing}")));
         }
+        // The attention hooks read the companion a stimulus is for: its own
+        // frequency, limits and unanswered count hang off that field, and what
+        // the person says resets the count of the companion that answers it. The
+        // choice is fixed here, before any hook sees the stimulus.
+        stimulus.target_companion_id = targets.first().cloned();
         let person = stimulus.kind == StimulusKind::UserText;
         // What the person says is numbered after the reply it cut off, so every
         // loop settles its turn before the words are saved and then waits for
@@ -906,6 +967,16 @@ impl Kernel {
             None
         };
         drop(accepting);
+        // The person asked for silence: what the host raises on its own is
+        // dropped before any hook hears it, or kept for a later turn.
+        if !person {
+            let Some(target) = targets.first() else {
+                return Ok(false);
+            };
+            if !self.apply_quiet(target, &mut stimulus).await {
+                return Ok(false);
+            }
+        }
         let takes_words = !yielded.is_empty();
         let cancel = CancellationToken::new();
         if self
@@ -938,9 +1009,20 @@ impl Kernel {
             }
             return Ok(takes_words);
         }
+        self.offer_news(client_id, &stimulus, targets).await
+    }
+
+    /// The same, for a stimulus that is not the person's own words: offered to
+    /// the loop when it must not wait, and written into the inbox when it may.
+    async fn offer_news(
+        &self,
+        client_id: &ClientId,
+        stimulus: &Stimulus,
+        targets: Vec<CompanionId>,
+    ) -> KernelResult<bool> {
         let record = StimulusRecord {
             client_id,
-            stimulus: &stimulus,
+            stimulus,
             said: None,
         };
         let plans: Vec<TurnPlan> = targets
@@ -954,7 +1036,7 @@ impl Kernel {
         for plan in plans {
             let companion_id = plan.companion_id.clone();
             if stimulus.urgency == Urgency::Queue {
-                self.enqueue_stimulus(&companion_id, &stimulus).await?;
+                self.enqueue_stimulus(&companion_id, stimulus).await?;
                 if self.send_order(&companion_id, Order::Inbox) {
                     taken = true;
                 }
@@ -984,6 +1066,40 @@ impl Kernel {
         self.inner.plugins.declares_stimulus_sources(plugin_id)
     }
 
+    /// Holds back what the person asked not to hear, and answers whether the
+    /// stimulus may still go on to the hooks.
+    ///
+    /// A quiet window only holds back the noise the host makes on its own: a
+    /// proactive schedule becomes a background note for the next turn instead of
+    /// waking one, and an observation, a device event or an idle moment is
+    /// dropped before any hook hears it. The person's own words, their touches,
+    /// their own schedules and the reports of work they asked for all still
+    /// arrive ([core-concepts](docs/design/core-concepts.md) 3).
+    async fn apply_quiet(&self, companion_id: &CompanionId, stimulus: &mut Stimulus) -> bool {
+        if !self.inner.is_quiet(companion_id).await {
+            return true;
+        }
+        match stimulus.kind {
+            StimulusKind::PresenceObservation
+            | StimulusKind::NodeEvent
+            | StimulusKind::TimeIdle => {
+                tracing::info!(
+                    companion = %companion_id,
+                    kind = ?stimulus.kind,
+                    "a stimulus was dropped because the person asked for quiet"
+                );
+                false
+            }
+            // A schedule the companion set for itself is news, not a reason to
+            // talk over the silence: the next turn carries it instead.
+            StimulusKind::ScheduleDue if is_proactive(stimulus) => {
+                stimulus.urgency = Urgency::Background;
+                true
+            }
+            _ => true,
+        }
+    }
+
     /// Accepts one stimulus a plugin raised: the `on_stimulus` chain hears it
     /// first, then the one companion it is for takes it.
     ///
@@ -1000,6 +1116,22 @@ impl Kernel {
         mut stimulus: Stimulus,
     ) -> KernelResult<()> {
         state::check_urgency(&stimulus)?;
+        let target = self.stimulus_target(&stimulus)?;
+        // The hooks read the companion the stimulus is for, so the one chosen is
+        // written on it before the chain runs.
+        stimulus.target_companion_id = Some(target.clone());
+        // The person asked for silence: noise the host raises on its own is
+        // dropped before any hook hears it, and the companion's own proactive
+        // schedule is kept as a background note for the next turn instead of
+        // waking one now.
+        if !self.apply_quiet(&target, &mut stimulus).await {
+            tracing::info!(
+                plugin = %plugin_id,
+                kind = ?stimulus.kind,
+                "a plugin's stimulus was dropped because the person asked for quiet"
+            );
+            return Ok(());
+        }
         let cancel = CancellationToken::new();
         if self
             .inner
@@ -1015,7 +1147,6 @@ impl Kernel {
             );
             return Ok(());
         }
-        let target = self.stimulus_target(&stimulus)?;
         // The erasure slot is held while the stimulus is handed over, so nothing
         // lands in a conversation that is being erased or deleted. A plugin that
         // raises one from a hook such an erasure is running would wait for a loop
@@ -1098,6 +1229,9 @@ impl Kernel {
 
     /// Writes one queued stimulus into the inbox its loop reads, before the
     /// loop is nudged, and keeps the blobs it names alive while it waits.
+    ///
+    /// A stimulus that names an expiry keeps it as the row's own deadline, so a
+    /// queued one that waited past it is dropped instead of answered late.
     async fn enqueue_stimulus(
         &self,
         companion_id: &CompanionId,
@@ -1113,7 +1247,7 @@ impl Kernel {
                     companion_id: companion_id.clone(),
                     kind: "stimulus".to_owned(),
                     payload_json: payload,
-                    ttl_at: None,
+                    ttl_at: stimulus.expires_at.clone(),
                 },
                 &now_iso8601(),
             )
@@ -1244,6 +1378,10 @@ impl Kernel {
                 }
             }
         }
+        // What each plugin had been handed of this history is gone with it, and
+        // so is the prefix it built from it.
+        self.inner.plugins.forget_cursors(companion_id, None).await;
+        self.inner.plugins.forget_companion_prefixes(companion_id);
         let plugins = self
             .inner
             .plugins
@@ -1486,6 +1624,30 @@ impl Kernel {
     }
 }
 
+/// What one stimulus asks for: a gesture with no words, or an ordinary turn.
+///
+/// Only what something other than the person raises may be shown that way: the
+/// person's own words are never answered with a gesture alone, whatever a hook
+/// puts in the stimulus.
+pub(crate) fn gesture_only(stimulus: &Stimulus) -> bool {
+    stimulus.kind != StimulusKind::UserText
+        && stimulus
+            .metadata
+            .get(GESTURE_ONLY)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+/// Whether one stimulus says it is a proactive one, whose news may be kept for
+/// a later turn instead of waking the companion now.
+fn is_proactive(stimulus: &Stimulus) -> bool {
+    stimulus
+        .metadata
+        .get(PROACTIVE)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// What one accepted stimulus is made of, so one plan per answering companion
 /// can be fixed from it.
 struct StimulusRecord<'a> {
@@ -1504,6 +1666,7 @@ impl StimulusRecord<'_> {
             text: stimulus_text(self.stimulus, None),
             blob_ids: self.stimulus.blob_ids.clone(),
             local_only: self.stimulus.local_only,
+            gesture_only: gesture_only(self.stimulus),
             cause_kind: stimulus_kind_name(self.stimulus.kind).to_owned(),
             cause_label: stimulus_label(self.stimulus),
             notes: Vec::new(),

@@ -2,9 +2,10 @@
 //! conversation-derived data and settings. A history erasure takes the former
 //! and keeps the latter.
 
-use crate::db::{CoreStore, Result, escape_like};
+use crate::db::{CoreStore, Result, escape_like, optional_query};
 use ene_domain::id::PluginId;
-use rusqlite::params;
+use rusqlite::{TransactionBehavior, params};
+use serde_json::Value;
 
 /// The data class of plugin data derived from conversations: erased by a
 /// history erasure.
@@ -120,6 +121,67 @@ impl CoreStore {
         .await
     }
 
+    /// Writes or deletes one key only when it still holds the value
+    /// `expected_json` names, and answers whether it applied.
+    ///
+    /// The read and the write are one `BEGIN IMMEDIATE` transaction on the
+    /// writer, so two writers that compared against the same value cannot both
+    /// win. The values are compared as parsed JSON, never as strings, so two
+    /// spellings of the same value still match. `expected_json: None` means the
+    /// key is absent, and `new: None` deletes it.
+    pub async fn kv_compare_and_set(
+        &self,
+        plugin_id: &PluginId,
+        key: &str,
+        expected_json: Option<&str>,
+        new: Option<(&str, &str)>,
+        now: &str,
+    ) -> Result<bool> {
+        let plugin = plugin_id.clone();
+        let key = key.to_owned();
+        let expected = expected_json.map(parse_value).transpose()?;
+        let new =
+            new.map(|(data_class, value_json)| (data_class.to_owned(), value_json.to_owned()));
+        let now = now.to_owned();
+        self.write(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let stored = optional_query(
+                &transaction,
+                "SELECT value_json FROM plugin_kv WHERE plugin_id = ?1 AND key = ?2",
+                params![plugin.as_str(), key],
+                |row| row.get::<_, String>(0),
+            )?;
+            // Dropping the transaction without committing rolls the read back,
+            // which is what a comparison that did not hold must do.
+            if !matches_expected(stored.as_deref(), expected.as_ref())? {
+                return Ok(false);
+            }
+            match new {
+                Some((data_class, value_json)) => {
+                    transaction.execute(
+                        "INSERT INTO plugin_kv (plugin_id, key, data_class, value_json, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT (plugin_id, key) DO UPDATE SET
+                           data_class = excluded.data_class,
+                           value_json = excluded.value_json,
+                           updated_at = excluded.updated_at",
+                        params![plugin.as_str(), key, data_class, value_json, now],
+                    )?;
+                }
+                None => {
+                    transaction.execute(
+                        "DELETE FROM plugin_kv WHERE plugin_id = ?1 AND key = ?2",
+                        params![plugin.as_str(), key],
+                    )?;
+                }
+            }
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
     /// Every key of `plugin_id` starting with `prefix` (all of them when
     /// `None`), in key order.
     pub async fn kv_list(
@@ -170,6 +232,22 @@ impl CoreStore {
             Ok(erased as u64)
         })
         .await
+    }
+}
+
+/// One stored value read back as JSON, so a comparison never depends on how a
+/// writer happened to spell it.
+fn parse_value(json: &str) -> Result<Value> {
+    Ok(serde_json::from_str(json)?)
+}
+
+/// Whether one stored value is the one the caller compared against, having
+/// read it as JSON. `expected: None` means the key must be absent.
+fn matches_expected(stored: Option<&str>, expected: Option<&Value>) -> Result<bool> {
+    match (stored, expected) {
+        (None, None) => Ok(true),
+        (Some(_), None) | (None, Some(_)) => Ok(false),
+        (Some(stored), Some(expected)) => Ok(&parse_value(stored)? == expected),
     }
 }
 
@@ -225,6 +303,141 @@ mod tests {
         store.kv_delete(&plugin, "mind/current").await?;
         store.kv_delete(&plugin, "mind/current").await?;
         assert!(store.kv_get(&plugin, "mind/current").await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_compare_and_set_applies_only_when_the_value_still_holds() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        let plugin = PluginId::from("ene.memory");
+
+        // Absent: the write applies when the key is expected to be absent.
+        assert!(
+            store
+                .kv_compare_and_set(
+                    &plugin,
+                    "mind",
+                    None,
+                    Some(("settings", "{\"mood\":1}")),
+                    NOW
+                )
+                .await?,
+            "an absent key matches an absent expectation"
+        );
+        assert_eq!(
+            store
+                .kv_get(&plugin, "mind")
+                .await?
+                .map(|entry| entry.value_json),
+            Some("{\"mood\":1}".to_owned())
+        );
+        assert_eq!(
+            store
+                .kv_get(&plugin, "mind")
+                .await?
+                .map(|entry| entry.data_class),
+            Some(DATA_CLASS_SETTINGS.to_owned()),
+            "the data class the caller named is the one stored"
+        );
+
+        // Present: a different value loses and writes nothing.
+        assert!(
+            !store
+                .kv_compare_and_set(
+                    &plugin,
+                    "mind",
+                    Some("{\"mood\":2}"),
+                    Some(("settings", "{\"mood\":3}")),
+                    NOW
+                )
+                .await?,
+            "a mismatch applies nothing"
+        );
+        assert_eq!(
+            store
+                .kv_get(&plugin, "mind")
+                .await?
+                .map(|entry| entry.value_json),
+            Some("{\"mood\":1}".to_owned())
+        );
+
+        // The same value, spelled another way, still matches: the comparison
+        // is over parsed JSON, never over the stored text.
+        assert!(
+            store
+                .kv_compare_and_set(
+                    &plugin,
+                    "mind",
+                    Some("{ \"mood\" : 1 }"),
+                    Some(("conversation", "{\"mood\":9}")),
+                    NOW
+                )
+                .await?,
+            "a differently spelled equal value still matches"
+        );
+        assert_eq!(
+            store
+                .kv_get(&plugin, "mind")
+                .await?
+                .map(|entry| entry.value_json),
+            Some("{\"mood\":9}".to_owned())
+        );
+
+        // Deleting needs the same comparison, and forgetting it twice fails
+        // the second time because the key is then absent.
+        assert!(
+            store
+                .kv_compare_and_set(&plugin, "mind", Some("{\"mood\":9}"), None, NOW)
+                .await?,
+            "a matched delete applies"
+        );
+        assert!(store.kv_get(&plugin, "mind").await?.is_none());
+        assert!(
+            !store
+                .kv_compare_and_set(&plugin, "mind", Some("{\"mood\":9}"), None, NOW)
+                .await?,
+            "a delete of a key that is already gone changes nothing"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_writers_of_one_key_answer_exactly_one_winner() -> Result<()> {
+        let state = tempfile::tempdir().map_err(|error| other(anyhow::Error::new(error)))?;
+        let store = CoreStore::open(state.path()).await?;
+        let plugin = PluginId::from("ene.memory");
+
+        // Both compare against the absent key, so only one may create it.
+        let first = store.clone();
+        let second = store.clone();
+        let left = plugin.clone();
+        let right = plugin.clone();
+        let (left, right) = tokio::join!(
+            first.kv_compare_and_set(&left, "mind", None, Some(("settings", "\"left\"")), NOW),
+            second.kv_compare_and_set(&right, "mind", None, Some(("settings", "\"right\"")), NOW)
+        );
+        let winners = [left?, right?]
+            .into_iter()
+            .filter(|applied| *applied)
+            .count();
+        assert_eq!(winners, 1, "exactly one writer created the key");
+
+        // The stored value is the winner's, so a third writer that compared
+        // against the absent key still loses.
+        assert!(
+            !store
+                .kv_compare_and_set(&plugin, "mind", None, Some(("settings", "\"third\"")), NOW)
+                .await?,
+            "the key exists now, so an absent expectation no longer holds"
+        );
+        let stored = store
+            .kv_get(&plugin, "mind")
+            .await?
+            .map_or_else(|| "nothing was stored".to_owned(), |entry| entry.value_json);
+        assert!(
+            stored == "\"left\"" || stored == "\"right\"",
+            "the stored value is one of the two winners': {stored}"
+        );
         Ok(())
     }
 

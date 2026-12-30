@@ -168,6 +168,16 @@ impl MockHost {
 }
 
 impl HostContext for MockHost {
+    fn storage_compare_and_set(
+        &self,
+        _key: &str,
+        _expected: Option<Value>,
+        _new: Option<Value>,
+        _data_class: DataClass,
+    ) -> BoxFuture<'_, anyhow::Result<bool>> {
+        Box::pin(async { Err(anyhow::anyhow!("this plugin compares and sets nothing yet")) })
+    }
+
     fn storage_get(&self, key: &str) -> BoxFuture<'_, Result<Option<Value>>> {
         let value = self.kv.lock().get(key).map(|(value, _)| value.clone());
         Box::pin(async move { Ok(value) })
@@ -385,6 +395,8 @@ impl Case {
     /// One dialogue turn's contribution.
     pub(crate) async fn turn(&self, companion: &str, text: Option<&str>) -> PromptContribution {
         let input = BeforeTurnInput {
+            stimulus_text: None,
+            context_scopes: Vec::new(),
             companion_id: CompanionId::from(companion),
             is_work_session: false,
             work_session_id: None,
@@ -397,6 +409,8 @@ impl Case {
     /// One work session's contribution.
     pub(crate) async fn work_turn(&self, companion: &str) -> PromptContribution {
         let input = BeforeTurnInput {
+            stimulus_text: None,
+            context_scopes: Vec::new(),
             companion_id: CompanionId::from(companion),
             is_work_session: true,
             work_session_id: Some(WorkSessionId::new_uuid()),
@@ -414,6 +428,7 @@ impl Case {
         arguments: Value,
     ) -> ToolCallOutput {
         let call = PluginToolCall {
+            asked_by_person: true,
             name: name.to_owned(),
             arguments,
             scope: None,

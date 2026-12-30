@@ -12,7 +12,7 @@
 //!
 //! API keys never travel inside these requests; the host keeps them.
 
-use ene_domain::id::{BlobId, ConnectionId};
+use ene_domain::id::{BlobId, CompanionId, ConnectionId};
 use ene_domain::types::{EmbeddingPurpose, Modality, ModelPriority, ToolDef};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,10 @@ pub struct LanguageRequest {
     /// mark the prefix boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_prefix_end: Option<usize>,
+    /// The companion the call is made for, so its own model overrides apply;
+    /// a provider ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_id: Option<CompanionId>,
 }
 
 /// One streamed piece of a language answer.
@@ -185,6 +189,59 @@ impl LanguageResponse {
     pub fn has_reasoning(&self) -> bool {
         assistant_has_reasoning(&self.message)
     }
+
+    /// The answer text parsed as JSON, for a call that asked for a schema.
+    ///
+    /// The whole trimmed answer is tried first; when that is not JSON on its
+    /// own, the first balanced top-level `{...}` object inside it is, which is
+    /// also what a JSON code fence and a sentence around the object leave
+    /// behind. The error never carries the answer text: what a model was asked
+    /// about stays out of diagnostics.
+    pub fn json<T: serde::de::DeserializeOwned>(&self) -> anyhow::Result<T> {
+        let text = self.text();
+        let trimmed = text.trim();
+        if let Ok(value) = serde_json::from_str(trimmed) {
+            return Ok(value);
+        }
+        let object = first_balanced_object(trimmed)
+            .ok_or_else(|| anyhow::anyhow!("the model's answer holds no JSON object to read"))?;
+        serde_json::from_str(object)
+            .map_err(|_| anyhow::anyhow!("the model's answer is not the JSON the call asked for"))
+    }
+}
+
+/// The first balanced top-level `{...}` in `text`, with the braces inside a
+/// string not counted: an escaped character never closes one either.
+fn first_balanced_object(text: &str) -> Option<&str> {
+    let start = text.find('{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, byte) in text.bytes().enumerate().skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            // The scan starts at an opening brace, so this never underflows.
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return text.get(start..=offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// One embedding call. `purpose` selects which side of the vector space the
@@ -396,12 +453,14 @@ mod tests {
             priority: ModelPriority::Background,
             local_only: true,
             cache_prefix_end: Some(0),
+            companion_id: Some(CompanionId::from("ene")),
         };
         let value = serde_json::to_value(&request)?;
         assert_eq!(value["reasoning"], json!("minimal"));
         assert_eq!(value["tool_choice"], json!("none"));
         assert_eq!(value["priority"], json!("background"));
         assert_eq!(value["cache_prefix_end"], json!(0));
+        assert_eq!(value["companion_id"], json!("ene"));
         assert_eq!(serde_json::from_value::<LanguageRequest>(value)?, request);
         Ok(())
     }
@@ -649,6 +708,85 @@ mod tests {
         assert_eq!(
             ProviderError::from(anyhow::anyhow!("boom")).kind,
             ProviderErrorKind::Other
+        );
+        Ok(())
+    }
+
+    /// One answer that says `text`, as a provider would return it.
+    fn answering(text: &str) -> LanguageResponse {
+        LanguageResponse {
+            message: AssistantMessage::new(vec![AssistantContent::text(text)]),
+            usage: None,
+            finish_reason: None,
+            raw_finish_reason: None,
+        }
+    }
+
+    #[test]
+    fn an_answer_reads_as_json_however_it_is_wrapped() -> anyhow::Result<()> {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Screening {
+            allow: bool,
+            reason: String,
+        }
+
+        // Plain: the whole answer is the object.
+        let plain = answering(r#"{"allow":true,"reason":"read only"}"#);
+        assert_eq!(
+            plain.json::<Screening>()?,
+            Screening {
+                allow: true,
+                reason: "read only".to_owned(),
+            }
+        );
+
+        // Fenced: the object sits inside a JSON code fence.
+        let fenced = answering("```json\n{\"allow\":false,\"reason\":\"外部送信です\"}\n```");
+        assert_eq!(
+            fenced.json::<Screening>()?,
+            Screening {
+                allow: false,
+                reason: "外部送信です".to_owned(),
+            }
+        );
+
+        // Prose around: a sentence, the object, and more words after it.
+        let prose = answering(
+            "I checked the call first.\n{\"allow\":true,\"reason\":\"ok\"}\nThat is all.",
+        );
+        assert_eq!(
+            prose.json::<Screening>()?,
+            Screening {
+                allow: true,
+                reason: "ok".to_owned(),
+            }
+        );
+
+        // Braces inside strings: a `}` never ends the object, and an escaped
+        // quote neither ends the string.
+        let braces =
+            answering(r#"{"allow":true,"reason":"a } brace and an escaped \" quote { too"}"#);
+        assert_eq!(
+            braces.json::<Screening>()?.reason,
+            r#"a } brace and an escaped " quote { too"#
+        );
+
+        // Nothing parseable: the answer text never reaches the error.
+        let prose_only = answering("I would allow this call, I think.");
+        let error = prose_only
+            .json::<Screening>()
+            .expect_err("prose is not JSON");
+        assert!(
+            !error.to_string().contains("allow this call"),
+            "the diagnostic carries no answer text: {error}"
+        );
+        let wrong_shape = answering(r#"{"verdict":"allow"}"#);
+        let error = wrong_shape
+            .json::<Screening>()
+            .expect_err("another shape is not this one");
+        assert!(
+            !error.to_string().contains("verdict"),
+            "the diagnostic carries no answer text: {error}"
         );
         Ok(())
     }

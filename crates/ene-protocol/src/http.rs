@@ -473,6 +473,7 @@ mod tests {
                 watch_ids: Vec::new(),
                 blob_ids: Vec::new(),
                 local_only: true,
+                app: Some("Code".to_owned()),
             },
         };
         let value = serde_json::to_value(&request)?;
@@ -485,7 +486,8 @@ mod tests {
                 "text": "エディターに切り替えた",
                 "watch_ids": [],
                 "blob_ids": [],
-                "local_only": true
+                "local_only": true,
+                "app": "Code"
             })
         );
         let parsed: StimulusRequest = serde_json::from_value(value)?;

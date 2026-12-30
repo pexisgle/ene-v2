@@ -269,6 +269,7 @@ pub async fn save_schedule(
         .map_or_else(|| now.to_string(), |old| old.entry.created_at.clone());
     let schedule = StoredSchedule {
         entry: ScheduleEntry {
+            companion_id: None,
             id,
             title: title.to_owned(),
             run_at: new.run_at.trim().to_owned(),
@@ -429,6 +430,7 @@ async fn emit_due_stimulus(
     scheduled_at: Timestamp,
 ) -> anyhow::Result<()> {
     let stimulus = Stimulus {
+        expires_at: None,
         id: format!("sched:{}:{}", schedule.entry.id, scheduled_at),
         kind: StimulusKind::ScheduleDue,
         urgency: Urgency::Queue,

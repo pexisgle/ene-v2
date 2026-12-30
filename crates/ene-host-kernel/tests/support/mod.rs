@@ -171,6 +171,15 @@ pub struct FakePlugin {
     before_tool_replies: Mutex<VecDeque<BeforeToolVerdict>>,
     contributions: Mutex<VecDeque<PromptContribution>>,
     fail_hooks: bool,
+    /// Whether each hook call fails, in order: what a test needs to make one
+    /// turn's hook answer and the next one fail.
+    hook_timeout_ms: u32,
+    hook_failures: Mutex<VecDeque<bool>>,
+    /// What each `on_compact` call answers: `false` is a plugin that failed.
+    compact_replies: Mutex<VecDeque<bool>>,
+    /// Holds the next `on_compact` hook until the test releases it.
+    compact_gates: Mutex<Option<Gates>>,
+    tool_gates: Mutex<Option<Gates>>,
     /// Every hook the host called, in order.
     pub seen_hooks: Mutex<Vec<HookEvent>>,
     /// Whether the next start is refused.
@@ -198,6 +207,9 @@ pub struct FakePlugin {
     pub erase_emit_results: Mutex<Vec<String>>,
     /// Whether this plugin declared itself able to raise stimuli.
     stimulus_sources: bool,
+    /// Whether a summary call fails, so a test can watch what a lost summary
+    /// does to everything beside it.
+    refusing_summaries: AtomicBool,
     /// The settings of the last start.
     pub started_with: Mutex<serde_json::Map<String, Value>>,
     /// How many times the host has stopped this plugin.
@@ -231,6 +243,11 @@ impl FakePlugin {
             before_tool_replies: Mutex::new(VecDeque::new()),
             contributions: Mutex::new(VecDeque::new()),
             fail_hooks: false,
+            hook_failures: Mutex::new(VecDeque::new()),
+            hook_timeout_ms: 1_000,
+            compact_replies: Mutex::new(VecDeque::new()),
+            compact_gates: Mutex::new(None),
+            tool_gates: Mutex::new(None),
             seen_hooks: Mutex::new(Vec::new()),
             refuse_start: AtomicBool::new(false),
             host: Mutex::new(None),
@@ -243,6 +260,7 @@ impl FakePlugin {
             emits_on_erase: false,
             erase_emit_results: Mutex::new(Vec::new()),
             stimulus_sources: false,
+            refusing_summaries: AtomicBool::new(false),
             started_with: Mutex::new(serde_json::Map::new()),
             shutdown_count: AtomicUsize::new(0),
             embedding_models: Mutex::new(Vec::new()),
@@ -262,7 +280,7 @@ impl FakePlugin {
     }
 
     pub fn registering_on(mut self, events: &[HookEvent], critical: bool, priority: i32) -> Self {
-        self.hooks = subscriptions(events, &[], critical, priority);
+        self.hooks = subscriptions(events, &[], critical, priority, self.hook_timeout_ms);
         self
     }
 
@@ -274,7 +292,7 @@ impl FakePlugin {
         critical: bool,
         priority: i32,
     ) -> Self {
-        self.hooks = subscriptions(events, kinds, critical, priority);
+        self.hooks = subscriptions(events, kinds, critical, priority, self.hook_timeout_ms);
         self
     }
 
@@ -311,6 +329,44 @@ impl FakePlugin {
     pub fn failing_hooks(mut self) -> Self {
         self.fail_hooks = true;
         self
+    }
+
+    /// Fails the hooks whose entry is `false`, in call order, and answers the
+    /// rest: what a test needs to make one turn's hook answer and the next one
+    /// fail.
+    pub fn failing_hooks_in(mut self, failures: Vec<bool>) -> Self {
+        self.hook_failures = Mutex::new(failures.into());
+        self
+    }
+
+    /// Declares how long the host may wait for this plugin's hooks: what a
+    /// test asks for before `registering_on`.
+    pub fn with_hook_timeout(mut self, timeout_ms: u32) -> Self {
+        self.hook_timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Answers `false` for the `on_compact` calls whose entry is `false`, which
+    /// is a plugin that could not finish the chunk it was handed.
+    pub fn answering_compacts(mut self, answers: Vec<bool>) -> Self {
+        self.compact_replies = Mutex::new(answers.into());
+        self
+    }
+
+    /// Holds the next `on_compact` hook until the test releases it, so a slow
+    /// fold can be staged without waiting for one.
+    pub fn hold_compacts(&self, gates: Gates) {
+        *self.compact_gates.lock().expect("gates") = Some(gates);
+    }
+
+    /// Holds every tool call until the test releases it.
+    pub fn hold_tools(&self, gates: Gates) {
+        *self.tool_gates.lock().expect("gates") = Some(gates);
+    }
+
+    /// Lets every later `on_compact` hook through without waiting.
+    pub fn release_compacts(&self) {
+        *self.compact_gates.lock().expect("gates") = None;
     }
 
     /// Reports a per-call cost in the `TokenUsage` of every answer.
@@ -374,6 +430,13 @@ impl FakePlugin {
     /// Declares that this plugin raises stimuli of its own, as a scheduler does.
     pub fn with_stimulus_sources(mut self) -> Self {
         self.stimulus_sources = true;
+        self
+    }
+
+    /// Refuses every background summary, so the conversation behind a test keeps
+    /// no summary at all.
+    pub fn refusing_summaries(self) -> Self {
+        self.refusing_summaries.store(true, Ordering::SeqCst);
         self
     }
 
@@ -447,7 +510,13 @@ impl FakePlugin {
     /// Records the hook the host called, or fails the way a down plugin does.
     fn seen(&self, event: HookEvent) -> anyhow::Result<()> {
         self.seen_hooks.lock().expect("hooks").push(event);
-        if self.fail_hooks {
+        let failing = self
+            .hook_failures
+            .lock()
+            .expect("hook failures")
+            .pop_front()
+            .unwrap_or(false);
+        if self.fail_hooks || failing {
             return Err(anyhow::anyhow!("the plugin is down"));
         }
         Ok(())
@@ -491,6 +560,23 @@ impl FakePlugin {
                 .forget();
         }
     }
+
+    /// Holds a background summary at its gate, and refuses it when the test
+    /// asked for that: a lost summary is staged without a race.
+    async fn hold_summary(&self, request: &LanguageRequest) -> Result<(), ProviderError> {
+        let summarising = request
+            .messages
+            .first()
+            .is_some_and(|message| message_text(message).contains("要約にしてください"));
+        self.gate(summarising).await;
+        if summarising && self.refusing_summaries.load(Ordering::SeqCst) {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Unreachable,
+                "the summary cannot be written",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn subscriptions(
@@ -498,6 +584,7 @@ fn subscriptions(
     kinds: &[StimulusKind],
     critical: bool,
     priority: i32,
+    timeout_ms: u32,
 ) -> Vec<HookSubscription> {
     events
         .iter()
@@ -506,7 +593,7 @@ fn subscriptions(
             kinds: kinds.to_vec(),
             critical,
             priority,
-            timeout_ms: 1_000,
+            timeout_ms,
         })
         .collect()
 }
@@ -634,11 +721,7 @@ impl ModelProvider for FakePlugin {
                 .expect("requests")
                 .push(request.clone());
             // A background summary is held at the gate; a dialogue answer never is.
-            let summarising = request
-                .messages
-                .first()
-                .is_some_and(|message| message_text(message).contains("要約にしてください"));
-            self.gate(summarising).await;
+            self.hold_summary(&request).await?;
             let usage = Some(TokenUsage {
                 input_tokens: 21,
                 cached_input_tokens: 5,
@@ -851,9 +934,20 @@ impl Extension for FakePlugin {
 
     fn on_compact(&self, input: OnCompactInput) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
-            self.seen(HookEvent::OnCompact)?;
             self.seen_compacts.lock().expect("compacts").push(input);
-            Ok(())
+            self.seen(HookEvent::OnCompact)?;
+            self.hold(&self.compact_gates).await;
+            let answered = self
+                .compact_replies
+                .lock()
+                .expect("compact replies")
+                .pop_front()
+                .unwrap_or(true);
+            if answered {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("the chunk could not be folded"))
+            }
         })
     }
 
@@ -873,6 +967,7 @@ impl Extension for FakePlugin {
                     .ok_or_else(|| anyhow::anyhow!("the plugin was never started"))?;
                 let outcome = host
                     .emit_stimulus(Stimulus {
+                        expires_at: None,
                         id: "sched:after-erase".to_owned(),
                         kind: StimulusKind::ScheduleDue,
                         urgency: Urgency::Queue,
@@ -918,6 +1013,7 @@ impl Extension for FakePlugin {
                 .lock()
                 .expect("tool calls")
                 .push(call.clone());
+            self.hold(&self.tool_gates).await;
             Ok(ToolCallOutput {
                 text: format!("{} の結果", call.name),
                 is_error: false,
@@ -1144,6 +1240,7 @@ impl Harness {
     pub async fn send(&mut self, text: &str) -> String {
         let utterance_id = UtteranceId::new_uuid();
         let stimulus = Stimulus {
+            expires_at: None,
             id: utterance_id.to_string(),
             ..typed("", text)
         };
@@ -1313,6 +1410,7 @@ pub fn tool_results(messages: &[Message]) -> Vec<ToolResult> {
 /// One sentence the person typed, under the id their device gave it.
 pub fn typed(id: &str, text: &str) -> Stimulus {
     Stimulus {
+        expires_at: None,
         id: id.to_owned(),
         kind: StimulusKind::UserText,
         urgency: Urgency::Interrupt,
@@ -1489,6 +1587,8 @@ pub fn approval_context() -> ToolApprovalContext {
         recent_blob_ids: Vec::new(),
         recent_turns: Vec::new(),
         answer: None,
+        tool: None,
+        work_folders: Vec::new(),
     }
 }
 

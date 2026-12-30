@@ -32,6 +32,8 @@ fn finished_with(
 ) -> AfterToolInput {
     let session = session();
     AfterToolInput {
+        tool: None,
+        answer: None,
         call: FrozenCall::new(
             CallTarget::Core,
             tool.to_owned(),

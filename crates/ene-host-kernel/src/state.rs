@@ -741,6 +741,7 @@ mod tests {
             watch_ids: Vec::new(),
             blob_ids: Vec::new(),
             local_only: false,
+            expires_at: None,
             metadata: BTreeMap::new(),
         }
     }

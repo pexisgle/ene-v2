@@ -241,6 +241,7 @@ Host の中ではどれも同じ `Stimulus` ですが、入口は種類ごとに
   "urgency": "drop_if_busy",
   "target_companion_id": "ene",                 // 任意
   "text": "エディターに切り替えた",
+  "app": "Code",                               // 任意。観測の対象アプリ名。見守りから外すアプリの照合に使う
   "watch_ids": [],                              // 一致した Watch ID（presence.observation と node.event）
   "blob_ids": [],
   "local_only": false                           // presence.observation 用。true なら画像と元の本文をローカル以外のモデルへ渡さない
@@ -277,9 +278,8 @@ Host の中ではどれも同じ `Stimulus` ですが、入口は種類ごとに
       "command": false,                         // コマンドの実行なら true
       "choices": [
         { "id": "allow_once", "label": "今回だけ承認", "style": "primary" },
-        { "id": "allow_scope", "label": "この作業の間まとめて許可", "style": "secondary" },
         { "id": "deny", "label": "やめる", "style": "danger" },
-        { "id": "always_allow", "label": "次回から常に許可", "style": "lasting_warning", "detail": "Mail MCP の通常操作" }
+        { "id": "always_allow", "label": "次回から常に許可", "style": "lasting_warning", "detail": "Mail MCP の「メールを送信」" }
       ]
     }
   }
@@ -291,7 +291,7 @@ Host の中ではどれも同じ `Stimulus` ですが、入口は種類ごとに
 - **Host → Presence: `interaction.closed`**
   `{ "interaction_id": "<uuid>", "reason": "answered"|"cancelled"|"expired" }`
 - `interaction.open` は利用者本人の答えが要る確認（`answerer: user`、または `answerer: companion` から「頭」が本人確認へ昇格させたもの）にだけ送ります。普段の「自動」モードでは `① 高速静的ルール → ② Auto判断LLM（DecisionModel・会話文脈と直前観測を参照） → ③ 頭（会話文脈で同意済みなら `answer_interaction` で裏側承認、未同意なら `escalate_to_user` で `user` へ昇格して `interaction.open` を配信）` の 3 段階で大半が自動処理されるため、メール送信や決済など本当に重要な操作以外でカードは出ません。
-- ツールの確認の `choices` は、コアが上の 4 つから組み立てます。`allow_scope` と `always_allow` は、確認を求めたフックが対応するときだけ出します。複数のフックが確認を求めても、カードは 1 枚にまとめます（[判定のまとめ方](design/plugins.md#3-3-判定のまとめ方と確認待ち)）。
+- ツールの確認の `choices` の `id` は、`allow_once`（今回だけ）・`allow_scope`（この作業の間、フォルダーやコマンド単位でまとめて）・`always_allow`（次回から常に）・`deny` の 4 つです。確認を求めたフックが、対応するものだけを表示文と一緒に返し、コアが 1 枚のカードにまとめます。標準の承認プラグインは、外部送信や広い削除には `allow_scope` を出しません。広い許可があっても、これらは毎回判定へ回るためです。その `always_allow` は、広い範囲ではなくその操作だけ（例：`git push`、Mail MCP の「メールを送信」）を名指しで許可します。複数のフックが確認を求めても、カードは 1 枚にまとめます（[判定のまとめ方](design/plugins.md#3-3-判定のまとめ方と確認待ち)）。
 - 本人の答えはカード（`POST /v1/interactions/{id}/answer`：カーネルが直接検証）でも声・文字でも受け付けます。声・文字のときは「頭」が意味を読み取り、確認より後に届いた本人の発言（`user.text`）の ID を添えて回答します。Host はその発言 ID の実在と順序を検証してから再開します（自然言語の賛否解釈自体はモデルが担うため、取り消せない `external` 操作で確実に拒否・承認したい場合はカードのボタン操作も常に利用できます）。
 
 ### 3-7. Node ツール実行（MCP 互換 1 往復 `invoke` ＋ `call_id` 冪等性 ＋ `unfinished` 突合）
@@ -441,7 +441,7 @@ Presence のスピーカーは `(utterance_id, segment_id, caption, expressions,
 | | `POST /v1/providers/install` / `DELETE /v1/providers/install` / `DELETE /v1/providers/models` | `model_lifecycle` 能力を持つプロバイダープラグイン（`ene-plugin-local-runtime` によるカタログ導入やローカル認可下の任意 GGUF 登録等）へのモデル導入・中止・削除 |
 | **標準管理リソース（プラグイン委譲・型付き OpenAPI）** | `GET /v1/memories` / `PUT /v1/memories/{id}` / `DELETE /v1/memories/{id}` / `GET /v1/mind/{companion_id}` / `PUT /v1/mind/{companion_id}` | 有効中の記憶 `HostPlugin`（`memory.v1`）が管理するエピソード記憶・前提メモ・`Growth`・`Mind` の型付き参照・編集・削除（プラグイン無効時は `409 plugin_disabled`） |
 | | `GET /v1/skills` / `GET /v1/skills/{name}` / `PUT /v1/skills/{name}` / `DELETE /v1/skills/{name}` | 有効中のスキル提供 `HostPlugin`（`skill.v1`）が管理する `SKILL.md` の一覧・取得・保存・削除 |
-| | `GET /v1/schedules` / `PUT /v1/schedules/{id}` / `DELETE /v1/schedules/{id}` | 有効中の予定提供 `HostPlugin`（`schedule.v1`）が管理する単発・定期予定の一覧・保存・削除 |
+| | `GET /v1/schedules` / `PUT /v1/schedules/{id}` / `DELETE /v1/schedules/{id}` | 有効中の予定提供 `HostPlugin`（`schedule.v1`）が管理する単発・定期予定の一覧・保存・削除。`companion_id` で知らせるコンパニオンを選べる（省略すると、保存済みの予定は元の相手のまま、新しい予定は知らせる時点で一緒にいるコンパニオン） |
 | | `GET /v1/audit` | 有効中の監査提供 `HostPlugin`（`audit.v1`）が記録したツール監査ログの参照 |
 | **プラグイン管理** | `GET /v1/plugins` / `PUT /v1/plugins/{id}` / `POST /v1/plugins/install` / `DELETE /v1/plugins/{id}` | Host プラグイン（組み込み `HostPlugin` と外部 `plugin.json` パッケージ）の一覧・有効/無効化・宣言的 `SettingField` 設定保存・アーカイブ導入（ネイティブコマンド実行を含む導入や `ene.approval` 無効化はローカル認可限定）・アンインストール |
 | | `DELETE /v1/plugins/{id}/data` | 指定プラグインが保存しているデータ（`plugin_kv`・`plugin_index`・専用ディレクトリの会話由来と設定の両方）の原子的初期化・物理消去（任意の `?companion_id=` 指定可、無効中のプラグインにも有効） |

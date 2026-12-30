@@ -985,6 +985,7 @@ mod tests {
             priority: default_model_priority(),
             local_only: false,
             cache_prefix_end: None,
+            companion_id: None,
         }
     }
 

@@ -54,6 +54,48 @@ pub struct SettingField {
     pub item_fields: Vec<SettingField>,
 }
 
+impl SettingField {
+    /// One setting of `kind` labelled `label`, with every other part empty:
+    /// optional, no choices, no default and no nested fields.
+    pub fn new(key: impl Into<String>, kind: SettingType, label: LocalizedText) -> Self {
+        Self {
+            key: key.into(),
+            label,
+            description: None,
+            kind,
+            required: false,
+            choices: Vec::new(),
+            default_value: None,
+            fields: Vec::new(),
+            item_fields: Vec::new(),
+        }
+    }
+
+    /// The same field, saved as `value` where the person has not chosen.
+    pub fn with_default(mut self, value: Value) -> Self {
+        self.default_value = Some(value);
+        self
+    }
+
+    /// The same field, explained to the person under its label.
+    pub fn with_description(mut self, description: LocalizedText) -> Self {
+        self.description = Some(description);
+        self
+    }
+
+    /// The same field, offering these values when it is a `choice`.
+    pub fn with_choices(mut self, choices: Vec<SettingChoice>) -> Self {
+        self.choices = choices;
+        self
+    }
+
+    /// The same field with these fields on each row of a `list` value.
+    pub fn with_item_fields(mut self, item_fields: Vec<SettingField>) -> Self {
+        self.item_fields = item_fields;
+        self
+    }
+}
+
 /// One setting value that broke its declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingValidationError {
@@ -381,6 +423,47 @@ mod tests {
 
     fn values(value: &Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_built_field_carries_only_what_was_chained() {
+        let built = SettingField::new(
+            "mode",
+            SettingType::Choice,
+            LocalizedText::ja_en("モード", "Mode"),
+        );
+        assert_eq!(built.key, "mode");
+        assert_eq!(built.kind, SettingType::Choice);
+        assert_eq!(built.label, LocalizedText::ja_en("モード", "Mode"));
+        assert_eq!(built.description, None);
+        assert!(!built.required);
+        assert_eq!(built.choices, Vec::new());
+        assert_eq!(built.default_value, None);
+        assert_eq!(built.fields, Vec::new());
+        assert_eq!(built.item_fields, Vec::new());
+
+        let full = built
+            .clone()
+            .with_description(LocalizedText::ja_en("選ぶ", "Pick one"))
+            .with_default(json!("auto"))
+            .with_choices(vec![SettingChoice {
+                value: "auto".to_owned(),
+                label: LocalizedText::ja_en("自動", "Auto"),
+                description: None,
+            }])
+            .with_item_fields(vec![SettingField::new(
+                "key",
+                SettingType::Text,
+                LocalizedText::ja_en("鍵", "Key"),
+            )]);
+        assert_eq!(
+            full.description,
+            Some(LocalizedText::ja_en("選ぶ", "Pick one"))
+        );
+        assert_eq!(full.default_value, Some(json!("auto")));
+        assert_eq!(full.choices.len(), 1);
+        assert_eq!(full.item_fields.len(), 1);
+        assert_eq!(full.item_fields[0].key, "key");
     }
 
     #[test]

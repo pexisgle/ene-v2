@@ -10,14 +10,17 @@
 use crate::{
     KernelInner,
     dialogue::{TurnEnd, TurnPlan, close_record, run_turn},
+    gesture_only, idle,
+    plugins::OnStimulusOutcome,
     state::RunningTurn,
     stimulus_kind_name, stimulus_label, stimulus_text,
 };
 use ene_domain::{
     id::{ClientId, CompanionId, TurnId, UtteranceId},
-    safety::Stimulus,
+    safety::{Stimulus, StimulusKind},
     types::{ErrorReason, Urgency},
 };
+use ene_plugin_abi::descriptor::HookEvent;
 use ene_protocol::control::{ActiveTurnState, TurnFailure, TurnPhase};
 use ene_store::work::InboxRecord;
 use jiff::{SignedDuration, Timestamp};
@@ -88,6 +91,8 @@ pub(crate) fn spawn(inner: &Arc<KernelInner>, companion_id: CompanionId) {
             next: None,
             notes: VecDeque::new(),
             due: None,
+            quiet_since: tokio::time::Instant::now(),
+            idle_job: None,
         }
         .run(inbox),
     );
@@ -106,6 +111,25 @@ struct Resident {
     notes: VecDeque<Note>,
     /// How long the inbox is not worth reading yet.
     due: Option<Duration>,
+    /// When the companion last had anything to say: the idle moment is counted
+    /// from here.
+    quiet_since: tokio::time::Instant,
+    /// The hooks judging an idle moment, while they run in their own job.
+    idle_job: Option<IdleJob>,
+}
+
+/// One idle moment being judged by the hooks, in a job of its own.
+///
+/// A hook may call a model, so it is never awaited by the loop itself: the
+/// person's own message must not wait for it.
+struct IdleJob {
+    /// The moment the idle moment was raised. An answer that comes back after
+    /// the companion spoke again belongs to a quiet that is already over.
+    raised_at: tokio::time::Instant,
+    /// Stops the chain when a turn starts, when an erasure pauses the loop, and
+    /// when the loop ends.
+    cancel: CancellationToken,
+    job: JoinHandle<Option<Stimulus>>,
 }
 
 /// One turn in flight, with the job that runs it.
@@ -153,21 +177,47 @@ impl Resident {
             } else if self.pump().await {
                 continue;
             } else {
-                match self.due {
-                    Some(wait) => tokio::select! {
-                        order = orders.recv() => order,
-                        () = tokio::time::sleep(wait) => {
-                            self.due = None;
-                            continue;
-                        }
-                    },
-                    None => orders.recv().await,
+                let due = self.due;
+                let idle = self.idle_at();
+                match self.wait(&mut orders, due, idle).await {
+                    Waited::Order(order) => order,
+                    Waited::Rows => {
+                        self.due = None;
+                        continue;
+                    }
+                    Waited::IdleDue => {
+                        self.on_idle().await;
+                        continue;
+                    }
+                    Waited::IdleJudged(stimulus) => {
+                        self.on_idle_judged(stimulus).await;
+                        continue;
+                    }
                 }
             };
             match order {
                 Some(order) => self.handle(order).await,
                 None => break,
             }
+        }
+        // Nothing is left to judge an idle moment once the loop is gone.
+        self.cancel_idle_job();
+    }
+
+    /// Waits for whichever comes first: an order, the next inbox retry, the next
+    /// idle moment, or the hooks' answer about one.
+    async fn wait(
+        &mut self,
+        orders: &mut mpsc::UnboundedReceiver<Order>,
+        due: Option<Duration>,
+        idle: tokio::time::Instant,
+    ) -> Waited {
+        let judged = self.idle_job.as_mut().map(|job| &mut job.job);
+        tokio::select! {
+            order = orders.recv() => Waited::Order(order),
+            () = tokio::time::sleep_until(idle) => Waited::IdleDue,
+            () = wait_for(due) => Waited::Rows,
+            stimulus = judged_answer(judged) => Waited::IdleJudged(stimulus),
         }
     }
 
@@ -278,6 +328,7 @@ impl Resident {
         self.next = None;
         self.notes.clear();
         self.due = None;
+        self.cancel_idle_job();
         stopped.send(()).ok();
         resume.await.ok();
     }
@@ -288,6 +339,8 @@ impl Resident {
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
+        // A turn that has just ended is the last thing the companion said.
+        self.quiet_since = tokio::time::Instant::now();
         let end = match joined {
             Ok(end) => end,
             Err(error) => {
@@ -351,9 +404,107 @@ impl Resident {
         }
     }
 
+    /// The moment the companion becomes worth an idle word, counted from the last
+    /// thing it had to say.
+    fn idle_at(&self) -> tokio::time::Instant {
+        match self.inner.upgrade() {
+            Some(inner) => self.quiet_since + inner.idle_period(),
+            // The kernel is gone, so this loop ends with the next order.
+            None => tokio::time::Instant::now() + idle::PERIOD,
+        }
+    }
+
+    /// Offers the companion an idle moment, when there is anyone to judge it.
+    ///
+    /// The clock starts again whether or not anything is said, because nothing
+    /// else limits how often the host would ask
+    /// ([core-concepts](docs/design/core-concepts.md) 3). The hooks judge it in
+    /// a job of their own: a slow one must not hold the loop that answers the
+    /// person.
+    async fn on_idle(&mut self) {
+        let quiet_for = self.quiet_since.elapsed();
+        self.quiet_since = tokio::time::Instant::now();
+        let raised_at = self.quiet_since;
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        // A turn in flight, or a stimulus already waiting, is the companion
+        // being busy rather than quiet; an idle moment still being judged is
+        // not asked about twice.
+        if self.running.is_some() || self.next.is_some() || self.idle_job.is_some() {
+            return;
+        }
+        if self.on_presence(&inner).is_none() {
+            return;
+        }
+        if inner.is_quiet(&self.companion_id).await {
+            return;
+        }
+        // Nobody would keep the companion from talking into every idle moment,
+        // so without a hook that judges `time.idle` it does not speak up.
+        if !inner
+            .plugins
+            .subscribes_to(HookEvent::OnStimulus, StimulusKind::TimeIdle)
+        {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let stimulus = idle::stimulus(&self.companion_id, quiet_for);
+        let job = tokio::spawn(idle_chain(inner, stimulus, cancel.clone()));
+        self.idle_job = Some(IdleJob {
+            raised_at,
+            cancel,
+            job,
+        });
+    }
+
+    /// Applies what the hooks answered about one idle moment.
+    ///
+    /// An answer belongs to the quiet it was asked about: once the companion has
+    /// spoken, another stimulus is waiting, or the person asked for silence, the
+    /// moment is over and nothing is said.
+    async fn on_idle_judged(&mut self, stimulus: Option<Stimulus>) {
+        let Some(judged) = self.idle_job.take() else {
+            return;
+        };
+        let Some(stimulus) = stimulus else {
+            return;
+        };
+        let spoken_since = self.quiet_since != judged.raised_at;
+        if spoken_since || self.running.is_some() || self.next.is_some() {
+            return;
+        }
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        if inner.is_quiet(&self.companion_id).await {
+            return;
+        }
+        let Some(client_id) = self.on_presence(&inner) else {
+            return;
+        };
+        self.keep_waiting();
+        self.next = Some(plan_for(&self.companion_id, client_id, &stimulus));
+    }
+
+    /// Stops the hooks judging an idle moment, if any still are.
+    fn cancel_idle_job(&mut self) {
+        if let Some(judged) = self.idle_job.take() {
+            judged.cancel.cancel();
+        }
+    }
+
     /// Starts one turn as a cancellable job, and owns it from then on.
     fn begin(&mut self, inner: &Arc<KernelInner>, mut plan: TurnPlan, rows: Vec<Carried>) {
-        plan.notes = self.take_notes(plan.local_only);
+        // A turn is the companion saying something, so the idle count starts
+        // over and any idle moment still being judged is over.
+        self.quiet_since = tokio::time::Instant::now();
+        self.cancel_idle_job();
+        // A turn that shows only a gesture says nothing, so it leaves the
+        // background notes to the next turn that speaks.
+        if !plan.gesture_only {
+            plan.notes = self.take_notes(plan.local_only);
+        }
         let turn_id = TurnId::new_uuid();
         let cancel = CancellationToken::new();
         let input = plan.text.clone();
@@ -414,6 +565,9 @@ impl Resident {
         let mut blob_ids = Vec::new();
         let mut carried = Vec::new();
         let mut redelivery = true;
+        // A turn shows only a gesture when every row it carries asked for one:
+        // news that is not a gesture still has to be told.
+        let mut gesture = true;
         let mut cause = None;
         for (row, stimulus) in ready {
             if stimulus.local_only != local_only {
@@ -426,6 +580,9 @@ impl Resident {
             input.push_str(&stimulus_text(&stimulus, Some(minutes)));
             blob_ids.extend(stimulus.blob_ids.iter().cloned());
             redelivery &= row.attempts > 0;
+            // The flag a hook set before the news was queued still asks for a
+            // gesture with no words.
+            gesture &= gesture_only(&stimulus);
             cause.get_or_insert_with(|| {
                 (
                     stimulus_kind_name(stimulus.kind).to_owned(),
@@ -447,6 +604,7 @@ impl Resident {
                 text: input,
                 blob_ids,
                 local_only,
+                gesture_only: gesture,
                 cause_kind,
                 cause_label,
                 notes: Vec::new(),
@@ -548,6 +706,71 @@ impl Resident {
         if let Some(running) = &mut self.running {
             running.cancel.cancel();
         }
+    }
+}
+
+/// What one companion's loop was waiting for when something arrived.
+enum Waited {
+    /// The person, a device or a plugin sent an order.
+    Order(Option<Order>),
+    /// The inbox is worth reading again.
+    Rows,
+    /// The companion has heard nothing for the whole period.
+    IdleDue,
+    /// The hooks answered about an idle moment, or it was stopped.
+    IdleJudged(Option<Stimulus>),
+}
+
+/// The hooks' answer about one idle moment, or a wait that never ends while no
+/// idle moment is being judged.
+async fn judged_answer(job: Option<&mut JoinHandle<Option<Stimulus>>>) -> Option<Stimulus> {
+    match job {
+        Some(job) => job.await.ok().flatten(),
+        None => std::future::pending().await,
+    }
+}
+
+/// Runs the hook chain that judges one idle moment, and answers the stimulus it
+/// may be said as.
+async fn idle_chain(
+    inner: Arc<KernelInner>,
+    mut stimulus: Stimulus,
+    cancel: CancellationToken,
+) -> Option<Stimulus> {
+    match inner
+        .plugins
+        .run_on_stimulus_strictly(&mut stimulus, &cancel)
+        .await
+    {
+        OnStimulusOutcome::Continue => Some(stimulus),
+        OnStimulusOutcome::Drop => None,
+    }
+}
+
+/// The plan one stimulus the loop raises itself hands to a turn.
+fn plan_for(companion_id: &CompanionId, client_id: ClientId, stimulus: &Stimulus) -> TurnPlan {
+    TurnPlan {
+        companion_id: companion_id.clone(),
+        client_id,
+        utterance_id: UtteranceId::new_uuid(),
+        said: None,
+        text: stimulus_text(stimulus, None),
+        blob_ids: stimulus.blob_ids.clone(),
+        local_only: stimulus.local_only,
+        gesture_only: gesture_only(stimulus),
+        cause_kind: stimulus_kind_name(stimulus.kind).to_owned(),
+        cause_label: stimulus_label(stimulus),
+        notes: Vec::new(),
+        redelivery: false,
+    }
+}
+
+/// Waits for one inbox retry, or for ever when there is none to wait for, so
+/// the other waits of the loop decide alone.
+async fn wait_for(due: Option<Duration>) {
+    match due {
+        Some(due) => tokio::time::sleep(due).await,
+        None => std::future::pending().await,
     }
 }
 

@@ -25,6 +25,7 @@ use ene_protocol::control::StimulusInput;
 use ene_protocol::http::{
     ChatSendRequest, HistoryQuery, HistoryResponse, InteractionAnswerRequest, StimulusRequest,
 };
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -54,6 +55,7 @@ pub async fn send_chat(
         watch_ids: Vec::new(),
         blob_ids: request.blob_ids,
         local_only: false,
+        app: None,
     };
     submit(
         &state,
@@ -110,6 +112,17 @@ pub(crate) async fn submit(
     utterance_id: Option<UtteranceId>,
     attachments: Vec<Attachment>,
 ) -> ApiResult<()> {
+    // The application a stimulus is about rides in its metadata, which the
+    // hooks and the recall read; the person's own words name none.
+    let mut metadata = BTreeMap::new();
+    if let Some(app) = input
+        .app
+        .as_deref()
+        .map(str::trim)
+        .filter(|app| !app.is_empty())
+    {
+        metadata.insert("app".to_owned(), Value::String(app.to_owned()));
+    }
     let stimulus = Stimulus {
         id: utterance_id.map_or_else(
             || uuid::Uuid::new_v4().to_string(),
@@ -124,7 +137,8 @@ pub(crate) async fn submit(
         watch_ids: input.watch_ids,
         blob_ids: input.blob_ids,
         local_only: input.local_only,
-        metadata: BTreeMap::new(),
+        expires_at: None,
+        metadata,
     };
     // The bytes stay in the blob store: this only says that this device may
     // send them. The kernel reads them when the model is called.

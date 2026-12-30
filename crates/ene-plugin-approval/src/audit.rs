@@ -107,6 +107,7 @@ fn entry_of(input: &AfterToolInput, now: Timestamp) -> AuditEntry {
         .map(scrub)
         .filter(|text| !text.trim().is_empty());
     AuditEntry {
+        answerer: None,
         id: uuid::Uuid::now_v7().to_string(),
         created_at: now.to_string(),
         tool_name: input.call.tool_name().to_owned(),

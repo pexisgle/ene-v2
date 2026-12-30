@@ -520,6 +520,7 @@ fn observed(text: &str) -> StimulusRequest {
             watch_ids: Vec::new(),
             blob_ids: Vec::new(),
             local_only: false,
+            app: None,
         },
     }
 }

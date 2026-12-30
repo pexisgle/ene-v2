@@ -92,7 +92,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 
 - 外部へ出ない：`"external_io": false` を宣言します。ネットワーク・`Node`・作業フォルダーには触れず、自分の保存領域とコアのコールバックだけを使います。`risk` が `external` のツールと `command: true` のツールは認めません。
 - 短時間で返る：`timeout_ms`（目安 3 秒以下）を宣言します。過ぎたらエラーとして「頭」へ返し、会話を続けます。
-- 利用者が認めている：導入時に、該当するツールの名前と説明を示して確かめます。認めないとき、および更新で新しく増えたときは、認められるまで `work` として扱います。同梱の標準プラグインは最初から認めた状態で始めます。
+- 利用者が認めている：導入時に、該当するツールの名前と説明を示して確かめます。認めないとき、および更新で新しく増えたときは、認められるまで `work` として扱います。同梱の標準プラグインは最初から認めた状態で始めます。利用者が後から外した許可は、再起動しても戻しません。
 
 `after_tool` の監査は「頭」のツールにもかけます。外部コマンドを起動する `mcp_servers` や `hooks` のツールは外部 I/O を伴うため `head_pinned` にはできず、すべて `work` として扱います。
 
@@ -105,10 +105,10 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 | フック名 | 実行タイミング | 主な用途 | 許可される戻り値 |
 | --- | --- | --- | --- |
 | `on_stimulus` | 刺激が Attention 層へ届いた直後 | プライバシーマスク、重複・頻度制御、軽量選別（見守り） | `Continue` / `Mutate(payload_only)` / `Drop`（[捨ててよい種類](core-concepts.md#stimulus-の種類)だけ） |
-| `before_turn` | 対話ターン（または `WorkSession`）のプロンプト構築時 | `Growth`・ユーザー前提メモ・`Mind`・想起 `Memory`・（「手」のみ）`Skill` / `context_memory`・`AmbientState` の注入 | `PromptContribution { static_prefix?, dynamic_tail? }` |
-| `before_tool` | **「手（`WorkSession`）」のすべての外部ツール実行直前**（ホストプラグイン・MCP・Node 共通）。`FrozenCall` に加え読み取り専用の `ToolApprovalContext`（作業セッションの目的・発端 `origin`・直前ステップの観測テキスト／最新 `blob_ids`・直近数ターンの会話履歴）を受け取る。「頭」の `head_pinned` ツールでは呼ばれない | 3段承認ゲート（静的ルール → 会話文脈付き Auto判断LLM → 回答者を指定した確認）、カスタム禁止ルール | `Allow` / `Ask(AskRequest)` / `Deny(reason)` |
+| `before_turn` | 対話ターン（または `WorkSession`）のプロンプト構築時 | `Growth`・ユーザー前提メモ・`Mind`・想起 `Memory`・（「手」のみ）`Skill` / `context_memory`・`AmbientState` の注入。想起の手がかりには、利用者の言葉（`user_text`）か、それ以外のきっかけの本文（`stimulus_text`）を使う | `PromptContribution { static_prefix?, dynamic_tail? }`。失敗・時間切れのときは、直前の `static_prefix` を使い続けて先頭のキャッシュを保つ |
+| `before_tool` | **「手（`WorkSession`）」のすべての外部ツール実行直前**（ホストプラグイン・MCP・Node 共通）。`FrozenCall` に加え読み取り専用の `ToolApprovalContext`（作業セッションの目的・発端 `origin`・ツールの宣言 `tool`・自由に使ってよい作業フォルダー `work_folders`・直前ステップの観測テキスト／最新 `blob_ids`・直近数ターンの会話履歴）を受け取る。「頭」の `head_pinned` ツールでは呼ばれない | 3段承認ゲート（静的ルール → 会話文脈付き Auto判断LLM → 回答者を指定した確認）、カスタム禁止ルール | `Allow` / `Ask(AskRequest)` / `Deny(reason)` |
 | `after_tool` | ツール実行完了後（「頭」の `head_pinned` ツールを含む）、および拒否・取り消しで実行しなかったとき（結果に区別を付ける） | 監査ログ、メトリクス、観察 | なし（通知のみ） |
-| `on_compact` | バックグラウンド会話圧縮の実行時（**コアの要約生成と並列に発火**）。対象メッセージ範囲 ID と、発言ごとの ID を付けた生ログ断片を受け取る | エピソード記憶・`Mind`・ユーザー前提メモの抽出整理、長期熟成 `Slow Reflection`（ID 範囲に基づく冪等更新） | `Ok` / `Err` |
+| `on_compact` | バックグラウンド会話圧縮の実行時（**コアの要約生成と並列に発火**）。対象メッセージ範囲 ID と、発言ごとの ID を付けた生ログ断片を受け取る。長い範囲は、発言の区切りで約 6,000 文字ごとに分けて順に渡す | エピソード記憶・`Mind`・ユーザー前提メモの抽出整理、長期熟成 `Slow Reflection`（ID 範囲に基づく冪等更新） | `Ok` / `Err`。コアはプラグインごとに処理済みの位置を持ち、`Err` の断片は次の圧縮でもう一度渡す。コアの要約の成否とは独立に進む |
 | `on_action` | 設定・管理画面やクライアントから `POST /v1/plugins/{id}/action` が呼ばれたとき | プラグイン固有のリソース取得・編集（記憶・心・`SKILL.md` 一覧管理、監査ログ取得等） | 任意の JSON 応答 |
 | `on_history_erased` | 履歴の全消去（`POST /v1/history/erase`）またはプラグインデータ初期化（`DELETE /v1/plugins/{id}/data`）のとき | プラグイン側ストレージからの物理消去。`scope` が `conversation`（履歴の全消去）なら会話由来のデータだけ、`all`（データ初期化）ならすべてを消す | `Ok` / `Err` |
 | `on_companion_deleted` | コンパニオン削除時（または `?companion_id=` 付きデータ初期化時） | 該当コンパニオンの個別データの物理消去。全員で使う `Shared` の記憶と監査ログは残す | `Ok` / `Err` |
@@ -205,7 +205,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 
 付け忘れたデータは会話由来として消えます。消したはずの会話が残るより、消えすぎる方を選びます。
 
-1. 名前空間付き KV API（`storage.get / set / delete / list`）：プラグイン ID と `data_class` で隔離されたキー・バリュー領域（`plugin_kv` テーブル）です。予定・承認ルール・`Mind`・`Growth`・前提メモ・監査ログなどはこれで完結します。
+1. 名前空間付き KV API（`storage.get / set / delete / list / compare_and_set`）：プラグイン ID と `data_class` で隔離されたキー・バリュー領域（`plugin_kv` テーブル）です。予定・承認ルール・`Mind`・`Growth`・前提メモ・監査ログなどはこれで完結します。この領域では、読んだ値から作った変更は `compare_and_set` で書き、読んだ後に利用者や別の処理が変えていれば書きません（次の検索インデックスには同じ仕組みがなく、後から書いたほうが残ります）。
 2. 名前空間付きハイブリッド検索索引（`index.put / get / delete / search`）：プラグイン ID と `data_class`・`companion_id` で隔離された **日本語文字 unigram/bigram FTS5 ＋ メモリキャッシュ付き埋め込みベクトル検索基盤**（`plugin_index` テーブル）です。記憶プラグイン（`ene-plugin-memory`）は `ene-store` に直接依存することなく、1〜2 文字の日本語もヒットする高速ハイブリッド検索を利用できます。
 3. 専用データディレクトリ（`<state>/plugins-data/<plugin_id>/`）：人間がエディタで直接開ける `SKILL.md` ファイル群や、ローカル推論プラグイン（`ene-plugin-local-runtime`）がダウンロードするエンジン・GGUF モデルファイルなど、実ファイル配置が必要な用途に使います。
 4. 秘密情報（`type: "secret"`）：`SettingField` で `secret` と宣言された項目はホストのキーチェーン（Windows では `ME` 整合性保護された状態フォルダー内の DPAPI 暗号化ファイル）へ隔離保存され、設定一覧 API には「設定済みかどうか」しか返しません。外部子プロセス（MCP サーバーや単発 Hook）へは起動時の `env` のみで渡し、コマンドライン引数への展開は禁止します。

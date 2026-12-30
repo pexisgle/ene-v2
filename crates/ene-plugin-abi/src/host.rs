@@ -29,7 +29,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// The boxed future every async method of this crate returns.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
@@ -101,6 +101,11 @@ pub struct IndexQuery {
     pub embedding_space_id: Option<String>,
     /// The most hits to return.
     pub limit: usize,
+    /// How many documents of a plain listing to skip. It is honoured when the
+    /// query has neither text nor embedding, so a page that reads the same
+    /// unchanged documents again never repeats or skips one.
+    #[serde(default)]
+    pub offset: u32,
 }
 
 /// One hit of [`HostContext::index_search`].
@@ -239,6 +244,10 @@ pub struct PluginToolCall {
     /// `head_pinned` tool reads it to act for the right companion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_id: Option<CompanionId>,
+    /// Whether the turn that made the call answers the person's own words, as
+    /// opposed to something a stimulus woke the companion for.
+    #[serde(default)]
+    pub asked_by_person: bool,
 }
 
 /// What a `provider/probe` call found out about a connection.
@@ -278,6 +287,21 @@ pub trait HostContext: Send + Sync {
 
     /// Deletes one key of the plugin's own KV area.
     fn storage_delete(&self, key: &str) -> BoxFuture<'_, anyhow::Result<()>>;
+
+    /// Writes one key of the plugin's own KV area only when it still holds
+    /// `expected`, and answers whether it applied.
+    ///
+    /// `expected: None` means the key is absent, and `new: None` deletes the
+    /// key: one transaction, so two writers that compare against the same value
+    /// cannot both win. This is the only way a plugin updates a value it read
+    /// earlier without losing another writer's change.
+    fn storage_compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<Value>,
+        new: Option<Value>,
+        data_class: DataClass,
+    ) -> BoxFuture<'_, anyhow::Result<bool>>;
 
     /// Lists the plugin's own keys, optionally only under `prefix`.
     fn storage_list(&self, prefix: Option<&str>) -> BoxFuture<'_, anyhow::Result<Vec<String>>>;
@@ -364,6 +388,71 @@ pub trait HostContext: Send + Sync {
     /// The plugin's own data directory (`<state>/plugins-data/<id>/`), when
     /// the host gave the plugin one.
     fn data_dir(&self) -> Option<&Path>;
+}
+
+/// Where a plugin keeps the [`HostContext`] the host handed it, so every
+/// handler can reach it and `shutdown` can let go of it.
+///
+/// A holder, not a lifecycle: the host still decides when a plugin starts and
+/// stops, and [`HostSlot::get`] answers an error rather than a stale context
+/// once it is cleared. The lock is the standard one, and a poisoned one answers
+/// what it holds instead of panicking, so a failed handler never turns into a
+/// dead plugin.
+#[derive(Default)]
+pub struct HostSlot {
+    context: RwLock<Option<Arc<dyn HostContext>>>,
+}
+
+impl HostSlot {
+    /// An empty slot: the plugin is not running.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Keeps the context the host just handed over.
+    pub fn set(&self, context: Arc<dyn HostContext>) {
+        *write(&self.context) = Some(context);
+    }
+
+    /// Forgets the context, so later calls fail rather than reach a host that
+    /// has stopped this plugin.
+    pub fn clear(&self) {
+        *write(&self.context) = None;
+    }
+
+    /// The context, or the error a call made while the plugin is not running
+    /// answers with.
+    pub fn get(&self) -> anyhow::Result<Arc<dyn HostContext>> {
+        read(&self.context)
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("the plugin is not running"))
+    }
+}
+
+impl std::fmt::Debug for HostSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSlot")
+            .field("running", &read(&self.context).is_some())
+            .finish()
+    }
+}
+
+/// The value a `HostSlot` holds, read even from a poisoned lock: what was
+/// written there is still what the host handed over, so the panic that poisoned
+/// the lock is no reason to lose it.
+fn read(
+    lock: &RwLock<Option<Arc<dyn HostContext>>>,
+) -> std::sync::RwLockReadGuard<'_, Option<Arc<dyn HostContext>>> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The `HostSlot` lock taken for a change, recovered the same way.
+fn write(
+    lock: &RwLock<Option<Arc<dyn HostContext>>>,
+) -> std::sync::RwLockWriteGuard<'_, Option<Arc<dyn HostContext>>> {
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The callbacks a work harness reaches while it runs one `WorkRun`: the tool
@@ -645,6 +734,16 @@ mod tests {
             Box::pin(async { Err(anyhow::anyhow!("stub")) })
         }
 
+        fn storage_compare_and_set(
+            &self,
+            _key: &str,
+            _expected: Option<Value>,
+            _new: Option<Value>,
+            _data_class: DataClass,
+        ) -> BoxFuture<'_, anyhow::Result<bool>> {
+            Box::pin(async { Err(anyhow::anyhow!("stub")) })
+        }
+
         fn storage_list(
             &self,
             _prefix: Option<&str>,
@@ -704,6 +803,34 @@ mod tests {
         assert!(context.data_dir().is_none());
         let result = block_on(context.storage_get("k"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_host_slot_answers_only_while_the_plugin_runs() -> anyhow::Result<()> {
+        let slot = HostSlot::new();
+        let Err(error) = slot.get() else {
+            anyhow::bail!("a plugin that is not running has no host");
+        };
+        assert!(
+            error.to_string().contains("not running"),
+            "the error says the plugin is not running: {error}"
+        );
+        assert!(!format!("{slot:?}").contains("running: true"));
+
+        slot.set(Arc::new(StubContext));
+        let held = slot.get()?;
+        assert!(
+            block_on(held.storage_get("k")).is_err(),
+            "the slot hands back the context the host gave it"
+        );
+        assert!(format!("{slot:?}").contains("running: true"));
+
+        slot.clear();
+        assert!(
+            slot.get().is_err(),
+            "a stopped plugin reaches no host instead of a stale one"
+        );
+        Ok(())
     }
 
     #[test]
@@ -821,6 +948,8 @@ mod tests {
                     recent_blob_ids: Vec::new(),
                     recent_turns: Vec::new(),
                     answer: None,
+                    tool: None,
+                    work_folders: Vec::new(),
                 },
             }))
             .is_err(),
@@ -832,6 +961,7 @@ mod tests {
                 arguments: Value::Null,
                 scope: None,
                 companion_id: None,
+                asked_by_person: false,
             }))
             .is_err()
         );
@@ -973,9 +1103,11 @@ mod tests {
             embedding: None,
             embedding_space_id: None,
             limit: 5,
+            offset: 10,
         };
         let value = serde_json::to_value(&query)?;
         assert_eq!(value["limit"], serde_json::json!(5));
+        assert_eq!(value["offset"], serde_json::json!(10));
         assert_eq!(value["include_shared"], serde_json::json!(false));
         assert!(value.get("embedding").is_none());
         assert_eq!(serde_json::from_value::<IndexQuery>(value)?, query);

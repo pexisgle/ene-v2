@@ -60,6 +60,16 @@ impl MockHost {
 }
 
 impl HostContext for MockHost {
+    fn storage_compare_and_set(
+        &self,
+        _key: &str,
+        _expected: Option<Value>,
+        _new: Option<Value>,
+        _data_class: DataClass,
+    ) -> BoxFuture<'_, anyhow::Result<bool>> {
+        Box::pin(async { Err(anyhow::anyhow!("this plugin compares and sets nothing yet")) })
+    }
+
     fn storage_get(&self, key: &str) -> BoxFuture<'_, anyhow::Result<Option<Value>>> {
         let value = self.stored(key);
         Box::pin(async move { Ok(value) })

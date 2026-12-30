@@ -274,6 +274,7 @@ fn reflection_request(
     policy: SharedPolicy,
 ) -> LanguageRequest {
     LanguageRequest {
+        companion_id: None,
         model: REFLECTION_SLOT.to_owned(),
         messages: vec![
             Message::system(REFLECTION_PROMPT.to_owned()),
@@ -811,6 +812,7 @@ fn growth_request(
         prompt.push('\n');
     }
     LanguageRequest {
+        companion_id: None,
         model: REFLECTION_SLOT.to_owned(),
         messages: vec![
             Message::system(GROWTH_PROMPT.to_owned()),

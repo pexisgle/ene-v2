@@ -369,6 +369,7 @@ async fn ask(
     schema: Value,
 ) -> Option<String> {
     let request = LanguageRequest {
+        companion_id: None,
         model: DECISION_SLOT.to_owned(),
         messages: vec![Message::user(prompt)],
         tools: Vec::new(),
@@ -581,6 +582,8 @@ mod tests {
             },
         );
         let context = ToolApprovalContext {
+            work_folders: Vec::new(),
+            tool: None,
             work_session_id: WorkSessionId::new_uuid(),
             goal: "write the weekly report".to_owned(),
             origin: WorkOrigin::User,

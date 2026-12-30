@@ -14,11 +14,13 @@ mod support;
 use ene_domain::{
     id::CompanionId,
     safety::{CallScope, Stimulus, StimulusKind},
-    types::{ErrorReason, Risk, Urgency},
+    types::{ErrorReason, ModelPriority, Risk, Urgency},
 };
 use ene_host_kernel::{Kernel, PluginConfig, plugins::PluginRegistry};
 use ene_plugin_abi::actions::{ActionError, MEMORY_V1, memory_actions};
 use ene_plugin_abi::descriptor::HookEvent;
+use ene_plugin_abi::hooks::PromptContribution;
+use ene_plugin_abi::model::{LanguageRequest, Message, ToolChoice};
 use ene_protocol::{
     control::{ServerControlMessage, TurnPhase},
     http::PutHostSettingsRequest,
@@ -194,6 +196,7 @@ async fn a_plugin_reads_the_timezone_the_host_saved() {
 /// One schedule coming due, which is a kind a plugin may raise.
 fn schedule_due(target: Option<&str>) -> Stimulus {
     Stimulus {
+        expires_at: None,
         id: "schedule-morning".to_owned(),
         kind: StimulusKind::ScheduleDue,
         urgency: Urgency::Queue,
@@ -518,5 +521,225 @@ async fn a_plugin_with_a_malformed_id_is_refused() {
             .iter()
             .all(|view| view.descriptor.id.as_str() != "../bad"),
         "nothing was recorded under the refused id"
+    );
+}
+
+#[tokio::test]
+async fn a_plugins_language_call_carries_its_schema_temperature_and_companion() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let harness = Harness::start(provider.clone()).await;
+    // The companion's own override of the decision slot wins over the
+    // host-wide assignment every companion shares.
+    harness
+        .save_assignments(vec![
+            assignment("language", "test-model"),
+            ene_host_kernel::models::StoredModelAssignment {
+                companion_id: Some(CompanionId::from(COMPANION)),
+                ..assignment("decision", "companion-model")
+            },
+        ])
+        .await;
+
+    let schema = json!({
+        "type": "object",
+        "properties": { "allow": { "type": "boolean" } },
+        "required": ["allow"],
+    });
+    provider
+        .host()
+        .model_language(
+            LanguageRequest {
+                model: "decision".to_owned(),
+                messages: vec![Message::user("この呼び出しは許可してよい？")],
+                tools: Vec::new(),
+                tool_choice: ToolChoice::Auto,
+                output_schema: Some(schema.clone()),
+                reasoning: None,
+                max_tokens: None,
+                temperature: Some(0.3),
+                priority: ModelPriority::Work,
+                local_only: false,
+                cache_prefix_end: None,
+                companion_id: Some(CompanionId::from(COMPANION)),
+            },
+            None,
+        )
+        .await
+        .expect("the model answers");
+
+    let request = provider.requests().remove(0);
+    assert_eq!(
+        request.output_schema,
+        Some(schema),
+        "the schema the plugin asked for reaches the provider"
+    );
+    assert_eq!(
+        request.temperature,
+        Some(0.3),
+        "the temperature the plugin asked for reaches the provider"
+    );
+    assert_eq!(
+        request.model, "companion-model",
+        "the companion the plugin named got its own override, not the shared assignment"
+    );
+    assert_eq!(request.companion_id, Some(CompanionId::from(COMPANION)));
+}
+
+/// The tools one plugin's saved state says the person approved.
+fn approved_tools(harness: &Harness, plugin_id: &ene_domain::id::PluginId) -> Vec<String> {
+    harness
+        .kernel
+        .list_plugins()
+        .into_iter()
+        .find(|view| &view.descriptor.id == plugin_id)
+        .map(|view| view.approved_tools)
+        .expect("a known plugin")
+}
+
+#[tokio::test]
+async fn a_bundled_tools_approval_is_granted_once_and_never_restored() {
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake").with_tools(vec![head_tool(
+            "memory.remember",
+            false,
+            Risk::ReadOnly,
+            false,
+        )]),
+    );
+    let mut harness = Harness::start(provider.clone()).await;
+    let plugin_id = provider.id();
+    assert_eq!(
+        approved_tools(&harness, &plugin_id),
+        vec!["memory.remember".to_owned()],
+        "a bundled tool starts approved"
+    );
+
+    // The person takes the approval away.
+    harness
+        .kernel
+        .configure_plugin(
+            &plugin_id,
+            PluginConfig {
+                settings: Map::new(),
+                enabled: true,
+                approved_tools: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .expect("the approval is removed");
+
+    // A restart meets the same tool name again and leaves the choice alone.
+    harness.restart(vec![provider]).await;
+    assert_eq!(
+        approved_tools(&harness, &plugin_id),
+        Vec::<String>::new(),
+        "a removed approval is not restored by the next start"
+    );
+}
+
+#[tokio::test]
+async fn a_tool_name_the_host_has_never_met_is_approved_once_more() {
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake").with_tools(vec![head_tool(
+            "memory.remember",
+            false,
+            Risk::ReadOnly,
+            false,
+        )]),
+    );
+    let mut harness = Harness::start(provider.clone()).await;
+    let plugin_id = provider.id();
+    harness
+        .kernel
+        .configure_plugin(
+            &plugin_id,
+            PluginConfig {
+                settings: Map::new(),
+                enabled: true,
+                approved_tools: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .expect("the approval is removed");
+
+    // The next version adds a tool the host has never seen.
+    let updated = Arc::new(FakePlugin::provider("fake", "fake").with_tools(vec![
+        head_tool("memory.remember", false, Risk::ReadOnly, false),
+        head_tool("memory.forget", false, Risk::ReadOnly, false),
+    ]));
+    harness.restart(vec![updated]).await;
+    assert_eq!(
+        approved_tools(&harness, &plugin_id),
+        vec!["memory.forget".to_owned()],
+        "only the new name is approved, so the removed one stays removed"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_before_turn_hook_keeps_the_prefix_the_model_cached() {
+    let memory = Arc::new(
+        FakePlugin::hook("a.memory")
+            .registering_on(&[HookEvent::BeforeTurn], false, 100)
+            .contributing(vec![PromptContribution {
+                static_prefix: Some("覚えていること: 川を歩いた".to_owned()),
+                dynamic_tail: None,
+            }])
+            .failing_hooks_in(vec![false, true, true]),
+    );
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start_with(vec![provider.clone(), memory]).await;
+
+    harness.exchange("やあ").await;
+    harness.exchange("どうしたっけ").await;
+
+    let requests = provider.requests();
+    let last = requests.last().expect("the answer was asked for");
+    let asked = last
+        .messages
+        .iter()
+        .map(message_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        asked.contains("覚えていること: 川を歩いた"),
+        "the prefix of the failed hook is still there, so the cache holds: {asked}"
+    );
+}
+
+#[tokio::test]
+async fn erasing_the_history_forgets_the_kept_prefix() {
+    let memory = Arc::new(
+        FakePlugin::hook("a.memory")
+            .registering_on(&[HookEvent::BeforeTurn], false, 100)
+            .contributing(vec![PromptContribution {
+                static_prefix: Some("覚えていること: 川を歩いた".to_owned()),
+                dynamic_tail: None,
+            }])
+            .failing_hooks_in(vec![false, true]),
+    );
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start_with(vec![provider.clone(), memory]).await;
+
+    harness.exchange("やあ").await;
+    harness
+        .kernel
+        .erase_history(None)
+        .await
+        .expect("the history is erased");
+    harness.exchange("はじめまして").await;
+
+    let requests = provider.requests();
+    let last = requests.last().expect("the answer was asked for");
+    let asked = last
+        .messages
+        .iter()
+        .map(message_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !asked.contains("川を歩いた"),
+        "a prefix that describes an erased history is not handed back: {asked}"
     );
 }

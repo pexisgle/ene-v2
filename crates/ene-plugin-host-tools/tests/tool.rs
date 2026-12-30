@@ -18,6 +18,7 @@ use common::{MockHost, initialized_plugin};
 
 fn call(arguments: Value, companion: Option<&str>) -> PluginToolCall {
     PluginToolCall {
+        asked_by_person: true,
         name: "schedule".to_owned(),
         arguments,
         scope: None,

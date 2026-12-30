@@ -4,7 +4,7 @@
 
 use crate::{
     id::{BlobId, ClientId, CompanionId, PluginId, TurnId, WatchId, WorkRunId, WorkSessionId},
-    types::{LocalizedText, Risk, SpeakerKind, Urgency, WorkOrigin},
+    types::{LocalizedText, Risk, SpeakerKind, ToolDef, Urgency, WorkOrigin},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -97,13 +97,19 @@ pub struct Stimulus {
     pub blob_ids: Vec<BlobId>,
     #[serde(default)]
     pub local_only: bool,
+    /// The ISO 8601 instant after which this stimulus is not worth delivering
+    /// any more, so a queued one that waited too long is dropped instead of
+    /// answered late. Deliberately absent from [`StimulusPatch`]: a hook may
+    /// neither shorten nor extend it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
 /// What an `on_stimulus` hook may change about a stimulus. The kind, the
-/// source, the target and `local_only` are deliberately absent: a hook cannot
-/// forge the person's words or raise urgency.
+/// source, the target, `local_only` and `expires_at` are deliberately absent: a
+/// hook cannot forge the person's words or raise urgency.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct StimulusPatch {
     #[serde(default)]
@@ -219,6 +225,9 @@ pub struct ConversationTurn {
 
 /// What a `before_tool` hook may read about the call's context: the work
 /// session's goal and origin, and the previous step's observation.
+///
+/// Everything here is a read-only fact the kernel fixed before the hooks ran,
+/// so a hook can judge the call but never steer it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolApprovalContext {
     pub work_session_id: WorkSessionId,
@@ -234,6 +243,15 @@ pub struct ToolApprovalContext {
     /// Set only when the hooks run again right before a confirmed call runs.
     #[serde(default)]
     pub answer: Option<ApprovalAnswer>,
+    /// The definition of the frozen tool, as its source declared it; `None`
+    /// when the kernel does not know it.
+    #[serde(default)]
+    pub tool: Option<ToolDef>,
+    /// The absolute paths of the folders the work session may use freely, so a
+    /// hook need not ask about a write inside them. The first one is where a call
+    /// runs when it names no working directory of its own.
+    #[serde(default)]
+    pub work_folders: Vec<String>,
 }
 
 /// Who answered a confirmation, and which offered choice they took. It lets a
@@ -324,6 +342,7 @@ mod tests {
             watch_ids: Vec::new(),
             blob_ids: vec![BlobId::new_uuid()],
             local_only: false,
+            expires_at: None,
             metadata: BTreeMap::new(),
         }
     }
@@ -367,6 +386,33 @@ mod tests {
         assert!(!s.local_only);
         assert_eq!(s.metadata.get("k"), Some(&json!(1)));
         assert_eq!(blobs.len(), 1);
+    }
+
+    #[test]
+    fn a_stimulus_keeps_its_expiry_across_a_patch_and_old_rows() -> anyhow::Result<()> {
+        let mut s = stimulus(Urgency::Queue);
+        assert_eq!(s.expires_at, None, "a stimulus without a deadline has none");
+        s.expires_at = Some("2026-01-01T00:10:00Z".to_owned());
+        s.apply_patch(StimulusPatch {
+            text: Some("masked".to_owned()),
+            ..StimulusPatch::default()
+        });
+        assert_eq!(
+            s.expires_at.as_deref(),
+            Some("2026-01-01T00:10:00Z"),
+            "a patch cannot move the deadline"
+        );
+
+        // A row serialized before the field existed still deserializes.
+        let old = json!({
+            "id": "s1",
+            "kind": "user.text",
+            "urgency": "queue",
+            "text": "hello",
+        });
+        let decoded: Stimulus = serde_json::from_value(old)?;
+        assert_eq!(decoded.expires_at, None);
+        Ok(())
     }
 
     #[test]

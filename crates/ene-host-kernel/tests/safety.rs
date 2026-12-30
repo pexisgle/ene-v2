@@ -100,6 +100,7 @@ async fn answered_run(
 
 fn observation(urgency: Urgency) -> Stimulus {
     Stimulus {
+        expires_at: None,
         id: "obs-1".to_owned(),
         kind: StimulusKind::PresenceObservation,
         urgency,
@@ -705,6 +706,7 @@ async fn a_stimulus_patch_cannot_forge_kind_or_raise_urgency() {
 /// One stimulus of any kind, as a test hands it to the chain.
 fn stimulus_of(kind: StimulusKind, urgency: Urgency, text: &str) -> Stimulus {
     Stimulus {
+        expires_at: None,
         id: "stimulus-1".to_owned(),
         kind,
         urgency,
@@ -1463,4 +1465,38 @@ async fn a_plugin_that_is_off_or_down_refuses_its_actions() {
         .await
         .expect_err("a tripped plugin takes no action");
     assert_eq!(down.reason, ene_domain::types::ErrorReason::Unavailable);
+}
+
+#[tokio::test]
+async fn a_call_the_person_stopped_is_audited_as_cancelled() {
+    let gates = Gates::new();
+    let memory = Arc::new(
+        FakePlugin::hook("a.memory")
+            .registering_on(&[HookEvent::AfterTool], false, 100)
+            .with_tools(vec![head_tool("memory", false, Risk::ReadOnly, false)]),
+    );
+    memory.hold_tools(gates.clone());
+    let provider = Arc::new(
+        FakePlugin::provider("fake", "fake").with_script(vec![Step::Tool {
+            name: "memory",
+            arguments: json!({ "key": "favourite" }),
+        }]),
+    );
+    let mut harness = Harness::start_with(vec![provider, memory.clone()]).await;
+    harness.send("これを覚えて").await;
+    let turn_id = harness.turn_id().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), gates.wait_started())
+        .await
+        .expect("the tool call started");
+
+    harness
+        .kernel
+        .stop_turn(&turn_id)
+        .await
+        .expect("the turn is running");
+    assert_eq!(ending(&harness.turn_events().await).0, TurnPhase::Stopped);
+
+    let audit = memory.seen_after_tool.lock().expect("audit").clone();
+    assert_eq!(audit.len(), 1, "the stopped call is still audited");
+    assert_eq!(audit[0].outcome, ToolOutcome::Cancelled);
 }

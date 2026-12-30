@@ -513,6 +513,7 @@ async fn what_a_device_notices_is_never_the_persons_words() {
         .submit_stimulus(
             &client,
             Stimulus {
+                expires_at: None,
                 kind: StimulusKind::PresenceObservation,
                 urgency: Urgency::Queue,
                 ..typed("seen-1", "うん、送って")
@@ -729,6 +730,7 @@ async fn a_message_reaches_the_model_with_its_files_and_images() {
     let mut harness = Harness::start(provider.clone()).await;
     let blob_id = harness.blobs.put("image/png", vec![1, 2, 3]);
     let stimulus = Stimulus {
+        expires_at: None,
         attachments: vec![Attachment {
             name: "memo.txt".to_owned(),
             content: "牛乳".to_owned(),
@@ -771,6 +773,7 @@ async fn a_recorded_turn_names_its_image_and_the_next_turn_reads_the_bytes_again
     let bytes: Vec<u8> = (0..100 * 1024).map(|index| (index % 251) as u8).collect();
     let blob_id = harness.blobs.put("image/jpeg", bytes.clone());
     let stimulus = Stimulus {
+        expires_at: None,
         blob_ids: vec![blob_id.clone()],
         ..typed("m-1", "これ見て")
     };
@@ -838,6 +841,7 @@ async fn an_image_that_is_gone_becomes_text_and_the_turn_goes_on() {
     let mut harness = Harness::start(provider.clone()).await;
     let blob_id = harness.blobs.put("image/png", vec![9, 9, 9]);
     let stimulus = Stimulus {
+        expires_at: None,
         blob_ids: vec![blob_id.clone()],
         ..typed("m-1", "これ見て")
     };
@@ -877,6 +881,7 @@ async fn a_queued_stimulus_keeps_no_bytes_and_is_delivered_with_its_image() {
     let bytes = vec![7, 7, 7, 7];
     let blob_id = harness.blobs.put("image/png", bytes.clone());
     let stimulus = Stimulus {
+        expires_at: None,
         kind: StimulusKind::ScheduleDue,
         urgency: Urgency::Queue,
         blob_ids: vec![blob_id.clone()],
@@ -938,6 +943,7 @@ async fn an_image_only_a_local_model_saw_never_reaches_a_cloud_one() {
 
     let blob_id = harness.blobs.put("image/png", vec![4, 4, 4]);
     let observation = Stimulus {
+        expires_at: None,
         kind: StimulusKind::PresenceObservation,
         urgency: Urgency::Queue,
         local_only: true,
@@ -980,6 +986,7 @@ async fn a_blob_is_kept_until_its_history_is_erased() {
     let mut harness = Harness::start(provider).await;
     let blob_id = harness.blobs.put("image/png", vec![5, 5, 5]);
     let stimulus = Stimulus {
+        expires_at: None,
         blob_ids: vec![blob_id.clone()],
         ..typed("m-1", "これ見て")
     };
@@ -1014,6 +1021,7 @@ async fn an_image_is_kept_from_the_moment_its_turn_starts() {
     provider.hold_dialogue(gates.clone());
     let blob_id = harness.blobs.put("image/png", vec![5, 5, 5]);
     let stimulus = Stimulus {
+        expires_at: None,
         blob_ids: vec![blob_id.clone()],
         ..typed("m-1", "これ見て")
     };
@@ -1051,6 +1059,7 @@ async fn a_compaction_that_covers_a_turn_stops_keeping_its_image() {
         .expect("sets small context window");
     let blob_id = harness.blobs.put("image/png", vec![6, 6, 6]);
     let stimulus = Stimulus {
+        expires_at: None,
         blob_ids: vec![blob_id.clone()],
         ..typed("m-1", "これ見て")
     };
@@ -1134,6 +1143,7 @@ async fn a_message_someone_answered_is_not_taken_back() {
         .submit_stimulus(
             &ClientId::from(CLIENT),
             ene_domain::safety::Stimulus {
+                expires_at: None,
                 id: ene_domain::id::UtteranceId::new_uuid().to_string(),
                 kind: ene_domain::safety::StimulusKind::UserText,
                 urgency: ene_domain::types::Urgency::Interrupt,
@@ -1807,6 +1817,7 @@ async fn non_user_turn_populates_message_cause() {
         .submit_stimulus(
             &ClientId::from(CLIENT),
             Stimulus {
+                expires_at: None,
                 id: "obs-cause-1".to_owned(),
                 kind: StimulusKind::PresenceObservation,
                 urgency: Urgency::DropIfBusy,
@@ -2108,6 +2119,7 @@ fn local_assignment(model: &str) -> ene_host_kernel::models::StoredModelAssignme
 /// What the companion saw, which may only be read on this machine.
 fn observation(text: &str) -> Stimulus {
     Stimulus {
+        expires_at: None,
         id: "obs-1".to_owned(),
         kind: StimulusKind::PresenceObservation,
         urgency: Urgency::Queue,

@@ -411,9 +411,13 @@ pub struct LanguageCall<'a> {
     /// Kept next to `tools`: asking for no tool call never means dropping the
     /// tool list, so the cached prefix holds.
     pub tool_choice: ToolChoice,
+    /// The JSON Schema the answer must match, when the caller needs one.
+    pub output_schema: Option<Value>,
     /// How deep the model should reason; `None` leaves the provider default.
     pub reasoning: Option<Effort>,
     pub max_tokens: Option<u32>,
+    /// How freely the model should answer; `None` leaves the provider default.
+    pub temperature: Option<f32>,
     pub priority: ModelPriority,
     pub local_only: bool,
     pub cache_prefix_end: Option<usize>,
@@ -428,7 +432,9 @@ impl std::fmt::Debug for LanguageCall<'_> {
             .field("messages", &self.messages.len())
             .field("tools", &self.tools.len())
             .field("tool_choice", &self.tool_choice)
+            .field("output_schema", &self.output_schema.is_some())
             .field("reasoning", &self.reasoning)
+            .field("temperature", &self.temperature)
             .field("priority", &self.priority)
             .field("local_only", &self.local_only)
             .finish()
@@ -618,17 +624,18 @@ impl ModelRouter {
                 messages: messages.clone(),
                 tools: call.tools.clone(),
                 tool_choice: call.tool_choice.clone(),
-                output_schema: None,
+                output_schema: call.output_schema.clone(),
                 reasoning: call.reasoning,
                 // A caller that names no ceiling gets one derived from the
                 // assignment, so the saved settings reach the call.
                 max_tokens: call
                     .max_tokens
                     .or_else(|| Some(reply_ceiling(&resolved.settings))),
-                temperature: None,
+                temperature: call.temperature,
                 priority: call.priority,
                 local_only: call.local_only,
                 cache_prefix_end: call.cache_prefix_end,
+                companion_id: call.companion_id.cloned(),
             };
             let result = tokio::select! {
                 result = provider.language(&connection, request, call.sink.clone()) => result,

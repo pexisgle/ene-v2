@@ -351,8 +351,8 @@ fn enabled_by_default() -> bool {
     true
 }
 
-/// The body of `PUT /v1/schedules/{id}`: when to speak, what to say, and how
-/// long the news stays worth delivering.
+/// The body of `PUT /v1/schedules/{id}`: when to speak, what to say, how long
+/// the news stays worth delivering, and which companion it is for.
 #[derive(Debug, Default, Deserialize)]
 pub struct ScheduleSaveBody {
     title: String,
@@ -362,6 +362,9 @@ pub struct ScheduleSaveBody {
     ttl_seconds: Option<u64>,
     #[serde(default = "enabled_by_default")]
     enabled: bool,
+    /// The companion the schedule is for; absent keeps the stored binding.
+    #[serde(default)]
+    companion_id: Option<CompanionId>,
 }
 
 impl ScheduleSaveBody {
@@ -374,6 +377,7 @@ impl ScheduleSaveBody {
             text: self.text,
             ttl_seconds: self.ttl_seconds,
             enabled: self.enabled,
+            companion_id: self.companion_id,
         }
     }
 }

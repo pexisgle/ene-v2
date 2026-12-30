@@ -313,6 +313,7 @@ async fn a_node_only_client_has_no_companion_to_speak_to() {
         .expect("the node connects");
 
     let stimulus = ene_domain::safety::Stimulus {
+        expires_at: None,
         id: "sensor-1".to_owned(),
         kind: ene_domain::safety::StimulusKind::UserText,
         urgency: ene_domain::types::Urgency::Queue,

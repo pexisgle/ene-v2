@@ -129,6 +129,10 @@ pub struct StimulusInput {
     pub blob_ids: Vec<BlobId>,
     #[serde(default)]
     pub local_only: bool,
+    /// The application this observation is about, when the device names one:
+    /// the host keeps it as the stimulus' `app` metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
 }
 
 /// How a node tool call ended.
@@ -872,6 +876,7 @@ mod tests {
                 watch_ids: vec![WatchId::from("w_1")],
                 blob_ids: vec![BlobId::from("blob_1")],
                 local_only: false,
+                app: Some("Code".to_owned()),
             }),
             "node.event",
         )?;
@@ -897,6 +902,7 @@ mod tests {
             watch_ids: vec![WatchId::from("w_1")],
             blob_ids: Vec::new(),
             local_only: true,
+            app: None,
         });
         let envelope = message.to_envelope(Some("client_msg_01J".to_owned()))?;
         assert_eq!(

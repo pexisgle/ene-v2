@@ -596,6 +596,7 @@ async fn the_stimuli_route_refuses_the_persons_own_words() -> anyhow::Result<()>
                 watch_ids: Vec::new(),
                 blob_ids: Vec::new(),
                 local_only: false,
+                app: None,
             },
         })
         .await;
@@ -649,6 +650,7 @@ async fn a_touch_more_urgent_than_its_kind_is_refused() -> anyhow::Result<()> {
                 watch_ids: Vec::new(),
                 blob_ids: Vec::new(),
                 local_only: false,
+                app: None,
             },
         })
         .await;
@@ -1233,6 +1235,7 @@ fn observed(text: &str, urgency: Urgency) -> StimulusRequest {
             watch_ids: Vec::new(),
             blob_ids: Vec::new(),
             local_only: false,
+            app: None,
         },
     }
 }

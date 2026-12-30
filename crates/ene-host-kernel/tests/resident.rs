@@ -22,6 +22,7 @@ use support::*;
 /// One stimulus of the kind and urgency under test.
 fn stimulus(kind: StimulusKind, urgency: Urgency, id: &str, text: &str) -> Stimulus {
     Stimulus {
+        expires_at: None,
         id: id.to_owned(),
         kind,
         urgency,
@@ -598,5 +599,85 @@ async fn calling_a_companion_mid_reply_keeps_the_turn_and_saves_its_reply() {
         texts,
         ["やあ", "うん。"],
         "the reply is saved into the companion's own history"
+    );
+}
+
+#[tokio::test]
+async fn queued_news_past_its_deadline_is_dropped_instead_of_answered() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake"));
+    let mut harness = Harness::start(provider.clone()).await;
+    harness
+        .kernel
+        .disconnect_client(&ClientId::from(CLIENT))
+        .await
+        .expect("the device left");
+    // A sensor keeps reporting to a companion no device shows.
+    harness
+        .kernel
+        .connect_client(node_hello("sensor"))
+        .await
+        .expect("the sensor connects");
+
+    let mut late = stimulus(
+        StimulusKind::NodeEvent,
+        Urgency::Queue,
+        "q-late",
+        "古い予定です",
+    );
+    late.source_client_id = Some(ClientId::from("sensor"));
+    late.target_companion_id = Some(companion_id());
+    late.expires_at = Some("2020-01-01T00:00:00Z".to_owned());
+    harness
+        .kernel
+        .submit_stimulus(&ClientId::from("sensor"), late)
+        .await
+        .expect("accepted");
+    let mut on_time = stimulus(
+        StimulusKind::NodeEvent,
+        Urgency::Queue,
+        "q-now",
+        "新しい予定です",
+    );
+    on_time.source_client_id = Some(ClientId::from("sensor"));
+    on_time.target_companion_id = Some(companion_id());
+    on_time.expires_at = Some("2999-01-01T00:00:00Z".to_owned());
+    harness
+        .kernel
+        .submit_stimulus(&ClientId::from("sensor"), on_time)
+        .await
+        .expect("accepted");
+
+    let rows = inbox(&harness).await;
+    assert_eq!(rows.len(), 2, "both wait for a device");
+    assert!(
+        rows.iter()
+            .any(|row| row.ttl_at.as_deref() == Some("2020-01-01T00:00:00Z")),
+        "a queued stimulus keeps the deadline it named: {rows:?}"
+    );
+
+    // The device comes back: the row past its deadline is dropped, and the one
+    // still worth delivering is answered.
+    harness
+        .kernel
+        .connect_client(hello())
+        .await
+        .expect("the next device connects");
+    let events = harness.turn_events().await;
+    assert_eq!(ending(&events).0, TurnPhase::Completed);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1, "one turn answered one row");
+    let read = message_text(requests[0].messages.last().expect("input"));
+    assert!(
+        !read.contains("古い予定です"),
+        "news past its deadline never reaches the model: {read}"
+    );
+    assert!(
+        read.contains("新しい予定です"),
+        "news still worth delivering does: {read}"
+    );
+    assert!(
+        inbox(&harness).await.is_empty(),
+        "the expired row is gone instead of waiting for another try"
     );
 }

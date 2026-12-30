@@ -583,6 +583,7 @@ async fn a_stop_sent_while_the_hooks_run_still_stops_the_turn() {
 
     let utterance_id = UtteranceId::new_uuid();
     let stimulus = Stimulus {
+        expires_at: None,
         id: utterance_id.to_string(),
         ..typed("", "やあ")
     };
@@ -727,6 +728,7 @@ async fn deleting_a_companion_that_is_talking_is_refused() {
 /// One stimulus of the kind and urgency under test.
 fn stimulus(kind: StimulusKind, urgency: Urgency, id: &str, text: &str) -> Stimulus {
     Stimulus {
+        expires_at: None,
         id: id.to_owned(),
         kind,
         urgency,
