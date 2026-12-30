@@ -1309,3 +1309,117 @@ async fn disconnect_grace_keeps_residency_on_fast_reconnect_and_vacates_after_ex
     running.stop().await;
     Ok(())
 }
+
+/// One episodic memory of `ene` written straight into the plugin's index, as a
+/// turn that remembered something leaves it: the page tests below read a memory
+/// back without waking a model.
+async fn remember_walk(host: &TestHost, text: &str) -> anyhow::Result<()> {
+    use ene_store::plugin_index::PluginIndexDoc;
+
+    let document =
+        PluginIndexDoc::new("memory-walk", text).of_companion(&CompanionId::from(COMPANION));
+    host.host
+        .store
+        .put_plugin_index(
+            &PluginId::from("ene.memory"),
+            &document,
+            "2026-01-02T03:04:05Z",
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_body_missing_a_field_answers_the_typed_reason() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let raw = RawHttp::new(&host);
+
+    // A body with the field the document needs missing is not a plain-text 422:
+    // a settings screen reads the same `invalid_input` envelope as everywhere.
+    let missing = raw
+        .request_json(
+            "PUT",
+            "/v1/skills/walk",
+            &serde_json::json!({ "description": "how to walk" }),
+        )
+        .await?;
+    ensure!(
+        missing.status() == reqwest::StatusCode::BAD_REQUEST,
+        "a body without `body` answers 400: {}",
+        missing.status()
+    );
+    let body: serde_json::Value = missing.json().await?;
+    ensure!(
+        body["error"]["reason"] == "invalid_input",
+        "the refusal is typed: {body}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_query_answers_the_typed_reason() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let raw = RawHttp::new(&host);
+
+    // A query the request cannot read is the same typed refusal.
+    let bad_query = raw.get("/v1/memories?limit=abc").await?;
+    ensure!(
+        bad_query.status() == reqwest::StatusCode::BAD_REQUEST,
+        "an unreadable query answers 400: {}",
+        bad_query.status()
+    );
+    let body: serde_json::Value = bad_query.json().await?;
+    ensure!(
+        body["error"]["reason"] == "invalid_input",
+        "the refusal is typed: {body}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_query_still_lists_the_memories() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    remember_walk(&host, "川を歩いた").await?;
+    let raw = RawHttp::new(&host);
+
+    // `?q=` with nothing after it is what a settings screen sends for the whole
+    // page: it must list the memories instead of searching for nothing.
+    let listed = raw.get_json("/v1/memories?q=").await?;
+    let items = listed["items"].as_array().cloned().unwrap_or_default();
+    ensure!(
+        items
+            .iter()
+            .any(|item| item["text"] == "川を歩いた" && item["kind"] == "episodic"),
+        "an empty query lists the episodic memories: {listed}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mind_update_without_a_revision_is_refused_by_name() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let raw = RawHttp::new(&host);
+
+    let refused = raw
+        .request_json(
+            "PUT",
+            "/v1/mind/ene",
+            &serde_json::json!({ "emotion": "calm" }),
+        )
+        .await?;
+    ensure!(
+        refused.status() == reqwest::StatusCode::BAD_REQUEST,
+        "a save with no revision to base on answers 400, not a misleading 409: {}",
+        refused.status()
+    );
+    let body: serde_json::Value = refused.json().await?;
+    ensure!(
+        body["error"]["reason"] == "invalid_input",
+        "the refusal is typed: {body}"
+    );
+    ensure!(
+        body["error"]["field"] == "base_revision",
+        "the refusal names the field: {body}"
+    );
+    Ok(())
+}

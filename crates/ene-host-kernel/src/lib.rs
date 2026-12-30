@@ -36,7 +36,8 @@ use crate::{
         list_model_assignments, put_connection, put_model_assignments, query_usage,
     },
     plugins::{
-        HostContextFactory, KernelHostContext, OnStimulusOutcome, PluginRegistry, StimulusHandle,
+        EraseGeneration, HostContextFactory, KernelHostContext, OnStimulusOutcome, PluginRegistry,
+        StimulusHandle,
     },
     resident::{Order, StopTarget},
     state::CoreState,
@@ -71,10 +72,7 @@ use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -116,8 +114,9 @@ pub(crate) struct KernelInner {
     blobs: Option<Arc<dyn BlobKeeper>>,
     compacting: Mutex<BTreeSet<CompanionId>>,
     /// Counts every erase of conversation data, so a summary computed before one
-    /// is thrown away instead of describing a history that no longer exists.
-    erase_generation: AtomicU64,
+    /// is thrown away instead of describing a history that no longer exists, and
+    /// a plugin's background hook can discard a write that is about to be stale.
+    erase_generation: EraseGeneration,
     /// Held while one stimulus is accepted, so a message sent twice at once is
     /// saved once, and while an erasure runs, so nothing is saved in the middle
     /// of it and two erasures never pause loops in opposite orders.
@@ -144,13 +143,13 @@ impl KernelInner {
 
     /// The generation of the conversation data: every erase moves it on.
     pub(crate) fn erase_generation(&self) -> u64 {
-        self.erase_generation.load(Ordering::SeqCst)
+        self.erase_generation.get()
     }
 
     /// Records that conversation data was erased, so work computed over the old
     /// history discards itself.
     fn bump_erase_generation(&self) {
-        self.erase_generation.fetch_add(1, Ordering::SeqCst);
+        self.erase_generation.bump();
     }
 }
 
@@ -256,11 +255,15 @@ impl Kernel {
         // Filled in once the kernel exists, so a plugin can raise a stimulus
         // without the kernel and its contexts holding each other alive.
         let stimuli = StimulusHandle::default();
+        // Shared with every plugin context, so a background hook can tell that
+        // the history it was reading has been erased.
+        let erasures = EraseGeneration::default();
         plugins.attach_host(Arc::new(KernelEnvironment {
             store: store.clone(),
             router: router.clone(),
             blobs: reader,
             stimuli: stimuli.clone(),
+            erasures: erasures.clone(),
         }));
         let (frames, _) = broadcast::channel(state::FRAME_CAPACITY);
         let mut state = CoreState::new(frames);
@@ -293,7 +296,7 @@ impl Kernel {
             loops: Mutex::new(BTreeMap::new()),
             blobs,
             compacting: Mutex::new(BTreeSet::new()),
-            erase_generation: AtomicU64::new(0),
+            erase_generation: erasures,
             accepting: tokio::sync::Mutex::new(()),
             keeping: tokio::sync::Mutex::new(()),
         });
@@ -982,18 +985,21 @@ impl Kernel {
     }
 
     /// Accepts one stimulus a plugin raised: the `on_stimulus` chain hears it
-    /// first, then the target companion's loop takes it.
+    /// first, then the one companion it is for takes it.
     ///
     /// A switch that fires while the person is away has no presence to arrive
     /// on, so it is delivered as the host's own notice and the inbox keeps it
     /// for the next turn instead of being lost.
+    ///
+    /// One stimulus is answered by one companion, never by every companion at
+    /// once, for the same reason the person's own words pick one target: a house
+    /// with three companions must not answer one alarm three times.
     pub(crate) async fn emit_plugin_stimulus(
         &self,
         plugin_id: &PluginId,
         mut stimulus: Stimulus,
     ) -> KernelResult<()> {
         state::check_urgency(&stimulus)?;
-        let targets = self.stimulus_targets(&stimulus)?;
         let cancel = CancellationToken::new();
         if self
             .inner
@@ -1009,28 +1015,45 @@ impl Kernel {
             );
             return Ok(());
         }
-        for companion_id in targets {
-            self.deliver_stimulus(&companion_id, &stimulus).await?;
-        }
-        Ok(())
+        let target = self.stimulus_target(&stimulus)?;
+        // The erasure slot is held while the stimulus is handed over, so nothing
+        // lands in a conversation that is being erased or deleted. A plugin that
+        // raises one from a hook such an erasure is running would wait for a loop
+        // that erasure has paused, so it is refused instead: failing at once
+        // beats timing out into a partial erase.
+        let _guard = self.inner.accepting.try_lock().map_err(|_| {
+            KernelError::unavailable(
+                "cannot emit a stimulus while conversation data is being erased",
+            )
+        })?;
+        self.deliver_stimulus(&target, &stimulus).await
     }
 
-    /// Which companions take one stimulus a plugin raised: the one it named, or
-    /// every companion that has a resident loop.
-    fn stimulus_targets(&self, stimulus: &Stimulus) -> KernelResult<Vec<CompanionId>> {
+    /// Which single companion takes one stimulus a plugin raised: the one it
+    /// named, or — when it named none — the one the person is with, or else the
+    /// first companion that has a loop.
+    fn stimulus_target(&self, stimulus: &Stimulus) -> KernelResult<CompanionId> {
         let known = self.companions();
-        let Some(target) = &stimulus.target_companion_id else {
-            if known.is_empty() {
-                return Err(KernelError::not_present(
-                    "no companion has a loop, so nothing can take the stimulus",
-                ));
+        if let Some(target) = &stimulus.target_companion_id {
+            if !known.contains(target) {
+                return Err(KernelError::not_found(format!("companion {target}")));
             }
-            return Ok(known);
-        };
-        if !known.contains(target) {
-            return Err(KernelError::not_found(format!("companion {target}")));
+            return Ok(target.clone());
         }
-        Ok(vec![target.clone()])
+        let present = self.inner.with_state(|state| {
+            known
+                .iter()
+                .find(|companion_id| {
+                    state
+                        .residency_of(companion_id)
+                        .and_then(|residency| residency.presence_client_id.as_ref())
+                        .is_some()
+                })
+                .cloned()
+        });
+        present.or_else(|| known.first().cloned()).ok_or_else(|| {
+            KernelError::not_present("no companion has a loop, so nothing can take the stimulus")
+        })
     }
 
     /// Hands one stimulus to one companion's loop: queued into its inbox when it
@@ -1258,7 +1281,7 @@ impl Kernel {
             let Some(directory) = self.inner.store.plugin_data_dir(&plugin_id) else {
                 continue;
             };
-            failures.extend(erase_conversation_files(&directory));
+            failures.extend(erase_conversation_files(&plugin_id, &directory));
         }
         for failure in &failures {
             tracing::warn!(
@@ -1558,18 +1581,33 @@ impl EraseReport {
 /// A folder that does not exist holds nothing conversation-derived, and a child
 /// that cannot be deleted does not stop the rest: what is left is reported as a
 /// partial erase instead of a complete one.
-fn erase_conversation_files(directory: &Path) -> Vec<String> {
+///
+/// The person's `settings/` folder is recognised whatever its case, because a
+/// file system that is not case-sensitive wrote it back as it felt; the report
+/// names the plugin and the kind of failure, never the host's own paths, so a
+/// client is told what was left without being told where this machine keeps it.
+fn erase_conversation_files(plugin_id: &PluginId, directory: &Path) -> Vec<String> {
     let mut failures = Vec::new();
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return failures,
         Err(error) => {
-            failures.push(format!("{}: {error}", directory.display()));
+            tracing::warn!(
+                plugin = %plugin_id,
+                path = %directory.display(),
+                %error,
+                "a plugin's data folder could not be read, so its conversation files stay"
+            );
+            failures.push(format!("{plugin_id}: {}", error.kind()));
             return failures;
         }
     };
     for entry in entries.flatten() {
-        if entry.file_name() == SETTINGS_DIR {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(SETTINGS_DIR))
+        {
             continue;
         }
         let path = entry.path();
@@ -1580,7 +1618,13 @@ fn erase_conversation_files(directory: &Path) -> Vec<String> {
             std::fs::remove_file(&path)
         };
         if let Err(error) = removed {
-            failures.push(format!("{}: {error}", path.display()));
+            tracing::warn!(
+                plugin = %plugin_id,
+                path = %path.display(),
+                %error,
+                "a plugin's conversation file could not be erased"
+            );
+            failures.push(format!("{plugin_id}: {}", error.kind()));
         }
     }
     failures
@@ -1731,6 +1775,7 @@ struct KernelEnvironment {
     router: Arc<ModelRouter>,
     blobs: Option<Arc<dyn BlobReader>>,
     stimuli: StimulusHandle,
+    erasures: EraseGeneration,
 }
 
 impl HostContextFactory for KernelEnvironment {
@@ -1741,6 +1786,7 @@ impl HostContextFactory for KernelEnvironment {
             self.blobs.clone(),
             plugin_id.clone(),
             self.stimuli.clone(),
+            self.erasures.clone(),
         ))
     }
 }

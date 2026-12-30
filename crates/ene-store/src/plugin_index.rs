@@ -25,8 +25,10 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 /// How many bytes one `f32` embedding value occupies in its BLOB.
 const FLOAT_BYTES: usize = 4;
 
-/// How many hits one search returns at most.
-const MAX_HITS: u32 = 100;
+/// How many hits one search returns at most. It is above the `MAX_PAGE` a
+/// settings page reads (200), so a caller can ask for one hit more than its page
+/// and still tell a full page from the last one.
+const MAX_HITS: u32 = 250;
 
 /// The rank constant of reciprocal rank fusion. It is large enough that a
 /// document both sides rank high stays above one only a single side found.
@@ -117,7 +119,7 @@ pub struct PluginIndexQuery {
     pub include_shared: bool,
     /// Only documents of this data class, when set.
     pub data_class: Option<String>,
-    /// How many hits to return, clamped to 1..=100; 0 reads as 1.
+    /// How many hits to return, clamped to 1..=250; 0 reads as 1.
     pub limit: u32,
 }
 
@@ -180,6 +182,10 @@ pub(crate) struct CachedVector {
     pub(crate) id: String,
     /// The embedding itself.
     pub(crate) vector: Vec<f32>,
+    /// The companion the document belongs to, when it is one companion's.
+    pub(crate) companion_id: Option<String>,
+    /// `conversation` (erased with the history) or `settings` (kept).
+    pub(crate) data_class: String,
 }
 
 /// The plugin and embedding space a cached list belongs to.
@@ -318,15 +324,17 @@ impl CoreStore {
     ///
     /// The text side matches the Japanese unigram/bigram index and the vector
     /// side compares cosine similarity in memory; a query with both fuses the
-    /// two rankings with reciprocal rank fusion. A query with neither side
-    /// lists the documents the filters allow, newest first, each scoring 1.0.
+    /// two rankings with reciprocal rank fusion. A query with no text and no
+    /// embedding lists the documents the filters allow, newest first, each
+    /// scoring 1.0; so does a blank text, which a settings screen sends as `?q=`
+    /// when it means the whole page instead of a search.
     pub async fn search_plugin_index(
         &self,
         plugin_id: &PluginId,
         query: &PluginIndexQuery,
     ) -> Result<Vec<PluginIndexHit>> {
         let limit = query.limit.clamp(1, MAX_HITS) as usize;
-        if query.text.is_none() && query.embedding.is_none() {
+        if no_text(query) && query.embedding.is_none() {
             return self.list_plugin_index(plugin_id, query, limit).await;
         }
         let text_hits = self.search_plugin_text(plugin_id, query, limit).await?;
@@ -397,6 +405,10 @@ impl CoreStore {
     }
 
     /// The ids the vector side ranks, best first.
+    ///
+    /// The companion, `include_shared` and data class filters are applied to the
+    /// candidates before they are ranked and truncated, so another companion's
+    /// higher-scoring vectors can never crowd this companion's out of the page.
     async fn search_plugin_vectors(
         &self,
         plugin_id: &PluginId,
@@ -412,6 +424,7 @@ impl CoreStore {
         let vectors = self.plugin_vectors(plugin_id, space).await?;
         let mut scored: Vec<(String, f32)> = vectors
             .iter()
+            .filter(|cached| allowed(query, cached.companion_id.as_deref(), &cached.data_class))
             .map(|cached| (cached.id.clone(), cosine(embedding, &cached.vector)))
             .filter(|(_, score)| *score > 0.0)
             .collect();
@@ -422,8 +435,8 @@ impl CoreStore {
                 .unwrap_or(Ordering::Equal)
                 .then_with(|| left.0.cmp(&right.0))
         });
-        // Gather beyond the page, like `fuse` does, so the companion and data
-        // class filters of `fetch_documents` still leave a full page of hits.
+        // The filters already ran, so the slack only leaves `fuse` room to rank
+        // documents the text side found as well.
         scored.truncate(limit.saturating_mul(CANDIDATE_SLACK));
         Ok(scored)
     }
@@ -684,14 +697,15 @@ pub(crate) fn rebuild_plugin_index_if_needed(connection: &mut Connection) -> Res
     Ok(())
 }
 
-/// Loads every embedding of one plugin and embedding space.
+/// Loads every embedding of one plugin and embedding space, with the companion
+/// and data class each belongs to, so a search filters them before ranking.
 fn load_vectors(
     connection: &Connection,
     plugin_id: &PluginId,
     space: &str,
 ) -> Result<Vec<CachedVector>> {
     let mut statement = connection.prepare(
-        "SELECT id, embedding_blob FROM plugin_index
+        "SELECT id, embedding_blob, companion_id, data_class FROM plugin_index
          WHERE plugin_id = ?1 AND embedding_space_id = ?2 AND embedding_blob IS NOT NULL",
     )?;
     let vectors = statement
@@ -701,6 +715,8 @@ fn load_vectors(
             Ok(CachedVector {
                 id,
                 vector: decode_vector(&blob),
+                companion_id: row.get(2)?,
+                data_class: row.get(3)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -738,17 +754,40 @@ fn fetch_documents(
 
 /// Whether one hit passes the companion and data class a query asks for.
 fn matches_filters(hit: &PluginIndexHit, query: &PluginIndexQuery) -> bool {
-    if let Some(companion) = query.companion_id.as_ref() {
-        let own = hit.companion_id.as_ref() == Some(companion);
-        let shared = query.include_shared && hit.companion_id.is_none();
+    allowed(
+        query,
+        hit.companion_id.as_ref().map(CompanionId::as_str),
+        &hit.data_class,
+    )
+}
+
+/// Whether one document, by its companion and data class, passes the filters a
+/// query asks for. A companion filter keeps that companion's own documents and,
+/// with `include_shared`, the shared ones: another companion's document never
+/// matches.
+fn allowed(query: &PluginIndexQuery, companion_id: Option<&str>, data_class: &str) -> bool {
+    if let Some(companion) = query.companion_id.as_ref().map(CompanionId::as_str) {
+        let own = companion_id == Some(companion);
+        let shared = query.include_shared && companion_id.is_none();
         if !own && !shared {
             return false;
         }
     }
     match query.data_class.as_deref() {
-        Some(data_class) => hit.data_class == data_class,
+        Some(data_class_wanted) => data_class == data_class_wanted,
         None => true,
     }
+}
+
+/// Whether a query names no text at all: absent, empty or only whitespace.
+///
+/// A settings screen sends `?q=` with nothing after it, and that means the whole
+/// page, never a search for nothing.
+fn no_text(query: &PluginIndexQuery) -> bool {
+    query
+        .text
+        .as_deref()
+        .is_none_or(|text| text.trim().is_empty())
 }
 
 /// One stored document as it was written.
@@ -1210,6 +1249,114 @@ mod tests {
         let mut query = PluginIndexQuery::vector(vec![1.0, 0.0], "space", 1);
         query.companion_id = Some(companion("ene"));
         assert_eq!(ids_of(&store, &query).await, strings(&["ene-1"]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_companion_keeps_every_vector_hit_behind_a_busier_neighbour() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        // `mio` owns sixty vectors that beat every one of `ene`'s, which is far
+        // more than the slack a page gathers: the filter runs before the
+        // ranking is cut, so `ene` still gets its own hits.
+        for index in 0..60 {
+            put(
+                &store,
+                PluginIndexDoc::new(format!("mio-{index:02}"), "予定")
+                    .of_companion(&companion("mio"))
+                    .with_embedding(vec![1.0, index as f32 / 1_000.0], "space"),
+            )
+            .await?;
+        }
+        for index in 0..3 {
+            put(
+                &store,
+                PluginIndexDoc::new(format!("ene-{index}"), "予定")
+                    .of_companion(&companion("ene"))
+                    .with_embedding(vec![0.4, 0.9], "space"),
+            )
+            .await?;
+        }
+
+        let mut query = PluginIndexQuery::vector(vec![1.0, 0.0], "space", 3);
+        query.companion_id = Some(companion("ene"));
+        assert_eq!(
+            found(&store, &query).await,
+            strings(&["ene-0", "ene-1", "ene-2"]),
+            "another companion's higher scores never crowd this companion out"
+        );
+        // The data class filter runs before the ranking too.
+        query.companion_id = None;
+        query.data_class = Some(DATA_CLASS_SETTINGS.to_owned());
+        assert_eq!(
+            found(&store, &query).await,
+            Vec::<String>::new(),
+            "conversation vectors are not settings"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_blank_text_lists_the_documents_instead_of_searching_for_nothing() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        put(
+            &store,
+            PluginIndexDoc::new("walk", "川を歩いた").of_companion(&companion("ene")),
+        )
+        .await?;
+
+        // A settings screen sends `?q=` with nothing after it, which means the
+        // whole page: an empty or blank query is list mode, never a search.
+        for blank in ["", "   "] {
+            let hits = store
+                .search_plugin_index(
+                    &plugin(),
+                    &PluginIndexQuery {
+                        text: Some(blank.to_owned()),
+                        limit: 10,
+                        ..PluginIndexQuery::default()
+                    },
+                )
+                .await?;
+            assert_eq!(
+                hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+                ["walk"],
+                "a blank query lists the documents the filters allow"
+            );
+            assert_eq!(hits[0].score, 1.0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_page_paginates_past_a_hundred_hits_up_to_two_hundred_and_fifty() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        for index in 0..260 {
+            put(
+                &store,
+                PluginIndexDoc::new(format!("memory-{index:03}"), "覚えている"),
+            )
+            .await?;
+        }
+
+        // A settings page reads `MAX_PAGE = 200` items plus one to tell a full
+        // page from the last one, so a search must return more than 100.
+        assert_eq!(
+            ids_of(&store, &PluginIndexQuery::new(201)).await.len(),
+            201,
+            "a page of 200 and a lookahead hit are returned, not clamped to 100"
+        );
+        assert_eq!(
+            ids_of(&store, &PluginIndexQuery::new(250)).await.len(),
+            250,
+            "250 is the ceiling"
+        );
+        // The text side obeys the same ceiling.
+        assert_eq!(
+            ids_of(&store, &PluginIndexQuery::full_text("覚えている", 250))
+                .await
+                .len(),
+            250
+        );
         Ok(())
     }
 

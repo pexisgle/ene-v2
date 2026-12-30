@@ -18,8 +18,11 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::HostState;
 use axum::{
     Json,
-    extract::{Path, Query, State},
-    http::StatusCode,
+    extract::{
+        FromRequest, FromRequestParts, Path, Query, Request, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
+    http::{StatusCode, request::Parts},
 };
 use ene_domain::id::CompanionId;
 use ene_plugin_abi::actions::{
@@ -28,10 +31,65 @@ use ene_plugin_abi::actions::{
     ScheduleSaveRequest, SkillDeleteRequest, SkillSaveRequest, audit_actions, memory_actions,
     schedule_actions, skill_actions,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// A JSON body whose refusal is the typed [`ApiError`] every other route sends.
+///
+/// Axum's own `Json` rejection is a plain-text `400` or `422`, which a settings
+/// screen cannot read: a body it sent with a field missing, or a revision it
+/// left out, must come back as `{"error": {"reason": "invalid_input", ...}}`
+/// like every other refusal.
+#[derive(Debug)]
+pub struct ApiJson<T>(pub T);
+
+impl<T, S> FromRequest<S> for ApiJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(request, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(rejection) => Err(unreadable_body(&rejection)),
+        }
+    }
+}
+
+/// A query string whose refusal is the typed [`ApiError`], so `?limit=abc`
+/// answers the reason instead of a plain-text `400`.
+#[derive(Debug)]
+pub struct ApiQuery<T>(pub T);
+
+impl<T, S> FromRequestParts<S> for ApiQuery<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(Self(value)),
+            Err(rejection) => Err(unreadable_query(&rejection)),
+        }
+    }
+}
+
+/// The refusal one unreadable body answers with: a `400 invalid_input` naming
+/// the body as the field at fault.
+fn unreadable_body(rejection: &JsonRejection) -> ApiError {
+    ApiError::invalid("body", rejection.body_text())
+}
+
+/// The refusal one unreadable query answers with.
+fn unreadable_query(rejection: &QueryRejection) -> ApiError {
+    ApiError::invalid("query", rejection.body_text())
+}
 
 /// Runs one standard action against the plugin that provides its set.
 async fn dispatch(
@@ -73,7 +131,7 @@ fn query_params(query: BTreeMap<String, String>) -> Value {
 /// `GET /v1/memories` and `GET /v1/memories?q=`: page through the memories.
 pub async fn list_memories(
     State(state): State<Arc<HostState>>,
-    Query(request): Query<MemoryListRequest>,
+    ApiQuery(request): ApiQuery<MemoryListRequest>,
 ) -> ApiResult<Json<Value>> {
     dispatch_typed(&state, MEMORY_V1, memory_actions::LIST, &request).await
 }
@@ -108,7 +166,7 @@ impl MemoryUpdateBody {
 pub async fn put_memory(
     State(state): State<Arc<HostState>>,
     Path(id): Path<String>,
-    Json(body): Json<MemoryUpdateBody>,
+    ApiJson(body): ApiJson<MemoryUpdateBody>,
 ) -> ApiResult<Json<Value>> {
     dispatch_typed(&state, MEMORY_V1, memory_actions::UPDATE, &body.request(id)).await
 }
@@ -154,22 +212,31 @@ pub struct MindUpdateBody {
     tendency: Option<String>,
     #[serde(default)]
     interest: Option<String>,
-    /// `0` when the caller read no revision, which the plugin may refuse.
+    /// The revision the screen was showing. It is required: defaulting it to `0`
+    /// would send an edit based on nothing and come back as a misleading
+    /// `409 changed_elsewhere`.
     #[serde(default)]
-    base_revision: u64,
+    base_revision: Option<u64>,
 }
 
 impl MindUpdateBody {
-    /// The request of `mind.update` for the companion the path names.
-    fn request(self, companion_id: CompanionId) -> MindUpdateRequest {
-        MindUpdateRequest {
+    /// The request of `mind.update` for the companion the path names, refusing a
+    /// body that names no revision to base the edit on.
+    fn request(self, companion_id: CompanionId) -> ApiResult<MindUpdateRequest> {
+        let Some(base_revision) = self.base_revision else {
+            return Err(ApiError::invalid(
+                "base_revision",
+                "base_revision is required",
+            ));
+        };
+        Ok(MindUpdateRequest {
             companion_id,
             emotion: self.emotion,
             relationship: self.relationship,
             tendency: self.tendency,
             interest: self.interest,
-            base_revision: self.base_revision,
-        }
+            base_revision,
+        })
     }
 }
 
@@ -177,21 +244,16 @@ impl MindUpdateBody {
 pub async fn put_mind(
     State(state): State<Arc<HostState>>,
     Path(companion_id): Path<CompanionId>,
-    Json(body): Json<MindUpdateBody>,
+    ApiJson(body): ApiJson<MindUpdateBody>,
 ) -> ApiResult<Json<Value>> {
-    dispatch_typed(
-        &state,
-        MEMORY_V1,
-        memory_actions::MIND_UPDATE,
-        &body.request(companion_id),
-    )
-    .await
+    let request = body.request(companion_id)?;
+    dispatch_typed(&state, MEMORY_V1, memory_actions::MIND_UPDATE, &request).await
 }
 
 /// `GET /v1/skills`: every saved `SKILL.md` document.
 pub async fn list_skills(
     State(state): State<Arc<HostState>>,
-    Query(query): Query<BTreeMap<String, String>>,
+    ApiQuery(query): ApiQuery<BTreeMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
     dispatch(&state, SKILL_V1, skill_actions::LIST, query_params(query)).await
 }
@@ -237,7 +299,7 @@ impl SkillSaveBody {
 pub async fn put_skill(
     State(state): State<Arc<HostState>>,
     Path(name): Path<String>,
-    Json(body): Json<SkillSaveBody>,
+    ApiJson(body): ApiJson<SkillSaveBody>,
 ) -> ApiResult<Json<Value>> {
     dispatch_typed(&state, SKILL_V1, skill_actions::SAVE, &body.request(name)).await
 }
@@ -254,7 +316,7 @@ pub struct SkillDeleteQuery {
 pub async fn delete_skill(
     State(state): State<Arc<HostState>>,
     Path(name): Path<String>,
-    Query(query): Query<SkillDeleteQuery>,
+    ApiQuery(query): ApiQuery<SkillDeleteQuery>,
 ) -> ApiResult<StatusCode> {
     dispatch_typed(
         &state,
@@ -272,7 +334,7 @@ pub async fn delete_skill(
 /// `GET /v1/schedules`: every saved schedule.
 pub async fn list_schedules(
     State(state): State<Arc<HostState>>,
-    Query(query): Query<BTreeMap<String, String>>,
+    ApiQuery(query): ApiQuery<BTreeMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
     dispatch(
         &state,
@@ -320,7 +382,7 @@ impl ScheduleSaveBody {
 pub async fn put_schedule(
     State(state): State<Arc<HostState>>,
     Path(id): Path<String>,
-    Json(body): Json<ScheduleSaveBody>,
+    ApiJson(body): ApiJson<ScheduleSaveBody>,
 ) -> ApiResult<Json<Value>> {
     dispatch_typed(
         &state,
@@ -349,7 +411,7 @@ pub async fn delete_schedule(
 /// `GET /v1/audit`: page through the audit log.
 pub async fn list_audit(
     State(state): State<Arc<HostState>>,
-    Query(request): Query<AuditListRequest>,
+    ApiQuery(request): ApiQuery<AuditListRequest>,
 ) -> ApiResult<Json<Value>> {
     dispatch_typed(&state, AUDIT_V1, audit_actions::LIST, &request).await
 }

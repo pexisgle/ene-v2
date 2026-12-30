@@ -18,10 +18,18 @@ use ene_domain::{
 };
 use ene_host_kernel::{Kernel, PluginConfig, plugins::PluginRegistry};
 use ene_plugin_abi::actions::{ActionError, MEMORY_V1, memory_actions};
-use ene_protocol::{control::TurnPhase, http::PutHostSettingsRequest};
+use ene_plugin_abi::descriptor::HookEvent;
+use ene_protocol::{
+    control::{ServerControlMessage, TurnPhase},
+    http::PutHostSettingsRequest,
+};
 use ene_store::{CoreStore, credentials::SecretStore};
 use serde_json::{Map, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 use support::*;
 
 /// The `memory.v1` page every memory route dispatches to, as a plugin declares
@@ -308,5 +316,207 @@ async fn erasing_the_history_takes_plugin_conversation_files_and_keeps_settings(
     assert!(
         kept.exists(),
         "the person's own skill stays: `settings/` is not conversation data"
+    );
+}
+
+#[tokio::test]
+async fn a_typed_action_failure_survives_a_context_layer() {
+    let memory = Arc::new(
+        FakePlugin::hook("a.memory")
+            .with_action_sets(memory_sets())
+            .refusing_actions(vec![
+                (
+                    memory_actions::DELETE,
+                    ActionError::not_found("that memory is gone"),
+                ),
+                (
+                    memory_actions::UPDATE,
+                    ActionError::changed_elsewhere("someone else edited it"),
+                ),
+                (
+                    memory_actions::MIND_UPDATE,
+                    ActionError::invalid("emotion", "an emotion is one word"),
+                ),
+            ])
+            // A plugin that annotates what it returns must not lose the reason
+            // its caller reads: the chain is searched, not only its head.
+            .with_context_on_failures(),
+    );
+    let harness =
+        Harness::start_with(vec![Arc::new(FakePlugin::provider("fake", "fake")), memory]).await;
+
+    let cases = [
+        (memory_actions::DELETE, ErrorReason::NotFound, None),
+        (memory_actions::UPDATE, ErrorReason::ChangedElsewhere, None),
+        (
+            memory_actions::MIND_UPDATE,
+            ErrorReason::InvalidInput,
+            Some("emotion"),
+        ),
+    ];
+    for (action, reason, field) in cases {
+        let refused = harness
+            .kernel
+            .dispatch_action_set(MEMORY_V1, action, json!({}))
+            .await
+            .expect_err("the page refuses");
+        assert_eq!(
+            refused.reason, reason,
+            "`{action}` keeps its reason under a context layer: {refused}"
+        );
+        assert_eq!(
+            refused.field.as_deref(),
+            field,
+            "`{action}` keeps its field"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_reads_the_erase_generation_move_on_both_erases() {
+    let notes = Arc::new(FakePlugin::hook("a.notes"));
+    let harness = Harness::start_with(vec![
+        Arc::new(FakePlugin::provider("fake", "fake")),
+        notes.clone(),
+    ])
+    .await;
+    let host = notes.host();
+
+    let started = host.erase_generation();
+    harness
+        .kernel
+        .erase_history(None)
+        .await
+        .expect("the history is erased");
+    let erased = host.erase_generation();
+    assert!(
+        erased > started,
+        "an erase of the history moves the generation on: {started} -> {erased}"
+    );
+
+    harness
+        .kernel
+        .put_companion(companion_named("mio"), 0)
+        .await
+        .expect("a second companion");
+    harness
+        .kernel
+        .delete_companion(&CompanionId::from("mio"), true)
+        .await
+        .expect("the companion is deleted");
+    assert!(
+        host.erase_generation() > erased,
+        "deleting a companion moves it too, so a stale write is discarded: {erased} -> {}",
+        host.erase_generation()
+    );
+}
+
+#[tokio::test]
+async fn a_stimulus_raised_while_erasing_fails_fast_instead_of_waiting() {
+    // A plugin that raises a stimulus from `on_history_erased` would otherwise
+    // wait for the loop the erase has paused, time its hook out, and turn the
+    // erasure into a partial one.
+    let scheduler = Arc::new(
+        FakePlugin::hook("a.schedule")
+            .registering_on(&[HookEvent::OnHistoryErased], false, 100)
+            .with_stimulus_sources()
+            .emitting_on_erase(),
+    );
+    let harness = Harness::start_with(vec![
+        Arc::new(FakePlugin::provider("fake", "fake")),
+        scheduler.clone(),
+    ])
+    .await;
+
+    let erased = tokio::time::timeout(Duration::from_secs(5), harness.kernel.erase_history(None))
+        .await
+        .expect("the erase never waits on the hook it is running");
+
+    assert!(
+        erased.is_ok(),
+        "the erase is complete, not partial: {:?}",
+        erased.err()
+    );
+    let results = scheduler.erase_emit_results();
+    assert_eq!(results.len(), 1, "the hook tried once: {results:?}");
+    assert!(
+        results[0].contains("being erased"),
+        "the attempt is refused by name, so the plugin knows why: {results:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_untargeted_plugin_stimulus_reaches_one_companion() {
+    let provider = Arc::new(FakePlugin::provider("fake", "fake").with_script(vec![
+        Step::Text(vec!["予定の時間だよ"]),
+        Step::Text(vec!["こちらも動いたよ"]),
+    ]));
+    let scheduler = Arc::new(FakePlugin::hook("a.schedule").with_stimulus_sources());
+    let mut harness = Harness::start_with(vec![provider, scheduler.clone()]).await;
+    // A second companion with its own loop: one stimulus must not wake both.
+    harness
+        .kernel
+        .put_companion(companion_named("mio"), 0)
+        .await
+        .expect("a second companion");
+    harness
+        .kernel
+        .connect_client(hello())
+        .await
+        .expect("the second companion is on the client");
+
+    scheduler
+        .host()
+        .emit_stimulus(schedule_due(None))
+        .await
+        .expect("the untargeted stimulus is accepted");
+
+    let mut frames = harness.turn_events().await;
+    assert_eq!(
+        ending(&frames).0,
+        TurnPhase::Completed,
+        "one companion answered: {:?}",
+        phases(&frames)
+    );
+    // Nothing else may start: a second loop woken by the same stimulus would
+    // arrive a moment later.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    frames.extend(harness.waiting());
+
+    let woken: BTreeSet<String> = frames
+        .iter()
+        .filter_map(|frame| match &frame.message {
+            ServerControlMessage::TurnState(state) => Some(state.companion_id.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        woken,
+        BTreeSet::from([COMPANION.to_owned()]),
+        "an untargeted stimulus goes to one companion, not to every loop"
+    );
+}
+
+#[tokio::test]
+async fn a_plugin_with_a_malformed_id_is_refused() {
+    let harness = Harness::start_with(vec![Arc::new(FakePlugin::provider("fake", "fake"))]).await;
+    let refused = harness
+        .kernel
+        .register_plugin(Arc::new(FakePlugin::hook("../bad")), false)
+        .await
+        .expect_err("a plugin id may not walk out of its namespace");
+    assert_eq!(refused.reason, ErrorReason::InvalidInput);
+    assert_eq!(
+        refused.field.as_deref(),
+        Some("plugin_id"),
+        "the refusal names what is wrong: {refused}"
+    );
+    assert!(
+        harness
+            .plugins
+            .views()
+            .iter()
+            .all(|view| view.descriptor.id.as_str() != "../bad"),
+        "nothing was recorded under the refused id"
     );
 }

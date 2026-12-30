@@ -351,6 +351,16 @@ pub trait HostContext: Send + Sync {
         Box::pin(async { Ok("UTC".to_owned()) })
     }
 
+    /// A monotonic counter the host bumps whenever conversation history is erased
+    /// or a companion is deleted, so background hooks like `on_compact` can
+    /// discard stale writes instead of resurrecting erased data.
+    ///
+    /// Read it before the work, and again right before the write: a value that
+    /// moved means everything the work was built on is gone.
+    fn erase_generation(&self) -> u64 {
+        0
+    }
+
     /// The plugin's own data directory (`<state>/plugins-data/<id>/`), when
     /// the host gave the plugin one.
     fn data_dir(&self) -> Option<&Path>;
@@ -700,6 +710,11 @@ mod tests {
     fn host_timezone_defaults_to_utc_and_include_shared_to_false() -> anyhow::Result<()> {
         let context: Arc<dyn HostContext> = Arc::new(StubContext);
         assert_eq!(block_on(context.host_timezone())?, "UTC");
+        assert_eq!(
+            context.erase_generation(),
+            0,
+            "a host that erases nothing answers `0`, so a plugin reads one number"
+        );
         assert!(!IndexQuery::default().include_shared);
         let query: IndexQuery = serde_json::from_value(serde_json::json!({"limit": 5}))?;
         assert!(!query.include_shared);

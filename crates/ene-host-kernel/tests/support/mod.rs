@@ -188,6 +188,14 @@ pub struct FakePlugin {
     broken_actions: Mutex<BTreeMap<String, String>>,
     /// The tool calls the host handed this plugin, as it handed them over.
     pub seen_tool_calls: Mutex<Vec<ene_plugin_abi::host::PluginToolCall>>,
+    /// Whether the typed action failures travel under a `.context(...)`, the way
+    /// a plugin whose own error is one layer deeper than the host can see
+    /// returns them.
+    contextual_failures: bool,
+    /// Whether the `on_history_erased` hook raises a stimulus, and what that
+    /// attempt answered.
+    emits_on_erase: bool,
+    pub erase_emit_results: Mutex<Vec<String>>,
     /// Whether this plugin declared itself able to raise stimuli.
     stimulus_sources: bool,
     /// The settings of the last start.
@@ -231,6 +239,9 @@ impl FakePlugin {
             action_failures: Mutex::new(BTreeMap::new()),
             broken_actions: Mutex::new(BTreeMap::new()),
             seen_tool_calls: Mutex::new(Vec::new()),
+            contextual_failures: false,
+            emits_on_erase: false,
+            erase_emit_results: Mutex::new(Vec::new()),
             stimulus_sources: false,
             started_with: Mutex::new(serde_json::Map::new()),
             shutdown_count: AtomicUsize::new(0),
@@ -389,6 +400,29 @@ impl FakePlugin {
                 .collect(),
         );
         self
+    }
+
+    /// Wraps this plugin's typed action failures in `.context(...)`, as a plugin
+    /// that annotates what it returns does: the reason its caller reads must
+    /// survive the extra layer.
+    pub fn with_context_on_failures(mut self) -> Self {
+        self.contextual_failures = true;
+        self
+    }
+
+    /// Raises a stimulus from inside `on_history_erased`, as a plugin that
+    /// reacts to an erasure does, and keeps what that attempt answered.
+    pub fn emitting_on_erase(mut self) -> Self {
+        self.emits_on_erase = true;
+        self
+    }
+
+    /// What this plugin's `on_history_erased` stimulus attempts answered.
+    pub fn erase_emit_results(&self) -> Vec<String> {
+        self.erase_emit_results
+            .lock()
+            .expect("erase emit results")
+            .clone()
     }
 
     /// The tool calls the host handed this plugin, in order.
@@ -827,6 +861,40 @@ impl Extension for FakePlugin {
         Box::pin(async move {
             self.seen(HookEvent::OnHistoryErased)?;
             self.seen_erasures.lock().expect("erasures").push(input);
+            if self.emits_on_erase {
+                // The hook runs while the erasure holds the kernel's erasure
+                // slot, so this must fail fast rather than wait for a loop the
+                // erasure has paused.
+                let host = self
+                    .host
+                    .lock()
+                    .expect("host")
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("the plugin was never started"))?;
+                let outcome = host
+                    .emit_stimulus(Stimulus {
+                        id: "sched:after-erase".to_owned(),
+                        kind: StimulusKind::ScheduleDue,
+                        urgency: Urgency::Queue,
+                        source_client_id: None,
+                        target_companion_id: None,
+                        text: Some("the history was erased".to_owned()),
+                        attachments: Vec::new(),
+                        watch_ids: Vec::new(),
+                        blob_ids: Vec::new(),
+                        local_only: false,
+                        metadata: BTreeMap::new(),
+                    })
+                    .await;
+                let recorded = match outcome {
+                    Ok(()) => "accepted".to_owned(),
+                    Err(error) => error.to_string(),
+                };
+                self.erase_emit_results
+                    .lock()
+                    .expect("erase emit results")
+                    .push(recorded);
+            }
             Ok(())
         })
     }
@@ -871,9 +939,14 @@ impl Extension for FakePlugin {
             .expect("action failures")
             .get(action)
             .cloned();
+        let contextual = self.contextual_failures;
         Box::pin(async move {
             if let Some(typed) = typed {
-                return Err(typed.into());
+                return Err(if contextual {
+                    anyhow::Error::new(typed).context("the page could not answer")
+                } else {
+                    typed.into()
+                });
             }
             if let Some(broken) = broken {
                 return Err(anyhow::anyhow!("{broken}"));

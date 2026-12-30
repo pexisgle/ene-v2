@@ -165,11 +165,22 @@ impl std::fmt::Debug for RunningHost {
 
 impl RunningHost {
     /// Stops serving and waits for the listener to let go.
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         self.shutdown.cancel();
-        if let Err(error) = self.join_handle.await {
+        // The handle is awaited in place: a host that also shuts down on drop
+        // cannot have a field moved out of it.
+        if let Err(error) = (&mut self.join_handle).await {
             tracing::warn!(%error, "the server task ended badly");
         }
+    }
+}
+
+impl Drop for RunningHost {
+    /// Dropping a host stops it: the listener ends, the kernel stops, and every
+    /// background ticker a plugin started (such as `ene.host-tools`' schedule
+    /// timer) is shut down with it instead of outliving the host it works for.
+    fn drop(&mut self) {
+        self.shutdown.cancel();
     }
 }
 

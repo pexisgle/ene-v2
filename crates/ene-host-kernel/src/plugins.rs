@@ -60,7 +60,10 @@ use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, OnceLock, Weak},
+    sync::{
+        Arc, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -267,6 +270,12 @@ impl PluginRegistry {
     ) -> KernelResult<PluginId> {
         let descriptor = plugin.descriptor();
         let plugin_id = descriptor.id.clone();
+        // The id is the name the plugin is stored, searched and filed under, and
+        // the folder an erase reaches, so a malformed one is refused here rather
+        // than becoming a key or a path.
+        if let Err(error) = ene_domain::id::validate_plugin_id(plugin_id.as_str()) {
+            return Err(KernelError::invalid("plugin_id", error.to_string()));
+        }
         let (mut state, revision) = self
             .persisted
             .read()
@@ -1198,8 +1207,15 @@ fn settled(answer: Option<&ApprovalAnswer>, answerer: Answerer) -> bool {
 /// A plugin that answered with a typed [`ActionError`] keeps its meaning, so
 /// `/v1/memories/{id}` still answers `404 not_found` or `409 changed_elsewhere`
 /// rather than one flat `unavailable`. Anything else stays a plugin that failed.
+///
+/// The typed error is looked for down the whole chain, because a plugin that
+/// adds `.context(...)` to what it returns must not lose the reason its caller
+/// reads.
 fn action_failure(plugin_id: &PluginId, action: &str, error: &anyhow::Error) -> KernelError {
-    match error.downcast_ref::<ActionError>() {
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ActionError>())
+    {
         Some(ActionError::NotFound(message)) => KernelError::not_found(message.clone()),
         Some(ActionError::ChangedElsewhere(message)) => {
             KernelError::changed_elsewhere(message.clone())
@@ -1315,6 +1331,29 @@ impl StimulusHandle {
     }
 }
 
+/// The kernel's count of conversation erasures, shared with every plugin
+/// context.
+///
+/// A hook that started before an erasure reads the count it saw then, and reads
+/// it again right before it writes: a value that moved means the history the
+/// write describes is gone, so the write is discarded instead of resurrecting
+/// it.
+#[derive(Clone, Debug, Default)]
+pub struct EraseGeneration(Arc<AtomicU64>);
+
+impl EraseGeneration {
+    /// Moves the count on, as one erasure of conversation data does.
+    pub fn bump(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The count now.
+    #[must_use]
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// The callback surface one plugin gets: its own KV area, its own half of the
 /// hybrid search index, its companion's history, the host's blobs and the model
 /// router.
@@ -1329,6 +1368,9 @@ pub struct KernelHostContext {
     /// plugin may raise a stimulus, but it does not keep the kernel alive, and
     /// the kernel keeps no context of its own.
     stimuli: StimulusHandle,
+    /// The kernel's count of conversation erasures, which a background hook
+    /// reads to discard a write the erasure has made stale.
+    erasures: EraseGeneration,
 }
 
 impl std::fmt::Debug for KernelHostContext {
@@ -1337,6 +1379,7 @@ impl std::fmt::Debug for KernelHostContext {
             .field("plugin_id", &self.plugin_id)
             .field("data_dir", &self.data_dir)
             .field("stimuli", &self.stimuli.is_attached())
+            .field("erase_generation", &self.erasures.get())
             .finish_non_exhaustive()
     }
 }
@@ -1349,6 +1392,7 @@ impl KernelHostContext {
         blobs: Option<Arc<dyn BlobReader>>,
         plugin_id: PluginId,
         stimuli: StimulusHandle,
+        erasures: EraseGeneration,
     ) -> Self {
         let data_dir = store.plugin_data_dir(&plugin_id);
         Self {
@@ -1358,6 +1402,7 @@ impl KernelHostContext {
             plugin_id,
             data_dir,
             stimuli,
+            erasures,
         }
     }
 }
@@ -1557,6 +1602,12 @@ impl HostContext for KernelHostContext {
     /// host settings: a schedule or quiet hours means nothing without it.
     fn host_timezone(&self) -> BoxFuture<'_, anyhow::Result<String>> {
         Box::pin(async move { Ok(crate::settings::load(&self.store).await?.timezone) })
+    }
+
+    /// How many times conversation data has been erased, so a hook that started
+    /// before an erase can tell its work is about a history that is gone.
+    fn erase_generation(&self) -> u64 {
+        self.erasures.get()
     }
 
     /// One blob's bytes, read through the host's own blob store. A host that

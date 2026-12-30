@@ -358,8 +358,14 @@ impl CoreStore {
     }
 
     /// The private data directory of one host plugin, when this store is
-    /// file-backed: `<state_dir>/plugins-data/<plugin_id>`.
+    /// file-backed and the plugin id is a usable name: `<state_dir>/plugins-data/<plugin_id>`.
+    ///
+    /// A malformed id answers `None` rather than a path, so no separator or `..`
+    /// can walk out of `plugins-data/`.
     pub fn plugin_data_dir(&self, plugin_id: &PluginId) -> Option<PathBuf> {
+        if ene_domain::id::validate_plugin_id(plugin_id.as_str()).is_err() {
+            return None;
+        }
         self.inner
             .state_dir
             .as_ref()
@@ -513,4 +519,41 @@ pub(crate) fn optional_query<T>(
 ) -> Result<Option<T>> {
     let row = connection.query_row(sql, params, decode).optional()?;
     Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_plugin_data_dir_is_only_built_for_a_usable_plugin_id() -> Result<()> {
+        let folder = tempfile::tempdir().map_err(io_error)?;
+        let store = CoreStore::open(folder.path()).await?;
+
+        let inside = store
+            .plugin_data_dir(&PluginId::from("ene.memory"))
+            .ok_or_else(|| other(anyhow::anyhow!("a file-backed store names the folder")))?;
+        assert_eq!(
+            inside,
+            folder.path().join("plugins-data").join("ene.memory")
+        );
+
+        // A malformed id is no name at all: no separator and no `..` reaches a
+        // path outside `plugins-data/`.
+        for unusable in ["../escape", "..", "a/b", "ene memory", ""] {
+            assert_eq!(
+                store.plugin_data_dir(&PluginId::from(unusable)),
+                None,
+                "`{unusable}` must not name a folder"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_in_memory_store_has_no_plugin_data_dir() -> Result<()> {
+        let store = CoreStore::open_in_memory().await?;
+        assert_eq!(store.plugin_data_dir(&PluginId::from("ene.memory")), None);
+        Ok(())
+    }
 }
