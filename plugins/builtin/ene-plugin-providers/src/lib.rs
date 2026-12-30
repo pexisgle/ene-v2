@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Standard built-in cloud and compatible model provider Host plugin.
 //!
 //! One table of adapter descriptors ([`adapters`]) drives the whole plugin.

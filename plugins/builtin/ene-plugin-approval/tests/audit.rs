@@ -1,7 +1,10 @@
 //! The audit log through the `after_tool` hook and the `audit.list` action: what
 //! is recorded, what is scrubbed, how it is pruned and how it pages.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers outside #[test] bodies panic on setup failure"
+)]
 
 mod support;
 

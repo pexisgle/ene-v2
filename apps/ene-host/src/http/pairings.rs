@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Pairing, device and node routes: `docs/api.md` sections 2-1 and 5.
 //!
 //! Applying and polling are deliberately unauthenticated — the polling device

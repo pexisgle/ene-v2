@@ -1,4 +1,8 @@
-#![allow(dead_code)]
+#![allow(
+    clippy::allow_attributes,
+    dead_code,
+    reason = "shared integration test helpers are used unevenly across test binaries"
+)]
 
 //! Helpers that drive `PerceptionPlugin` through its public contract: a fake host
 //! whose model answers only what a test queues, the stimuli a test sends and the

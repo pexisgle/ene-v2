@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The `SKILL.md` documents: the two directories, the merge, who may write
 //! which, and what a history erase and a companion deletion leave standing.
 

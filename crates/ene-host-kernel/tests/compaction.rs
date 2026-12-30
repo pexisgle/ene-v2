@@ -4,8 +4,6 @@
 //! The tests drive the real kernel and read only what a plugin was shown and
 //! what the store kept, so a cursor that moves over work nobody did fails here.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 mod support;
 
 use ene_domain::id::{CompanionId, MessageId};

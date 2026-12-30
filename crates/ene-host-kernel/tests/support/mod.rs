@@ -4,8 +4,16 @@
 //! `ene-plugin-abi`, and every assertion reads what the kernel broadcast or what
 //! the store kept.
 
-#![allow(dead_code, unreachable_pub)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![allow(
+    clippy::allow_attributes,
+    dead_code,
+    reason = "shared integration test helpers are used unevenly across test binaries"
+)]
+#![expect(
+    unreachable_pub,
+    clippy::expect_used,
+    reason = "shared integration test helpers are imported via private mod support and panic on setup failure"
+)]
 
 use ene_domain::{
     expression::Expression,

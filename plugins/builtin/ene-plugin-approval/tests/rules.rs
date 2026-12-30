@@ -1,8 +1,6 @@
 //! The fast static stage through the `before_tool` hook: the modes, the person's
 //! rules, the answers a card can settle, and what an answer grants.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
-
 mod support;
 
 use ene_domain::safety::Answerer;

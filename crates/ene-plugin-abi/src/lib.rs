@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The Host plugin contract (`ene-plugin-abi`) built-in Rust plugins
 //! (`plugins/builtin/ene-plugin-*`) implement in-process.
 //!

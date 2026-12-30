@@ -2,8 +2,6 @@
 //! path settles with no model call, what a work folder covers, what a shell line
 //! hides, and how a tool of an MCP server is classified.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
-
 mod support;
 
 use ene_domain::safety::Answerer;

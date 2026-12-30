@@ -2,7 +2,10 @@
 //! saves, what a stale screen or an orphaned assignment does, the reply ceiling,
 //! a backup, and a call that may only run on this machine.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers outside #[test] bodies panic on setup failure"
+)]
 
 mod support;
 

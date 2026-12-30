@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The built-in Host tools plugin (`ene.host-tools`): IANA-timezone schedules
 //! (`schedule.v1`), the head-pinned `schedule` tool, and the ticker that turns a
 //! due schedule into a `schedule.due` stimulus.

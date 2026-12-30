@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The WebSocket plumbing [`crate::control`] uses: upgrading with the Bearer
 //! header, and reading frames while answering transport-level pings.
 

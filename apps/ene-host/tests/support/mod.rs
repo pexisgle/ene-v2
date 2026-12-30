@@ -1,5 +1,12 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code, unreachable_pub)]
+#![allow(
+    clippy::allow_attributes,
+    dead_code,
+    reason = "shared integration test helpers are used unevenly across test binaries"
+)]
+#![expect(
+    unreachable_pub,
+    reason = "shared integration test helpers are imported via private mod support"
+)]
 
 //! What the integration tests share: a real bound `ene-host` on a fresh state
 //! folder, one local OpenAI-compatible model server, and raw HTTP and Control WS

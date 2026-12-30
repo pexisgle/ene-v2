@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The Control WS client (`/v1/ws/control`), per `docs/api.md` section 3:
 //! `hello`/`welcome` auth, then JSON text frames only — `ping` is answered
 //! with `pong`, a binary frame is a protocol violation, a reconnect is a fresh

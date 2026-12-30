@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The binary and companion routes: short-lived blobs, content-addressed
 //! avatars, and creating or deleting a companion.
 //!

@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The Control WS (`/v1/ws/control`), per `docs/api.md` section 3.
 //!
 //! The socket authenticates itself: the `Authorization: Bearer` header of the

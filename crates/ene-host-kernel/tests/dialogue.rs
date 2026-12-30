@@ -1,8 +1,6 @@
 //! The `cascade` dialogue end to end: streaming, the reply ceiling, the head's
 //! own tools, the recorded turn steps and the failures that take a message back.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
-
 mod support;
 
 use ene_domain::{

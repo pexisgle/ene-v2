@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Wire DTOs, Control WS frames, and HTTP API types.
 //!
 //! This crate is the single definition source for the wire protocol in

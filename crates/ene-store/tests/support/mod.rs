@@ -1,5 +1,13 @@
 //! Fixtures shared by the store's integration tests.
-#![allow(dead_code, unreachable_pub)]
+#![allow(
+    clippy::allow_attributes,
+    dead_code,
+    reason = "shared integration test helpers are used unevenly across test binaries"
+)]
+#![expect(
+    unreachable_pub,
+    reason = "shared integration test helpers are imported via private mod support"
+)]
 
 use ene_domain::id::{CompanionId, MessageId};
 use ene_domain::types::{Modality, Profile, SpeakerKind};

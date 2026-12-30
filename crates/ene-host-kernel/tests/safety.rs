@@ -5,7 +5,10 @@
 //! Every test drives the real registry or the real kernel and reads only what the
 //! plugins were shown, so a widened boundary fails here.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers outside #[test] bodies panic on setup failure"
+)]
 
 mod support;
 

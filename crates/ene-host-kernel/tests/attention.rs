@@ -1,7 +1,10 @@
 //! What the attention layer keeps back: the person's "be quiet", the gesture a
 //! hook asks for, and the idle word a companion offers on its own.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers outside #[test] bodies panic on setup failure"
+)]
 
 mod support;
 

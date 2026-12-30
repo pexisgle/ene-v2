@@ -2,8 +2,15 @@
 //! nothing inside the plugin is reached around, so every assertion reads what
 //! the plugin stored, which model calls it made, or what it answered.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
-#![allow(dead_code)]
+#![allow(
+    clippy::allow_attributes,
+    dead_code,
+    reason = "shared integration test helpers are used unevenly across test binaries"
+)]
+#![expect(
+    clippy::expect_used,
+    reason = "shared integration test helpers panic on setup failure"
+)]
 
 use std::sync::Arc;
 

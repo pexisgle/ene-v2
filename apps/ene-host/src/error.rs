@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! One typed refusal, ready for either transport.
 //!
 //! Every failure the host reports to a client is an [`ApiError`]: one stable

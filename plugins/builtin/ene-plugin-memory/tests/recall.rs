@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! What one turn's prompt is shown: the cached head, the per-turn tail, the work
 //! session's isolation, recall, and the emotion that fades.
 

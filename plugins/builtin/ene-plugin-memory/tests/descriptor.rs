@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The one declaration the host registers at startup: what `ene.memory` offers to
 //! the settings screen and the tool table.
 

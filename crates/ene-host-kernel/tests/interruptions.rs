@@ -6,8 +6,6 @@
 //! A reply is cut off deterministically with `Step::Hang`, a model call that
 //! streams some text and then never answers.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
-
 mod support;
 
 use ene_domain::{

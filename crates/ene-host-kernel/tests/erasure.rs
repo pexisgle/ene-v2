@@ -1,7 +1,10 @@
 //! Erasing: what goes, what stays, and what the plugins are told. One test per
 //! invariant, each driven through the real kernel.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers outside #[test] bodies panic on setup failure"
+)]
 
 mod support;
 
@@ -49,7 +52,7 @@ async fn erasing_the_history_keeps_the_settings_and_the_usage() {
     let mut harness = Harness::start(provider).await;
     harness.exchange("これは覚えておいて").await;
     let usage = harness.kernel.query_usage(None, None).await.expect("usage");
-    assert!(!usage.is_empty());
+    assert!(!usage.is_empty(), "usage should be recorded before erasure");
 
     harness
         .kernel

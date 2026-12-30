@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The `/v1/*` HTTP surface: one thin Axum router over the kernel, the token
 //! store and the blob stores, per `docs/api.md` section 5.
 //!

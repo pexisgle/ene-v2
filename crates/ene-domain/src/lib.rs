@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The pure domain types ene shares between `ene-protocol`, `ene-plugin-abi`,
 //! `ene-store` and `ene-host-kernel`: identifiers, value types, settings
 //! validation, the inline expression parser, and the data behind the safety

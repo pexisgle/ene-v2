@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Host microkernel: the pure state machine, attention routing, the safety
 //! pipeline, prompt assembly, model routing and dialogue execution, over plugins
 //! that are reachable only through `ene-plugin-abi`.

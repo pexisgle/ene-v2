@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Standard built-in memory Host plugin (`ene.memory`): a companion's `Growth`,
 //! two premise memos, `Mind`, episodic memories, `SKILL.md` documents and the
 //! work-session `context_memory`, all on the [`HostContext`] the host hands it.

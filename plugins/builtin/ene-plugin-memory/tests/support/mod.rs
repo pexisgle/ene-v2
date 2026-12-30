@@ -1,4 +1,8 @@
-#![allow(dead_code)]
+#![allow(
+    clippy::allow_attributes,
+    dead_code,
+    reason = "shared integration test helpers are used unevenly across test binaries"
+)]
 
 //! One started plugin on the fake host, and the helpers these tests drive it
 //! with.

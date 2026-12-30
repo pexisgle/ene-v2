@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Dialogue routes: sending text and stimuli, stopping a turn, and reading
 //! history.
 //!

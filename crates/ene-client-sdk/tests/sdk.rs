@@ -1,7 +1,7 @@
-#![forbid(unsafe_code)]
-// Test helpers may panic on a broken fake host: `expect`/`unwrap` are fine
-// here (the workspace clippy.toml only exempts `#[test]` bodies themselves).
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers outside #[test] bodies panic on fake host setup failure"
+)]
 
 //! Behavior tests for the SDK's public functions against a local fake host.
 //! Round trips the real host's end-to-end tests (`apps/ene-host/tests/`)

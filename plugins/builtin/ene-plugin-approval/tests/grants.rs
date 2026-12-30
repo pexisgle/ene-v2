@@ -1,7 +1,10 @@
 //! The grants a person allowed for good, through the plugin's own actions: what
 //! is listed, what can be taken back, and what an answer saved earlier is worth.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers outside #[test] bodies panic on setup failure"
+)]
 
 mod support;
 
@@ -59,7 +62,10 @@ async fn a_grant_the_person_takes_back_is_forgotten_at_once() {
         "{:?}",
         host.keys()
     );
-    assert!(listed(&plugin).await.is_empty());
+    assert!(
+        listed(&plugin).await.is_empty(),
+        "the removed grant should not remain listed"
+    );
 
     let asked = matches!(before(&plugin, push()).await, BeforeToolVerdict::Ask(_));
     assert!(asked, "the removed grant is forgotten at once");
@@ -117,7 +123,10 @@ async fn a_session_grant_is_not_listed_because_it_is_not_saved() {
     let answered = answered(call, Answerer::Companion, Some("allow_scope"));
     before(&plugin, answered).await;
 
-    assert!(listed(&plugin).await.is_empty()); // a scope for this work is memory only
+    assert!(
+        listed(&plugin).await.is_empty(),
+        "a scope for this work is memory only"
+    );
 }
 
 #[tokio::test]

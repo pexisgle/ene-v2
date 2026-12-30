@@ -1,7 +1,10 @@
 //! Stage 2 through the `before_tool` hook: what the decision model is asked,
 //! what its answer becomes, and what happens when it does not answer.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers outside #[test] bodies panic on setup failure"
+)]
 
 mod support;
 

@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The connection one call travels on, and the four modality calls.
 //!
 //! Every error a call returns passes through [`Connection::sanitize`], so an

@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The normalized core SQLite database (`ene.sqlite`), the host-managed plugin
 //! key-value storage and hybrid search index, and the credential boundary of the
 //! ene host.

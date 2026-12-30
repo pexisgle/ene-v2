@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Settings routes: provider connections, model assignments, usage, provider
 //! catalogues, plugin configuration and history erasure.
 //!

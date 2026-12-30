@@ -1,8 +1,6 @@
 //! The files and images a turn carries: what the model reads, what a recorded
 //! step keeps, and how long the host holds the bytes.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 mod support;
 
 use ene_domain::{

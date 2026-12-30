@@ -1,7 +1,10 @@
 //! The boundary the core hands a plugin: the call it is given, the refusal it
 //! answers, the page and the settings it declares, and the index it shares.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers outside #[test] bodies panic on setup failure"
+)]
 
 mod support;
 

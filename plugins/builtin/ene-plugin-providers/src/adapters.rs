@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The standard provider adapters, one table row per provider type.
 //!
 //! The table drives the `providers` a descriptor declares, the settings a

@@ -1,5 +1,7 @@
-#![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers outside #[test] bodies panic on mock server setup failure"
+)]
 
 //! Behavior tests for the provider plugin, driven through the `ModelProvider`
 //! contract against a local mock HTTP server.
@@ -83,7 +85,7 @@ async fn mock(
     let handler = move |headers: HeaderMap, body: Bytes| {
         let record = Arc::clone(&record);
         async move {
-            record.lock().unwrap().push((headers, body));
+            record.lock().expect("asked lock").push((headers, body));
             let head = [(CONTENT_TYPE, content_type)];
             (StatusCode::OK, head, answer)
         }

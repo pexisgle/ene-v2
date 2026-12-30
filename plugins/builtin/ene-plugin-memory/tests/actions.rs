@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The standard `memory.v1` and `skill.v1` actions the settings screen drives,
 //! with the typed failures it acts on, and the tools the companion calls.
 

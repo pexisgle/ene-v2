@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The standard built-in approval Host plugin (`ene.approval`): the
 //! Auto-First screening every external tool call passes before it runs.
 //!

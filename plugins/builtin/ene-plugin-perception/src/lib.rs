@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The built-in perception Host plugin (`ene.perception`): advisory watch and
 //! event screening for proactive stimuli.
 //!

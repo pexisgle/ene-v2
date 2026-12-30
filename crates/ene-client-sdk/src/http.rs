@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The async HTTP client for the `/v1/*` API, and the error type every SDK
 //! transport shares. Bodies and answers are the [`ene_protocol::http`] DTOs; a
 //! refusal with the typed `ErrorResponse` body is [`SdkError::Http`], an

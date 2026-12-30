@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The compaction: one chunk at a time, an `Err` for a model that is not there,
 //! no duplicate when a chunk arrives twice, the person's own edits winning over
 //! the model, Slow Reflection, and the erase that lands while the model is still

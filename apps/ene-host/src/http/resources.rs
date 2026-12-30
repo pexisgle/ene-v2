@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The typed standard resource routes: thin faces over whichever enabled plugin
 //! declares the `action_sets` behind them ([plugins](docs/design/plugins.md)
 //! 3-6, [api](docs/api.md) 5).

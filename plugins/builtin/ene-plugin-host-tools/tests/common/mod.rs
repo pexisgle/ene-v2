@@ -1,4 +1,8 @@
-#![allow(dead_code)]
+#![allow(
+    clippy::allow_attributes,
+    dead_code,
+    reason = "shared integration test helpers are used unevenly across test binaries"
+)]
 
 //! Helpers that drive `HostToolsPlugin` through its public contract: a fake host
 //! in one IANA timezone, the plugin started with its ticker on or off, and one

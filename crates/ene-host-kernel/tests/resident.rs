@@ -3,7 +3,10 @@
 //!
 //! Every race here is staged with the provider's gates, never with a sleep.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers outside #[test] bodies panic on setup failure"
+)]
 
 mod support;
 
@@ -295,7 +298,10 @@ async fn queued_news_waits_for_a_presence() {
         1,
         "the news waits for a device"
     );
-    assert!(provider.requests().is_empty());
+    assert!(
+        provider.requests().is_empty(),
+        "no model call should run while offline"
+    );
     let received = harness
         .kernel
         .connect_client(hello())
@@ -304,7 +310,10 @@ async fn queued_news_waits_for_a_presence() {
 
     assert_eq!(received, vec![companion_id()]);
     assert_eq!(phase(&harness.turn_events().await), TurnPhase::Completed);
-    assert!(harness.inbox().await.is_empty());
+    assert!(
+        harness.inbox().await.is_empty(),
+        "the inbox should drain once delivered"
+    );
 }
 
 #[tokio::test]
@@ -726,6 +735,7 @@ async fn deleting_a_companion_that_is_talking_is_refused() {
             .list_companions()
             .await
             .expect("companions")
-            .is_empty()
+            .is_empty(),
+        "the deleted companion should be gone"
     );
 }
