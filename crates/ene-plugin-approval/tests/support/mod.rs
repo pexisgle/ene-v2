@@ -17,9 +17,9 @@ use ene_domain::safety::{
     Answerer, ApprovalAnswer, CallScope, CallTarget, ConversationTurn, FrozenCall,
     ToolApprovalContext,
 };
-use ene_domain::types::{SpeakerKind, WorkOrigin};
+use ene_domain::types::{LocalizedText, Risk, SpeakerKind, ToolAnnotations, ToolDef, WorkOrigin};
 use ene_plugin_abi::descriptor::DataClass;
-use ene_plugin_abi::hooks::BeforeToolInput;
+use ene_plugin_abi::hooks::{BeforeToolInput, BeforeToolVerdict};
 use ene_plugin_abi::host::{BlobData, BoxFuture, HostContext, HostPlugin, LanguageDeltaSink};
 use ene_plugin_abi::model::{
     AssistantContent, AssistantMessage, EmbeddingRequest, EmbeddingResponse, LanguageRequest,
@@ -27,6 +27,10 @@ use ene_plugin_abi::model::{
 };
 use ene_plugin_approval::ApprovalPlugin;
 use serde_json::{Map, Value};
+
+/// The words a classification prompt carries, so the mock can answer one
+/// without using up the answer meant for the screening that follows it.
+const CLASSIFY_MARK: &str = "Classify one tool";
 
 /// One canned answer of the mock decision model.
 #[derive(Clone, Debug)]
@@ -46,6 +50,8 @@ pub(crate) struct MockHost {
     storage: Mutex<BTreeMap<String, Value>>,
     classes: Mutex<BTreeMap<String, DataClass>>,
     replies: Mutex<VecDeque<Reply>>,
+    class_reply: Mutex<Option<Reply>>,
+    classified: Mutex<usize>,
     requests: Mutex<Vec<LanguageRequest>>,
 }
 
@@ -74,6 +80,20 @@ impl MockHost {
         host
     }
 
+    /// The same host, answering every MCP tool classification with `class`.
+    pub(crate) fn classifying(self, class: &str) -> Self {
+        *self.class_reply.lock().expect("the class lock") =
+            Some(Reply::Answer(format!("{{\"class\": \"{class}\"}}")));
+        self
+    }
+
+    /// The same host, whose classifier fails.
+    pub(crate) fn misfiling(self) -> Self {
+        *self.class_reply.lock().expect("the class lock") =
+            Some(Reply::Fail("the classifier is offline".to_owned()));
+        self
+    }
+
     fn lock<'a, T>(guard: &'a Mutex<T>) -> MutexGuard<'a, T> {
         guard.lock().expect("the mock host is not poisoned")
     }
@@ -85,6 +105,11 @@ impl MockHost {
     /// How many model calls the plugin has made.
     pub(crate) fn model_calls(&self) -> usize {
         Self::lock(&self.requests).len()
+    }
+
+    /// How many of those calls asked to classify a tool.
+    pub(crate) fn classifications(&self) -> usize {
+        *Self::lock(&self.classified)
     }
 
     /// Every model call the plugin made, in order.
@@ -103,6 +128,22 @@ impl MockHost {
     /// The last prompt the plugin sent.
     pub(crate) fn last_prompt(&self) -> String {
         self.prompts().last().cloned().unwrap_or_default()
+    }
+
+    /// The text of the last prompt, as the model reads it rather than as the
+    /// JSON of the request escapes it.
+    pub(crate) fn last_text(&self) -> String {
+        let Ok(messages) = serde_json::from_str::<Value>(&self.last_prompt()) else {
+            return String::new();
+        };
+        messages
+            .get(0)
+            .and_then(|message| message.get("content"))
+            .and_then(|content| content.get(0))
+            .and_then(|block| block.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
     }
 
     /// Every key the plugin holds.
@@ -137,16 +178,6 @@ impl MockHost {
 }
 
 impl HostContext for MockHost {
-    fn storage_compare_and_set(
-        &self,
-        _key: &str,
-        _expected: Option<Value>,
-        _new: Option<Value>,
-        _data_class: DataClass,
-    ) -> BoxFuture<'_, anyhow::Result<bool>> {
-        Box::pin(async { Err(anyhow::anyhow!("this plugin compares and sets nothing yet")) })
-    }
-
     fn storage_get(&self, key: &str) -> BoxFuture<'_, anyhow::Result<Option<Value>>> {
         let found = Self::lock(&self.storage).get(key).cloned();
         Box::pin(async move { Ok(found) })
@@ -169,6 +200,36 @@ impl HostContext for MockHost {
         Box::pin(async { Ok(()) })
     }
 
+    /// Writes only when the stored value is still `expected`, with both locks
+    /// held, so a test sees the same atomic compare and set the host offers.
+    fn storage_compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<Value>,
+        new: Option<Value>,
+        data_class: DataClass,
+    ) -> BoxFuture<'_, anyhow::Result<bool>> {
+        {
+            let mut storage = Self::lock(&self.storage);
+            let mut classes = Self::lock(&self.classes);
+            let held = storage.get(key).cloned();
+            if held != expected {
+                return Box::pin(async { Ok(false) });
+            }
+            match new {
+                Some(value) => {
+                    storage.insert(key.to_owned(), value);
+                    classes.insert(key.to_owned(), data_class);
+                }
+                None => {
+                    storage.remove(key);
+                    classes.remove(key);
+                }
+            }
+        }
+        Box::pin(async { Ok(true) })
+    }
+
     fn storage_list(&self, prefix: Option<&str>) -> BoxFuture<'_, anyhow::Result<Vec<String>>> {
         let prefix = prefix.map(str::to_owned);
         let keys: Vec<String> = Self::lock(&self.storage)
@@ -188,8 +249,16 @@ impl HostContext for MockHost {
         request: LanguageRequest,
         _sink: Option<Arc<dyn LanguageDeltaSink>>,
     ) -> BoxFuture<'_, anyhow::Result<LanguageResponse>> {
+        let prompt = serde_json::to_string(&request.messages).unwrap_or_default();
+        let classifying = prompt.contains(CLASSIFY_MARK);
         Self::lock(&self.requests).push(request);
-        let reply = Self::lock(&self.replies).pop_front();
+        let reply = if classifying {
+            *Self::lock(&self.classified) += 1;
+            let fixed = Self::lock(&self.class_reply).clone();
+            fixed.or_else(|| Self::lock(&self.replies).pop_front())
+        } else {
+            Self::lock(&self.replies).pop_front()
+        };
         Box::pin(async move {
             match reply {
                 Some(Reply::Answer(text)) => Ok(LanguageResponse {
@@ -255,8 +324,6 @@ pub(crate) fn call_in(session: &WorkSessionId, tool: &str, arguments: Value) -> 
 /// One approval context of one work session.
 pub(crate) fn context_of(session: WorkSessionId, origin: WorkOrigin) -> ToolApprovalContext {
     ToolApprovalContext {
-        work_folders: Vec::new(),
-        tool: None,
         work_session_id: session,
         goal: "tidy the report folder".to_owned(),
         origin,
@@ -268,6 +335,8 @@ pub(crate) fn context_of(session: WorkSessionId, origin: WorkOrigin) -> ToolAppr
             text: "please send the report".to_owned(),
         }],
         answer: None,
+        tool: None,
+        work_folders: Vec::new(),
     }
 }
 
@@ -297,10 +366,77 @@ pub(crate) fn answered(
     input
 }
 
+/// The ids of the buttons a confirmation offers, in the order it offers them.
+pub(crate) fn choice_ids(verdict: &BeforeToolVerdict) -> Vec<String> {
+    match verdict {
+        BeforeToolVerdict::Ask(ask) => ask.choices.iter().map(|choice| choice.id.clone()).collect(),
+        other => panic!("{other:?} is not a confirmation"),
+    }
+}
+
+/// The English line under one button of a confirmation.
+pub(crate) fn choice_detail(verdict: &BeforeToolVerdict, id: &str) -> String {
+    match verdict {
+        BeforeToolVerdict::Ask(ask) => ask
+            .choices
+            .iter()
+            .find(|choice| choice.id == id)
+            .and_then(|choice| choice.detail.as_ref())
+            .map_or_else(String::new, |detail| detail.resolve("en").to_owned()),
+        other => panic!("{other:?} is not a confirmation"),
+    }
+}
+
 /// The same call, with the given work origin.
 pub(crate) fn originated(mut input: BeforeToolInput, origin: WorkOrigin) -> BeforeToolInput {
     input.context.origin = origin;
     input
+}
+
+/// The same call, with the definition its tool declares.
+pub(crate) fn declares(mut input: BeforeToolInput, tool: ToolDef) -> BeforeToolInput {
+    input.context.tool = Some(tool);
+    input
+}
+
+/// The same call, in a work session whose work folders are these.
+pub(crate) fn in_folders(mut input: BeforeToolInput, folders: &[&str]) -> BeforeToolInput {
+    input.context.work_folders = folders.iter().map(|folder| (*folder).to_owned()).collect();
+    input
+}
+
+/// One tool declaration with the risk its source gives it.
+pub(crate) fn declaring(name: &str, risk: Risk) -> ToolDef {
+    ToolDef {
+        name: name.to_owned(),
+        title: LocalizedText::ja_en("ツール", "Tool"),
+        description: String::new(),
+        input_schema: serde_json::json!({ "type": "object" }),
+        exposure: ene_domain::types::ToolExposure::Work,
+        risk,
+        annotations: None,
+        command: false,
+        external_io: false,
+        timeout_ms: None,
+        subjects: Vec::new(),
+        immediate: false,
+    }
+}
+
+/// One tool declaration that only carries the MCP annotations.
+pub(crate) fn annotated(name: &str, annotations: ToolAnnotations) -> ToolDef {
+    ToolDef {
+        annotations: Some(annotations),
+        ..declaring(name, Risk::Mutating)
+    }
+}
+
+/// A tool declaration that runs a command line.
+pub(crate) fn commanding(name: &str, risk: Risk) -> ToolDef {
+    ToolDef {
+        command: true,
+        ..declaring(name, risk)
+    }
 }
 
 /// Settings as the host hands them over.

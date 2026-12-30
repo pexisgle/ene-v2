@@ -16,10 +16,11 @@
 //!   ([plugins](docs/design/plugins.md) 4): a bearer token, `sk-...`, and the
 //!   value of `api_key=`, `password=`, `token=` or `secret=`.
 //! - The log keeps at most [`MAX_ENTRIES`] entries and no entry older than
-//!   [`MAX_AGE_DAYS`] days; the oldest go first, on every write.
+//!   [`MAX_AGE_DAYS`] days. The oldest go first, and a full log is emptied down
+//!   to [`KEEP_ENTRIES`] in one pass, so an ordinary write costs no listing.
 
 use ene_domain::safety::CallTarget;
-use ene_domain::types::{Risk, WorkOrigin};
+use ene_domain::types::{Risk, ToolDef};
 use ene_plugin_abi::actions::{
     ActionError, AuditDecision, AuditEntry, AuditListRequest, AuditListResponse, audit_actions,
 };
@@ -30,13 +31,18 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::ApprovalPlugin;
-use crate::rules::CallShape;
+use crate::shape::Shape;
 
 /// The KV prefix every audit entry sits under.
 pub(crate) const AUDIT_PREFIX: &str = "audit/";
 
 /// The most entries the log keeps.
 pub(crate) const MAX_ENTRIES: usize = 10_000;
+
+/// How many entries a prune keeps, leaving room for the writes that follow
+/// before the cap is reached again: a full log is emptied down to this in one
+/// pass, and the writes after it are counted instead of listed.
+pub(crate) const KEEP_ENTRIES: usize = MAX_ENTRIES * 95 / 100;
 
 /// How long an entry stays before it is pruned.
 pub(crate) const MAX_AGE_DAYS: i64 = 90;
@@ -64,7 +70,7 @@ pub(crate) async fn after_tool(
     plugin: &ApprovalPlugin,
     input: AfterToolInput,
 ) -> anyhow::Result<()> {
-    let Some(context) = plugin.host() else {
+    let Ok(context) = plugin.host() else {
         return Err(anyhow::anyhow!(
             "the approval plugin has no host to record an audit entry in"
         ));
@@ -100,23 +106,23 @@ async fn retain(plugin: &ApprovalPlugin, context: &dyn HostContext, now: Timesta
 
 /// One audited run, with its summary scrubbed of secrets.
 fn entry_of(input: &AfterToolInput, now: Timestamp) -> AuditEntry {
-    let shape = CallShape::of(&input.call);
+    let shape = Shape::of(&input.call, input.tool.as_ref(), &[]);
     let reason = input
         .summary
         .as_deref()
         .map(scrub)
         .filter(|text| !text.trim().is_empty());
     AuditEntry {
-        answerer: None,
         id: uuid::Uuid::now_v7().to_string(),
         created_at: now.to_string(),
         tool_name: input.call.tool_name().to_owned(),
         target: target_of(input.call.target()),
         decision: decision_of(input.outcome),
         reason,
-        risk: risk_of(&shape),
-        command: !shape.command.trim().is_empty(),
+        risk: risk_of(&shape, input.tool.as_ref()),
+        command: shape.runs_commands,
         duration_ms: Some(input.duration_ms),
+        answerer: input.answer.as_ref().map(|answer| answer.answerer),
     }
 }
 
@@ -125,21 +131,17 @@ fn decision_of(outcome: ToolOutcome) -> AuditDecision {
     match outcome {
         ToolOutcome::Succeeded => AuditDecision::Allowed,
         ToolOutcome::Failed => AuditDecision::Failed,
-        // A denied or cancelled call never ran, and the log says so.
-        ToolOutcome::Denied | ToolOutcome::Cancelled => AuditDecision::Denied,
+        // A cancelled call is kept apart from a refused one: nobody said no,
+        // the work stopped.
+        ToolOutcome::Cancelled => AuditDecision::Cancelled,
+        ToolOutcome::Denied => AuditDecision::Denied,
     }
 }
 
-/// The risk the call carried, read from what it does.
-fn risk_of(shape: &CallShape) -> Risk {
-    let escalation = crate::rules::escalation_of(shape, WorkOrigin::User, shape.read_only);
-    if escalation.external() {
-        Risk::External
-    } else if shape.read_only {
-        Risk::ReadOnly
-    } else {
-        Risk::Mutating
-    }
+/// The risk the call carried: what its tool declared, raised by what its
+/// arguments do.
+fn risk_of(shape: &Shape, tool: Option<&ToolDef>) -> Risk {
+    shape.risk(shape.declared_risk(tool))
 }
 
 /// What the call targeted, as the log names it.
@@ -163,7 +165,7 @@ async fn prune(context: &dyn HostContext, now: Timestamp) -> Option<usize> {
         .iter()
         .filter(|key| millis_of(key).is_some_and(|millis| millis < cutoff))
         .collect();
-    let over = keys.len().saturating_sub(MAX_ENTRIES);
+    let over = keys.len().saturating_sub(KEEP_ENTRIES);
     if over > 0 {
         doomed.extend(keys.iter().take(over));
     }
@@ -205,17 +207,26 @@ pub(crate) async fn invoke_action(
     action: &str,
     params: Value,
 ) -> anyhow::Result<Value> {
-    if action == audit_actions::LIST {
-        return list(plugin, params).await;
+    match action {
+        audit_actions::LIST => list(plugin, params).await,
+        crate::grants::LIST_ACTION => plugin.list_grants().await,
+        crate::grants::DELETE_ACTION => {
+            let id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            plugin.remove_grant(&id).await
+        }
+        other => Err(anyhow::Error::new(ActionError::not_found(format!(
+            "the approval plugin has no action `{other}`"
+        )))),
     }
-    Err(anyhow::Error::new(ActionError::not_found(format!(
-        "the approval plugin has no action `{action}`"
-    ))))
 }
 
 /// The `audit.list` action: the newest entries first, paged and filterable.
 async fn list(plugin: &ApprovalPlugin, params: Value) -> anyhow::Result<Value> {
-    let Some(context) = plugin.host() else {
+    let Ok(context) = plugin.host() else {
         return Err(anyhow::Error::new(ActionError::not_found(
             "the approval plugin has no host to read the audit log from",
         )));

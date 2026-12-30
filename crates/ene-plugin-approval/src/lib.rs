@@ -3,32 +3,42 @@
 //! The standard built-in approval Host plugin (`ene.approval`): the
 //! Auto-First screening every external tool call passes before it runs.
 //!
-//! The plugin answers two hooks and one standard action set, and nothing
-//! else ([work](docs/design/work.md) 3-2, [plugins](docs/design/plugins.md) 3):
+//! The plugin answers two hooks and one standard action set, and nothing else
+//! ([work](docs/design/work.md) 3-2, [plugins](docs/design/plugins.md) 3):
 //!
 //! - `before_tool` (critical, so the kernel fails closed without it) decides
 //!   one `FrozenCall` in three stages. [`rules`] holds the fast static stage:
-//!   explicit rules, MCP presets, the calls that are never let straight
-//!   through even inside an allowed scope, and the scopes an answer grants.
-//!   [`decision`] holds the Auto decision model stage, which asks the
-//!   `approval.decision` slot and degrades to a confirmation instead of a
-//!   failure when the model does not answer.
-//! - `after_tool` (advisory) records what ran in [`audit`], which also
-//!   answers the `audit.list` action of the `audit.v1` action set.
+//!   the person's rules, the MCP presets, the order the design fixes, the calls
+//!   that are never let straight through even inside an allowed scope, and the
+//!   scopes an answer grants. [`decision`] holds the Auto decision model stage,
+//!   which asks the `approval.decision` slot, classifies the tools of an MCP
+//!   server, and degrades to a confirmation instead of a failure when the model
+//!   does not answer.
+//! - `after_tool` (advisory) records what ran in [`audit`], which also answers
+//!   the `audit.list` action of the `audit.v1` action set.
 //! - `on_history_erased` (advisory) drops the grants and classifications held
 //!   in memory when the person resets this plugin's data, so
 //!   `DELETE /v1/plugins/ene.approval/data` takes effect at once instead of at
 //!   the next host restart.
 //!
+//! [`shape`] reads one call into the facts every stage judges it by, [`shell`]
+//! reads a command line and [`actions`] says what a program does; [`settings`]
+//! and [`grants`] hold the person's own rules, presets and the scopes they
+//! allowed.
+//!
 //! The plugin never stores conversation data: what it keeps are the person's
 //! rules and grants, and the audit log, all in the `Settings` data class.
 
+mod actions;
 mod audit;
 mod decision;
+mod grants;
 mod rules;
+mod settings;
+mod shape;
+mod shell;
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -40,11 +50,13 @@ use ene_plugin_abi::descriptor::{HookEvent, HookSubscription, ModelSlotDecl, Plu
 use ene_plugin_abi::hooks::{
     AfterToolInput, BeforeToolInput, BeforeToolVerdict, EraseScope, OnHistoryErasedInput,
 };
-use ene_plugin_abi::host::{BoxFuture, Extension, HostContext, HostPlugin};
+use ene_plugin_abi::host::{BoxFuture, Extension, HostContext, HostPlugin, HostSlot};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Map, Value};
 
-pub use decision::{ToolClass, classify_mcp_tool};
+use decision::ToolClass;
+use grants::Grants;
+use settings::Settings;
 
 /// The id of the built-in approval plugin.
 pub const PLUGIN_ID: &str = "ene.approval";
@@ -64,13 +76,16 @@ pub(crate) const AFTER_TOOL_TIMEOUT_MS: u32 = 3_000;
 ///
 /// It holds the host callback surface once the host enables it, the parsed
 /// settings, the scopes the person has allowed and the classification of the
-/// MCP tools it has already met. Every one of them is shared behind a lock so
-/// a call can read the current picture without copying the plugin.
+/// MCP tools it has already met. Every one of them is shared behind a lock so a
+/// call can read the current picture without copying the plugin.
 #[derive(Debug, Default)]
 pub struct ApprovalPlugin {
-    host: HostCell,
-    settings: RwLock<rules::Settings>,
-    grants: RwLock<rules::Grants>,
+    host: HostSlot,
+    settings: RwLock<Settings>,
+    grants: Mutex<Grants>,
+    /// Held while a lasting grant is written or removed, so memory and storage
+    /// always change in the same order.
+    grant_writes: tokio::sync::Mutex<()>,
     classes: RwLock<BTreeMap<String, ToolClass>>,
     audit: AuditState,
 }
@@ -82,14 +97,15 @@ impl ApprovalPlugin {
         Self::default()
     }
 
-    /// The host callback surface, once the host has enabled the plugin.
-    fn host(&self) -> Option<Arc<dyn HostContext>> {
+    /// The host callback surface, or the error a call makes while the plugin is
+    /// not running.
+    fn host(&self) -> anyhow::Result<Arc<dyn HostContext>> {
         self.host.get()
     }
 
     /// The settings this call is judged by, copied so no lock is held across
     /// the model call that follows.
-    fn settings(&self) -> rules::Settings {
+    fn settings(&self) -> Settings {
         self.settings.read().clone()
     }
 
@@ -101,15 +117,15 @@ impl ApprovalPlugin {
     /// Forgets everything held in memory: the plugin's own data was reset, so
     /// no grant or classification may outlive it.
     fn clear_memory(&self) {
-        *self.grants.write() = rules::Grants::default();
+        *self.grants.lock() = Grants::default();
         self.classes.write().clear();
         self.audit.reset();
     }
 }
 
 /// The bookkeeping that keeps one audit write free of a storage listing: how
-/// many writes this plugin has made, and how many entries the log holds once
-/// it has been counted.
+/// many writes this plugin has made, and how many entries the log holds once it
+/// has been counted.
 #[derive(Debug, Default)]
 pub(crate) struct AuditState {
     writes: AtomicUsize,
@@ -117,10 +133,10 @@ pub(crate) struct AuditState {
 }
 
 impl AuditState {
-    /// Counts one write and answers the write number with the number of
-    /// entries the log holds once the write landed, when that is known. The
-    /// count is read and raised under one lock, so two concurrent writes can
-    /// never both claim the same number of entries.
+    /// Counts one write and answers the write number with the number of entries
+    /// the log holds once the write landed, when that is known. The count is
+    /// read and raised under one lock, so two concurrent writes can never both
+    /// claim the same number of entries.
     pub(crate) fn note_write(&self) -> (usize, Option<usize>) {
         let writes = self.writes.fetch_add(1, Ordering::Relaxed) + 1;
         let mut entries = self.entries.lock();
@@ -146,36 +162,6 @@ impl AuditState {
     }
 }
 
-/// The callback surface the host hands the plugin when it enables it.
-///
-/// A plugin the host has not enabled yet has no surface: it answers with a
-/// confirmation instead of an allow, and records nothing.
-#[derive(Default)]
-struct HostCell(RwLock<Option<Arc<dyn HostContext>>>);
-
-impl HostCell {
-    fn attach(&self, context: Arc<dyn HostContext>) {
-        *self.0.write() = Some(context);
-    }
-
-    fn detach(&self) {
-        self.0.write().take();
-    }
-
-    fn get(&self) -> Option<Arc<dyn HostContext>> {
-        self.0.read().clone()
-    }
-}
-
-impl fmt::Debug for HostCell {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("HostCell")
-            .field("attached", &self.0.read().is_some())
-            .finish()
-    }
-}
-
 impl HostPlugin for ApprovalPlugin {
     fn descriptor(&self) -> PluginDescriptor {
         descriptor()
@@ -190,8 +176,8 @@ impl HostPlugin for ApprovalPlugin {
         context: Arc<dyn HostContext>,
         settings: Map<String, Value>,
     ) -> BoxFuture<'_, anyhow::Result<()>> {
-        self.host.attach(context);
-        *self.settings.write() = rules::Settings::from_map(&settings);
+        self.host.set(context);
+        *self.settings.write() = Settings::from_map(&settings);
         Box::pin(async move {
             self.load_grants().await;
             self.load_classes().await;
@@ -200,7 +186,7 @@ impl HostPlugin for ApprovalPlugin {
     }
 
     fn shutdown(&self) -> BoxFuture<'_, anyhow::Result<()>> {
-        self.host.detach();
+        self.host.clear();
         Box::pin(async { Ok(()) })
     }
 }
@@ -221,8 +207,8 @@ impl Extension for ApprovalPlugin {
         Box::pin(async move {
             // A plugin data reset drops this plugin's own stored keys, so the
             // grants and classifications held in memory must go with them;
-            // a conversation erase keeps the person's settings, so it keeps
-            // the grants a person allowed on purpose.
+            // a conversation erase keeps the person's settings, so it keeps the
+            // grants a person allowed on purpose.
             if input.scope == EraseScope::All {
                 self.clear_memory();
             }
@@ -240,14 +226,14 @@ impl Extension for ApprovalPlugin {
 fn descriptor() -> PluginDescriptor {
     let mut descriptor = PluginDescriptor::new(
         PluginId::from(PLUGIN_ID),
-        localized("承認", "Approval"),
+        LocalizedText::ja_en("承認", "Approval"),
         env!("CARGO_PKG_VERSION"),
-        localized(
+        LocalizedText::ja_en(
             "実行前の確認を最小限に抑える Auto-First の 3 段承認。",
             "Auto-First screening: static rules, then a decision model, then a confirmation.",
         ),
     );
-    descriptor.settings = rules::setting_fields();
+    descriptor.settings = settings::setting_fields();
     descriptor.model_slots = vec![ModelSlotDecl {
         id: DECISION_SLOT.to_owned(),
         modality: Modality::Language,
@@ -282,14 +268,6 @@ fn descriptor() -> PluginDescriptor {
     descriptor.stores_conversation_data = false;
     descriptor.stimulus_sources = false;
     descriptor
-}
-
-/// One text, in Japanese and English.
-pub(crate) fn localized(ja: &str, en: &str) -> LocalizedText {
-    LocalizedText::ByLocale(BTreeMap::from([
-        ("ja".to_owned(), ja.to_owned()),
-        ("en".to_owned(), en.to_owned()),
-    ]))
 }
 
 /// What the call targets, named for a log line or a prompt.
@@ -361,50 +339,6 @@ mod tests {
     }
 
     #[test]
-    fn every_declared_setting_carries_its_default() {
-        let descriptor = ApprovalPlugin::new().descriptor();
-        let keys: Vec<&str> = descriptor
-            .settings
-            .iter()
-            .map(|field| field.key.as_str())
-            .collect();
-        assert_eq!(
-            keys,
-            vec![
-                "mode",
-                "policy_note",
-                "decision_timeout_ms",
-                "rules",
-                "mcp_presets"
-            ]
-        );
-        assert_eq!(
-            descriptor.settings[0].default_value,
-            Some(Value::from("auto"))
-        );
-        assert_eq!(
-            descriptor.settings[2].default_value,
-            Some(Value::from(10_000)),
-            "the decision model gets ten seconds of the hook's fifteen"
-        );
-        let rules = &descriptor.settings[3];
-        assert_eq!(rules.kind, ene_domain::settings::SettingType::List);
-        let fields: Vec<&str> = rules
-            .item_fields
-            .iter()
-            .map(|field| field.key.as_str())
-            .collect();
-        assert_eq!(fields, vec!["effect", "tool", "pattern", "scope"]);
-        let presets = &descriptor.settings[4];
-        let fields: Vec<&str> = presets
-            .item_fields
-            .iter()
-            .map(|field| field.key.as_str())
-            .collect();
-        assert_eq!(fields, vec!["server", "preset"]);
-    }
-
-    #[test]
     fn a_target_is_named_by_what_it_reaches() {
         assert_eq!(target_name(&CallTarget::Core), "core");
         assert_eq!(
@@ -424,8 +358,8 @@ mod tests {
     #[test]
     fn a_plugin_without_a_host_answers_no_hook_yet() {
         let plugin = ApprovalPlugin::new();
-        assert!(plugin.host().is_none());
+        assert!(plugin.host().is_err(), "no host is attached yet");
         assert!(plugin.extension().is_some(), "the hooks are always offered");
-        assert_eq!(plugin.settings().mode, rules::Mode::Auto);
+        assert_eq!(plugin.settings().mode, settings::Mode::Auto);
     }
 }

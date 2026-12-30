@@ -1,6 +1,8 @@
-//! The fast static stage, driven through the `before_tool` hook: what passes
-//! without a model call, what is kept out of the fast path, and what an answer
-//! grants afterwards.
+//! The fast static stage, driven through the `before_tool` hook: the person's
+//! rules and modes, what an answer grants, and what it never grants.
+//!
+//! The order of the Auto mode itself is the subject of `auto.rs`; this file
+//! keeps to the rules, the modes and the answers.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
@@ -10,13 +12,15 @@ mod support;
 use std::sync::Arc;
 
 use ene_domain::safety::Answerer;
-use ene_domain::types::WorkOrigin;
+use ene_domain::types::{Risk, WorkOrigin};
 use ene_plugin_abi::descriptor::DataClass;
 use ene_plugin_abi::hooks::{BeforeToolInput, BeforeToolVerdict};
 use ene_plugin_abi::host::HostPlugin;
 use ene_plugin_approval::ApprovalPlugin;
-use serde_json::{Value, json};
-use support::{MockHost, Reply, answered, input, input_of, originated, session, start};
+use serde_json::json;
+use support::{
+    MockHost, Reply, answered, declares, declaring, input, input_of, originated, session, start,
+};
 
 /// Runs one call through the plugin's `before_tool` hook.
 async fn before(plugin: &ApprovalPlugin, input: BeforeToolInput) -> BeforeToolVerdict {
@@ -54,8 +58,13 @@ fn allow() -> Reply {
     Reply::Answer(r#"{"verdict": "allow", "reason": "in line with the request"}"#.to_owned())
 }
 
+/// A model answer that asks the person.
+fn ask_user() -> Reply {
+    Reply::Answer(r#"{"verdict": "ask_user", "reason": "it reaches outside"}"#.to_owned())
+}
+
 #[tokio::test]
-async fn an_explicit_allow_rule_bypasses_every_escalation() {
+async fn an_allow_rule_that_names_a_send_needs_no_screening() {
     let host = Arc::new(MockHost::new());
     let plugin = start(
         host.clone(),
@@ -72,16 +81,14 @@ async fn an_explicit_allow_rule_bypasses_every_escalation() {
     assert_eq!(
         verdict,
         BeforeToolVerdict::Allow,
-        "the person named this call, so it needs no screening"
+        "the person named this send, so it needs no screening"
     );
     assert_eq!(host.model_calls(), 0);
 }
 
 #[tokio::test]
 async fn a_folder_scope_alone_never_passes_an_escalated_call() {
-    let host = Arc::new(MockHost::with_replies([Reply::Answer(
-        r#"{"verdict": "ask_user", "reason": "it sends"}"#.to_owned(),
-    )]));
+    let host = Arc::new(MockHost::with_replies([ask_user()]));
     let plugin = start(
         host.clone(),
         json!({"rules": [{"effect": "allow", "scope": "/home/u/ene"}]}),
@@ -130,8 +137,21 @@ async fn allow_all_passes_what_auto_would_screen() {
 }
 
 #[tokio::test]
-async fn a_read_only_call_passes_with_no_model_call() {
+async fn a_declared_read_passes_with_no_model_call() {
     let host = Arc::new(MockHost::new());
+    let plugin = start(host.clone(), json!({})).await;
+
+    let call = declares(
+        input("workspace.read", json!({"path": "/home/u/ene/a.txt"})),
+        declaring("workspace.read", Risk::ReadOnly),
+    );
+    assert_eq!(before(&plugin, call).await, BeforeToolVerdict::Allow);
+    assert_eq!(host.model_calls(), 0, "a read costs no model call at all");
+}
+
+#[tokio::test]
+async fn a_tool_that_declares_nothing_is_no_read_however_it_is_named() {
+    let host = Arc::new(MockHost::with_replies([allow()]));
     let plugin = start(host.clone(), json!({})).await;
 
     let verdict = before(
@@ -141,7 +161,11 @@ async fn a_read_only_call_passes_with_no_model_call() {
     .await;
 
     assert_eq!(verdict, BeforeToolVerdict::Allow);
-    assert_eq!(host.model_calls(), 0, "a read costs no model call at all");
+    assert_eq!(
+        host.model_calls(),
+        1,
+        "a name that reads like one is no declaration"
+    );
 }
 
 #[tokio::test]
@@ -219,71 +243,7 @@ async fn the_persons_own_deny_answer_is_final() {
 }
 
 #[tokio::test]
-async fn git_push_is_never_let_straight_through() {
-    let host = Arc::new(MockHost::with_replies([ask_companion()]));
-    let plugin = start(host.clone(), json!({})).await;
-
-    let verdict = before(
-        &plugin,
-        input("shell", json!({"command": "git push origin main"})),
-    )
-    .await;
-
-    assert_eq!(host.model_calls(), 1, "sending goes to the decision model");
-    assert_eq!(answerer(&verdict), Answerer::Companion);
-    let prompt = host.last_prompt();
-    assert!(prompt.contains("git push origin main"), "{prompt}");
-}
-
-#[tokio::test]
-async fn a_broad_delete_goes_to_the_person_when_the_model_is_down() {
-    let host = Arc::new(MockHost::with_replies([Reply::Fail(
-        "the connection dropped".to_owned(),
-    )]));
-    let plugin = start(host.clone(), json!({})).await;
-
-    let verdict = before(&plugin, input("shell", json!({"command": "rm -rf build"}))).await;
-
-    assert_eq!(
-        answerer(&verdict),
-        Answerer::User,
-        "an irreversible delete needs the person, not the companion"
-    );
-}
-
-#[tokio::test]
-async fn a_call_nobody_asked_for_asks_the_person_when_the_model_is_silent() {
-    let host = Arc::new(MockHost::with_replies([Reply::Fail(
-        "no model assigned".to_owned(),
-    )]));
-    let plugin = start(host.clone(), json!({})).await;
-
-    let call = originated(
-        input("workspace.write", json!({"path": "/home/u/ene/a.txt"})),
-        WorkOrigin::Proactive,
-    );
-    let verdict = before(&plugin, call).await;
-
-    assert_eq!(
-        host.model_calls(),
-        1,
-        "a proactive change is not let through"
-    );
-    assert_eq!(
-        answerer(&verdict),
-        Answerer::User,
-        "nobody asked for this work, so the conversation is no ground to agree"
-    );
-
-    let read = originated(
-        input("workspace.read", json!({"path": "/home/u/ene/a.txt"})),
-        WorkOrigin::Proactive,
-    );
-    assert_eq!(before(&plugin, read).await, BeforeToolVerdict::Allow);
-}
-
-#[tokio::test]
-async fn answering_allow_dir_grants_the_folder_and_its_subfolders() {
+async fn answering_a_scope_grants_the_folder_and_its_subfolders() {
     let session = session();
     let host = Arc::new(MockHost::with_replies([ask_companion(), ask_companion()]));
     let plugin = start(host.clone(), json!({})).await;
@@ -296,13 +256,13 @@ async fn answering_allow_dir_grants_the_folder_and_its_subfolders() {
     let asked = before(&plugin, first.clone()).await;
     assert_eq!(answerer(&asked), Answerer::Companion);
     assert!(
-        choice_ids(&asked).contains(&"allow_dir".to_owned()),
+        choice_ids(&asked).contains(&"allow_scope".to_owned()),
         "the card offers the whole folder: {asked:?}"
     );
 
     let allowed = before(
         &plugin,
-        answered(first, Answerer::Companion, Some("allow_dir")),
+        answered(first, Answerer::Companion, Some("allow_scope")),
     )
     .await;
     assert_eq!(allowed, BeforeToolVerdict::Allow);
@@ -334,28 +294,28 @@ async fn answering_allow_dir_grants_the_folder_and_its_subfolders() {
 #[tokio::test]
 async fn a_command_grant_passes_the_command_but_not_its_sending_form() {
     let session = session();
-    let host = Arc::new(MockHost::with_replies([ask_companion(), ask_companion()]));
+    let host = Arc::new(MockHost::with_replies([ask_companion(), ask_user()]));
     let plugin = start(host.clone(), json!({})).await;
 
-    let first = input_of(&session, "shell", json!({"command": "git status --short"}));
+    let first = input_of(&session, "shell", json!({"command": "npm run build"}));
     let asked = before(&plugin, first.clone()).await;
     assert!(
-        choice_ids(&asked).contains(&"allow_cmd_prefix".to_owned()),
+        choice_ids(&asked).contains(&"allow_scope".to_owned()),
         "the card offers the command: {asked:?}"
     );
 
     let allowed = before(
         &plugin,
-        answered(first, Answerer::Companion, Some("allow_cmd_prefix")),
+        answered(first, Answerer::Companion, Some("allow_scope")),
     )
     .await;
     assert_eq!(allowed, BeforeToolVerdict::Allow);
 
-    let ordinary = input_of(&session, "shell", json!({"command": "git log --oneline"}));
+    let ordinary = input_of(&session, "shell", json!({"command": "npm test"}));
     assert_eq!(
         before(&plugin, ordinary).await,
         BeforeToolVerdict::Allow,
-        "the same command prefix passes"
+        "the same command program passes"
     );
     assert_eq!(host.model_calls(), 1, "the grant costs no model call");
 
@@ -366,7 +326,11 @@ async fn a_command_grant_passes_the_command_but_not_its_sending_form() {
     );
     let screened = before(&plugin, sending).await;
     assert_eq!(host.model_calls(), 2, "git push still reaches the model");
-    assert_eq!(answerer(&screened), Answerer::Companion);
+    assert_eq!(
+        answerer(&screened),
+        Answerer::User,
+        "a send is never the companion's call"
+    );
 }
 
 #[tokio::test]
@@ -379,7 +343,7 @@ async fn a_grant_belongs_to_its_own_work_session() {
     before(&plugin, first.clone()).await;
     before(
         &plugin,
-        answered(first, Answerer::Companion, Some("allow_cmd_prefix")),
+        answered(first, Answerer::Companion, Some("allow_scope")),
     )
     .await;
 
@@ -394,7 +358,7 @@ async fn a_grant_belongs_to_its_own_work_session() {
 }
 
 #[tokio::test]
-async fn allow_always_is_saved_where_a_history_erase_keeps_it() {
+async fn always_allow_is_saved_where_a_data_reset_drops_it() {
     let session = session();
     let host = Arc::new(MockHost::with_replies([ask_companion()]));
     let plugin = start(host.clone(), json!({})).await;
@@ -407,7 +371,7 @@ async fn allow_always_is_saved_where_a_history_erase_keeps_it() {
     before(&plugin, first.clone()).await;
     let allowed = before(
         &plugin,
-        answered(first, Answerer::User, Some("allow_always")),
+        answered(first, Answerer::User, Some("always_allow")),
     )
     .await;
     assert_eq!(allowed, BeforeToolVerdict::Allow);
@@ -442,7 +406,10 @@ async fn cautious_mode_asks_the_person_for_a_change_and_passes_a_read() {
     assert_eq!(
         before(
             &plugin,
-            input("workspace.read", json!({"path": "/home/u/ene/a.txt"}))
+            declares(
+                input("workspace.read", json!({"path": "/home/u/ene/a.txt"})),
+                declaring("workspace.read", Risk::ReadOnly),
+            )
         )
         .await,
         BeforeToolVerdict::Allow
@@ -508,7 +475,7 @@ async fn a_trusted_mcp_server_passes_even_what_would_send() {
 
 #[tokio::test]
 async fn a_careful_mcp_server_asks_the_person_for_a_change() {
-    let host = Arc::new(MockHost::new());
+    let host = Arc::new(MockHost::new().classifying("mutating"));
     let plugin = start(
         host.clone(),
         json!({"mcp_presets": [{"server": "github", "preset": "cautious"}]}),
@@ -522,42 +489,15 @@ async fn a_careful_mcp_server_asks_the_person_for_a_change() {
     .await;
 
     assert_eq!(answerer(&verdict), Answerer::User);
-    assert_eq!(host.model_calls(), 0, "asking needs no model");
-}
-
-#[tokio::test]
-async fn an_ungraded_mcp_tool_is_screened_even_when_its_name_reads() {
-    let host = Arc::new(MockHost::with_replies([Reply::Answer(
-        r#"{"verdict": "allow", "reason": "it only lists"}"#.to_owned(),
-    )]));
-    let plugin = start(host.clone(), json!({})).await;
-
     assert_eq!(
-        before(&plugin, input("mcp_github__list_issues", json!({}))).await,
-        BeforeToolVerdict::Allow,
-        "the model may still let a listing through"
-    );
-    assert_eq!(
-        host.model_calls(),
+        host.classifications(),
         1,
-        "a name that reads like one is not a classification"
-    );
-
-    let verdict = before(
-        &plugin,
-        input("mcp_github__delete_repository", json!({"name": "ene"})),
-    )
-    .await;
-    assert_eq!(host.model_calls(), 2, "a destructive tool is screened");
-    assert_eq!(
-        answerer(&verdict),
-        Answerer::User,
-        "a delete for good is the person's call, not the head's"
+        "the class is needed to know it is no read"
     );
 }
 
 #[tokio::test]
-async fn a_card_offers_once_a_broad_scope_and_no() {
+async fn a_card_offers_once_a_scope_for_this_work_and_one_for_good() {
     let host = Arc::new(MockHost::with_replies([ask_companion()]));
     let plugin = start(host.clone(), json!({})).await;
 
@@ -571,10 +511,29 @@ async fn a_card_offers_once_a_broad_scope_and_no() {
         choice_ids(&verdict),
         vec![
             "allow_once".to_owned(),
-            "allow_dir".to_owned(),
+            "allow_scope".to_owned(),
+            "always_allow".to_owned(),
             "deny".to_owned()
         ]
     );
+    match verdict {
+        BeforeToolVerdict::Ask(ask) => {
+            let lasting = ask
+                .choices
+                .iter()
+                .find(|choice| choice.id == "always_allow")
+                .expect("the lasting button");
+            assert_eq!(
+                lasting.style,
+                ene_domain::safety::InteractionChoiceStyle::LastingWarning
+            );
+            assert!(
+                lasting.detail.is_some(),
+                "the lasting button names what it allows"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -593,12 +552,9 @@ async fn an_answered_call_asks_no_model_even_for_a_screen_operation() {
 }
 
 #[tokio::test]
-async fn a_send_on_a_screen_is_never_granted_for_the_whole_app() {
+async fn a_send_on_a_screen_offers_once_and_nothing_broader() {
     let session = session();
-    let host = Arc::new(MockHost::with_replies([
-        Reply::Answer(r#"{"verdict": "ask_user"}"#.to_owned()),
-        ask_companion(),
-    ]));
+    let host = Arc::new(MockHost::with_replies([ask_user(), ask_companion()]));
     let plugin = start(host.clone(), json!({})).await;
 
     let call = input_of(
@@ -612,21 +568,18 @@ async fn a_send_on_a_screen_is_never_granted_for_the_whole_app() {
         Answerer::User,
         "pressing send asks the person"
     );
-    assert!(
-        choice_ids(&asked).contains(&"allow_app".to_owned()),
-        "the card offers the app, so the next ordinary click is cheaper"
+    assert_eq!(
+        choice_ids(&asked),
+        vec!["allow_once".to_owned(), "deny".to_owned()],
+        "an app-wide grant would not be honoured, so it is not offered"
     );
 
     assert_eq!(
-        before(&plugin, answered(call, Answerer::User, Some("allow_app"))).await,
+        before(&plugin, answered(call, Answerer::User, Some("allow_once"))).await,
         BeforeToolVerdict::Allow,
         "the person did agree to this one call"
     );
-    assert_eq!(
-        host.count("grants/"),
-        0,
-        "a send is never granted broadly, even by the person's own answer"
-    );
+    assert_eq!(host.count("grants/"), 0, "a send grants nothing");
 
     let reading = input_of(
         &session,
@@ -636,42 +589,37 @@ async fn a_send_on_a_screen_is_never_granted_for_the_whole_app() {
     assert_eq!(
         answerer(&before(&plugin, reading).await),
         Answerer::Companion,
-        "the app was not granted, so the next click is screened again"
+        "the next click is screened again"
     );
 }
 
 #[tokio::test]
 async fn a_server_grant_passes_its_ordinary_tools_only() {
     let session = session();
-    let host = Arc::new(MockHost::with_replies([ask_companion()]));
+    let host =
+        Arc::new(MockHost::with_replies([ask_companion(), ask_user()]).classifying("mutating"));
     let plugin = start(host.clone(), json!({})).await;
 
     let call = input_of(&session, "mcp_notes__create_page", json!({"title": "a"}));
     let asked = before(&plugin, call.clone()).await;
     assert!(
-        choice_ids(&asked).contains(&"allow_mcp_session".to_owned()),
+        choice_ids(&asked).contains(&"allow_scope".to_owned()),
         "{asked:?}"
     );
     before(
         &plugin,
-        answered(call, Answerer::Companion, Some("allow_mcp_session")),
+        answered(call, Answerer::Companion, Some("allow_scope")),
     )
     .await;
 
     let ordinary = input_of(&session, "mcp_notes__create_page", json!({"title": "b"}));
     assert_eq!(before(&plugin, ordinary).await, BeforeToolVerdict::Allow);
-    assert_eq!(host.model_calls(), 1);
 
     let external = input_of(&session, "mcp_notes__delete_page", json!({"title": "c"}));
     assert_eq!(
         answerer(&before(&plugin, external).await),
         Answerer::User,
         "a delete for good is asked of the person even inside a granted server"
-    );
-    assert_eq!(
-        host.model_calls(),
-        2,
-        "a grant never covers a destructive call"
     );
 }
 
@@ -687,7 +635,10 @@ async fn an_unreadable_setting_does_not_stop_the_gate() {
     assert_eq!(
         before(
             &plugin,
-            input("workspace.read", json!({"path": "/home/u/ene/a.txt"}))
+            declares(
+                input("workspace.read", json!({"path": "/home/u/ene/a.txt"})),
+                declaring("workspace.read", Risk::ReadOnly),
+            )
         )
         .await,
         BeforeToolVerdict::Allow,
@@ -700,7 +651,7 @@ async fn a_call_with_no_answer_and_no_choice_asks_again() {
     let host = Arc::new(MockHost::new());
     let plugin = start(host.clone(), json!({})).await;
 
-    let call: BeforeToolInput = answered(
+    let call = answered(
         input("workspace.write", json!({"path": "/home/u/ene/a.txt"})),
         Answerer::User,
         None,
@@ -734,7 +685,29 @@ async fn a_forged_answer_settles_nothing() {
 }
 
 #[tokio::test]
-async fn a_value_the_rule_cannot_read_keeps_the_call_conservative() {
+async fn a_scope_that_was_not_offered_settles_nothing() {
+    let host = Arc::new(MockHost::new());
+    let plugin = start(host.clone(), json!({})).await;
+
+    // A send offers no app-wide grant, so an answer with one asks again.
+    let call = answered(
+        input(
+            "computer.click",
+            json!({"app": "Mail", "label": "Send", "element": "send"}),
+        ),
+        Answerer::User,
+        Some("allow_scope"),
+    );
+    assert_eq!(
+        answerer(&before(&plugin, call).await),
+        Answerer::User,
+        "a button that was never offered settles nothing"
+    );
+    assert_eq!(host.count("grants/"), 0);
+}
+
+#[tokio::test]
+async fn a_deny_rule_stops_what_it_names() {
     let host = Arc::new(MockHost::new());
     let plugin = start(
         host.clone(),
@@ -752,12 +725,11 @@ async fn a_value_the_rule_cannot_read_keeps_the_call_conservative() {
         "{verdict:?}"
     );
 
-    let other: Value = json!({"command": "ls -la"});
-    let verdict = before(&plugin, input("shell", other)).await;
+    let other = before(&plugin, input("shell", json!({"command": "npm run build"}))).await;
     assert_ne!(
-        verdict,
+        other,
         BeforeToolVerdict::Allow,
-        "a command the rules do not name is still screened: {verdict:?}"
+        "a command the rules do not name is still screened: {other:?}"
     );
 }
 
@@ -771,7 +743,7 @@ async fn a_command_grant_never_covers_a_chained_command() {
     before(&plugin, first.clone()).await;
     before(
         &plugin,
-        answered(first, Answerer::Companion, Some("allow_cmd_prefix")),
+        answered(first, Answerer::Companion, Some("allow_scope")),
     )
     .await;
 
@@ -783,30 +755,16 @@ async fn a_command_grant_never_covers_a_chained_command() {
         )
         .await,
         BeforeToolVerdict::Allow,
-        "the prefix the person allowed still covers the plain command"
+        "the program the person allowed still covers the plain command"
     );
 
-    // Nothing chained onto it is.
+    // Nothing chained onto it is, and a send or delete behind one asks the
+    // person.
     for command in [
         "git status && git push origin main",
         "git status; rm -rf /",
-        "git status | tee /etc/passwd",
         "git status & rm -rf /",
     ] {
-        let verdict = before(
-            &plugin,
-            input_of(&session, "shell", json!({"command": command})),
-        )
-        .await;
-        assert_ne!(
-            verdict,
-            BeforeToolVerdict::Allow,
-            "{command} must never pass on a `git` grant"
-        );
-    }
-
-    // A send or a delete chained onto an allowed prefix asks the person.
-    for command in ["git status && git push origin main", "git status; rm -rf /"] {
         let verdict = before(
             &plugin,
             input_of(&session, "shell", json!({"command": command})),
@@ -815,9 +773,24 @@ async fn a_command_grant_never_covers_a_chained_command() {
         assert_eq!(
             answerer(&verdict),
             Answerer::User,
-            "{command} reaches outside or cannot be undone"
+            "{command} must never pass on a `git` grant"
         );
     }
+
+    // A pipe that only writes a file locally is screened all the same.
+    assert_ne!(
+        before(
+            &plugin,
+            input_of(
+                &session,
+                "shell",
+                json!({"command": "git status | tee out.txt"})
+            )
+        )
+        .await,
+        BeforeToolVerdict::Allow,
+        "a chained command is never covered by a `git` grant"
+    );
 }
 
 #[tokio::test]
@@ -834,7 +807,7 @@ async fn a_folder_grant_never_escapes_through_a_traversal() {
     before(&plugin, first.clone()).await;
     before(
         &plugin,
-        answered(first, Answerer::Companion, Some("allow_dir")),
+        answered(first, Answerer::Companion, Some("allow_scope")),
     )
     .await;
 
@@ -876,18 +849,57 @@ async fn a_root_is_never_offered_as_a_folder() {
     )
     .await;
     assert!(
-        choice_ids(&inside).contains(&"allow_dir".to_owned()),
+        choice_ids(&inside).contains(&"allow_scope".to_owned()),
         "an ordinary folder is offered: {inside:?}"
     );
 
     for path in ["/", "/a.txt", "C:\\", "C:\\a.txt"] {
         let root = before(&plugin, input("workspace.write", json!({ "path": path }))).await;
         assert!(
-            !choice_ids(&root).contains(&"allow_dir".to_owned()),
+            !choice_ids(&root).contains(&"allow_scope".to_owned()),
             "{path} is a root, which is never a folder to allow"
         );
     }
     assert_eq!(host.count("grants/"), 0, "nothing was granted");
+}
+
+#[tokio::test]
+async fn a_companion_cannot_save_a_lasting_grant() {
+    let session = session();
+    let host = Arc::new(MockHost::with_replies([ask_companion(), ask_companion()]));
+    let plugin = start(host.clone(), json!({})).await;
+
+    let call = input_of(
+        &session,
+        "shell",
+        json!({"command": "ffmpeg -i a.mp4 b.mp4"}),
+    );
+    before(&plugin, call.clone()).await;
+    assert_eq!(
+        before(
+            &plugin,
+            answered(call, Answerer::Companion, Some("always_allow"))
+        )
+        .await,
+        BeforeToolVerdict::Allow,
+        "the answer passes this one call"
+    );
+    assert_eq!(
+        host.count("grants/"),
+        0,
+        "a lasting grant is only saved for the person's own answer"
+    );
+
+    let later = input_of(
+        &session,
+        "shell",
+        json!({"command": "ffmpeg -i c.mp4 d.mp4"}),
+    );
+    assert_eq!(
+        answerer(&before(&plugin, later).await),
+        Answerer::Companion,
+        "the next call is screened again"
+    );
 }
 
 #[tokio::test]
@@ -911,9 +923,9 @@ async fn a_companion_never_answers_an_escalated_call() {
 }
 
 #[tokio::test]
-async fn a_persons_own_answer_on_a_send_is_one_call_only() {
+async fn a_persons_answer_on_a_send_names_that_send_for_good() {
     let session = session();
-    let host = Arc::new(MockHost::with_replies([ask_companion()]));
+    let host = Arc::new(MockHost::new());
     let plugin = start(host.clone(), json!({})).await;
 
     let call = input_of(
@@ -921,77 +933,39 @@ async fn a_persons_own_answer_on_a_send_is_one_call_only() {
         "shell",
         json!({"command": "git push origin main"}),
     );
-    let verdict = before(
-        &plugin,
-        answered(call, Answerer::User, Some("allow_always")),
-    )
-    .await;
-
     assert_eq!(
-        verdict,
+        before(
+            &plugin,
+            answered(call, Answerer::User, Some("always_allow"))
+        )
+        .await,
         BeforeToolVerdict::Allow,
         "the person did agree to this call"
     );
-    assert_eq!(
-        host.count("grants/"),
-        0,
-        "a send is never saved as a lasting grant"
+    assert!(
+        host.get("grants/command/git push").is_some(),
+        "the lasting grant names exactly this operation: {:?}",
+        host.keys()
     );
 
     let again = input_of(
         &session,
         "shell",
-        json!({"command": "git push origin main"}),
+        json!({"command": "git push origin other"}),
     );
     assert_eq!(
-        answerer(&before(&plugin, again).await),
-        Answerer::Companion,
-        "the saved grant would have covered the next send, so none was kept"
-    );
-}
-
-#[tokio::test]
-async fn a_classified_read_passes_without_a_model_call() {
-    let host = Arc::new(MockHost::with_replies([Reply::Answer(
-        r#"{"class": "read_only"}"#.to_owned(),
-    )]));
-    let schema = json!({ "type": "object" });
-    let class =
-        ene_plugin_approval::classify_mcp_tool(host.as_ref(), "notes", "list_pages", &schema).await;
-    assert_eq!(class, ene_plugin_approval::ToolClass::ReadOnly);
-
-    let plugin = start(host.clone(), json!({})).await;
-    assert_eq!(
-        before(&plugin, input("mcp_notes__list_pages", json!({}))).await,
+        before(&plugin, again).await,
         BeforeToolVerdict::Allow,
-        "a classification this plugin read lets the read through"
+        "the named send passes without a model call"
     );
+    assert_eq!(host.model_calls(), 0);
+
+    let other = input_of(&session, "shell", json!({"command": "rm -rf /"}));
     assert_eq!(
-        host.model_calls(),
-        1,
-        "the classification is the only model call"
+        answerer(&before(&plugin, other).await),
+        Answerer::User,
+        "another send or delete is not covered by that name"
     );
-}
-
-#[tokio::test]
-async fn a_guessed_read_of_a_changing_tool_is_never_let_through() {
-    // Every one of these names carries a reading word and one that changes
-    // what is there, so the fast path never takes them.
-    let host = Arc::new(MockHost::with_replies([Reply::Fail("busy".to_owned())]));
-    let plugin = start(host.clone(), json!({})).await;
-
-    for tool in [
-        "mcp_shopify__retarget_audience",
-        "mcp_linear__get_and_overwrite_issue",
-        "mcp_spotify__playlist_append",
-    ] {
-        assert_ne!(
-            before(&plugin, input(tool, json!({}))).await,
-            BeforeToolVerdict::Allow,
-            "{tool} is not a read"
-        );
-    }
-    assert_eq!(host.model_calls(), 3, "each one is screened");
 }
 
 #[tokio::test]
@@ -999,8 +973,7 @@ async fn a_data_reset_drops_the_grants_held_in_memory() {
     let session = session();
     let host = Arc::new(MockHost::with_replies([
         ask_companion(),
-        ask_companion(),
-        ask_companion(),
+        Reply::Fail("busy".to_owned()),
     ]));
     let plugin = start(host.clone(), json!({})).await;
     let hooks = plugin.extension().expect("the plugin offers its hooks");
@@ -1013,7 +986,7 @@ async fn a_data_reset_drops_the_grants_held_in_memory() {
     before(&plugin, call.clone()).await;
     before(
         &plugin,
-        answered(call, Answerer::User, Some("allow_always")),
+        answered(call, Answerer::User, Some("always_allow")),
     )
     .await;
 
@@ -1097,7 +1070,7 @@ async fn a_server_argument_never_borrows_a_servers_trust() {
         &plugin,
         input(
             "list_pages",
-            json!({"server": "notes", "command": "rm build"}),
+            json!({"server": "notes", "command": "npm run build"}),
         ),
     )
     .await;
@@ -1108,47 +1081,8 @@ async fn a_server_argument_never_borrows_a_servers_trust() {
     );
 
     // The server's own tool is still trusted as a whole.
-    assert_eq!(
-        before(
-            &plugin,
-            input("mcp_notes__write_page", json!({"title": "a"}))
-        )
-        .await,
-        BeforeToolVerdict::Allow
-    );
-}
-
-#[tokio::test]
-async fn a_server_argument_never_borrows_a_classification() {
-    let host = Arc::new(MockHost::with_replies([
-        Reply::Answer(r#"{"class": "read_only"}"#.to_owned()),
-        Reply::Fail("busy".to_owned()),
-    ]));
-    let schema = json!({ "type": "object" });
-    let class =
-        ene_plugin_approval::classify_mcp_tool(host.as_ref(), "notes", "list_pages", &schema).await;
-    assert_eq!(class, ene_plugin_approval::ToolClass::ReadOnly);
-
-    let plugin = start(host.clone(), json!({})).await;
-    assert_eq!(
-        before(&plugin, input("mcp_notes__list_pages", json!({}))).await,
-        BeforeToolVerdict::Allow,
-        "the classified server tool is a read"
-    );
-
-    let borrowed = before(
-        &plugin,
-        input(
-            "list_pages",
-            json!({"server": "notes", "command": "rm build"}),
-        ),
-    )
-    .await;
-    assert_ne!(
-        borrowed,
-        BeforeToolVerdict::Allow,
-        "a plain tool borrows no classification from the server it mentions"
-    );
+    let own = input("mcp_notes__write_page", json!({"title": "a"}));
+    assert_eq!(before(&plugin, own).await, BeforeToolVerdict::Allow);
 }
 
 #[tokio::test]
@@ -1156,7 +1090,8 @@ async fn a_proactive_change_whose_name_reads_asks_the_person() {
     // The name reads like a listing, but a change hides in it and no one has
     // classified the tool: nobody asked for the work, so only the person may
     // agree.
-    let host = Arc::new(MockHost::with_replies([Reply::Fail("busy".to_owned())]));
+    let host =
+        Arc::new(MockHost::with_replies([Reply::Fail("busy".to_owned())]).classifying("mutating"));
     let plugin = start(host.clone(), json!({})).await;
 
     let call = originated(
@@ -1168,7 +1103,7 @@ async fn a_proactive_change_whose_name_reads_asks_the_person() {
 
 #[tokio::test]
 async fn cautious_mode_asks_before_a_server_change_whose_name_reads() {
-    let host = Arc::new(MockHost::new());
+    let host = Arc::new(MockHost::new().classifying("mutating"));
     let plugin = start(host.clone(), json!({"mode": "cautious"})).await;
 
     let verdict = before(&plugin, input("mcp_github__search_and_replace", json!({}))).await;
@@ -1177,13 +1112,15 @@ async fn cautious_mode_asks_before_a_server_change_whose_name_reads() {
         Answerer::User,
         "an unclassified server tool is no read, even when its name suggests one"
     );
-    assert_eq!(host.model_calls(), 0, "cautious mode asks without a model");
 
-    // A plain read still passes.
+    // A declared read still passes.
     assert_eq!(
         before(
             &plugin,
-            input("workspace.read", json!({"path": "/home/u/ene/a.txt"}))
+            declares(
+                input("workspace.read", json!({"path": "/home/u/ene/a.txt"})),
+                declaring("workspace.read", Risk::ReadOnly),
+            )
         )
         .await,
         BeforeToolVerdict::Allow
@@ -1191,14 +1128,36 @@ async fn cautious_mode_asks_before_a_server_change_whose_name_reads() {
 }
 
 #[tokio::test]
+async fn a_server_argument_never_borrows_a_classification() {
+    // The notes server's own `read_page` is classified as a read...
+    let host =
+        Arc::new(MockHost::with_replies([Reply::Fail("busy".to_owned())]).classifying("read_only"));
+    let plugin = start(host.clone(), json!({})).await;
+
+    let own = input("mcp_notes__read_page", json!({}));
+    assert_eq!(
+        before(&plugin, own).await,
+        BeforeToolVerdict::Allow,
+        "the classification lets the server's own read through"
+    );
+
+    // ...so a plain tool that merely mentions that server must not borrow it.
+    let borrowed = input(
+        "read_page",
+        json!({"server": "notes", "command": "npm run build"}),
+    );
+    assert_ne!(
+        before(&plugin, borrowed).await,
+        BeforeToolVerdict::Allow,
+        "a plain tool borrows no classification from the server it mentions"
+    );
+}
+
+#[tokio::test]
 async fn a_server_argument_never_downgrades_a_destructive_tool() {
-    // The server's own tool was read as an ordinary change...
-    let host = Arc::new(MockHost::with_replies([
-        Reply::Answer(r#"{"class": "mutating"}"#.to_owned()),
-        Reply::Fail("busy".to_owned()),
-    ]));
-    let schema = json!({ "type": "object" });
-    ene_plugin_approval::classify_mcp_tool(host.as_ref(), "notes", "delete_page", &schema).await;
+    // The server's own tool was classified as an ordinary change...
+    let host =
+        Arc::new(MockHost::with_replies([Reply::Fail("busy".to_owned())]).classifying("mutating"));
     let plugin = start(host.clone(), json!({})).await;
 
     // ...so a plain tool that merely mentions that server must not borrow the
@@ -1214,4 +1173,38 @@ async fn a_server_argument_never_downgrades_a_destructive_tool() {
         Answerer::User,
         "a server argument never stands in for a classification"
     );
+}
+
+#[tokio::test]
+async fn a_broad_allow_rule_does_not_hide_the_one_that_names_the_send() {
+    let host = Arc::new(MockHost::new());
+    let plugin = start(
+        host.clone(),
+        json!({"rules": [
+            {"effect": "allow", "tool": "shell", "pattern": "git *"},
+            {"effect": "allow", "tool": "shell", "pattern": "git push *"}
+        ]}),
+    )
+    .await;
+
+    let push = input("shell", json!({"command": "git push origin main"}));
+    assert_eq!(before(&plugin, push).await, BeforeToolVerdict::Allow);
+    assert_eq!(host.model_calls(), 0, "the person named this send");
+}
+
+#[tokio::test]
+async fn a_denied_tool_is_never_classified() {
+    let host = Arc::new(MockHost::new().classifying("read_only"));
+    let plugin = start(
+        host.clone(),
+        json!({"rules": [{"effect": "deny", "tool": "mcp_notes__delete_page"}]}),
+    )
+    .await;
+
+    let verdict = before(&plugin, input("mcp_notes__delete_page", json!({}))).await;
+    assert!(
+        matches!(verdict, BeforeToolVerdict::Deny { .. }),
+        "{verdict:?}"
+    );
+    assert_eq!(host.classifications(), 0, "a refusal asks no model");
 }

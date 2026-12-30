@@ -9,7 +9,8 @@ mod support;
 
 use std::sync::Arc;
 
-use ene_domain::safety::{CallScope, CallTarget, FrozenCall};
+use ene_domain::safety::{Answerer, ApprovalAnswer, CallScope, CallTarget, FrozenCall};
+use ene_domain::types::Risk;
 use ene_plugin_abi::actions::{AuditDecision, AuditEntry, AuditListResponse};
 use ene_plugin_abi::hooks::{AfterToolInput, ToolOutcome};
 use ene_plugin_abi::host::{Extension, HostPlugin};
@@ -32,8 +33,6 @@ fn finished_with(
 ) -> AfterToolInput {
     let session = session();
     AfterToolInput {
-        tool: None,
-        answer: None,
         call: FrozenCall::new(
             CallTarget::Core,
             tool.to_owned(),
@@ -46,6 +45,8 @@ fn finished_with(
         outcome,
         duration_ms: 12,
         summary: summary.map(str::to_owned),
+        tool: None,
+        answer: None,
     }
 }
 
@@ -95,7 +96,7 @@ async fn a_finished_run_is_recorded() {
 }
 
 #[tokio::test]
-async fn a_refusal_is_recorded_as_never_having_run() {
+async fn a_cancelled_run_is_kept_apart_from_a_refused_one() {
     let host = Arc::new(MockHost::new());
     let plugin = start(host.clone(), json!({})).await;
 
@@ -113,11 +114,57 @@ async fn a_refusal_is_recorded_as_never_having_run() {
         decisions,
         vec![
             AuditDecision::Failed,
-            AuditDecision::Denied,
+            AuditDecision::Cancelled,
             AuditDecision::Denied
         ],
-        "the newest first, and a cancelled call is not an allowed one"
+        "the newest first, and a call nobody refused is not a denial"
     );
+}
+
+#[tokio::test]
+async fn who_answered_and_how_risky_the_call_was_are_recorded() {
+    let host = Arc::new(MockHost::new());
+    let plugin = start(host.clone(), json!({})).await;
+
+    let mut input = finished_with(
+        "shell",
+        json!({"command": "git push origin main"}),
+        ToolOutcome::Succeeded,
+        Some("pushed"),
+    );
+    input.answer = Some(ApprovalAnswer {
+        answerer: Answerer::User,
+        choice_id: Some("allow_once".to_owned()),
+    });
+    after(&plugin, input).await;
+
+    let entry = &list(&plugin, json!({})).await.entries[0];
+    assert_eq!(entry.answerer, Some(Answerer::User), "the person agreed");
+    assert_eq!(entry.risk, Risk::External, "a send is the riskiest class");
+    assert!(entry.command, "a command line is marked as one");
+}
+
+#[tokio::test]
+async fn a_declared_risk_is_what_the_log_says() {
+    let host = Arc::new(MockHost::new());
+    let plugin = start(host.clone(), json!({})).await;
+
+    let mut input = finished_with(
+        "workspace.read",
+        json!({"path": "/home/u/ene/a.txt"}),
+        ToolOutcome::Succeeded,
+        None,
+    );
+    input.tool = Some(support::declaring("workspace.read", Risk::ReadOnly));
+    after(&plugin, input).await;
+
+    let entry = &list(&plugin, json!({})).await.entries[0];
+    assert_eq!(
+        entry.risk,
+        Risk::ReadOnly,
+        "the declaration is what the log keeps"
+    );
+    assert_eq!(entry.answerer, None, "nothing was confirmed");
 }
 
 #[tokio::test]
@@ -288,7 +335,7 @@ async fn an_entry_past_ninety_days_is_pruned_on_the_next_write() {
 }
 
 #[tokio::test]
-async fn the_log_keeps_ten_thousand_entries_and_no_more() {
+async fn a_full_log_is_emptied_down_to_ninety_five_percent_in_one_pass() {
     let host = Arc::new(MockHost::new());
     let base = Timestamp::now().as_millisecond() - 1_000_000;
     for index in 0..10_000 {
@@ -299,9 +346,19 @@ async fn the_log_keeps_ten_thousand_entries_and_no_more() {
 
     after(&plugin, finished("shell", ToolOutcome::Succeeded, None)).await;
 
-    assert_eq!(host.count("audit/"), 10_000, "the cap holds");
+    assert_eq!(
+        host.count("audit/"),
+        9_500,
+        "the cap holds, with room for the writes that follow"
+    );
     let oldest = format!("audit/{:020}_seed000000", base);
     assert!(host.get(&oldest).is_none(), "the oldest went first");
+
+    // The writes after a prune are counted, not listed.
+    for _ in 0..10 {
+        after(&plugin, finished("shell", ToolOutcome::Succeeded, None)).await;
+    }
+    assert_eq!(host.count("audit/"), 9_510);
 }
 
 #[tokio::test]
