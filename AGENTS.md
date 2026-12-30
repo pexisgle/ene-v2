@@ -34,6 +34,7 @@ The workspace today:
 - Build new features here, following "Target design" below. Where the code still follows an earlier design, move it only when that is the task.
 - `cargo deny` keeps `ene-host-kernel` and `ene-store` out of plugins and clients: only `apps/ene-host` wires the kernel. Do not widen its `wrappers` to get a build through.
 - Keep dialogue logic out of `apps/ene-host`. It only connects HTTP and WebSocket to the kernel and the built-in plugins.
+- Keep module boundaries strict even when a helper is small: keep binary entrypoints (`main.rs`) to thin wiring, keep `cli.rs` as binary-only argument types and command dispatch, and place orthogonal concerns such as filesystem layout or discovery in dedicated modules (e.g. `paths.rs`). Manage workspace-wide lints (`unsafe_code = "forbid"`, `allow_attributes`, `allow_attributes_without_reason`) centrally in the root `Cargo.toml` and use `#[expect(..., reason = "...")]` for any necessary local suppression.
 
 ## Legacy code
 
