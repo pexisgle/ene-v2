@@ -1,12 +1,13 @@
-//! Throttle behavior: dedup windows, frequency intervals and daily caps, the
-//! per-companion budgets behind them, and IANA-timezone quiet hours, all
-//! against an injected clock.
+//! The pure frequency logic: tiers and per-companion overrides, the interval
+//! doubling, the daily reset, the atomic spend and the repeat gate, all against
+//! an injected clock and timezone.
+
+use std::time::Duration;
 
 use ene_domain::id::CompanionId;
-use ene_domain::safety::StimulusKind;
 use ene_plugin_perception::{
-    Frequency, ThrottleConfig, ThrottleDecision, ThrottleState, ThrottleSubject, evaluate,
-    is_quiet_hour,
+    Budget, Budgets, CompanionOverrides, Frequency, Limits, ThrottleConfig, is_quiet_hour,
+    text_hash,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -32,43 +33,18 @@ fn plus_minutes(now: &Timestamp, minutes: i64) -> Timestamp {
     }
 }
 
-/// A config with quiet hours disabled (`start == end`) and a 60 s dedup window.
-fn config(frequency: Frequency) -> ThrottleConfig {
-    ThrottleConfig {
-        frequency,
+/// Rules with quiet hours disabled (`start == end`).
+fn limits(interval_minutes: u64, daily_cap: u32) -> Limits {
+    Limits {
+        interval: Duration::from_secs(interval_minutes * 60),
+        daily_cap,
         quiet_hours_start: 0,
         quiet_hours_end: 0,
-        dedup_window_seconds: 60,
     }
 }
 
-/// One stimulus for `companion` at `now`, read in `timezone`.
-fn subject<'a>(
-    companion: Option<&'a CompanionId>,
-    kind: StimulusKind,
-    key: &'a str,
-    now: &'a Timestamp,
-    timezone: &'a TimeZone,
-) -> ThrottleSubject<'a> {
-    ThrottleSubject {
-        companion,
-        kind,
-        dedup_key: key,
-        now,
-        timezone,
-    }
-}
-
-/// One stimulus of a host with a single, unnamed budget, read in UTC.
-fn decide(
-    config: &ThrottleConfig,
-    state: &mut ThrottleState,
-    kind: StimulusKind,
-    key: &str,
-    now: &Timestamp,
-) -> ThrottleDecision {
-    let utc = tz("UTC");
-    evaluate(config, state, &subject(None, kind, key, now, &utc))
+fn companion(name: &str) -> CompanionId {
+    CompanionId::from(name)
 }
 
 #[test]
@@ -91,370 +67,264 @@ fn quiet_hour_windows_wrap_and_disable() {
 }
 
 #[test]
-fn frequency_off_drops_everything() {
-    let mut state = ThrottleState::default();
-    let now = ts("2026-01-15T12:00:00Z");
-    let decision = decide(
-        &config(Frequency::Off),
-        &mut state,
-        StimulusKind::PresenceObservation,
-        "k",
-        &now,
-    );
-    assert_eq!(decision, ThrottleDecision::Drop);
+fn the_default_tier_is_normal_with_a_quiet_night() {
+    let config = ThrottleConfig::default();
+    let global = config.limits(None).expect("normal is not off");
+    assert_eq!(global.interval, Duration::from_secs(60 * 60));
+    assert_eq!(global.daily_cap, 8);
+    assert_eq!((global.quiet_hours_start, global.quiet_hours_end), (23, 7));
 }
 
 #[test]
-fn identical_stimuli_dedup_inside_the_window_only() {
-    let mut config = config(Frequency::High);
-    config.dedup_window_seconds = 3600;
-    let mut state = ThrottleState::default();
-    let t0 = ts("2026-01-15T00:00:00Z");
+fn an_off_tier_is_no_limits_at_all_and_numbers_cannot_revive_it() {
+    let mut config = ThrottleConfig {
+        frequency: Frequency::Off,
+        min_interval_minutes: Some(10),
+        daily_limit: Some(50),
+        ..ThrottleConfig::default()
+    };
+    assert_eq!(config.limits(None), None);
 
-    let first = decide(&config, &mut state, StimulusKind::NodeEvent, "a", &t0);
-    assert_eq!(first, ThrottleDecision::Allow);
-
-    // 30 minutes later the interval has passed, but the dedup window (1 h)
-    // still holds the identical key.
-    let later = plus_minutes(&t0, 30);
-    let dup = decide(&config, &mut state, StimulusKind::NodeEvent, "a", &later);
-    assert_eq!(dup, ThrottleDecision::Drop);
-    // A different key passes at the same instant.
-    let other = decide(&config, &mut state, StimulusKind::NodeEvent, "b", &later);
-    assert_eq!(other, ThrottleDecision::Allow);
-
-    // After the window the same key passes again.
-    let much_later = plus_minutes(&t0, 61);
-    let again = decide(
-        &config,
-        &mut state,
-        StimulusKind::NodeEvent,
-        "a",
-        &much_later,
+    // A row that changes only the numbers still follows the off tier.
+    config.companions.insert(
+        companion("ene"),
+        CompanionOverrides {
+            min_interval_minutes: Some(5),
+            ..CompanionOverrides::default()
+        },
     );
-    assert_eq!(again, ThrottleDecision::Allow);
+    assert_eq!(config.limits(Some(&companion("ene"))), None);
 }
 
 #[test]
-fn the_minimum_interval_gates_proactive_stimuli() {
-    let config = config(Frequency::Normal);
-    let mut state = ThrottleState::default();
-    let t0 = ts("2026-01-15T00:00:00Z");
-
-    let first = decide(&config, &mut state, StimulusKind::NodeEvent, "a", &t0);
-    assert_eq!(first, ThrottleDecision::Allow);
-
-    let half_hour = plus_minutes(&t0, 30);
-    let too_soon = decide(
-        &config,
-        &mut state,
-        StimulusKind::NodeEvent,
-        "b",
-        &half_hour,
+fn a_companion_row_overrides_the_global_tier_and_its_quiet_hours() {
+    let mut config = ThrottleConfig::default();
+    config.companions.insert(
+        companion("mio"),
+        CompanionOverrides {
+            frequency: Some(Frequency::High),
+            min_interval_minutes: None,
+            daily_limit: Some(2),
+            quiet_hours_start: Some(1),
+            quiet_hours_end: Some(5),
+        },
     );
-    assert_eq!(too_soon, ThrottleDecision::Drop);
 
-    let after_interval = plus_minutes(&t0, 61);
-    let allowed = decide(
-        &config,
-        &mut state,
-        StimulusKind::NodeEvent,
-        "b",
-        &after_interval,
-    );
-    assert_eq!(allowed, ThrottleDecision::Allow);
+    let mio = config
+        .limits(Some(&companion("mio")))
+        .expect("high is not off");
+    assert_eq!(mio.interval, Duration::from_secs(20 * 60));
+    assert_eq!(mio.daily_cap, 2);
+    assert_eq!((mio.quiet_hours_start, mio.quiet_hours_end), (1, 5));
+
+    // `ene` has no row, so it keeps the global tier and quiet hours.
+    let ene = config.limits(Some(&companion("ene"))).expect("normal");
+    assert_eq!(ene.interval, Duration::from_secs(60 * 60));
+    assert_eq!(ene.daily_cap, 8);
+    assert_eq!((ene.quiet_hours_start, ene.quiet_hours_end), (23, 7));
 }
 
 #[test]
-fn the_daily_cap_resets_on_the_next_local_date() {
-    let config = config(Frequency::High);
-    let mut state = ThrottleState::default();
-    let t0 = ts("2026-01-15T00:00:00Z");
-
-    // 20 allows, spaced past the 20 minute interval.
-    for index in 0..20 {
-        let now = plus_minutes(&t0, index * 21);
-        let key = format!("k{index}");
-        let decision = decide(&config, &mut state, StimulusKind::NodeEvent, &key, &now);
-        assert_eq!(decision, ThrottleDecision::Allow, "stimulus {index}");
+fn a_global_number_override_applies_to_every_companion() {
+    let config = ThrottleConfig {
+        min_interval_minutes: Some(15),
+        daily_limit: Some(3),
+        ..ThrottleConfig::default()
+    };
+    for scope in [None, Some(companion("ene"))] {
+        let resolved = config.limits(scope.as_ref()).expect("normal");
+        assert_eq!(resolved.interval, Duration::from_secs(15 * 60));
+        assert_eq!(resolved.daily_cap, 3);
     }
-    // The 21st of the same local day hits the cap.
-    let cap = plus_minutes(&t0, 20 * 21);
-    let capped = decide(&config, &mut state, StimulusKind::NodeEvent, "k20", &cap);
-    assert_eq!(capped, ThrottleDecision::Drop);
-
-    // The next local date resets the counter.
-    let next_day = ts("2026-01-16T00:00:00Z");
-    let fresh = decide(
-        &config,
-        &mut state,
-        StimulusKind::NodeEvent,
-        "k100",
-        &next_day,
-    );
-    assert_eq!(fresh, ThrottleDecision::Allow);
 }
 
 #[test]
-fn each_companion_spends_its_own_interval_and_daily_budget() {
-    let config = config(Frequency::Low);
+fn the_interval_doubles_for_each_unanswered_pass_and_stops_at_a_day() {
+    let limits = limits(60, 20);
+    assert_eq!(limits.interval_after(0), Duration::from_secs(60 * 60));
+    assert_eq!(limits.interval_after(1), Duration::from_secs(2 * 60 * 60));
+    assert_eq!(limits.interval_after(2), Duration::from_secs(4 * 60 * 60));
+    assert_eq!(limits.interval_after(3), Duration::from_secs(8 * 60 * 60));
+    assert_eq!(limits.interval_after(4), Duration::from_secs(16 * 60 * 60));
+    assert_eq!(limits.interval_after(5), Duration::from_secs(24 * 60 * 60));
+    assert_eq!(limits.interval_after(64), Duration::from_secs(24 * 60 * 60));
+}
+
+#[test]
+fn a_pass_spends_the_interval_and_the_daily_count() {
+    let limits = limits(60, 8);
+    let mut budgets = Budgets::default();
+    let t0 = ts("2026-01-15T00:00:00Z");
+    let date = "2026-01-15";
+
+    assert!(budgets.due(&limits, None, date, &t0), "the day is unspent");
+    assert!(budgets.spend(&limits, None, date, &t0));
+    assert!(!budgets.due(&limits, None, date, &t0), "the interval holds");
+    assert!(
+        !budgets.spend(&limits, None, date, &t0),
+        "a second stimulus at the same instant spends nothing"
+    );
+
+    // The one pass went unanswered, so the next interval is two hours, not one.
+    let half = plus_minutes(&t0, 30);
+    assert!(!budgets.due(&limits, None, date, &half));
+    let doubled = plus_minutes(&t0, 65);
+    assert!(!budgets.due(&limits, None, date, &doubled));
+    let after_doubling = plus_minutes(&t0, 121);
+    assert!(
+        budgets.spend(&limits, None, date, &after_doubling),
+        "two hours after one unanswered pass"
+    );
+}
+
+#[test]
+fn a_full_daily_cap_waits_for_the_next_local_date() {
+    let limits = limits(60, 1);
+    let mut budgets = Budgets::default();
+    let t0 = ts("2026-01-15T00:00:00Z");
+    assert!(budgets.spend(&limits, None, "2026-01-15", &t0));
+
+    // A day and ten minutes on, so only the cap can still hold the budget.
+    let next_day = ts("2026-01-16T00:10:00Z");
+    assert!(
+        !budgets.due(&limits, None, "2026-01-15", &next_day),
+        "one pass is this local day's cap"
+    );
+    assert!(
+        budgets.due(&limits, None, "2026-01-16", &next_day),
+        "the next local date resets the count"
+    );
+}
+
+#[test]
+fn a_clock_set_back_does_not_silence_a_companion() {
+    let limits = limits(60, 8);
+    let mut budgets = Budgets::default();
+    assert!(budgets.spend(&limits, None, "2027-01-15", &ts("2027-01-15T00:00:00Z")));
+    assert!(budgets.due(&limits, None, "2026-01-15", &ts("2026-01-15T00:00:00Z")));
+}
+
+#[test]
+fn each_companion_spends_its_own_budget() {
+    let limits = limits(60, 8);
+    let mut budgets = Budgets::default();
+    let ene = companion("ene");
+    let mio = companion("mio");
+    let t0 = ts("2026-01-15T00:00:00Z");
+    let date = "2026-01-15";
+
+    assert!(budgets.spend(&limits, Some(&ene), date, &t0));
+    assert!(
+        budgets.spend(&limits, Some(&mio), date, &t0),
+        "one companion speaking never mutes another"
+    );
+    assert!(!budgets.due(&limits, Some(&ene), date, &t0));
+    assert!(!budgets.due(&limits, Some(&mio), date, &t0));
+}
+
+#[test]
+fn the_daily_count_follows_the_local_date_of_the_host_timezone() {
+    let limits = limits(60, 1);
     let tokyo = tz("Asia/Tokyo");
-    let mut state = ThrottleState::default();
-    let ene = CompanionId::from("ene");
-    let mio = CompanionId::from("mio");
+    let mut budgets = Budgets::default();
+    let (hour, date) =
+        ene_plugin_perception::local_hour_and_date(&ts("2026-01-15T00:30:00Z"), &tokyo);
+    assert_eq!(hour, 9);
+    assert_eq!(date, "2026-01-15");
+    assert!(budgets.spend(&limits, None, &date, &ts("2026-01-15T00:30:00Z")));
+
+    // 00:30 JST on Jan 16 is still Jan 15 in UTC: the Tokyo date moved on, so
+    // the budget resets there and not at the UTC midnight.
+    let (_, next_date) =
+        ene_plugin_perception::local_hour_and_date(&ts("2026-01-15T15:30:00Z"), &tokyo);
+    assert_eq!(next_date, "2026-01-16");
+    assert!(budgets.due(&limits, None, &next_date, &ts("2026-01-15T15:30:00Z")));
+}
+
+#[test]
+fn a_reset_answers_only_the_budgets_it_changed() {
+    let limits = limits(60, 8);
+    let mut budgets = Budgets::default();
+    let ene = companion("ene");
+    let mio = companion("mio");
     let t0 = ts("2026-01-15T00:00:00Z");
+    let date = "2026-01-15";
+    budgets.spend(&limits, Some(&ene), date, &t0);
+    budgets.spend(&limits, Some(&mio), date, &t0);
 
-    /// One stimulus of `companion`, whose dedup key names it, as the plugin's own
-    /// `(kind, target, text)` key does.
-    fn spoke(
-        config: &ThrottleConfig,
-        state: &mut ThrottleState,
-        companion: &CompanionId,
-        text: &str,
-        now: &Timestamp,
-        tokyo: &TimeZone,
-    ) -> ThrottleDecision {
-        let key = format!("NodeEvent|{companion}|{text}");
-        evaluate(
-            config,
-            state,
-            &subject(Some(companion), StimulusKind::NodeEvent, &key, now, tokyo),
-        )
-    }
-
-    // The first stimulus of the day passes for both companions.
-    for companion in [&ene, &mio] {
-        assert_eq!(
-            spoke(&config, &mut state, companion, "こんにちは", &t0, &tokyo),
-            ThrottleDecision::Allow,
-            "{companion} speaks on its own budget"
-        );
-    }
-
-    // Half an hour later each companion is still inside its own three-hour
-    // interval, so neither may speak again.
-    let later = plus_minutes(&t0, 30);
-    for companion in [&ene, &mio] {
-        assert_eq!(
-            spoke(&config, &mut state, companion, "まだいます", &later, &tokyo),
-            ThrottleDecision::Drop,
-            "{companion} waits out its own interval"
-        );
-    }
-
-    // Three hours on, `ene` spends another of its day's three.
-    let third = plus_minutes(&t0, 180);
     assert_eq!(
-        spoke(&config, &mut state, &ene, "星がきれい", &third, &tokyo),
-        ThrottleDecision::Allow,
-        "ene's second pass of the day"
+        budgets.reset_unanswered(Some(&mio)),
+        vec![Some(mio.clone())],
+        "only the companion the person spoke to"
     );
-    let fourth = plus_minutes(&t0, 360);
+    assert!(
+        budgets.reset_unanswered(Some(&mio)).is_empty(),
+        "nothing to reset any more"
+    );
     assert_eq!(
-        spoke(&config, &mut state, &ene, "そろそろ寝よう", &fourth, &tokyo),
-        ThrottleDecision::Allow,
-        "ene's third and last pass of the day"
+        budgets.reset_unanswered(None),
+        vec![Some(ene)],
+        "a stimulus with no target resets every companion that has a streak"
     );
+}
 
-    // Every later attempt is a full interval after the last one, so only `ene`'s
-    // own daily cap can be what drops it.
-    for minutes in [540, 720] {
-        let now = plus_minutes(&t0, minutes);
-        assert_eq!(
-            spoke(&config, &mut state, &ene, "また話したい", &now, &tokyo),
-            ThrottleDecision::Drop,
-            "ene is capped for the rest of its day at {minutes} minutes"
-        );
-    }
+#[test]
+fn the_repeat_gate_holds_one_hash_per_companion_for_ten_minutes() {
+    let mut budgets = Budgets::default();
+    let ene = companion("ene");
+    let t0 = ts("2026-01-15T00:00:00Z");
+    let hash = text_hash("the same window title");
 
-    // `mio`, whose own budget is untouched, still has two left.
-    let mio_still = spoke(&config, &mut state, &mio, "星がきれい", &third, &tokyo);
+    assert!(
+        !budgets.is_repeat(Some(&ene), hash, &t0),
+        "nothing seen yet"
+    );
+    budgets.remember_triage(Some(&ene), hash, &t0);
+    assert!(budgets.is_repeat(Some(&ene), hash, &plus_minutes(&t0, 5)));
+    assert!(
+        budgets.is_repeat(Some(&ene), hash, &plus_minutes(&t0, 9)),
+        "still inside the ten minutes"
+    );
+    assert!(
+        !budgets.is_repeat(Some(&ene), hash, &plus_minutes(&t0, 11)),
+        "the window has passed"
+    );
+    assert!(
+        !budgets.is_repeat(None, hash, &t0),
+        "another companion never sees the hash"
+    );
+    assert_ne!(text_hash("a window title"), hash);
+}
+
+#[test]
+fn a_restored_budget_continues_where_it_stopped_and_forgetting_drops_it() {
+    let limits = limits(60, 8);
+    let budgets = Budgets::default();
+    let ene = companion("ene");
+    let t0 = ts("2026-01-15T00:00:00Z");
+    let date = "2026-01-15";
+
+    let mut restored = Budgets::default();
+    restored.restore(
+        Some(ene.clone()),
+        Budget {
+            last_pass: Some(t0.as_second()),
+            day: Some(date.to_owned()),
+            daily_count: 3,
+            unanswered: 2,
+        },
+    );
+    assert!(
+        !restored.due(&limits, Some(&ene), date, &plus_minutes(&t0, 61)),
+        "the restored pass and its doubling still hold"
+    );
     assert_eq!(
-        mio_still,
-        ThrottleDecision::Allow,
-        "one companion reaching its cap never mutes another"
+        restored.record(Some(&ene)).map(|budget| budget.daily_count),
+        Some(3)
     );
-}
 
-#[test]
-fn the_daily_counter_follows_the_host_timezone_date() {
-    let config = config(Frequency::Low);
-    let tokyo = tz("Asia/Tokyo");
-    let mut state = ThrottleState::default();
-
-    // Three allows on Jan 15 in Tokyo (09:30, 12:30, 15:30 JST).
-    for (index, utc) in [
-        "2026-01-15T00:30:00Z",
-        "2026-01-15T03:30:00Z",
-        "2026-01-15T06:30:00Z",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let key = format!("k{index}");
-        let decision = evaluate(
-            &config,
-            &mut state,
-            &subject(None, StimulusKind::NodeEvent, &key, &ts(utc), &tokyo),
-        );
-        assert_eq!(decision, ThrottleDecision::Allow, "stimulus {index}");
-    }
-    // A fourth the same Tokyo day hits the cap of 3.
-    let capped = evaluate(
-        &config,
-        &mut state,
-        &subject(
-            None,
-            StimulusKind::NodeEvent,
-            "k3",
-            &ts("2026-01-15T09:30:00Z"),
-            &tokyo,
-        ),
-    );
-    assert_eq!(capped, ThrottleDecision::Drop);
-
-    // 00:30 JST on Jan 16 is still Jan 15 in UTC: the Tokyo date moved on,
-    // so the counter resets there and not at the UTC midnight.
-    let next_tokyo_day = evaluate(
-        &config,
-        &mut state,
-        &subject(
-            None,
-            StimulusKind::NodeEvent,
-            "k4",
-            &ts("2026-01-15T15:30:00Z"),
-            &tokyo,
-        ),
-    );
-    assert_eq!(next_tokyo_day, ThrottleDecision::Allow);
-}
-
-#[test]
-fn quiet_hours_drop_time_idle_and_tag_observations_in_tokyo() {
-    let mut config = config(Frequency::Normal);
-    config.quiet_hours_start = 23;
-    config.quiet_hours_end = 7;
-    let tokyo = tz("Asia/Tokyo");
-
-    // 23:30 JST: inside the wrapping window.
-    let late = ts("2026-01-15T14:30:00Z");
-    let mut state = ThrottleState::default();
-    let idle = evaluate(
-        &config,
-        &mut state,
-        &subject(None, StimulusKind::TimeIdle, "idle", &late, &tokyo),
-    );
-    assert_eq!(idle, ThrottleDecision::Drop);
-    let observation = evaluate(
-        &config,
-        &mut state,
-        &subject(
-            None,
-            StimulusKind::PresenceObservation,
-            "obs",
-            &late,
-            &tokyo,
-        ),
-    );
-    assert_eq!(observation, ThrottleDecision::QuietHours);
-
-    // 00:30 JST the next day: still quiet.
-    let after_midnight = ts("2026-01-15T15:30:00Z");
-    let mut state = ThrottleState::default();
-    let night = evaluate(
-        &config,
-        &mut state,
-        &subject(
-            None,
-            StimulusKind::NodeEvent,
-            "node",
-            &after_midnight,
-            &tokyo,
-        ),
-    );
-    assert_eq!(night, ThrottleDecision::QuietHours);
-
-    // 06:30 JST: still quiet; 07:30 JST: the window has ended.
-    let early = ts("2026-01-14T21:30:00Z");
-    let mut state = ThrottleState::default();
-    let before_end = evaluate(
-        &config,
-        &mut state,
-        &subject(
-            None,
-            StimulusKind::PresenceObservation,
-            "obs",
-            &early,
-            &tokyo,
-        ),
-    );
-    assert_eq!(before_end, ThrottleDecision::QuietHours);
-    let morning = ts("2026-01-14T22:30:00Z");
-    let mut state = ThrottleState::default();
-    let after_end = evaluate(
-        &config,
-        &mut state,
-        &subject(
-            None,
-            StimulusKind::PresenceObservation,
-            "obs",
-            &morning,
-            &tokyo,
-        ),
-    );
-    assert_eq!(after_end, ThrottleDecision::Allow);
-}
-
-#[test]
-fn the_same_instant_is_not_quiet_in_utc() {
-    let mut config = config(Frequency::Normal);
-    config.quiet_hours_start = 23;
-    config.quiet_hours_end = 7;
-    let utc = tz("UTC");
-
-    // 14:30 UTC is 23:30 in Tokyo: quiet there, ordinary hours here.
-    let now = ts("2026-01-15T14:30:00Z");
-    let mut state = ThrottleState::default();
-    let decision = evaluate(
-        &config,
-        &mut state,
-        &subject(None, StimulusKind::PresenceObservation, "obs", &now, &utc),
-    );
-    assert_eq!(decision, ThrottleDecision::Allow);
-}
-
-#[test]
-fn same_day_quiet_windows_apply() {
-    let mut config = config(Frequency::Normal);
-    config.quiet_hours_start = 1;
-    config.quiet_hours_end = 5;
-    let utc = tz("UTC");
-
-    let mut state = ThrottleState::default();
-    let at_three = evaluate(
-        &config,
-        &mut state,
-        &subject(
-            None,
-            StimulusKind::NodeEvent,
-            "n",
-            &ts("2026-01-15T03:00:00Z"),
-            &utc,
-        ),
-    );
-    assert_eq!(at_three, ThrottleDecision::QuietHours);
-
-    let mut state = ThrottleState::default();
-    let at_noon = evaluate(
-        &config,
-        &mut state,
-        &subject(
-            None,
-            StimulusKind::NodeEvent,
-            "n",
-            &ts("2026-01-15T12:00:00Z"),
-            &utc,
-        ),
-    );
-    assert_eq!(at_noon, ThrottleDecision::Allow);
+    restored.forget(&ene);
+    assert!(restored.record(Some(&ene)).is_none());
+    assert!(restored.due(&limits, Some(&ene), date, &t0));
+    assert!(budgets.due(&limits, Some(&ene), date, &t0));
 }

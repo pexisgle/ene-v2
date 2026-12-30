@@ -8,22 +8,35 @@
 //! it applies, in order:
 //!
 //! 1. [`mask`]: blocked-app drops and privacy redaction of secrets,
-//! 2. [`throttle`]: dedup, frequency caps and IANA-timezone quiet hours, each
-//!    companion on its own interval and daily budget,
+//! 2. [`throttle`]: the companion's own tier, interval and daily cap, checked
+//!    without spending anything,
 //! 3. [`triage`]: a bounded, advisory Decision Model call on the
 //!    `attention.triage` slot, which never blocks the watch when the model is
 //!    unassigned, busy or slow, and never sends a `local_only` observation to
-//!    a cloud model.
+//!    a cloud model,
+//! 4. the atomic spend, right before the stimulus travels on: a stimulus a
+//!    triage dropped, or one a concurrent stimulus overtook, costs nothing.
+//!
+//! The budget is counted on what really reaches the head
+//! ([tasks](docs/features/tasks.md#自発的な行動の頻度と歯止め)), and it is that
+//! far per companion: a row in the `companions` setting moves one companion's
+//! tier, interval, cap and quiet hours without touching the others, and every
+//! pass nobody reacts to doubles the interval up to a day, while a
+//! `user.text` or a `presence.touch` sets it back.
 //!
 //! A `local_only` observation fails closed: only the text-only summary of a
 //! triage that actually answered may reach the head, so an observation whose
 //! triage was turned off, dropped, timed out or answered nothing is dropped
-//! rather than passing its raw screen and blobs on.
+//! rather than passing its raw screen and blobs on. A quiet hour keeps the head
+//! silent, so such a stimulus travels with `gesture_only` metadata and its
+//! urgency unchanged, and the host renders a gesture instead of speech.
 //!
 //! The hook is `critical: false`: it may drop or annotate proactive stimuli,
 //! but a failure inside it must never take the companion's attention layer
-//! down. The plugin stores no conversation data.
+//! down. The plugin stores no conversation data: its own budgets hold only
+//! times and counts.
 
+mod budget;
 mod mask;
 mod throttle;
 mod triage;
@@ -31,13 +44,13 @@ mod triage;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ene_domain::id::PluginId;
+use ene_domain::id::{CompanionId, PluginId};
 use ene_domain::safety::{Stimulus, StimulusKind, StimulusPatch};
 use ene_domain::settings::{SettingChoice, SettingField, SettingType};
-use ene_domain::types::{LocalizedText, Modality, Urgency};
+use ene_domain::types::{LocalizedText, Modality};
 use ene_plugin_abi::descriptor::{HookEvent, HookSubscription, ModelSlotDecl, PluginDescriptor};
-use ene_plugin_abi::hooks::{OnStimulusInput, OnStimulusOutput};
-use ene_plugin_abi::host::{BoxFuture, Extension, HostContext, HostPlugin};
+use ene_plugin_abi::hooks::{OnCompanionDeletedInput, OnStimulusInput, OnStimulusOutput};
+use ene_plugin_abi::host::{BoxFuture, Extension, HostContext, HostPlugin, HostSlot};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use parking_lot::{Mutex, RwLock};
@@ -45,8 +58,8 @@ use serde_json::{Map, Value};
 
 pub use mask::PrivacyMask;
 pub use throttle::{
-    Frequency, ThrottleConfig, ThrottleDecision, ThrottleState, ThrottleSubject, evaluate,
-    is_quiet_hour, local_hour_and_date,
+    Budget, Budgets, CompanionOverrides, Frequency, Limits, ThrottleConfig, is_quiet_hour,
+    local_hour_and_date, text_hash,
 };
 pub use triage::{DEFAULT_TIMEOUT, TRIAGE_SLOT, TriageOutcome, run_triage};
 
@@ -55,19 +68,6 @@ pub const PLUGIN_ID: &str = "ene.perception";
 
 /// The clock the throttle reads, injectable so tests stay deterministic.
 type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
-
-/// The host callback surface, handed over at `initialize`.
-#[derive(Default)]
-struct ContextSlot(RwLock<Option<Arc<dyn HostContext>>>);
-
-impl std::fmt::Debug for ContextSlot {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ContextSlot")
-            .field("initialized", &self.0.read().is_some())
-            .finish()
-    }
-}
 
 /// The clock override, `None` while the plugin reads the real clock.
 #[derive(Default)]
@@ -101,8 +101,8 @@ impl Default for PerceptionConfig {
 #[derive(Debug, Default)]
 pub struct PerceptionPlugin {
     config: RwLock<PerceptionConfig>,
-    state: Mutex<ThrottleState>,
-    context: ContextSlot,
+    budgets: Mutex<Budgets>,
+    context: HostSlot,
     clock: ClockSlot,
 }
 
@@ -118,11 +118,6 @@ impl PerceptionPlugin {
         *self.clock.0.write() = Some(Arc::new(clock));
     }
 
-    /// The host callback surface, once `initialize` ran.
-    fn context(&self) -> Option<Arc<dyn HostContext>> {
-        self.context.0.read().clone()
-    }
-
     /// Now, from the injected clock or the real one.
     fn now(&self) -> Timestamp {
         match &*self.clock.0.read() {
@@ -133,12 +128,12 @@ impl PerceptionPlugin {
 
     /// The host's IANA timezone, falling back to UTC when it is unknown.
     async fn host_timezone(&self) -> TimeZone {
-        let name = match self.context() {
-            Some(context) => context
+        let name = match self.context.get() {
+            Ok(context) => context
                 .host_timezone()
                 .await
                 .unwrap_or_else(|_| "UTC".to_owned()),
-            None => "UTC".to_owned(),
+            Err(_) => "UTC".to_owned(),
         };
         match TimeZone::get(&name) {
             Ok(zone) => zone,
@@ -149,104 +144,166 @@ impl PerceptionPlugin {
         }
     }
 
-    /// The throttle verdict for one proactive stimulus.
-    async fn throttle(
-        &self,
-        config: &PerceptionConfig,
-        stimulus: &Stimulus,
-        text: &str,
-    ) -> ThrottleDecision {
-        let timezone = self.host_timezone().await;
-        let now = self.now();
-        let key = dedup_key(stimulus, text);
-        let mut state = self.state.lock();
-        evaluate(
-            &config.throttle,
-            &mut state,
-            &ThrottleSubject {
-                companion: stimulus.target_companion_id.as_ref(),
-                kind: stimulus.kind,
-                dedup_key: &key,
-                now: &now,
-                timezone: &timezone,
-            },
-        )
-    }
-
-    /// The Decision Model's verdict, or `Unavailable` when triage is off, the
-    /// kind is never triaged, or the host handed no context to call it with.
-    async fn triage(
-        &self,
-        config: &PerceptionConfig,
-        stimulus: &Stimulus,
-        text: &str,
-    ) -> TriageOutcome {
-        if !config.triage_enabled || !is_triageable(stimulus.kind) {
-            return TriageOutcome::Unavailable;
-        }
-        let Some(context) = self.context() else {
-            return TriageOutcome::Unavailable;
-        };
-        run_triage(&context, stimulus, text, DEFAULT_TIMEOUT).await
-    }
-
-    /// Runs the whole masking -> throttle -> triage pipeline for one stimulus.
+    /// Runs the whole masking -> frequency -> triage -> spend pipeline for one
+    /// stimulus.
     ///
-    /// A `local_only` observation fails closed: it may only travel as the
-    /// text-only summary of a triage that actually answered, so a dropped
-    /// summary, a disabled triage, a quiet hour or an absent model drops the
-    /// stimulus instead of sending the raw screen or its blobs to the head.
+    /// The order is the point: nothing spends a companion's budget until a
+    /// stimulus is certain to reach the head, so noise a triage dropped, a
+    /// blocked app or a stimulus inside the interval costs the companion
+    /// nothing.
     async fn evaluate_stimulus(&self, stimulus: &Stimulus) -> OnStimulusOutput {
+        let kind = stimulus.kind;
+        if is_person_activity(kind) {
+            self.note_person_activity(stimulus.target_companion_id.as_ref())
+                .await;
+            return OnStimulusOutput::Continue;
+        }
         let config = self.config.read().clone();
         let original_text = stimulus.text.as_deref().unwrap_or("");
         let app = stimulus.metadata.get("app").and_then(Value::as_str);
-        if config.mask.is_blocked_app(app, original_text) && stimulus.kind.can_drop() {
+        if config.mask.is_blocked_app(app, original_text) && kind.can_drop() {
             return OnStimulusOutput::Drop;
         }
         let mut patch = StimulusPatch::default();
         if let Some(redacted) = config.mask.mask_text(original_text) {
             patch.text = Some(redacted);
         }
-        let effective_text = patch.text.as_deref().unwrap_or(original_text).to_owned();
-        if is_proactive(stimulus.kind) {
-            match self.throttle(&config, stimulus, &effective_text).await {
-                ThrottleDecision::Drop => return OnStimulusOutput::Drop,
-                // Quiet hours keep the head silent, so a local-only observation
-                // has nothing left to travel as and is dropped.
-                ThrottleDecision::QuietHours if stimulus.local_only => {
-                    tracing::debug!(
-                        "ene.perception drops a local-only stimulus instead of tagging it for quiet hours"
-                    );
-                    return OnStimulusOutput::Drop;
-                }
-                ThrottleDecision::QuietHours => {
-                    patch
-                        .metadata
-                        .insert("quiet_hours".to_owned(), Value::Bool(true));
-                    patch.urgency_downgrade = Some(Urgency::Background);
-                    return finish(patch);
-                }
-                ThrottleDecision::Allow => {}
-            }
+        let text = patch.text.as_deref().unwrap_or(original_text).to_owned();
+        if !is_proactive(kind) {
+            return finish(patch);
         }
-        match self.triage(&config, stimulus, &effective_text).await {
+        let companion = stimulus.target_companion_id.clone();
+        // A tier of `off` asks for no proactive stimulus at all, whatever
+        // interval or cap a setting names.
+        let Some(limits) = config.throttle.limits(companion.as_ref()) else {
+            return OnStimulusOutput::Drop;
+        };
+        let now = self.now();
+        let timezone = self.host_timezone().await;
+        let (hour, date) = local_hour_and_date(&now, &timezone);
+        // This check only reads the budget; the spend happens once the
+        // stimulus is sure to pass.
+        let due = self
+            .budgets
+            .lock()
+            .due(&limits, companion.as_ref(), &date, &now);
+        if !due {
+            return OnStimulusOutput::Drop;
+        }
+        let quiet = is_quiet_hour(hour, limits.quiet_hours_start, limits.quiet_hours_end);
+        // `time.idle` only ever asks for speech, which a quiet hour silences.
+        if quiet && kind == StimulusKind::TimeIdle {
+            return OnStimulusOutput::Drop;
+        }
+        let summary = match self
+            .triage(&config, stimulus, &text, companion.as_ref(), &now)
+            .await
+        {
             TriageOutcome::Drop => return OnStimulusOutput::Drop,
-            TriageOutcome::Summarize { summary } => {
-                patch.text = Some(summary);
-                // A local-only observation keeps only its summary: the raw
-                // screen images must not keep traveling after it.
-                patch.drop_blobs = stimulus.local_only;
-                return finish(patch);
+            TriageOutcome::Summarize { summary } => Some(summary),
+            TriageOutcome::Continue | TriageOutcome::Unavailable => None,
+        };
+        if stimulus.local_only {
+            // Fail closed: only a summary a triage actually answered may carry
+            // a local-only stimulus, never its raw screen or images.
+            if summary.is_none() {
+                tracing::debug!(
+                    "ene.perception drops a local-only stimulus that has no triage summary to travel as"
+                );
+                return OnStimulusOutput::Drop;
             }
-            TriageOutcome::Continue | TriageOutcome::Unavailable => {}
+            patch.drop_blobs = true;
         }
-        if stimulus.local_only && is_proactive(stimulus.kind) {
-            tracing::debug!(
-                "ene.perception drops a local-only stimulus that has no triage summary to travel as"
-            );
+        if let Some(summary) = summary {
+            patch.text = Some(summary);
+        }
+        if quiet {
+            patch
+                .metadata
+                .insert("gesture_only".to_owned(), Value::Bool(true));
+        }
+        let spent = self.spend(&limits, companion.as_ref(), &date, &now).await;
+        if !spent {
             return OnStimulusOutput::Drop;
         }
         finish(patch)
+    }
+
+    /// The Decision Model's verdict, or `Unavailable` when triage is off, the
+    /// kind is never triaged, or the host handed no context to call it with.
+    ///
+    /// An identical repeat of the text this companion last sent to triage is
+    /// dropped here, before any model call.
+    async fn triage(
+        &self,
+        config: &PerceptionConfig,
+        stimulus: &Stimulus,
+        text: &str,
+        companion: Option<&CompanionId>,
+        now: &Timestamp,
+    ) -> TriageOutcome {
+        if !config.triage_enabled || !is_triageable(stimulus.kind) {
+            return TriageOutcome::Unavailable;
+        }
+        let hash = text_hash(text);
+        let repeat = {
+            let mut budgets = self.budgets.lock();
+            if budgets.is_repeat(companion, hash, now) {
+                true
+            } else {
+                budgets.remember_triage(companion, hash, now);
+                false
+            }
+        };
+        if repeat {
+            tracing::debug!("ene.perception drops a repeat of the text it last triaged");
+            return TriageOutcome::Drop;
+        }
+        let Ok(context) = self.context.get() else {
+            return TriageOutcome::Unavailable;
+        };
+        run_triage(&context, stimulus, text, DEFAULT_TIMEOUT).await
+    }
+
+    /// Spends one pass of a companion's budget, or answers `false` when a
+    /// concurrent stimulus spent it first.
+    async fn spend(
+        &self,
+        limits: &Limits,
+        companion: Option<&CompanionId>,
+        date: &str,
+        now: &Timestamp,
+    ) -> bool {
+        let spent = self.budgets.lock().spend(limits, companion, date, now);
+        if spent {
+            self.persist(companion).await;
+        }
+        spent
+    }
+
+    /// The person spoke to or touched a companion, so its unanswered streak
+    /// starts over. Their words are neither read nor logged, and nothing is
+    /// written when there was no streak to reset.
+    async fn note_person_activity(&self, companion: Option<&CompanionId>) {
+        let changed = self.budgets.lock().reset_unanswered(companion);
+        for key in changed {
+            self.persist(key.as_ref()).await;
+        }
+    }
+
+    /// Saves one companion's budget. A store that cannot answer is logged and
+    /// swallowed: it must never block or fail the hook.
+    async fn persist(&self, companion: Option<&CompanionId>) {
+        let record = self.budgets.lock().record(companion).cloned();
+        let Some(record) = record else {
+            return;
+        };
+        let Ok(context) = self.context.get() else {
+            return;
+        };
+        if let Err(error) = budget::save(&context, companion, &record).await {
+            tracing::warn!(%error, "ene.perception could not save a pass budget");
+        }
     }
 }
 
@@ -264,8 +321,23 @@ impl HostPlugin for PerceptionPlugin {
         context: Arc<dyn HostContext>,
         settings: Map<String, Value>,
     ) -> BoxFuture<'_, anyhow::Result<()>> {
-        *self.config.write() = PerceptionConfig::from_settings(&settings);
-        *self.context.0.write() = Some(context);
+        Box::pin(async move {
+            *self.config.write() = PerceptionConfig::from_settings(&settings);
+            let restored = budget::load_all(&context).await;
+            {
+                let mut budgets = self.budgets.lock();
+                *budgets = Budgets::default();
+                for (companion, record) in restored {
+                    budgets.restore(companion, record);
+                }
+            }
+            self.context.set(context);
+            Ok(())
+        })
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.context.clear();
         Box::pin(async { Ok(()) })
     }
 }
@@ -277,10 +349,33 @@ impl Extension for PerceptionPlugin {
     ) -> BoxFuture<'_, anyhow::Result<OnStimulusOutput>> {
         Box::pin(async move { Ok(self.evaluate_stimulus(&input.stimulus).await) })
     }
+
+    fn on_companion_deleted(
+        &self,
+        input: OnCompanionDeletedInput,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            let companion = input.companion_id;
+            self.budgets.lock().forget(&companion);
+            let Ok(context) = self.context.get() else {
+                return Ok(());
+            };
+            if let Err(error) = budget::delete(&context, &companion).await {
+                tracing::warn!(%error, "ene.perception could not delete a saved budget");
+            }
+            Ok(())
+        })
+    }
 }
 
-/// Whether the throttle and quiet hours apply to this kind: the droppable
-/// proactive stimuli this plugin subscribes to.
+/// Whether the kind is the person's own doing: it only resets the unanswered
+/// streak of the companion it is for.
+fn is_person_activity(kind: StimulusKind) -> bool {
+    matches!(kind, StimulusKind::UserText | StimulusKind::PresenceTouch)
+}
+
+/// Whether the frequency limits apply to this kind: the droppable proactive
+/// stimuli this plugin subscribes to.
 fn is_proactive(kind: StimulusKind) -> bool {
     matches!(
         kind,
@@ -296,16 +391,6 @@ fn is_triageable(kind: StimulusKind) -> bool {
     )
 }
 
-/// The normalized `(kind, target_companion_id, text)` dedup key.
-fn dedup_key(stimulus: &Stimulus, text: &str) -> String {
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let companion = stimulus
-        .target_companion_id
-        .as_ref()
-        .map_or("", ene_domain::id::CompanionId::as_str);
-    format!("{:?}|{companion}|{normalized}", stimulus.kind)
-}
-
 /// `Continue` when the patch is empty, `Mutate` when it carries anything.
 fn finish(patch: StimulusPatch) -> OnStimulusOutput {
     if patch == StimulusPatch::default() {
@@ -319,11 +404,11 @@ fn finish(patch: StimulusPatch) -> OnStimulusOutput {
 fn descriptor() -> PluginDescriptor {
     let mut descriptor = PluginDescriptor::new(
         PluginId::from(PLUGIN_ID),
-        label("Perception", "見守り・イベント選別"),
+        LocalizedText::ja_en("見守り・イベント選別", "Perception"),
         env!("CARGO_PKG_VERSION"),
-        label(
-            "Privacy masking, frequency caps and lightweight triage for proactive stimuli",
+        LocalizedText::ja_en(
             "能動的な刺激へのプライバシーマスク・頻度制御・軽量トリアージ",
+            "Privacy masking, frequency caps and lightweight triage for proactive stimuli",
         ),
     );
     descriptor.stores_conversation_data = false;
@@ -334,196 +419,317 @@ fn descriptor() -> PluginDescriptor {
         fallback: Some("decision".to_owned()),
         companion_overridable: false,
     }];
-    descriptor.hooks = vec![HookSubscription {
-        event: HookEvent::OnStimulus,
-        kinds: vec![
-            StimulusKind::PresenceObservation,
-            StimulusKind::NodeEvent,
-            StimulusKind::TimeIdle,
-        ],
-        critical: false,
-        priority: 100,
-        timeout_ms: 10_000,
-    }];
+    descriptor.hooks = vec![
+        HookSubscription {
+            event: HookEvent::OnStimulus,
+            kinds: vec![
+                StimulusKind::UserText,
+                StimulusKind::PresenceTouch,
+                StimulusKind::PresenceObservation,
+                StimulusKind::NodeEvent,
+                StimulusKind::TimeIdle,
+            ],
+            critical: false,
+            priority: 100,
+            timeout_ms: 10_000,
+        },
+        HookSubscription {
+            event: HookEvent::OnCompanionDeleted,
+            kinds: Vec::new(),
+            critical: false,
+            priority: 100,
+            timeout_ms: 10_000,
+        },
+    ];
     descriptor.settings = settings_fields();
     descriptor
 }
 
-/// One text per locale for the settings screen.
-fn label(en: &str, ja: &str) -> LocalizedText {
-    LocalizedText::ByLocale(BTreeMap::from([
-        ("en".to_owned(), en.to_owned()),
-        ("ja".to_owned(), ja.to_owned()),
-    ]))
-}
-
-/// A setting field with everything optional left at its default.
-fn setting_field(key: &str, kind: SettingType, label: LocalizedText) -> SettingField {
-    SettingField {
-        key: key.to_owned(),
-        label,
-        description: None,
-        kind,
-        required: false,
-        choices: Vec::new(),
-        default_value: None,
-        fields: Vec::new(),
-        item_fields: Vec::new(),
-    }
-}
-
 /// One allowed value of a `choice` setting.
-fn choice(value: &str, en: &str, ja: &str) -> SettingChoice {
+fn choice(value: &str, ja: &str, en: &str) -> SettingChoice {
     SettingChoice {
         value: value.to_owned(),
-        label: label(en, ja),
+        label: LocalizedText::ja_en(ja, en),
         description: None,
     }
 }
 
-/// The `frequency` choice with its four tiers.
-fn frequency_field() -> SettingField {
-    let mut field = setting_field(
-        "frequency",
-        SettingType::Choice,
-        label("Proactive frequency", "自発的な声かけの頻度"),
-    );
-    field.choices = vec![
-        choice("off", "Off", "しない"),
-        choice("low", "Low (3h interval, 3/day)", "控えめ (3時間・1日3回)"),
+/// The four tiers the `frequency` choice offers, in escalating order.
+fn frequency_choices() -> Vec<SettingChoice> {
+    vec![
+        choice("off", "しない", "Off"),
+        choice("low", "控えめ (3時間・1日3回)", "Low (3h interval, 3/day)"),
         choice(
             "normal",
-            "Normal (1h interval, 8/day)",
             "ふつう (1時間・1日8回)",
+            "Normal (1h interval, 8/day)",
         ),
         choice(
             "high",
-            "High (20m interval, 20/day)",
             "よく話す (20分・1日20回)",
+            "High (20m interval, 20/day)",
         ),
-    ];
-    field.default_value = Some(Value::String("normal".to_owned()));
-    field
+    ]
 }
 
-/// A `number` setting with a default.
-fn number_field(key: &str, default: u64, en: &str, ja: &str) -> SettingField {
-    let mut field = setting_field(key, SettingType::Number, label(en, ja));
-    field.default_value = Some(Value::from(default));
-    field
+/// The `frequency` choice, defaulting to the middle tier.
+fn frequency_field() -> SettingField {
+    SettingField::new(
+        "frequency",
+        SettingType::Choice,
+        LocalizedText::ja_en("自発的な声かけの頻度", "Proactive frequency"),
+    )
+    .with_choices(frequency_choices())
+    .with_default(Value::String("normal".to_owned()))
 }
 
-/// A `boolean` setting with a default.
-fn boolean_field(key: &str, default: bool, en: &str, ja: &str) -> SettingField {
-    let mut field = setting_field(key, SettingType::Boolean, label(en, ja));
-    field.default_value = Some(Value::Bool(default));
-    field
-}
-
-/// A `list` setting whose rows carry one text field.
-fn list_field(key: &str, item_key: &str, en: &str, ja: &str) -> SettingField {
-    let mut field = setting_field(key, SettingType::List, label(en, ja));
-    field.item_fields = vec![setting_field(
-        item_key,
+/// The row fields of the `companions` setting: every value but the companion
+/// id is optional, and an absent one follows the global setting.
+fn companion_row_fields() -> Vec<SettingField> {
+    let mut companion_id = SettingField::new(
+        "companion_id",
         SettingType::Text,
-        label(item_key, item_key),
-    )];
-    field
+        LocalizedText::ja_en("コンパニオンの ID", "Companion id"),
+    );
+    companion_id.required = true;
+    vec![
+        companion_id,
+        SettingField::new(
+            "frequency",
+            SettingType::Choice,
+            LocalizedText::ja_en(
+                "この子の声かけの頻度 (未設定なら全体の設定)",
+                "This companion's frequency (unset follows the global one)",
+            ),
+        )
+        .with_choices(frequency_choices()),
+        SettingField::new(
+            "min_interval_minutes",
+            SettingType::Number,
+            LocalizedText::ja_en(
+                "この子の最短間隔 (分)",
+                "This companion's interval (minutes)",
+            ),
+        ),
+        SettingField::new(
+            "daily_limit",
+            SettingType::Number,
+            LocalizedText::ja_en("この子の 1 日の回数", "This companion's daily limit"),
+        ),
+        SettingField::new(
+            "quiet_hours_start",
+            SettingType::Number,
+            LocalizedText::ja_en(
+                "この子の声を出さない時間帯の開始 (0-23)",
+                "This companion's quiet hours start (0-23)",
+            ),
+        ),
+        SettingField::new(
+            "quiet_hours_end",
+            SettingType::Number,
+            LocalizedText::ja_en(
+                "この子の声を出さない時間帯の終了 (0-23)",
+                "This companion's quiet hours end (0-23)",
+            ),
+        ),
+    ]
 }
 
 /// Every setting the descriptor declares.
 fn settings_fields() -> Vec<SettingField> {
     vec![
         frequency_field(),
-        number_field(
+        SettingField::new(
+            "min_interval_minutes",
+            SettingType::Number,
+            LocalizedText::ja_en(
+                "最短間隔の上書き (分。未設定なら頻度の値)",
+                "Interval override (minutes; unset follows the frequency)",
+            ),
+        ),
+        SettingField::new(
+            "daily_limit",
+            SettingType::Number,
+            LocalizedText::ja_en(
+                "1 日の回数の上書き (未設定なら頻度の値)",
+                "Daily limit override (unset follows the frequency)",
+            ),
+        ),
+        SettingField::new(
             "quiet_hours_start",
-            23,
-            "Quiet hours start (0-23)",
-            "声を出さない時間帯の開始 (0-23)",
-        ),
-        number_field(
+            SettingType::Number,
+            LocalizedText::ja_en(
+                "声を出さない時間帯の開始 (0-23)",
+                "Quiet hours start (0-23)",
+            ),
+        )
+        .with_default(Value::from(23)),
+        SettingField::new(
             "quiet_hours_end",
-            7,
-            "Quiet hours end (0-23)",
-            "声を出さない時間帯の終了 (0-23)",
-        ),
-        boolean_field(
+            SettingType::Number,
+            LocalizedText::ja_en("声を出さない時間帯の終了 (0-23)", "Quiet hours end (0-23)"),
+        )
+        .with_default(Value::from(7)),
+        SettingField::new(
             "triage_enabled",
-            true,
-            "Decision Model triage",
-            "Decision Model による選別",
-        ),
-        number_field(
-            "dedup_window_seconds",
-            60,
-            "Dedup window (seconds)",
-            "重複除外の窓 (秒)",
-        ),
-        list_field(
+            SettingType::Boolean,
+            LocalizedText::ja_en("Decision Model による選別", "Decision Model triage"),
+        )
+        .with_default(Value::Bool(true)),
+        SettingField::new(
+            "companions",
+            SettingType::List,
+            LocalizedText::ja_en(
+                "コンパニオンごとの頻度と時間帯",
+                "Per-companion frequency and quiet hours",
+            ),
+        )
+        .with_item_fields(companion_row_fields()),
+        SettingField::new(
             "masked_patterns",
+            SettingType::List,
+            LocalizedText::ja_en(
+                "追加のマスクパターン (正規表現)",
+                "Extra masking patterns (regex)",
+            ),
+        )
+        .with_item_fields(vec![SettingField::new(
             "pattern",
-            "Extra masking patterns (regex)",
-            "追加のマスクパターン (正規表現)",
-        ),
-        list_field("blocked_apps", "name", "Blocked apps", "ブロックするアプリ"),
+            SettingType::Text,
+            LocalizedText::ja_en("正規表現", "Pattern"),
+        )]),
+        SettingField::new(
+            "blocked_apps",
+            SettingType::List,
+            LocalizedText::ja_en("ブロックするアプリ", "Blocked apps"),
+        )
+        .with_item_fields(vec![SettingField::new(
+            "name",
+            SettingType::Text,
+            LocalizedText::ja_en("アプリ名", "App name"),
+        )]),
     ]
 }
 
 impl PerceptionConfig {
     /// Resolves the saved settings, falling back to the declared defaults for
-    /// anything absent or invalid (and logging the invalid ones).
+    /// anything absent, and logging (then ignoring) anything invalid.
     fn from_settings(settings: &Map<String, Value>) -> Self {
         let masked_patterns = list_setting(settings, "masked_patterns", "pattern");
         let blocked_apps = list_setting(settings, "blocked_apps", "name");
         Self {
             throttle: ThrottleConfig {
-                frequency: frequency_setting(settings),
-                quiet_hours_start: hour_setting(settings, "quiet_hours_start", 23),
-                quiet_hours_end: hour_setting(settings, "quiet_hours_end", 7),
-                dedup_window_seconds: seconds_setting(settings, "dedup_window_seconds", 60),
+                frequency: frequency_value(settings.get("frequency"), "frequency")
+                    .unwrap_or(Frequency::Normal),
+                min_interval_minutes: minutes_value(
+                    settings.get("min_interval_minutes"),
+                    "min_interval_minutes",
+                ),
+                daily_limit: daily_value(settings.get("daily_limit"), "daily_limit"),
+                quiet_hours_start: hour_value(
+                    settings.get("quiet_hours_start"),
+                    "quiet_hours_start",
+                )
+                .unwrap_or(23),
+                quiet_hours_end: hour_value(settings.get("quiet_hours_end"), "quiet_hours_end")
+                    .unwrap_or(7),
+                companions: companion_overrides(settings),
             },
-            triage_enabled: bool_setting(settings, "triage_enabled", true),
+            triage_enabled: settings
+                .get("triage_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             mask: PrivacyMask::new(&masked_patterns, &blocked_apps),
         }
     }
 }
 
-/// The `frequency` tier, defaulting to `normal`.
-fn frequency_setting(settings: &Map<String, Value>) -> Frequency {
-    match settings.get("frequency").and_then(Value::as_str) {
-        None => Frequency::Normal,
-        Some(word) => Frequency::parse(word).unwrap_or_else(|| {
-            tracing::warn!(%word, "unknown frequency setting; using `normal`");
-            Frequency::Normal
-        }),
+/// The tier one `frequency` value names, or `None` when it is absent or
+/// invalid; an invalid one is logged so the person can see why it was ignored.
+fn frequency_value(value: Option<&Value>, key: &str) -> Option<Frequency> {
+    let word = value?.as_str()?;
+    let tier = Frequency::parse(word);
+    if tier.is_none() {
+        tracing::warn!(%key, %word, "unknown frequency; ignoring it");
     }
+    tier
 }
 
-/// An hour setting clamped to 0..=23, defaulting when absent or out of range.
-fn hour_setting(settings: &Map<String, Value>, key: &str, default: u8) -> u8 {
-    let Some(value) = settings.get(key).and_then(Value::as_u64) else {
-        return default;
-    };
-    match u8::try_from(value) {
-        Ok(hour) if hour <= 23 => hour,
+/// An hour setting in 0..=23, or `None` when it is absent or out of range.
+fn hour_value(value: Option<&Value>, key: &str) -> Option<u8> {
+    let number = value?.as_u64()?;
+    match u8::try_from(number) {
+        Ok(hour) if hour <= 23 => Some(hour),
         _ => {
-            tracing::warn!(%key, %value, "quiet hour outside 0..=23; using the default");
-            default
+            tracing::warn!(%key, %number, "quiet hour outside 0..=23; ignoring it");
+            None
         }
     }
 }
 
-/// A seconds setting, defaulting when absent.
-fn seconds_setting(settings: &Map<String, Value>, key: &str, default: u64) -> u64 {
-    settings.get(key).and_then(Value::as_u64).unwrap_or(default)
+/// A minutes setting in 1..=1440, or `None` when it is absent or out of range.
+fn minutes_value(value: Option<&Value>, key: &str) -> Option<u32> {
+    let number = value?.as_u64()?;
+    match u32::try_from(number) {
+        Ok(minutes) if (1..=1440).contains(&minutes) => Some(minutes),
+        _ => {
+            tracing::warn!(%key, %number, "interval outside 1..=1440 minutes; ignoring it");
+            None
+        }
+    }
 }
 
-/// A boolean setting, defaulting when absent.
-fn bool_setting(settings: &Map<String, Value>, key: &str, default: bool) -> bool {
-    settings
-        .get(key)
-        .and_then(Value::as_bool)
-        .unwrap_or(default)
+/// A daily limit, or `None` when it is absent or out of range. Zero is a limit
+/// too: the person asked for no proactive stimulus.
+fn daily_value(value: Option<&Value>, key: &str) -> Option<u32> {
+    let number = value?.as_u64()?;
+    match u32::try_from(number) {
+        Ok(limit) => Some(limit),
+        Err(_) => {
+            tracing::warn!(%key, %number, "daily limit out of range; ignoring it");
+            None
+        }
+    }
+}
+
+/// The per-companion rows of the `companions` setting, keyed by companion id.
+/// A row without an id, or with an id that is only whitespace, is skipped.
+fn companion_overrides(settings: &Map<String, Value>) -> BTreeMap<CompanionId, CompanionOverrides> {
+    let Some(rows) = settings.get("companions").and_then(Value::as_array) else {
+        return BTreeMap::new();
+    };
+    let mut overrides = BTreeMap::new();
+    for row in rows {
+        let Some(id) = row
+            .get("companion_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            tracing::warn!("skipping a companions row without a companion id");
+            continue;
+        };
+        overrides.insert(
+            CompanionId::from(id),
+            CompanionOverrides {
+                frequency: frequency_value(row.get("frequency"), "companions.frequency"),
+                min_interval_minutes: minutes_value(
+                    row.get("min_interval_minutes"),
+                    "companions.min_interval_minutes",
+                ),
+                daily_limit: daily_value(row.get("daily_limit"), "companions.daily_limit"),
+                quiet_hours_start: hour_value(
+                    row.get("quiet_hours_start"),
+                    "companions.quiet_hours_start",
+                ),
+                quiet_hours_end: hour_value(
+                    row.get("quiet_hours_end"),
+                    "companions.quiet_hours_end",
+                ),
+            },
+        );
+    }
+    overrides
 }
 
 /// The string values of one `list` setting's item field.

@@ -92,19 +92,44 @@ fn an_invalid_user_regex_is_skipped_not_fatal() {
 }
 
 #[test]
-fn blocked_apps_match_the_app_metadata_case_insensitively() {
+fn a_blocked_app_is_compared_against_the_app_metadata_exactly() {
     let mask = PrivacyMask::new(&[], &["chrome".to_owned()]);
-    assert!(mask.is_blocked_app(Some("Chrome"), ""));
-    assert!(mask.is_blocked_app(Some("CHROME"), "unrelated text"));
+    // Trimmed, case-insensitive and with or without `.exe`.
+    for app in ["Chrome", "CHROME", " chrome ", "chrome.exe", "Chrome.EXE"] {
+        assert!(mask.is_blocked_app(Some(app), ""), "{app} is the app");
+    }
+    // No substring: a longer or a shorter name is another app.
+    for app in ["google chrome", "chromebook", "chrom", ""] {
+        assert!(!mask.is_blocked_app(Some(app), "unrelated text"), "{app}");
+    }
     assert!(!mask.is_blocked_app(Some("Terminal"), "unrelated text"));
-    assert!(!mask.is_blocked_app(None, "unrelated text"));
 }
 
 #[test]
-fn blocked_apps_match_a_name_mentioned_in_the_text() {
+fn a_blocked_app_is_a_whole_word_of_a_text_without_one() {
+    let mask = PrivacyMask::new(&[], &["LINE".to_owned()]);
+    // A name next to Japanese characters is still that name, and so is one
+    // between spaces or alone.
+    for text in ["LINEを開いた", "in LINE today", "LINE", "「LINE」"] {
+        assert!(mask.is_blocked_app(None, text), "{text}");
+    }
+    // A longer word is not the name.
+    for text in ["the deadline is close", "online shopping", "outline it"] {
+        assert!(!mask.is_blocked_app(None, text), "{text}");
+    }
+}
+
+#[test]
+fn an_app_metadata_stops_the_text_from_being_searched() {
     let mask = PrivacyMask::new(&[], &["chrome".to_owned()]);
-    assert!(mask.is_blocked_app(None, "watching Chrome window"));
-    assert!(!mask.is_blocked_app(None, "watching a terminal window"));
+    assert!(
+        !mask.is_blocked_app(Some("Terminal"), "chrome is mentioned here"),
+        "the front window is the whole answer"
+    );
+    assert!(
+        mask.is_blocked_app(None, "chrome is mentioned here"),
+        "without one, the text is searched"
+    );
 }
 
 #[test]
