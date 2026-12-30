@@ -30,6 +30,25 @@ async fn overflow(harness: &mut Harness, provider: &FakePlugin) {
     harness.exchange("やあ").await;
 }
 
+/// Talks on and overflows until every one of `plugins` was handed a second
+/// chunk: a compaction that finds the last fold still finishing starts no other
+/// and leaves the rest to the next one, which needs something new to fold.
+async fn overflow_again(
+    harness: &mut Harness,
+    provider: &FakePlugin,
+    history: &mut Vec<MessageId>,
+    plugins: &[&FakePlugin],
+) {
+    for _ in 0..100 {
+        grow(&harness.store, history, 12, "もっと話す").await;
+        overflow(harness, provider).await;
+        if plugins.iter().all(|plugin| plugin.compacts().len() > 1) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// Every message id of every chunk, in the order the plugin was handed them.
 fn folded_ids(chunks: &[OnCompactInput]) -> Vec<MessageId> {
     chunks
@@ -167,8 +186,7 @@ async fn each_plugin_carries_its_own_cursor() {
         "both plugins start at the beginning of the same range"
     );
 
-    grow(&harness.store, &mut history, 12, "もっと話す").await;
-    overflow(&mut harness, &provider).await;
+    overflow_again(&mut harness, &provider, &mut history, &[&stuck, &moving]).await;
     let stuck_next = compacted(&stuck, 2).await;
     let moving_next = compacted(&moving, 2).await;
 
@@ -202,8 +220,7 @@ async fn a_lost_summary_does_not_re_offer_what_a_plugin_finished() {
         "the core summary never committed, so nothing covers this history"
     );
 
-    grow(&harness.store, &mut history, 12, "もっと話す").await;
-    overflow(&mut harness, &provider).await;
+    overflow_again(&mut harness, &provider, &mut history, &[&memory]).await;
     let next = compacted(&memory, 2).await;
 
     let last_of_first = first[0]
@@ -326,16 +343,11 @@ async fn a_slow_fold_holds_neither_the_summary_nor_a_later_overflow() {
     memory.release(Held::Compact);
     gates.proceed().await;
     harness.turn_events().await;
-    grow(&harness.store, &mut history_more, 12, "最後の話").await;
-    // A compaction that finds the released fold still finishing leaves the rest
-    // to the next one, so the history overflows until the plugin is handed it.
-    for _ in 0..100 {
-        overflow(&mut harness, &provider).await;
-        if memory.compacts().len() > 1 {
-            break;
-        }
-    }
-    let folded = folded_ids(&compacted(&memory, 2).await);
+    overflow_again(&mut harness, &provider, &mut history_more, &[&memory]).await;
+    let mut folded = folded_ids(&compacted(&memory, 2).await);
+    // The words of an overflowed turn are in the timeline until the turn takes
+    // them back, so a range read in between holds them too.
+    folded.retain(|id| history_more.contains(id));
     assert_eq!(
         folded[..],
         history_more[..folded.len()],
