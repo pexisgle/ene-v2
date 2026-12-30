@@ -17,7 +17,7 @@ The workspace today:
 
 - New: `apps/ene-host`, `crates/ene-domain`, `crates/ene-protocol`, `crates/ene-plugin-abi`, `crates/ene-store`, `crates/ene-host-kernel`, `crates/ene-plugin-providers`, `crates/ene-plugin-memory`, `crates/ene-plugin-approval`, `crates/ene-plugin-perception`, `crates/ene-plugin-host-tools` and `crates/ene-client-sdk`.
 - Legacy, outside the workspace: everything under `legacy/`, with its own plugins and packaging.
-- Carried over for the crates to come, and not used by the new host yet: `crates/ene-sidecar`, `crates/ene-workspace`, `crates/ene-platform-os`, `crates/ene-vrm-wgpu` and `host-plugins/web-search`.
+- Parked in `legacy/` until a new crate needs them: `legacy/ene-sidecar`, `legacy/ene-workspace`, `legacy/ene-platform-os`, `legacy/ene-vrm-wgpu` and `legacy/plugins/web-search`. Move one back into the workspace in the change that first uses it.
 
 ## Always
 

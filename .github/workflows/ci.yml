@@ -31,14 +31,6 @@ jobs:
         with:
           tool: just,nextest,cargo-deny,cargo-shear
 
-      # Mesa's software Vulkan lets the drawing tests run, so they must.
-      - name: Graphics for the tests
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers libvulkan1 xvfb xauth
-          echo ENE_REQUIRE_GPU=1 >> "$GITHUB_ENV"
-
       - run: just verify
       - run: just test
       - name: Dependency and license checks
@@ -46,6 +38,3 @@ jobs:
         run: |
           cargo deny check
           cargo shear
-      - name: X11 input and capture
-        if: runner.os == 'Linux'
-        run: xvfb-run -a cargo nextest run -p ene-platform-os --locked --run-ignored only -E 'test(captures_the_focused_window)'

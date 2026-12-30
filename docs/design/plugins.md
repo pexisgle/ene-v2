@@ -235,14 +235,14 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 ### 5-2. 再コンパイル不要の外部パッケージ（`plugin.json`：MCP・ACP・単発 1 往復 Hook・`SKILL.md`）
 利用者が設定画面や配置フォルダーから追加できる外部プラグインは、独自の双方向 `stdio` JSON-RPC を実装させるのではなく、`plugin.json` マニフェスト 1 つで以下の標準要素を束ねて配布・On/Off 管理できるパッケージ形式とします。
 
-1. **宣言型 MCP サーバー（`mcp_servers`）**：公式 SDK `rmcp` を用い、ローカル `stdio` 子プロセスまたはリモート Streamable HTTP（OAuth 対応）の MCP サーバーを接続します（同梱の `host-plugins/web-search` もこの形式で動作します）。
+1. **宣言型 MCP サーバー（`mcp_servers`）**：公式 SDK `rmcp` を用い、ローカル `stdio` 子プロセスまたはリモート Streamable HTTP（OAuth 対応）の MCP サーバーを接続します（同梱の `web-search`（今のソースは `legacy/plugins/web-search`）もこの形式で動作します）。
 2. **外部 ACP エージェント（`acp_agent`）**：公式 SDK `agent-client-protocol` を用い、Claude Code・Codex・OpenCode 等の外部エージェントを `WorkHarness` の選択肢として追加します。
 3. **単発 1 往復の外部スクリプト／Webhook Hook（`hooks`）**：Python・TypeScript・Shell 等の任意言語でカスタム承認ガードレール・監査転送・イベントマスク・プロンプト追記を足せるよう、**双方向コールバックを持たないシンプルな 1 往復 JSON 入出力**（コマンドの `stdin → stdout` またはローカル HTTP POST）として `on_stimulus` / `before_tool` / `after_tool` / `before_turn` フックを開放します。
 4. **同梱スキルと宣言的設定（`skills/` ＋ `settings`）**：`SKILL.md` 手順書の同梱と、`SettingField`（`secret` のキーチェーン隔離と `${setting.*}` / `${secret.*}` 環境変数展開）を統合します。
 
 ### 5-3. `plugin.json` パッケージの配置とマニフェスト例
 - 配置と導入：`<state>/plugins/<id>/plugin.json`（同梱は `<exe>/host-plugins/<id>/`）に配置し、管理 API（`POST /v1/plugins/install`）から zip で取り込み可能です（パストラバーサル・シンボリックリンク・サイズ上限を検証。なおローカルで子プロセスを起動する `stdio` `mcp_servers`・`acp_agent`・コマンド `hooks` を含むパッケージの導入はローカル認可に限定し、リモート端末からは宣言的リモート MCP や `SKILL.md` パッケージのみ許可します）。最初から同梱されているオプションプラグイン（Web 検索等）は初期値オフですが、利用者が能動的に追加導入したプラグインはその場で有効化されます。
-- 宣言型 MCP ＋ 単発 Hook パッケージのマニフェスト例（`host-plugins/web-search/plugin.json` 互換）は次のとおりです。
+- 宣言型 MCP ＋ 単発 Hook パッケージのマニフェスト例（`legacy/plugins/web-search/plugin.json` 互換）は次のとおりです。
   ```jsonc
   {
     "id": "web-search",

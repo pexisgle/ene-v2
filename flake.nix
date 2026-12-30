@@ -23,9 +23,6 @@
           python3
           uv
         ];
-
-        # wgpu loads Vulkan at run time and uses the host's GPU driver.
-        LD_LIBRARY_PATH = "${pkgs.vulkan-loader}/lib:/run/opengl-driver/lib";
       };
     };
 }
