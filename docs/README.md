@@ -41,7 +41,7 @@ ene の目的・設計原則・共通の言葉を押さえたいときは、ま�
 | --- | --- |
 | [全体アーキテクチャ](architecture.md) | 物理（Host/Client）× 論理（Presence/Node）分離、端末によるローカル Node 束ね、最小マイクロカーネル、単一 `rusqlite` 永続化、クレート依存グラフ |
 | [中核概念モデル](design/core-concepts.md) | `Presence`（排他常駐）×`Node`（MCP 互換）、`Tool`×`Expression`（`[[kind:name]]`）、連続タイムラインと統一 `Stimulus`/Attention・事前ルーティング＋掛け合いリレー、頭と手の完全分業 |
-| [ホスト API 仕様](api.md) | HTTP/OpenAPI + WebSocket（純粋 JSON の Control WS / PCM・Opus 対応 Voice WS / ローカル SAS 導出ペアリング・短命 Blob・型付きプラグインリソース＆管理 API）の通信プロトコル詳細仕様 |
+| [ホスト API 仕様](api.md) | HTTP/OpenAPI + WebSocket（純粋 JSON の Control WS / PCM・Opus 対応 Voice WS / ワンタイム招待コードペアリング・短命 Blob・型付きプラグインリソース＆管理 API）の通信プロトコル詳細仕様 |
 | [プラグイン拡張（`ene-plugin-abi`）](design/plugins.md) | In-Process Rust `HostPlugin`（個別クレート `ene-plugin-*`、単一 `rusqlite` 名前空間 KV・日本語ハイブリッド索引・`rig-core`・`BlobStore` 共有）＋ 宣言的バンドル `plugin.json`（MCP / ACP / 1 往復 Hook / `SKILL.md`） |
 | [心・記憶・成長の設計](design/mind.md) | 不変 `Profile` と `ene-plugin-memory`（`Growth`/ユーザー前提メモ/`Mind`/`Memory`/`SKILL.md`）、日本語 FTS5＋キャッシュ付き Vector 検索、訂正記憶を残さない 4 層プロンプト配置 |
 | [作業実行・確認・接続保護の設計](design/work.md) | 並列 `WorkSession`、固定メタツール段階的開示、`inbox`、会話文脈付き 3 段 Auto-First 承認（静的ルール → Auto判断LLM → 頭/本人＋昇格遷移）、アクセス保護境界 |

@@ -15,7 +15,6 @@ use ene_domain::id::{
 use ene_domain::safety::{Attachment, StimulusKind};
 use ene_domain::types::{ClientRole, Modality, Profile};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub use crate::control::{ConnectionRecordView, ErrorPayload, ModelAssignmentEntry};
@@ -36,102 +35,58 @@ pub struct ErrorResponse {
     pub error: ErrorPayload,
 }
 
-/// `POST /v1/pairings`: a device asks for a token bound to its `client_id`.
-/// `client_nonce` is the device's half of the SAS material; the host answers
-/// with its own `server_nonce` and never sends the verification code itself
-/// (`docs/api.md` sections 2-1, 2-2).
+/// `POST /v1/pairings`: an existing `presence` device issues a short-lived
+/// one-time invite code that a new device exchanges for a bearer token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatePairingRequest {
-    pub client_id: ClientId,
-    pub label: String,
     pub roles: Vec<ClientRole>,
-    pub client_nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
-/// What a pairing application hands back: the id to poll, the server's half
-/// of the SAS material, and the secret the poll authenticates with. The
-/// verification code itself is never sent over HTTP: both sides derive it
-/// locally with [`derive_pairing_sas`]. The application expires after ten
-/// minutes.
+/// `POST /v1/pairings` response: the invite id, the one-time code (shown
+/// once and never returned by `GET /v1/pairings`), its granted roles, and
+/// its RFC 3339 expiry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatePairingResponse {
     pub pairing_id: String,
-    pub server_nonce: String,
-    pub secret: String,
-    /// RFC 3339 expiry of the application.
+    pub code: String,
+    pub roles: Vec<ClientRole>,
+    /// RFC 3339 expiry of the invite.
     pub expires_at: String,
 }
 
-/// Derives the 6-digit SAS both sides of a pairing show on their screens
-/// (`docs/api.md` sections 2-1, 2-2). Pure and deterministic: the same
-/// inputs always give the same code, and any change to `pairing_id`,
-/// `server_nonce`, `client_nonce` or the observed TLS certificate DER
-/// changes it, so a certificate swapped in transit makes the two screens
-/// disagree. The code is never transmitted; each side computes it locally.
-pub fn derive_pairing_sas(
-    pairing_id: &str,
-    server_nonce: &str,
-    client_nonce: &str,
-    tls_cert_der: Option<&[u8]>,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"ene-pairing-sas-v1\0");
-    hasher.update(pairing_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(server_nonce.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(client_nonce.as_bytes());
-    if let Some(der) = tls_cert_der {
-        hasher.update(b"\0");
-        hasher.update(der);
-    }
-    let digest = hasher.finalize();
-    let value = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
-    format!("{value:06}")
-}
-
-/// Where a pairing application stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PairingStatus {
-    Pending,
-    Approved,
-    /// The token was already handed out; polling again returns nothing.
-    Consumed,
-    Expired,
-    Cancelled,
-}
-
-/// `GET /v1/pairings/{id}`: the application status and, once approved and
-/// only once, the token.
+/// `POST /v1/pairings/redeem`: a new device exchanges a one-time invite
+/// code for a bearer token bound to its `client_id`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairingPollResponse {
-    pub status: PairingStatus,
-    #[serde(default)]
-    pub roles: Vec<ClientRole>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<String>,
+pub struct RedeemPairingRequest {
+    pub code: String,
+    pub client_id: ClientId,
+    pub label: String,
 }
 
-/// One active pairing application returned by `GET /v1/pairings`, including
-/// the host's locally derived SAS verification code.
+/// `POST /v1/pairings/redeem` response: the freshly minted device token and
+/// the roles bound to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedeemPairingResponse {
+    pub client_id: ClientId,
+    pub roles: Vec<ClientRole>,
+    pub token: String,
+}
+
+/// One active pairing invite returned by `GET /v1/pairings`.
+/// The one-time code itself is never echoed here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingSummary {
     pub pairing_id: String,
-    pub client_id: ClientId,
-    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub roles: Vec<ClientRole>,
-    /// The 6-digit SAS code derived locally by the host.
-    pub sas_code: String,
-    pub status: PairingStatus,
     pub created_at: String,
     pub expires_at: String,
 }
 
-/// `GET /v1/pairings`: active pairing applications waiting for approval or
-/// collection.
+/// `GET /v1/pairings`: active pairing invites waiting to be redeemed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingListResponse {
     pub pairings: Vec<PairingSummary>,
@@ -505,58 +460,82 @@ mod tests {
     }
 
     #[test]
-    fn the_pairing_sas_is_six_digits_and_follows_every_input() {
-        let base = derive_pairing_sas("pair_1", "server-nonce", "client-nonce", None);
-        let check = |sas: &str| {
-            assert_eq!(sas.len(), 6);
-            assert!(sas.bytes().all(|b| b.is_ascii_digit()));
-        };
-        check(&base);
-        assert_eq!(
-            base,
-            derive_pairing_sas("pair_1", "server-nonce", "client-nonce", None)
-        );
-        for changed in [
-            derive_pairing_sas("pair_2", "server-nonce", "client-nonce", None),
-            derive_pairing_sas("pair_1", "other-server", "client-nonce", None),
-            derive_pairing_sas("pair_1", "server-nonce", "other-client", None),
-            derive_pairing_sas("pair_1", "server-nonce", "client-nonce", Some(b"cert-der")),
-        ] {
-            check(&changed);
-            assert_ne!(base, changed, "the SAS ignored a changed input");
-        }
-    }
-
-    #[test]
-    fn the_pairing_dtos_carry_the_nonces_not_the_code() -> anyhow::Result<()> {
+    fn the_pairing_dtos_round_trip_the_invite_code_flow() -> anyhow::Result<()> {
         let request = CreatePairingRequest {
-            client_id: ClientId::from("desk-main-01"),
-            label: "My Windows PC".to_owned(),
             roles: vec![ClientRole::Presence],
-            client_nonce: "client-nonce".to_owned(),
+            label: None,
         };
+        let value = serde_json::to_value(&request)?;
+        assert_eq!(value, json!({ "roles": ["presence"] }));
         assert_eq!(
-            serde_json::to_value(&request)?,
-            json!({
-                "client_id": "desk-main-01",
-                "label": "My Windows PC",
-                "roles": ["presence"],
-                "client_nonce": "client-nonce"
-            })
+            serde_json::from_value::<CreatePairingRequest>(value)?,
+            request
         );
+
         let response = CreatePairingResponse {
             pairing_id: "pair_1".to_owned(),
-            server_nonce: "server-nonce".to_owned(),
-            secret: "secret".to_owned(),
+            code: "123456".to_owned(),
+            roles: vec![ClientRole::Presence, ClientRole::Node],
             expires_at: "2026-01-01T00:10:00Z".to_owned(),
         };
         let value = serde_json::to_value(&response)?;
-        assert!(value.get("code").is_none());
-        assert_eq!(value["server_nonce"], json!("server-nonce"));
+        assert_eq!(value["code"], json!("123456"));
         assert_eq!(
             serde_json::from_value::<CreatePairingResponse>(value)?,
             response
         );
+
+        let redeem = RedeemPairingRequest {
+            code: "123456".to_owned(),
+            client_id: ClientId::from("desk-01"),
+            label: "Test PC".to_owned(),
+        };
+        let value = serde_json::to_value(&redeem)?;
+        assert_eq!(
+            value,
+            json!({
+                "code": "123456",
+                "client_id": "desk-01",
+                "label": "Test PC"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<RedeemPairingRequest>(value)?,
+            redeem
+        );
+
+        let redeemed = RedeemPairingResponse {
+            client_id: ClientId::from("desk-01"),
+            roles: vec![ClientRole::Presence],
+            token: "secret-token".to_owned(),
+        };
+        let value = serde_json::to_value(&redeemed)?;
+        assert_eq!(
+            serde_json::from_value::<RedeemPairingResponse>(value)?,
+            redeemed
+        );
+
+        // The summary never echoes the one-time code, and a missing label
+        // is skipped rather than serialized as null.
+        let summary = PairingSummary {
+            pairing_id: "pair_1".to_owned(),
+            label: None,
+            roles: vec![ClientRole::Presence],
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            expires_at: "2026-01-01T00:10:00Z".to_owned(),
+        };
+        let value = serde_json::to_value(&summary)?;
+        assert_eq!(
+            value,
+            json!({
+                "pairing_id": "pair_1",
+                "roles": ["presence"],
+                "created_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2026-01-01T00:10:00Z"
+            })
+        );
+        assert!(value.get("code").is_none());
+        assert_eq!(serde_json::from_value::<PairingSummary>(value)?, summary);
         Ok(())
     }
 }

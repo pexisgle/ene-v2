@@ -1,16 +1,17 @@
-//! Device tokens and the pairing journey, per `docs/api.md` sections 2-1 and
-//! 2-2.
+//! Device tokens and the one-time invite-code pairing flow, per `docs/api.md`
+//! sections 2-1 and 2-2.
 //!
 //! A bearer token is minted from 32 random bytes and never stored: the
-//! `records` table keeps only its SHA-256 (`kind = "tokens"`), so a copied
-//! database cannot be replayed as a credential. Pairing applications live in
-//! `kind = "pairings"`, and an approved token waits in an owner-only file until
-//! the device polls it once, so a claimed token never touches SQLite.
+//! `clients` table keeps only its SHA-256, so a copied database cannot be
+//! replayed as a credential. Pairing is an invite code minted in memory by an
+//! existing `presence` device: only its SHA-256 is kept, it is shown once, and
+//! the first device to redeem it consumes it — a code never waits on disk and
+//! never survives a restart.
 //!
 //! The transport layers around this store live in the submodules: [`guard`]
-//! holds the `Host` / `Origin` / CORS rules of `docs/api.md` 2-2, and
-//! [`middleware`] the Axum middlewares that enforce them and authenticate the
-//! bearer token.
+//! holds the `Host` / `Origin` rules of `docs/api.md` 2-2, and [`middleware`]
+//! the Axum middlewares that enforce them, answer CORS preflights and
+//! authenticate the bearer token.
 
 pub mod guard;
 pub mod middleware;
@@ -22,33 +23,44 @@ use crate::paths::{DISCOVERY_FILE_NAME, HostDirs};
 use ene_domain::id::ClientId;
 use ene_domain::types::ClientRole;
 use ene_protocol::http::{
-    ClientSummary, CreatePairingRequest, CreatePairingResponse, PairingPollResponse, PairingStatus,
-    derive_pairing_sas,
+    ClientSummary, CreatePairingRequest, CreatePairingResponse, PairingSummary,
+    RedeemPairingRequest, RedeemPairingResponse,
 };
 use ene_store::CoreStore;
 use ene_store::clients::NewClient;
 use jiff::Timestamp;
+use parking_lot::RwLock;
 use private_fs::PrivateDir;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
-/// The `records` kind of one pairing application.
-const KIND_PAIRINGS: &str = "pairings";
-
-/// The claim secret header `GET /v1/pairings/{id}` authenticates with.
-pub const PAIRING_SECRET_HEADER: &str = "x-pairing-secret";
-
-/// How long a pairing application stays answerable: ten minutes.
+/// How long a pairing invite stays redeemable: ten minutes.
 const PAIRING_TTL_SECONDS: i64 = 600;
-/// How many applications may wait at once.
+/// How many invites may wait at once.
 const MAX_PENDING_PAIRINGS: usize = 16;
 /// The longest display name a device may declare (`docs/api.md` 3-2).
 const MAX_LABEL_CHARS: usize = 256;
-/// The longest half of the SAS material a device may send: it is a nonce, and
-/// the code is derived from it, so a long one adds nothing but work.
-const MAX_NONCE_CHARS: usize = 256;
+
+/// One invite waiting to be redeemed. Only the SHA-256 of its code is kept:
+/// the code itself is shown once, when the invite is created, and is never
+/// listed or logged.
+#[derive(Clone, Debug)]
+struct PendingInvite {
+    /// The SHA-256 of the one-time code, never the code itself.
+    code_sha256: String,
+    /// The name the redeeming device will be shown as, when the invite named
+    /// one.
+    label: Option<String>,
+    /// The roles the redeeming device receives.
+    roles: Vec<ClientRole>,
+    /// When the invite was created.
+    created_at: Timestamp,
+    /// When it stops being redeemable.
+    expires_at: Timestamp,
+}
 
 /// A device that authenticated with its bearer token.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,45 +91,6 @@ pub struct IssuedToken {
     pub roles: Vec<ClientRole>,
 }
 
-/// One pairing application as stored. Neither the claim secret nor the token
-/// is kept: the first is represented by its hash, the second waits in an
-/// owner-only file until the device collects it once.
-///
-/// The verification code is not stored either: both sides derive it from the
-/// two nonces and the pairing id with
-/// [`derive_pairing_sas`](ene_protocol::http::derive_pairing_sas), so the code
-/// itself never travels over HTTP or into the database.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct PairingRecord {
-    /// The device that asked.
-    pub client_id: ClientId,
-    /// The name the device asked to be shown as.
-    pub label: String,
-    /// The roles it asked for.
-    pub roles: Vec<ClientRole>,
-    /// The device's half of the SAS material.
-    pub client_nonce: String,
-    /// The host's half of the SAS material.
-    pub server_nonce: String,
-    /// The SHA-256 of the claim secret, never the secret itself.
-    pub claim_sha256: String,
-    /// Where the application stands.
-    pub status: PairingStatus,
-    /// When it was created.
-    pub created_at: String,
-    /// When it stops being answerable.
-    pub expires_at: String,
-}
-
-impl PairingRecord {
-    /// The six-digit code the person compares on both screens, derived from the
-    /// two nonces and the pairing id. Nothing derived from a TLS certificate is
-    /// mixed in here: the host's answer is plain HTTP on this device.
-    pub fn sas_code(&self, pairing_id: &str) -> String {
-        derive_pairing_sas(pairing_id, &self.server_nonce, &self.client_nonce, None)
-    }
-}
-
 /// The connection details the local desktop reads to find its host.
 #[derive(Debug, Serialize)]
 struct ConnectionFile<'a> {
@@ -133,16 +106,20 @@ struct ConnectionFile<'a> {
 #[derive(Clone, Debug)]
 pub struct AuthStore {
     store: CoreStore,
-    /// The host's resolved directories: `connection.json` and parked pairing tokens.
+    /// The host's resolved directories: the private `connection.json`.
     dirs: Arc<HostDirs>,
+    /// The invite codes waiting to be redeemed, in memory only.
+    invites: Arc<RwLock<BTreeMap<String, PendingInvite>>>,
 }
 
 impl AuthStore {
-    /// The store parking its tokens and discovery file under `dirs`.
+    /// The store keeping its discovery file under `dirs` and its invites in
+    /// memory.
     pub fn new(store: CoreStore, dirs: &HostDirs) -> Self {
         Self {
             store,
             dirs: Arc::new(dirs.clone()),
+            invites: Arc::new(RwLock::new(BTreeMap::new())),
         }
     }
 
@@ -160,6 +137,39 @@ impl AuthStore {
             .store_client(client_id, label, &[ClientRole::Presence, ClientRole::Node])
             .await?;
         self.publish_connection(endpoint, &issued);
+        Ok(issued)
+    }
+
+    /// Mints a device token directly, for the headless CLI: no invite code is
+    /// involved, so the operator running the command is the authorization.
+    ///
+    /// The host's own client id is refused, so a issued token can never take
+    /// this device's local authority.
+    pub async fn issue_client(
+        &self,
+        client_id: &ClientId,
+        label: &str,
+        roles: &[ClientRole],
+    ) -> ApiResult<IssuedToken> {
+        ene_domain::id::validate_slug(client_id.as_str())
+            .map_err(|error| ApiError::invalid("client_id", error.to_string()))?;
+        if client_id.as_str() == super::LOCAL_CLIENT_ID {
+            return Err(ApiError::forbidden(
+                "the local client id is reserved for this host",
+            ));
+        }
+        let label = label.trim();
+        if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
+            return Err(ApiError::invalid(
+                "label",
+                format!("a label of 1 to {MAX_LABEL_CHARS} characters is required"),
+            ));
+        }
+        if roles.is_empty() {
+            return Err(ApiError::invalid("roles", "at least one role is required"));
+        }
+        let issued = self.store_client(client_id, label, roles).await?;
+        tracing::info!(client = %client_id, "a device token was issued directly");
         Ok(issued)
     }
 
@@ -230,16 +240,77 @@ impl AuthStore {
         })
     }
 
-    /// Applies for a token bound to the request's `client_id`.
+    /// Issues a one-time invite code a new device will redeem for a token.
     ///
-    /// The application carries both halves of the SAS material and never the
-    /// verification code: the device compares the code it derives with the one
-    /// the person sees here. The host's own client id is refused, so a paired
-    /// device can never take this device's local authority.
-    pub async fn create_pairing(
+    /// The code is returned exactly once, here: only its SHA-256 is kept, so
+    /// neither `GET /v1/pairings` nor a copied database can replay it. The
+    /// host's own client id plays no part: the redeeming device names itself.
+    pub fn create_pairing(
         &self,
         request: &CreatePairingRequest,
     ) -> ApiResult<CreatePairingResponse> {
+        if request.roles.is_empty() {
+            return Err(ApiError::invalid("roles", "at least one role is required"));
+        }
+        let label = match &request.label {
+            Some(label) => {
+                let label = label.trim();
+                if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
+                    return Err(ApiError::invalid(
+                        "label",
+                        format!("a label of 1 to {MAX_LABEL_CHARS} characters is required"),
+                    ));
+                }
+                Some(label.to_owned())
+            }
+            None => None,
+        };
+        let created = Timestamp::now();
+        let mut invites = self.invites.write();
+        invites.retain(|_, invite| invite.expires_at > created);
+        if invites.len() >= MAX_PENDING_PAIRINGS {
+            return Err(ApiError::rate_limited(format!(
+                "{MAX_PENDING_PAIRINGS} pairing invites already wait; cancel one or let it expire first"
+            )));
+        }
+        let pairing_id = format!("pair_{}", random_hex(8)?);
+        let code = random_hex(16)?;
+        let expires_at = plus_seconds(created, PAIRING_TTL_SECONDS);
+        invites.insert(
+            pairing_id.clone(),
+            PendingInvite {
+                code_sha256: token_hash(&code),
+                label,
+                roles: request.roles.clone(),
+                created_at: created,
+                expires_at,
+            },
+        );
+        drop(invites);
+        tracing::info!(pairing = %pairing_id, "a pairing invite was issued");
+        Ok(CreatePairingResponse {
+            pairing_id,
+            code,
+            roles: request.roles.clone(),
+            expires_at: expires_at.to_string(),
+        })
+    }
+
+    /// Redeems a one-time invite code for a bearer token bound to the
+    /// request's `client_id`.
+    ///
+    /// The invite is consumed under the write lock, before any await, so a
+    /// code redeems exactly once even when two devices race. The host's own
+    /// client id is refused, so a paired device can never take this device's
+    /// local authority.
+    pub async fn redeem_pairing(
+        &self,
+        request: &RedeemPairingRequest,
+    ) -> ApiResult<RedeemPairingResponse> {
+        let code = request.code.trim();
+        if code.is_empty() {
+            return Err(ApiError::invalid("code", "an invite code is required"));
+        }
         ene_domain::id::validate_slug(request.client_id.as_str())
             .map_err(|error| ApiError::invalid("client_id", error.to_string()))?;
         if request.client_id.as_str() == super::LOCAL_CLIENT_ID {
@@ -247,178 +318,80 @@ impl AuthStore {
                 "the local client id is reserved for this host",
             ));
         }
-        if request.label.trim().is_empty() || request.label.chars().count() > MAX_LABEL_CHARS {
+        let label = request.label.trim();
+        if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
             return Err(ApiError::invalid(
                 "label",
                 format!("a label of 1 to {MAX_LABEL_CHARS} characters is required"),
             ));
         }
-        if request.roles.is_empty() {
-            return Err(ApiError::invalid("roles", "at least one role is required"));
-        }
-        let client_nonce = request.client_nonce.trim();
-        if client_nonce.is_empty() || client_nonce.chars().count() > MAX_NONCE_CHARS {
-            return Err(ApiError::invalid(
-                "client_nonce",
-                format!("a client nonce of 1 to {MAX_NONCE_CHARS} characters is required"),
-            ));
-        }
-        let created = Timestamp::now();
-        let mut waiting = self.pairings().await?;
-        // An approval nobody collected expires with its application, so no
-        // usable token waits on disk for ever.
-        for (pairing_id, record) in &waiting {
-            if record.status == PairingStatus::Approved && expired(record, created) {
-                self.take_token(pairing_id);
+        // The lock is released before the store write below: the invite is
+        // consumed here, in memory, exactly once.
+        let redeemed = {
+            let mut invites = self.invites.write();
+            let now = Timestamp::now();
+            invites.retain(|_, invite| invite.expires_at > now);
+            let offered = token_hash(code);
+            // Every waiting invite is compared in constant time, so the answer
+            // reveals neither which code matched nor how many invites wait.
+            let mut matched: Option<String> = None;
+            for (pairing_id, invite) in invites.iter() {
+                if bool::from(offered.as_bytes().ct_eq(invite.code_sha256.as_bytes())) {
+                    matched = Some(pairing_id.clone());
+                }
             }
-        }
-        waiting.retain(|(_, record)| {
-            record.status == PairingStatus::Pending && !expired(record, created)
-        });
-        if waiting.len() >= MAX_PENDING_PAIRINGS {
-            return Err(ApiError::rate_limited(format!(
-                "{MAX_PENDING_PAIRINGS} pairing applications already wait; approve or cancel one first"
-            )));
-        }
-        let pairing_id = format!("pair_{}", random_hex(8)?);
-        let server_nonce = random_hex(16)?;
-        let secret = random_hex(32)?;
-        let record = PairingRecord {
-            client_id: request.client_id.clone(),
-            label: request.label.trim().to_owned(),
-            roles: request.roles.clone(),
-            client_nonce: client_nonce.to_owned(),
-            server_nonce: server_nonce.clone(),
-            claim_sha256: token_hash(&secret),
-            status: PairingStatus::Pending,
-            created_at: created.to_string(),
-            expires_at: plus_seconds(created, PAIRING_TTL_SECONDS).to_string(),
+            matched.and_then(|pairing_id| {
+                invites
+                    .remove(&pairing_id)
+                    .map(|invite| (pairing_id, invite))
+            })
         };
-        self.store
-            .put_record(KIND_PAIRINGS, &pairing_id, 0, &record, &now())
-            .await?;
-        tracing::info!(
-            pairing = %pairing_id,
-            client = %request.client_id,
-            "a device asked to pair"
-        );
-        Ok(CreatePairingResponse {
-            pairing_id,
-            server_nonce,
-            secret,
-            expires_at: record.expires_at,
-        })
-    }
-
-    /// Approves a waiting application and mints the token the device will
-    /// collect once. Approving twice is not an error.
-    ///
-    /// The token is on disk before the application turns approved: a file that
-    /// cannot be written is a typed failure, and the application stays pending
-    /// so the person can approve it again.
-    pub async fn approve_pairing(&self, pairing_id: &str) -> ApiResult<()> {
-        let (record, revision) = self.pairing(pairing_id).await?;
-        match record.status {
-            PairingStatus::Approved | PairingStatus::Consumed => return Ok(()),
-            PairingStatus::Pending => {}
-            PairingStatus::Expired => {
-                return Err(ApiError::conflict("the pairing application expired"));
-            }
-            PairingStatus::Cancelled => {
-                return Err(ApiError::conflict("the pairing application was cancelled"));
-            }
-        }
-        if expired(&record, Timestamp::now()) {
-            self.set_status(pairing_id, &record, revision, PairingStatus::Expired)
-                .await?;
-            return Err(ApiError::conflict("the pairing application expired"));
-        }
-        let issued = self
-            .store_client(&record.client_id, &record.label, &record.roles)
-            .await?;
-        self.park_token(pairing_id, &issued.token)?;
-        self.set_status(pairing_id, &record, revision, PairingStatus::Approved)
-            .await?;
-        tracing::info!(pairing = %pairing_id, client = %record.client_id, "a pairing was approved");
-        Ok(())
-    }
-
-    /// Parks an approved token where the device's poll collects it once.
-    fn park_token(&self, pairing_id: &str, token: &str) -> ApiResult<()> {
-        PrivateDir::ensure(self.dirs.pairings_dir())
-            .map_err(|error| error.to_string())
-            .and_then(|directory| {
-                directory
-                    .write_atomic_durable(format!("{pairing_id}.token"), token.as_bytes())
-                    .map_err(|error| error.to_string())
-            })
-            .map_err(|error| {
-                ApiError::internal(format!("the approved token was not parked: {error}"))
-            })
-    }
-
-    /// Polls one application with its claim secret. The token is handed out
-    /// exactly once: the second poll answers [`PairingStatus::Consumed`] with
-    /// no token.
-    pub async fn poll_pairing(
-        &self,
-        pairing_id: &str,
-        claim_secret: &str,
-    ) -> ApiResult<PairingPollResponse> {
-        let (record, revision) = self.pairing(pairing_id).await?;
-        let offered = token_hash(claim_secret);
-        if !bool::from(offered.as_bytes().ct_eq(record.claim_sha256.as_bytes())) {
+        let Some((pairing_id, invite)) = redeemed else {
             return Err(ApiError::unauthorized(
-                "the pairing claim secret does not match",
+                "that invite code is not valid for this host",
             ));
-        }
-        let mut status = record.status;
-        if matches!(status, PairingStatus::Pending | PairingStatus::Approved)
-            && expired(&record, Timestamp::now())
-        {
-            self.take_token(pairing_id);
-            self.set_status(pairing_id, &record, revision, PairingStatus::Expired)
-                .await?;
-            status = PairingStatus::Expired;
-        }
-        let token = if status == PairingStatus::Approved {
-            self.take_token(pairing_id)
-        } else {
-            None
         };
-        if token.is_some() {
-            self.set_status(pairing_id, &record, revision, PairingStatus::Consumed)
-                .await?;
-            status = PairingStatus::Approved;
-        }
-        Ok(PairingPollResponse {
-            status,
-            roles: record.roles,
-            token,
-            expires_at: Some(record.expires_at),
+        let issued = self
+            .store_client(&request.client_id, label, &invite.roles)
+            .await?;
+        tracing::info!(pairing = %pairing_id, client = %request.client_id, "an invite was redeemed");
+        Ok(RedeemPairingResponse {
+            client_id: issued.client_id,
+            roles: issued.roles,
+            token: issued.token,
         })
     }
 
-    /// Cancels an application; cancelling one that is gone is not an error.
-    ///
-    /// The parked token goes with it, so a cancelled pairing never leaves a
-    /// usable token on disk.
-    pub async fn cancel_pairing(&self, pairing_id: &str) -> ApiResult<()> {
-        let _token = self.take_token(pairing_id);
-        let Some((record, revision)) = self.maybe_pairing(pairing_id).await? else {
-            return Ok(());
-        };
-        if record.status == PairingStatus::Consumed {
-            return Ok(());
-        }
-        self.set_status(pairing_id, &record, revision, PairingStatus::Cancelled)
-            .await
+    /// Every invite still waiting to be redeemed, oldest first. The one-time
+    /// codes are never echoed: only their hashes are kept.
+    pub fn list_pairings(&self) -> Vec<PairingSummary> {
+        let mut invites = self.invites.write();
+        let now = Timestamp::now();
+        invites.retain(|_, invite| invite.expires_at > now);
+        let mut waiting: Vec<(&String, &PendingInvite)> = invites.iter().collect();
+        waiting.sort_by(|(id_a, a), (id_b, b)| {
+            a.created_at.cmp(&b.created_at).then_with(|| id_a.cmp(id_b))
+        });
+        waiting
+            .into_iter()
+            .map(|(pairing_id, invite)| PairingSummary {
+                pairing_id: pairing_id.clone(),
+                label: invite.label.clone(),
+                roles: invite.roles.clone(),
+                created_at: invite.created_at.to_string(),
+                expires_at: invite.expires_at.to_string(),
+            })
+            .collect()
     }
 
-    /// The verification code one application shows on both screens, derived
-    /// from its two nonces and its id.
-    pub async fn pairing_code(&self, pairing_id: &str) -> ApiResult<String> {
-        Ok(self.pairing(pairing_id).await?.0.sas_code(pairing_id))
+    /// Cancels an invite; cancelling one that is gone is not an error.
+    pub fn cancel_pairing(&self, pairing_id: &str) {
+        let mut invites = self.invites.write();
+        let now = Timestamp::now();
+        invites.retain(|_, invite| invite.expires_at > now);
+        if invites.remove(pairing_id).is_some() {
+            tracing::info!(pairing = %pairing_id, "a pairing invite was cancelled");
+        }
     }
 
     /// Every paired device, in id order.
@@ -469,72 +442,9 @@ impl AuthStore {
             .set_client_node_enabled(client_id, enabled, revision, &now())
             .await?)
     }
-
-    /// Every pairing application, oldest first.
-    pub async fn pairings(&self) -> ApiResult<Vec<(String, PairingRecord)>> {
-        Ok(self
-            .store
-            .list_records::<PairingRecord>(KIND_PAIRINGS)
-            .await?
-            .into_iter()
-            .map(|record| (record.id, record.value))
-            .collect())
-    }
-
-    /// One application with the revision its next write must base on.
-    async fn pairing(&self, pairing_id: &str) -> ApiResult<(PairingRecord, u64)> {
-        self.maybe_pairing(pairing_id)
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("pairing {pairing_id}")))
-    }
-
-    async fn maybe_pairing(&self, pairing_id: &str) -> ApiResult<Option<(PairingRecord, u64)>> {
-        Ok(self
-            .store
-            .get_record::<PairingRecord>(KIND_PAIRINGS, pairing_id)
-            .await?
-            .map(|record| (record.value, record.revision)))
-    }
-
-    async fn set_status(
-        &self,
-        pairing_id: &str,
-        record: &PairingRecord,
-        revision: u64,
-        status: PairingStatus,
-    ) -> ApiResult<()> {
-        let mut next = record.clone();
-        next.status = status;
-        self.store
-            .put_record(KIND_PAIRINGS, pairing_id, revision, &next, &now())
-            .await?;
-        Ok(())
-    }
-
-    /// Takes the parked token of one application, so it is handed out once and
-    /// no copy stays behind.
-    fn take_token(&self, pairing_id: &str) -> Option<String> {
-        let directory = PrivateDir::open(self.dirs.pairings_dir()).ok()?;
-        let name = format!("{pairing_id}.token");
-        let mut file = directory.open_file(&name).ok()?;
-        let mut token = String::new();
-        std::io::Read::read_to_string(&mut file, &mut token).ok()?;
-        drop(file);
-        let _removed = directory.remove_file(&name, private_fs::Durability::None);
-        let token = token.trim().to_owned();
-        (!token.is_empty()).then_some(token)
-    }
 }
 
-/// Whether one application has run out of time.
-fn expired(record: &PairingRecord, now: Timestamp) -> bool {
-    record
-        .expires_at
-        .parse::<Timestamp>()
-        .is_ok_and(|expires_at| expires_at <= now)
-}
-
-/// The SHA-256 of a token or claim secret, as lowercase hex.
+/// The SHA-256 of a token or invite code, as lowercase hex.
 fn token_hash(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
@@ -560,6 +470,7 @@ fn plus_seconds(from: Timestamp, seconds: i64) -> Timestamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
 
     async fn store(state_dir: &std::path::Path) -> AuthStore {
         AuthStore::new(
@@ -568,79 +479,106 @@ mod tests {
         )
     }
 
-    fn application(client_id: &str, nonce: &str) -> CreatePairingRequest {
-        CreatePairingRequest {
+    fn invite(roles: Vec<ClientRole>) -> CreatePairingRequest {
+        CreatePairingRequest { roles, label: None }
+    }
+
+    fn redeem(code: &str, client_id: &str) -> RedeemPairingRequest {
+        RedeemPairingRequest {
+            code: code.to_owned(),
             client_id: ClientId::from(client_id),
             label: format!("{client_id} device"),
-            roles: vec![ClientRole::Presence],
-            client_nonce: nonce.to_owned(),
         }
     }
 
     #[tokio::test]
-    async fn the_code_the_person_reads_is_the_one_the_device_derives() -> ApiResult<()> {
+    async fn an_invite_code_redeems_exactly_once() -> ApiResult<()> {
         let runtime = tempfile::tempdir().expect("a runtime folder");
         let auth = store(runtime.path()).await;
-        let created = auth
-            .create_pairing(&application("phone", "client-nonce-1"))
-            .await?;
-        let code = auth.pairing_code(&created.pairing_id).await?;
-        assert_eq!(code.len(), 6);
-        assert!(code.chars().all(|c| c.is_ascii_digit()));
-        assert_eq!(
-            code,
-            derive_pairing_sas(
-                &created.pairing_id,
-                &created.server_nonce,
-                "client-nonce-1",
-                None
-            ),
-            "the pairing id and the two nonces, in that order, are what both sides derive from"
-        );
-        assert_ne!(
-            code,
-            derive_pairing_sas(
-                &created.pairing_id,
-                "client-nonce-1",
-                &created.server_nonce,
-                None
-            ),
-            "the two nonces are not interchangeable"
+        let created = auth.create_pairing(&invite(vec![ClientRole::Presence]))?;
+        let issued = auth.redeem_pairing(&redeem(&created.code, "phone")).await?;
+        assert_eq!(issued.client_id.as_str(), "phone");
+        assert_eq!(issued.roles, vec![ClientRole::Presence]);
+        let principal = auth
+            .authenticate_bearer(&issued.token)
+            .await
+            .expect("the redeemed token authenticates");
+        assert_eq!(principal.client_id.as_str(), "phone");
+
+        let second = auth.redeem_pairing(&redeem(&created.code, "phone")).await;
+        assert!(
+            matches!(second, Err(ref error) if error.status == StatusCode::UNAUTHORIZED),
+            "a redeemed code is never accepted twice: {second:?}"
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn an_expired_application_hands_out_nothing() -> ApiResult<()> {
+    async fn an_expired_invite_cannot_be_redeemed() -> ApiResult<()> {
         let runtime = tempfile::tempdir().expect("a runtime folder");
         let auth = store(runtime.path()).await;
-        let created = auth
-            .create_pairing(&application("phone", "client-nonce-2"))
-            .await?;
-        let (mut record, revision) = auth.pairing(&created.pairing_id).await?;
-        record.expires_at = plus_seconds(Timestamp::now(), -1).to_string();
-        auth.store
-            .put_record(
-                KIND_PAIRINGS,
-                &created.pairing_id,
-                revision,
-                &record,
-                &now(),
-            )
-            .await?;
-
+        let created = auth.create_pairing(&invite(vec![ClientRole::Presence]))?;
+        {
+            let mut invites = auth.invites.write();
+            let waiting = invites
+                .get_mut(&created.pairing_id)
+                .expect("the invite waits");
+            waiting.expires_at = plus_seconds(Timestamp::now(), -1);
+        }
+        let redeemed = auth.redeem_pairing(&redeem(&created.code, "phone")).await;
         assert!(
-            auth.approve_pairing(&created.pairing_id).await.is_err(),
-            "an application past its time is never approved"
+            matches!(redeemed, Err(ref error) if error.status == StatusCode::UNAUTHORIZED),
+            "an expired invite hands out nothing: {redeemed:?}"
         );
-        let polled = auth
-            .poll_pairing(&created.pairing_id, &created.secret)
-            .await?;
-        assert_eq!(polled.status, PairingStatus::Expired);
-        assert!(polled.token.is_none());
         assert!(
-            auth.take_token(&created.pairing_id).is_none(),
-            "an expired application leaves no token file behind"
+            auth.list_pairings().is_empty(),
+            "the expired invite is pruned from the list"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_invite_cannot_be_redeemed() -> ApiResult<()> {
+        let runtime = tempfile::tempdir().expect("a runtime folder");
+        let auth = store(runtime.path()).await;
+        let created = auth.create_pairing(&invite(vec![ClientRole::Presence]))?;
+        auth.cancel_pairing(&created.pairing_id);
+        assert!(
+            auth.list_pairings().is_empty(),
+            "a cancelled invite is not listed"
+        );
+        let redeemed = auth.redeem_pairing(&redeem(&created.code, "phone")).await;
+        assert!(
+            matches!(redeemed, Err(ref error) if error.status == StatusCode::UNAUTHORIZED),
+            "a cancelled invite hands out nothing: {redeemed:?}"
+        );
+        // Cancelling an unknown id is a no-op.
+        auth.cancel_pairing("pair_gone");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_local_client_id_is_never_issued() -> ApiResult<()> {
+        let runtime = tempfile::tempdir().expect("a runtime folder");
+        let auth = store(runtime.path()).await;
+        let created = auth.create_pairing(&invite(vec![ClientRole::Presence]))?;
+        let redeemed = auth
+            .redeem_pairing(&redeem(&created.code, crate::server::LOCAL_CLIENT_ID))
+            .await;
+        assert!(
+            matches!(redeemed, Err(ref error) if error.status == StatusCode::FORBIDDEN),
+            "the local client id is reserved: {redeemed:?}"
+        );
+        let issued = auth
+            .issue_client(
+                &ClientId::from(crate::server::LOCAL_CLIENT_ID),
+                "Impostor",
+                &[ClientRole::Presence],
+            )
+            .await;
+        assert!(
+            matches!(issued, Err(ref error) if error.status == StatusCode::FORBIDDEN),
+            "direct issuance refuses the local client id too: {issued:?}"
         );
         Ok(())
     }

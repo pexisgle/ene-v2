@@ -4,59 +4,88 @@
 //! The pipeline runs in three layers:
 //!
 //! 1. [`guard`] runs first on every request: it enforces the `Host` / `Origin`
-//!    rules of [`super::guard`], answers `OPTIONS` preflights with strict CORS
-//!    headers, and echoes `Access-Control-Allow-Origin` for listed origins
-//!    only — never `*`.
-//! 2. [`require_any_role`] / [`require_presence`] then authenticate the
+//!    rules of [`super::guard`] — a DNS-rebinding guard that refuses unknown
+//!    hosts, `0.0.0.0`, repeated or unlisted origins, on every method.
+//! 2. [`cors_layer`] answers `OPTIONS` preflights and echoes
+//!    `Access-Control-Allow-Origin` for the listed origins only — never `*`.
+//! 3. [`require_any_role`] / [`require_presence`] then authenticate the
 //!    `Authorization: Bearer` token against [`super::AuthStore`] and translate
 //!    a missing, unknown or under-roled token into the typed `ErrorResponse`
-//!    the clients already parse.
-//! 3. An accepted request carries its [`super::AuthPrincipal`] as an Axum
-//!    `Extension`, which the handlers extract.
+//!    the clients already parse. An accepted request carries its
+//!    [`super::AuthPrincipal`] as an Axum `Extension`, which the handlers
+//!    extract.
 //!
-//! [`bearer_token`] and [`pairing_secret`] read the two credential headers for
-//! the places that authenticate outside this pipeline: the Control WS upgrade
-//! and the pairing poll.
+//! [`trace_layer`] wraps the whole router in request spans that log only the
+//! method, URI, version, status and latency — never header values.
+//!
+//! [`bearer_token`] reads the credential header for the place that
+//! authenticates outside this pipeline: the Control WS upgrade.
 
 use super::super::error::{ApiError, ApiResult};
 use super::super::state::HostState;
+use super::AuthPrincipal;
 use super::guard::HostGuard;
-use super::{AuthPrincipal, PAIRING_SECRET_HEADER};
 use axum::{
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use headers::{Authorization, HeaderMapExt, authorization::Bearer};
 use std::sync::Arc;
+use std::time::Duration;
+use tower_http::classify::{ServerErrorsAsFailures, SharedClassifier};
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::trace::TraceLayer;
 
-/// Enforces the `Host` and `Origin` rules and answers `OPTIONS` preflights with
-/// strict CORS headers. Nothing else runs before this.
-///
-/// The `Host` check runs before the `OPTIONS` shortcut, so a preflight is
-/// judged exactly as the call it stands in for.
-pub async fn guard(State(state): State<Arc<HostState>>, request: Request, next: Next) -> Response {
-    let guard = &state.guard;
-    let origin = match judged(guard, &request) {
-        Ok(origin) => origin,
-        Err(refusal) => return refusal.into_response(),
-    };
-    if request.method() == Method::OPTIONS {
-        return match guard.cors_origin(origin.as_deref()) {
-            Some(origin) => preflight(origin),
-            None => ApiError::forbidden("that origin may not call this host").into_response(),
-        };
-    }
-    let response = next.run(request).await;
-    if !response.status().is_success() {
-        tracing::debug!(status = response.status().as_u16(), "a request was refused");
-    }
-    with_cors(response, guard.cors_origin(origin.as_deref()))
+/// The strict CORS answers of `docs/api.md` 2-2, delegated to
+/// `tower_http::cors::CorsLayer`: preflights are answered here, and only an
+/// origin the person listed is ever echoed, so `*` can never appear.
+pub fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
+    let origins = allowed_origins
+        .iter()
+        .filter_map(|origin| HeaderValue::from_str(origin).ok())
+        // A wildcard would both panic `AllowOrigin::list` and defeat the
+        // allowlist, so it is skipped like any other unusable entry.
+        .filter(|value| value.as_bytes() != b"*")
+        .collect::<Vec<_>>();
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_credentials(true)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .max_age(Duration::from_secs(600))
 }
 
-/// The `Origin` a request names, once the `Host` and `Origin` rules allow it:
-/// one `Origin` at most, naming this host, and from a loopback or listed origin.
-fn judged(guard: &HostGuard, request: &Request) -> ApiResult<Option<String>> {
+/// The request tracing of the whole `/v1/*` surface, delegated to
+/// `tower_http::trace::TraceLayer`. The default spans and callbacks of
+/// `TraceLayer::new_for_http()` carry only the method, URI, version, response
+/// status and latency — never header values, so an `Authorization`
+/// credential cannot reach the log through it.
+pub fn trace_layer() -> TraceLayer<SharedClassifier<ServerErrorsAsFailures>> {
+    TraceLayer::new_for_http()
+}
+
+/// Enforces the `Host` and `Origin` rules: a DNS-rebinding guard that runs
+/// before anything else, on every method. CORS answers themselves are
+/// [`cors_layer`]'s job.
+pub async fn guard(State(state): State<Arc<HostState>>, request: Request, next: Next) -> Response {
+    if let Err(refusal) = judged(&state.guard, &request) {
+        return refusal.into_response();
+    }
+    next.run(request).await
+}
+
+/// The rules one request must satisfy: one `Origin` at most, a `Host` that
+/// names this machine, and an origin that is loopback or listed — on every
+/// method, so an unlisted origin is refused even on an `OPTIONS` preflight.
+fn judged(guard: &HostGuard, request: &Request) -> ApiResult<()> {
     let origin = origin_of(request.headers())?;
     let Some(authority) = authority_of(request) else {
         return Err(ApiError::forbidden("the request named no host"));
@@ -64,15 +93,14 @@ fn judged(guard: &HostGuard, request: &Request) -> ApiResult<Option<String>> {
     if !guard.accepts_host(&authority) {
         return Err(ApiError::forbidden(format!("{authority} is not this host")));
     }
-    if request.method() != Method::OPTIONS
-        && let Some(origin) = &origin
+    if let Some(origin) = &origin
         && !guard.accepts_origin(origin)
     {
         return Err(ApiError::forbidden(format!(
             "{origin} may not call this host"
         )));
     }
-    Ok(origin)
+    Ok(())
 }
 
 /// The one `Origin` a request names, or `None` when it names none.
@@ -106,71 +134,24 @@ fn authority_of(request: &Request) -> Option<String> {
         .or_else(|| request.uri().authority().map(ToString::to_string))
 }
 
-/// The answer to a CORS preflight from an allowed origin: the headers a real
-/// answer carries, plus the methods and headers this host serves.
-fn preflight(origin: &str) -> Response {
-    let Ok(origin) = HeaderValue::from_str(origin) else {
-        return ApiError::forbidden("that origin may not call this host").into_response();
-    };
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    let headers = response.headers_mut();
-    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
-        HeaderValue::from_static("true"),
-    );
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
-    );
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("authorization, content-type, x-pairing-secret"),
-    );
-    headers.insert(
-        header::ACCESS_CONTROL_MAX_AGE,
-        HeaderValue::from_static("600"),
-    );
-    headers.insert(header::VARY, HeaderValue::from_static("origin"));
-    response
-}
-
-/// Adds the CORS headers a browser may read, for an origin the person listed.
-/// Only such an origin is echoed, so `*` can never appear.
-fn with_cors(mut response: Response, origin: Option<&str>) -> Response {
-    let Some(origin) = origin else {
-        return response;
-    };
-    let Ok(value) = HeaderValue::from_str(origin) else {
-        return response;
-    };
-    let headers = response.headers_mut();
-    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
-        HeaderValue::from_static("true"),
-    );
-    headers.insert(header::VARY, HeaderValue::from_static("origin"));
-    response
-}
-
-/// The one value of a header, when it is present exactly once.
-fn single_header(headers: &HeaderMap, name: &str) -> Option<String> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?;
-    if values.next().is_some() {
+/// The bearer token a request carries, if any.
+///
+/// Exactly one `Authorization` header is trusted: a repeated header is
+/// refused rather than collapsed, so a caller cannot choose which credential
+/// is read. The value must decode as a `Bearer` credential with a non-empty
+/// token; anything else — a missing header, another scheme, a malformed
+/// value — reads as no token.
+pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
         return None;
     }
-    value.to_str().ok().map(str::to_owned)
-}
-
-/// The bearer token a request carries, if any.
-pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
-    let value = single_header(headers, header::AUTHORIZATION.as_str())?;
-    value
-        .strip_prefix("Bearer ")
-        .or_else(|| value.strip_prefix("bearer "))
-        .map(str::to_owned)
+    let auth = headers.typed_get::<Authorization<Bearer>>()?;
+    let token = auth.token();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_owned())
+    }
 }
 
 /// The device a request carries, from its bearer token.
@@ -229,12 +210,6 @@ pub async fn require_any_role(
     }
 }
 
-/// The pairing secret a poll carries.
-pub fn pairing_secret(headers: &HeaderMap) -> ApiResult<String> {
-    single_header(headers, PAIRING_SECRET_HEADER)
-        .ok_or_else(|| ApiError::unauthorized("the pairing claim secret is required"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +228,25 @@ mod tests {
             HeaderValue::from_static("Bearer other"),
         );
         assert_eq!(bearer_token(&headers), None, "a repeated header is refused");
+    }
+
+    #[test]
+    fn malformed_or_non_bearer_authorization_headers_are_refused() {
+        let mut headers = HeaderMap::new();
+        for value in [
+            "Bearer",
+            "Bearer ",
+            "bearer",
+            "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==",
+            "Token abc",
+            "Bearer\tabc",
+        ] {
+            headers.insert(header::AUTHORIZATION, HeaderValue::from_static(value));
+            assert_eq!(
+                bearer_token(&headers),
+                None,
+                "`{value}` is not a bearer credential"
+            );
+        }
     }
 }

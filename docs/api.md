@@ -26,10 +26,10 @@
 ### 2-1. 端末単位のトークン発行（ペアリング）と `client_id` 束縛
 - ペアリングは物理端末（Client）ごとに初回 1 回のみ行います。1 台の端末が `Presence` と複数のローカル `Node` 機能（ワークスペース操作や、子プロセスとして起動する画面操作ヘルパー等）を束ねて管理し、機能を増減したときは同じ接続上の `client.update` で動的に申告します。
 - ローカル自動起動デスクトップ：`ene-desktop` が自動起動したローカルホストは所有者限定の保護ディレクトリへ、`presence` と `node` の両方を持つ端末トークンを自動発行します。
-- 追加端末・単体 Node 機器のペアリング：スマホ・Web・別 PC・単体 Node 機器（ラズパイ等）は、次の手順で `client_id` に束縛された固有の Bearer トークンを受け取ります。
-  1. 端末が `POST /v1/pairings` で `client_id`・表示名・希望するロール・`client_nonce` を送り、`pairing_id`・`server_nonce`・受け取り用の秘密値を得ます（**中間者攻撃によるコード中継を防ぐため、サーバーから照合コード文字列そのものは返しません**）。申請は 10 分で失効し、同時に待てる件数と頻度を制限します。
-  2. 端末とホストの双方が、それぞれローカルで照合コード（6 桁の SAS）を導出して画面に出します（LAN 直結 TLS 時は自分が観測した TLS サーバー証明書 DER または RFC 9266 TLS 1.3 Exporter を材料に含めるため、途中で証明書が差し替えられていれば両画面のコードが必ず不一致になります）。利用者が既存の `presence` 端末で照合コードと希望ロールを確かめ、承認します。`presence` がまだ 1 台もないヘッドレス環境では、ホストのコマンドラインから承認します。
-  3. 端末が受け取り用の秘密値を付けて `GET /v1/pairings/{id}` を呼び、承認後に 1 回だけトークンを受け取ります。
+- 追加端末・単体 Node 機器のペアリング：スマホ・Web・別 PC・単体 Node 機器（ラズパイ等）は、ホスト側が発行する短命のワンタイム招待コードを使って `client_id` に束縛された固有の Bearer トークンを受け取ります。
+  1. 既存の `presence` 端末が `POST /v1/pairings` で許可するロール（および任意の表示名）を指定し、`pairing_id` とワンタイム招待コード（`code`）を発行します。招待コードの平文はこの応答で 1 回だけ返し、ホストはメモリ上に SHA-256 ハッシュのみ保持します（10 分で失効、同時待機上限 16 件、再起動で破棄）。有効な招待の一覧（`GET /v1/pairings`、コード本体は含めない）や取消（`DELETE /v1/pairings/{id}`）も `presence` から行えます。
+  2. 新しい端末が `POST /v1/pairings/redeem` に招待コード・自分の `client_id`・表示名を送ると、ホストは定数時間比較でコードを照合して即座に消費し、`client_id` と許可ロールに束縛された Bearer トークンを返します（1 回限り、再利用不可。ホスト自身の `local-desktop` ID は拒否）。
+  3. `presence` がまだ 1 台もないヘッドレス環境では、ホスト CLI の `ene-host clients issue <client_id> [--role presence|node] [--label ...]` から直接トークンを発行します。
 - `client_id` 乗っ取り防止：トークンは `client_id` と許可されたロールにサーバー側で紐づきます。他端末のトークンで別 `client_id` を名乗る接続は `4003 Forbidden` で拒否し、同一 `client_id` の正規トークンによる再接続のみ古いセッションを置き換えます。置き換えられた古いセッションは Host が閉じます。接続の登録は `session_id` で見分け、古いセッションの後始末が新しい接続や居場所を消すことはありません。
 - ロールは 2 つ（＋ローカル実行保護）：認証とアクセス到達制御は Tailscale Serve や Cloudflare Tunnel + Access 等の外部境界およびペアリングに委ね、通常の運用では `presence` と `node` の 2 ロールとします。1 台が両方を持つこともでき、許可のない呼び出しは `403 Forbidden` で断ります。ただし、**ホスト上で任意の子プロセスを実行しうる操作（ローカル `stdio` コマンドを含む `POST /v1/plugins/install`、ホスト上の任意ローカルファイルパスを指定した `.gguf` 登録、および承認プラグイン `ene.approval` の無効化）は、ローカル自動起動デスクトップ／ループバック管理認可（またはホスト CLI）に限定**し、リモートのモバイル／Web ブラウザの `presence` トークン単体からホスト上の任意コード実行（RCE）へ昇格できない境界を保ちます。
 
@@ -41,12 +41,12 @@
 - 紛失と失効・一時無効化：端末を失くしたときは別の `presence` かホストのコマンドラインからトークンを失効させます。ペアリング承認済みの `node` 端末は二重の許可手続きなしで即利用可能とし、一時的にツール公開を止めたいときだけ `PUT /v1/nodes/{client_id}`（`enabled: false`）で切り替えられます。
 
 ### 2-2. トランスポート別の認証と CORS / Origin 保護
-- HTTP API：すべての `/v1/*` リクエスト（ペアリングの申請・受け取りと `GET /v1/health` を除く）で `Authorization: Bearer <token>` を必須とします。
+- HTTP API：すべての `/v1/*` リクエスト（招待コードの交換 `POST /v1/pairings/redeem` と `GET /v1/health` を除く）で `Authorization: Bearer <token>` を必須とします。
 - WebSocket（Control WS / Voice WS）の初回 `hello` フレーム認証：WS アップグレード後、クライアントは 3 秒以内に最初のメッセージとして `hello`（`auth.token` を含む）を送信します。期限超過・トークン不一致・未認証接続数の上限超過は即座にクローズ（WS ステータス `4001 Unauthorized` / `4003 Forbidden` / `4008 Timeout`）します。トークンは URL クエリに含めません。なおネイティブクライアントでは HTTP アップグレード時に `Authorization: Bearer <token>` ヘッダーを付与することも許可します（その場合 `hello.auth` は省略可）。
 - CORS / `Host` / `Origin` 保護：ループバック以外の待ち受け時も Bearer 認証に加え、`Host` ヘッダー（または `ENE_ALLOWED_HOSTS`）と `Origin` 検証を維持します。ブラウザクライアント向けには `tower-http` の CORS レイヤーを用い、同一オリジン配信または `ENE_ALLOWED_ORIGINS` に明示許可されたオリジンに対してのみ厳格な CORS ヘッダー（`Access-Control-Allow-Origin`、プリフライト `OPTIONS`、`Authorization` / `Content-Type` 許可、`Access-Control-Allow-Origin: *` 禁止）を返します。遠隔接続は Tailscale Serve や Cloudflare Tunnel + Access 等の外部認証付き HTTPS / WSS 経路を前提とします。
 - 同じ LAN からの直結（既定はオフ）：ラズパイなどの機器が Tailscale なしで直接つながれるよう、利用者がオンにしたときだけ LAN へ待ち受けます。
   - 通信は `rcgen` + `tokio-rustls` による TLS で必ず暗号化します。ホストは最初にオンにしたとき自己署名の証明書を作り、端末はペアリングのときにその指紋（SHA-256）を覚えます。次からは指紋が同じ相手にだけつながり、違えば接続をやめて、ペアリングのやり直しを案内します。
-  - 照合コード（SAS）はサーバーから通信で受け取らず、端末とホストの双方が `SHA-256(pairing_id || server_nonce || client_nonce || 観測したTLSサーバー証明書DER)`（または RFC 9266 TLS 1.3 Exporter）から独立に計算して表示します。途中で別の証明書に差し替えられていれば、両方の画面のコードが必ず不一致になります。
+  - ペアリング時は招待コードとあわせてサーバー証明書の指紋（SHA-256）を端末側で確認・固定（TOFU / ピン留め）します。途中で別の証明書に差し替えられていれば接続を拒否します。
   - ブラウザーは自己署名の証明書に警告を出すので、この経路では使えません。Tailscale Serve などを使います。
 
 ---
@@ -417,7 +417,7 @@ Presence のスピーカーは `(utterance_id, segment_id, caption, expressions,
 | --- | --- | --- |
 | 基本・疎通 | `GET /v1/health` | ホスト稼働状態・対応するプロトコルの版の確認 |
 | 画面の配信 | `GET /` | 公式の Web 版を同一オリジンで配信するために空けておく。Web 版ができるまでは `404` |
-| ペアリング・端末 | `POST /v1/pairings` / `GET /v1/pairings` / `GET /v1/pairings/{id}` / `POST /v1/pairings/{id}/approve` / `DELETE /v1/pairings/{id}` | 新規端末・Node のペアリング申請、有効な申請一覧（照合コードはローカル導出）、トークンの受け取り（1 回だけ）、`presence` による承認、取消 |
+| ペアリング・端末 | `POST /v1/pairings` / `GET /v1/pairings` / `DELETE /v1/pairings/{id}` / `POST /v1/pairings/redeem` | `presence` による短命ワンタイム招待コードの発行・一覧（コード非表示）・取消、および新規端末・Node による招待コードとトークンの 1 回限り交換 |
 | | `GET /v1/clients` / `DELETE /v1/clients/{client_id}` | ペアリング済み端末の一覧・トークン失効 |
 | | `GET /v1/nodes` / `PUT /v1/nodes/{client_id}` | ペアリング済み Node 端末の一覧・有効/一時無効の切替（ペアリング承認時は既定で有効） |
 | 短命 Blob | `POST /v1/blobs` / `GET /v1/blobs/{id}` | 画面キャプチャや画像添付の一時アップロード・取得（未参照 Blob は短時間 TTL、未圧縮の対話ターンおよび進行中 `WorkSession` が参照中の分は KV キャッシュと推論署名を壊さないよう次の `on_compact` および総容量上限まで保持。会話ログ自体には永続化しない） |

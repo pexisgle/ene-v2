@@ -19,7 +19,9 @@ use axum::{
 };
 use ene_domain::id::BlobId;
 use ene_protocol::http::BlobUploadResponse;
+use headers::{CacheControl, ContentType, HeaderMapExt};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// `POST /v1/blobs`: upload a short-lived binary and answer its id.
 pub async fn upload_blob(
@@ -29,10 +31,8 @@ pub async fn upload_blob(
     body: Bytes,
 ) -> ApiResult<Json<BlobUploadResponse>> {
     let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or(OCTET_STREAM)
-        .to_owned();
+        .typed_get::<ContentType>()
+        .map_or_else(|| OCTET_STREAM.to_owned(), |ct| ct.to_string());
     let uploaded = state
         .blobs
         .put(&body, &content_type, &principal.client_id)?;
@@ -51,7 +51,7 @@ pub async fn download_blob(
     if let Ok(value) = HeaderValue::from_str(&content_type) {
         headers.insert(header::CONTENT_TYPE, value);
     }
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.typed_insert(CacheControl::new().with_no_store());
     Ok(response)
 }
 
@@ -77,9 +77,13 @@ pub async fn get_avatar(
         header::CONTENT_TYPE,
         HeaderValue::from_static("model/gltf-binary"),
     );
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    // Content-addressed, so a year of public caching is safe; `immutable`
+    // keeps browsers from revalidating a model they already hold.
+    headers.typed_insert(
+        CacheControl::new()
+            .with_public()
+            .with_max_age(Duration::from_secs(31_536_000))
+            .with_immutable(),
     );
     Ok(response)
 }

@@ -15,10 +15,10 @@ use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use ene_client_sdk::control::{ControlConfig, ControlSession};
-use ene_client_sdk::http::{HostHttpClient, SdkError, derive_pairing_sas};
+use ene_client_sdk::http::{HostHttpClient, SdkError};
 use ene_domain::id::ClientId;
 use ene_domain::types::{ClientRole, ErrorReason};
 use ene_protocol::control::{
@@ -26,7 +26,10 @@ use ene_protocol::control::{
     WelcomePayload,
 };
 use ene_protocol::envelope::{PROTOCOL_VERSION, RawEnvelope};
-use ene_protocol::http::{CreatePairingRequest, CreatePairingResponse, ErrorResponse};
+use ene_protocol::http::{
+    CreatePairingRequest, CreatePairingResponse, ErrorResponse, RedeemPairingRequest,
+    RedeemPairingResponse,
+};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use url::Url;
@@ -88,14 +91,14 @@ async fn record_auth(State(seen): State<SeenAuth>, headers: HeaderMap) -> Respon
 async fn http_sends_the_bearer_token_and_none_when_it_is_missing() {
     let seen: SeenAuth = Arc::new(Mutex::new(Vec::new()));
     let router = Router::new()
-        .route("/v1/pairings/{id}/approve", post(record_auth))
+        .route("/v1/pairings/{id}", delete(record_auth))
         .with_state(seen.clone());
     let host = TestHost::spawn(router).await;
 
     let with_token = HostHttpClient::new(host.base_url.clone(), Some(TOKEN.to_owned()));
-    with_token.approve_pairing("pair_1").await.expect("token");
+    with_token.cancel_pairing("pair_1").await.expect("token");
     let anonymous = HostHttpClient::new(host.base_url.clone(), None);
-    anonymous.approve_pairing("pair_1").await.expect("none");
+    anonymous.cancel_pairing("pair_1").await.expect("none");
 
     let seen = seen.lock().expect("auth lock");
     assert_eq!(seen.as_slice(), [Some(format!("Bearer {TOKEN}")), None]);
@@ -141,55 +144,51 @@ async fn http_decodes_typed_errors_and_still_errors_on_untyped_bodies() {
     }
 }
 
-/// The SAS the fake host derived from the same material, for comparison.
-type HostSas = Arc<Mutex<Option<String>>>;
-
-async fn pairing_handler(
-    State(host_sas): State<HostSas>,
-    Json(request): Json<CreatePairingRequest>,
-) -> Response {
+async fn pairing_handler(Json(request): Json<CreatePairingRequest>) -> Response {
     let response = CreatePairingResponse {
         pairing_id: "pair_1".to_owned(),
-        server_nonce: "server-nonce-1".to_owned(),
-        secret: "claim-secret".to_owned(),
+        code: "123456".to_owned(),
+        roles: request.roles.clone(),
         expires_at: "2026-01-01T00:10:00Z".to_owned(),
     };
-    let id = &response.pairing_id;
-    let nonce = &response.server_nonce;
-    let sas = derive_pairing_sas(id, nonce, &request.client_nonce, None);
-    *host_sas.lock().expect("sas lock") = Some(sas);
+    Json(response).into_response()
+}
+
+async fn redeem_handler(Json(request): Json<RedeemPairingRequest>) -> Response {
+    let response = RedeemPairingResponse {
+        client_id: request.client_id.clone(),
+        roles: vec![ClientRole::Presence],
+        token: TOKEN.to_owned(),
+    };
     Json(response).into_response()
 }
 
 #[tokio::test]
-async fn pairing_derives_the_same_code_on_both_sides() {
-    let host_sas: HostSas = Arc::new(Mutex::new(None));
+async fn pairing_issues_a_one_time_code_and_redeems_it_for_a_token() {
     let router = Router::new()
         .route("/v1/pairings", post(pairing_handler))
-        .with_state(host_sas.clone());
+        .route("/v1/pairings/redeem", post(redeem_handler));
     let host = TestHost::spawn(router).await;
-    // The pairing endpoint ignores the Bearer token.
     let client = HostHttpClient::new(host.base_url.clone(), None);
 
     let request = CreatePairingRequest {
-        client_id: ClientId::from("desk-01"),
-        label: "Test PC".to_owned(),
         roles: vec![ClientRole::Presence],
-        client_nonce: "client-nonce-1".to_owned(),
+        label: Some("Test PC".to_owned()),
     };
     let response = client.create_pairing(&request).await.expect("pairing");
+    assert_eq!(response.pairing_id, "pair_1");
+    assert_eq!(response.code, "123456");
+    assert_eq!(response.roles, vec![ClientRole::Presence]);
 
-    // The code never crosses the wire; both sides derive it from the nonces.
-    let wire = serde_json::to_value(&response).expect("json");
-    assert!(wire.get("code").is_none());
-    let id = &response.pairing_id;
-    let nonce = &response.server_nonce;
-    let client_sas = derive_pairing_sas(id, nonce, "client-nonce-1", None);
-    let derived = host_sas.lock().expect("sas lock").clone();
-    let host_code = derived.expect("the host derived its code");
-    assert_eq!(client_sas, host_code);
-    assert_eq!(client_sas.len(), 6);
-    assert!(client_sas.chars().all(|c| c.is_ascii_digit()));
+    let redeem = RedeemPairingRequest {
+        code: response.code.clone(),
+        client_id: ClientId::from("desk-01"),
+        label: "Test PC".to_owned(),
+    };
+    let redeemed = client.redeem_pairing(&redeem).await.expect("redeem");
+    assert_eq!(redeemed.client_id, ClientId::from("desk-01"));
+    assert_eq!(redeemed.roles, vec![ClientRole::Presence]);
+    assert_eq!(redeemed.token, TOKEN);
 }
 
 // --- Control WS ------------------------------------------------------------

@@ -1,13 +1,15 @@
 //! The `/v1/*` HTTP surface: one thin Axum router over the kernel, the token
 //! store and the blob stores, per `docs/api.md` section 5.
 //!
-//! Every route is either public (`/v1/health`, the pairing reads and writes of a
-//! device that has no token yet), open to both roles (the short-lived blobs) or
-//! `presence` only. The middlewares keep those tables in one place:
-//! [`guard`] enforces the `Host` / `Origin` and strict CORS rules before
-//! anything else runs, and [`require_presence`] / [`require_any_role`]
-//! translate a missing or insufficient token into the typed `ErrorResponse`
-//! the clients already parse.
+//! Every route is either public (`/v1/health`, the invite redemption of a
+//! device that has no token yet), open to both roles (the short-lived blobs)
+//! or `presence` only. The middlewares keep those tables in one place:
+//! [`guard`] enforces the `Host` / `Origin` rules before anything else runs,
+//! [`cors_layer`] answers preflights and echoes listed origins only,
+//! [`trace_layer`] wraps everything in method/URI-only request spans, and
+//! [`require_presence`] / [`require_any_role`] translate a missing or
+//! insufficient token into the typed `ErrorResponse` the clients already
+//! parse.
 
 pub mod chat;
 pub mod clients;
@@ -19,7 +21,7 @@ pub mod providers;
 pub mod resources;
 pub mod settings;
 
-use super::auth::middleware::{guard, require_any_role, require_presence};
+use super::auth::middleware::{cors_layer, guard, require_any_role, require_presence, trace_layer};
 use super::state::HostState;
 use axum::{
     Json, Router,
@@ -62,8 +64,9 @@ impl SharedMessagesQuery {
 pub fn router(state: Arc<HostState>) -> Router {
     let open = Router::new()
         .route("/v1/health", get(health))
-        .route("/v1/pairings", post(pairings::create_pairing))
-        .route("/v1/pairings/{pairing_id}", get(pairings::poll_pairing))
+        // Redemption is open: the device has no token yet and proves itself
+        // with the one-time invite code.
+        .route("/v1/pairings/redeem", post(pairings::redeem_pairing))
         // The socket authenticates itself: its upgrade header or its `hello`
         // carries the token, so it is not behind a role middleware.
         .route("/v1/ws/control", get(super::ws::control));
@@ -92,21 +95,22 @@ pub fn router(state: Arc<HostState>) -> Router {
         .merge(both_roles)
         .merge(presence)
         .fallback(not_found)
+        .layer(cors_layer(state.guard.allowed_origins()))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
+        .layer(trace_layer())
         .with_state(state)
 }
 
 /// Every route only a paired `presence` device may reach.
 fn presence_routes() -> Router<Arc<HostState>> {
     Router::new()
-        .route("/v1/pairings", get(pairings::list_pairings))
+        .route(
+            "/v1/pairings",
+            get(pairings::list_pairings).post(pairings::create_pairing),
+        )
         .route(
             "/v1/pairings/{pairing_id}",
             delete(pairings::cancel_pairing),
-        )
-        .route(
-            "/v1/pairings/{pairing_id}/approve",
-            post(pairings::approve_pairing),
         )
         .route("/v1/clients", get(clients::list_clients))
         .route("/v1/clients/{client_id}", delete(clients::revoke_client))

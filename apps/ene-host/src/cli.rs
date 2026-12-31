@@ -8,6 +8,7 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ene_domain::id::ClientId;
+use ene_domain::types::ClientRole;
 use ene_host::AuthStore;
 use ene_host::config::{CliOverrides, ServerOverrides};
 use ene_host::paths::HostDirs;
@@ -30,7 +31,7 @@ pub(crate) struct HostArgs {
     /// Server-level CLI overrides merged into `AppConfig.server`.
     #[command(flatten)]
     pub(crate) server: ServerArgs,
-    /// Manage pairings, devices or history without a running presence.
+    /// Manage devices or history without a running presence.
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
 }
@@ -97,9 +98,6 @@ pub(crate) enum CliCredentialsMode {
 /// The headless management commands.
 #[derive(Clone, Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Pairing applications.
-    #[command(subcommand)]
-    Pairings(PairingAction),
     /// Paired devices.
     #[command(subcommand)]
     Clients(ClientAction),
@@ -115,48 +113,27 @@ impl Command {
         let store = CoreStore::open(&dirs.state).await?;
         let auth = AuthStore::new(store.clone(), dirs);
         match self {
-            Self::Pairings(action) => action.run(&auth).await,
             Self::Clients(action) => action.run(&auth).await,
             Self::History(action) => action.run(&store).await,
         }
     }
 }
 
-/// What to do with a pairing application.
-#[derive(Clone, Debug, Subcommand)]
-pub(crate) enum PairingAction {
-    /// Show every waiting and approved application.
-    List,
-    /// Approve one by id, as the person would on a presence.
-    Approve {
-        /// The `pairing_id` the device was given.
-        id: String,
-    },
+/// A device role as the CLI names it (CLI `ValueEnum` matching `ClientRole`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliClientRole {
+    /// The companion conversation surface.
+    Presence,
+    /// A node that takes tool calls.
+    Node,
 }
 
-impl PairingAction {
-    /// Lists or approves pairing applications.
-    async fn run(&self, auth: &AuthStore) -> anyhow::Result<()> {
-        match self {
-            Self::List => {
-                for (pairing_id, record) in auth.pairings().await? {
-                    println!(
-                        "{pairing_id}\tcode {}\t{:?}\t{}\t{}\texpires {}",
-                        record.sas_code(&pairing_id),
-                        record.status,
-                        record.client_id,
-                        record.label,
-                        record.expires_at
-                    );
-                }
-            }
-            Self::Approve { id } => {
-                let code = auth.pairing_code(id).await?;
-                auth.approve_pairing(id).await?;
-                println!("approved {id}; the code the device shows is {code}");
-            }
+impl From<CliClientRole> for ClientRole {
+    fn from(role: CliClientRole) -> Self {
+        match role {
+            CliClientRole::Presence => ClientRole::Presence,
+            CliClientRole::Node => ClientRole::Node,
         }
-        Ok(())
     }
 }
 
@@ -165,6 +142,18 @@ impl PairingAction {
 pub(crate) enum ClientAction {
     /// Show every paired device.
     List,
+    /// Issue a device token directly, without an invite code: the operator
+    /// running this command is the authorization.
+    Issue {
+        /// The device's `client_id`.
+        client_id: String,
+        /// The display name; defaults to the `client_id`.
+        #[arg(long)]
+        label: Option<String>,
+        /// The roles the token grants.
+        #[arg(long = "role", value_enum, default_values_t = [CliClientRole::Presence])]
+        roles: Vec<CliClientRole>,
+    },
     /// Revoke one device's token.
     Revoke {
         /// The device's `client_id`.
@@ -173,7 +162,7 @@ pub(crate) enum ClientAction {
 }
 
 impl ClientAction {
-    /// Lists or revokes paired devices.
+    /// Lists, issues or revokes paired devices.
     async fn run(&self, auth: &AuthStore) -> anyhow::Result<()> {
         match self {
             Self::List => {
@@ -183,6 +172,20 @@ impl ClientAction {
                         client.client_id, client.label, client.roles, client.paired_at
                     );
                 }
+            }
+            Self::Issue {
+                client_id,
+                label,
+                roles,
+            } => {
+                let label = label.clone().unwrap_or_else(|| client_id.clone());
+                let client_id = ClientId::from(client_id.trim());
+                let roles: Vec<ClientRole> = roles.iter().map(|role| (*role).into()).collect();
+                let issued = auth.issue_client(&client_id, &label, &roles).await?;
+                // The token is shown once, here, so a headless operator can
+                // copy it into the device being set up.
+                println!("issued {client_id}\t{label}\t{:?}", issued.roles);
+                println!("token: {}", issued.token);
             }
             Self::Revoke { client_id } => {
                 let client_id = ClientId::from(client_id.trim());

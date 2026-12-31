@@ -188,7 +188,7 @@ pub struct HostState {
     pub kernel: Kernel,
     /// The core database, for the rows the kernel does not expose as views.
     pub store: ene_store::CoreStore,
-    /// Device tokens and pairing applications.
+    /// Device tokens and pairing invites.
     pub auth: AuthStore,
     /// Short-lived binaries. The same store is the kernel's
     /// [`BlobReader`](ene_plugin_abi::host::BlobReader), so the model router reads

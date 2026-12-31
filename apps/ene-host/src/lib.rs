@@ -7,8 +7,8 @@
 //! - [`paths`]: default directory layout, discovery file and bundled asset lookup.
 //! - [`server`]: the whole transport surface. [`HostServer::start`](server::HostServer::start)
 //!   is the one call that opens the store, wires the kernel and starts
-//!   listening; beside it [`server::auth`] holds the device tokens, the pairing
-//!   applications and the `Host` / `Origin` / CORS guard of `docs/api.md` 2,
+//!   listening; beside it [`server::auth`] holds the device tokens, the one-time
+//!   pairing invites and the `Host` / `Origin` / CORS guard of `docs/api.md` 2,
 //!   [`server::http`] serves every `/v1/*` route of `docs/api.md` 5,
 //!   [`server::ws`] the WebSocket endpoints (the Control WS of `docs/api.md` 3
 //!   today), [`server::state`] what the transport remembers besides the kernel,

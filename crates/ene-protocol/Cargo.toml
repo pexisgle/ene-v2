@@ -9,7 +9,6 @@ anyhow.workspace = true
 ene-domain.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 
 [lints]
 workspace = true

@@ -193,25 +193,29 @@ def profile(host, _endpoint):
 
 def pairing(host, _endpoint):
     created = host.call("POST", "/v1/pairings", {
-        "client_id": DEVICE, "label": "Verification phone", "roles": ["presence"],
-        "client_nonce": "verify-client-nonce",
+        "roles": ["presence"], "label": "Verification phone",
+    })
+    pairing_id, code = created["pairing_id"], created["code"]
+    expect(bool(code), "the host answered no invite code")
+    listed = host.call("GET", "/v1/pairings")
+    waiting = next((one for one in listed["pairings"] if one["pairing_id"] == pairing_id), None)
+    expect(waiting is not None and "code" not in waiting,
+           f"the waiting invite leaked its code or was missing: {listed}")
+    redeemed = host.call("POST", "/v1/pairings/redeem", {
+        "code": code, "client_id": DEVICE, "label": "Verification phone",
     }, owner=False)
-    expect("code" not in created, "the host sent the pairing code over HTTP")
-    expect(bool(created.get("server_nonce")), "the host answered no server_nonce")
-    pairing_id, secret = created["pairing_id"], created["secret"]
-    claim = {"x-pairing-secret": secret}
-    poll = lambda: host.call("GET", f"/v1/pairings/{pairing_id}", owner=False, headers=claim)
-    waiting = poll()
-    expect(waiting["status"] == "pending" and "token" not in waiting,
-           f"the application was not waiting: {waiting}")
-    host.call("POST", f"/v1/pairings/{pairing_id}/approve")
-    collected = poll()
-    token = collected.get("token")
-    expect(collected["status"] == "approved" and token,
-           f"the token was not handed out: {collected}")
-    again = poll()
-    expect(again["status"] == "consumed" and "token" not in again,
-           "the token was handed out twice")
+    token = redeemed.get("token")
+    expect(redeemed.get("client_id") == DEVICE and token,
+           f"the token was not handed out: {redeemed}")
+    try:
+        host.call("POST", "/v1/pairings/redeem", {
+            "code": code, "client_id": DEVICE, "label": "Verification phone",
+        }, owner=False)
+    except Refused as refused:
+        expect(refused.status == 401,
+               f"a reused invite code got HTTP {refused.status}")
+    else:
+        raise AssertionError("the invite code was redeemed twice")
     device = {"Authorization": f"Bearer {token}"}
     used = host.call("GET", "/v1/clients", owner=False, headers=device)
     expect(any(one["client_id"] == DEVICE for one in used["clients"]),

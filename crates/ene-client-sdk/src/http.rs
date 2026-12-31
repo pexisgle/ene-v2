@@ -11,18 +11,14 @@ use ene_protocol::http::{
     BackupRequest, BackupResponse, BlobUploadResponse, ChatSendRequest, ClientSummary,
     CreatePairingRequest, CreatePairingResponse, ErrorResponse, HealthResponse,
     HistoryEraseResponse, HistoryQuery, HistoryResponse, HostSettingsView, PairingListResponse,
-    PairingPollResponse, PairingSummary, PluginActionRequest, PluginActionResponse,
-    PutCompanionRequest, PutConnectionRequest, PutHostSettingsRequest, PutModelAssignmentsRequest,
-    PutPluginRequest, SetNodeEnabledRequest, StimulusRequest, UsageQuery, UsageResponse,
+    PairingSummary, PluginActionRequest, PluginActionResponse, PutCompanionRequest,
+    PutConnectionRequest, PutHostSettingsRequest, PutModelAssignmentsRequest, PutPluginRequest,
+    RedeemPairingRequest, RedeemPairingResponse, SetNodeEnabledRequest, StimulusRequest,
+    UsageQuery, UsageResponse,
 };
 use reqwest::{Method, RequestBuilder};
 use serde::{Serialize, de::DeserializeOwned};
 use url::Url;
-
-pub use ene_protocol::http::derive_pairing_sas;
-
-/// The header `poll_pairing` authenticates with; the claim secret stays out of the URL.
-pub const PAIRING_SECRET_HEADER: &str = "x-pairing-secret";
 
 #[derive(Debug)]
 pub enum SdkError {
@@ -201,7 +197,7 @@ impl HostHttpClient {
         self.send(Method::GET, "v1/health").await
     }
 
-    /// `POST /v1/pairings`: both sides derive the SAS via [`derive_pairing_sas`]; never sent.
+    /// `POST /v1/pairings`: an existing `presence` device issues a one-time invite code.
     pub async fn create_pairing(
         &self,
         request: &CreatePairingRequest,
@@ -209,14 +205,13 @@ impl HostHttpClient {
         self.send_json(Method::POST, "v1/pairings", request).await
     }
 
-    pub async fn poll_pairing(
+    /// `POST /v1/pairings/redeem`: a new device exchanges the one-time code for a bearer token.
+    pub async fn redeem_pairing(
         &self,
-        pairing_id: &str,
-        claim_secret: &str,
-    ) -> Result<PairingPollResponse, SdkError> {
-        let mut builder = self.request(Method::GET, &format!("v1/pairings/{pairing_id}"))?;
-        builder = builder.header(PAIRING_SECRET_HEADER, claim_secret);
-        self.decode(builder).await
+        request: &RedeemPairingRequest,
+    ) -> Result<RedeemPairingResponse, SdkError> {
+        self.send_json(Method::POST, "v1/pairings/redeem", request)
+            .await
     }
 
     pub async fn list_pairings(&self) -> Result<Vec<PairingSummary>, SdkError> {
@@ -227,11 +222,6 @@ impl HostHttpClient {
     pub async fn cancel_pairing(&self, pairing_id: &str) -> Result<(), SdkError> {
         let path = format!("v1/pairings/{pairing_id}");
         self.send_empty(Method::DELETE, &path).await
-    }
-
-    pub async fn approve_pairing(&self, pairing_id: &str) -> Result<(), SdkError> {
-        let path = format!("v1/pairings/{pairing_id}/approve");
-        self.send_empty(Method::POST, &path).await
     }
 
     pub async fn list_clients(&self) -> Result<Vec<ClientSummary>, SdkError> {

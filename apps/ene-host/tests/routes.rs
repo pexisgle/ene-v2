@@ -19,8 +19,7 @@ use ene_plugin_abi::hooks::OnCompanionDeletedInput;
 use ene_plugin_abi::host::{BoxFuture, Extension, HostPlugin};
 use ene_protocol::control::{ServerControlMessage, StateSettingsPayload};
 use ene_protocol::http::{
-    CreatePairingRequest, PairingStatus, PutCompanionRequest, PutConnectionRequest,
-    PutHostSettingsRequest,
+    PutCompanionRequest, PutConnectionRequest, PutHostSettingsRequest, RedeemPairingRequest,
 };
 use ene_store::CoreStore;
 use ene_store::credentials::SecretStore;
@@ -29,8 +28,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use support::{
     COMPANION, LOCAL_CLIENT, Model, RawHttp, TestHost, companion, companion_ids,
-    connection_settings, create_pairing, disable_plugin, pair_device, parked_tokens, profile,
-    refusal, set_plugin, settings_frame, test_plugin, wait_for,
+    connection_settings, create_pairing, disable_plugin, pair_device, profile, refusal, set_plugin,
+    settings_frame, test_plugin, wait_for,
 };
 
 #[tokio::test]
@@ -93,8 +92,8 @@ async fn every_route_needs_a_device_token_and_its_role() -> anyhow::Result<()> {
 fn presence_routes() -> Vec<(&'static str, &'static str)> {
     vec![
         ("GET", "/v1/pairings"),
+        ("POST", "/v1/pairings"),
         ("DELETE", "/v1/pairings/pair_1"),
-        ("POST", "/v1/pairings/pair_1/approve"),
         ("GET", "/v1/clients"),
         ("DELETE", "/v1/clients/phone"),
         ("GET", "/v1/nodes"),
@@ -141,103 +140,107 @@ fn presence_routes() -> Vec<(&'static str, &'static str)> {
 }
 
 #[tokio::test]
-async fn a_pairing_shows_one_code_on_both_screens_and_hands_its_token_out_once()
--> anyhow::Result<()> {
+async fn an_invite_code_is_shown_once_and_redeems_exactly_once() -> anyhow::Result<()> {
     let host = TestHost::start().await?;
-    let applied = RawHttp::anonymous(&host)
-        .send_json_ok(
-            "POST",
-            "/v1/pairings",
-            &json!({
-                "client_id": "phone",
-                "label": "Phone",
-                "roles": ["presence"],
-                "client_nonce": "phone-nonce",
-            }),
-        )
-        .await?;
+    let created = create_pairing(&host, vec![ClientRole::Presence]).await?;
     ensure!(
-        applied.get("code").is_none(),
-        "the verification code never travels over HTTP: {applied}"
+        !created.code.is_empty(),
+        "the invite carries its one-time code"
     );
-    let pairing_id = applied["pairing_id"].as_str().context("the id")?;
-    let server_nonce = applied["server_nonce"].as_str().context("the nonce")?;
-    let secret = applied["secret"].as_str().context("the secret")?;
+    ensure!(
+        created.pairing_id.starts_with("pair_"),
+        "the invite id is namespaced: {}",
+        created.pairing_id
+    );
 
-    // The code is derived, never stored: this device derives the same one the
-    // phone does from the same two nonces and the application id.
-    let listed = host.http.list_pairings().await?;
-    let waiting = listed
-        .iter()
-        .find(|item| item.pairing_id == pairing_id)
-        .context("the waiting application is listed for this device")?;
+    // The waiting invite is listed for a presence, but the code itself never
+    // travels back over HTTP.
+    let listed = RawHttp::local(&host).get_json("/v1/pairings").await?;
+    let waiting = listed["pairings"]
+        .as_array()
+        .and_then(|pairings| {
+            pairings
+                .iter()
+                .find(|item| item["pairing_id"] == json!(created.pairing_id.as_str()))
+        })
+        .context("the waiting invite is listed for this device")?;
     ensure!(
-        waiting.sas_code
-            == ene_protocol::http::derive_pairing_sas(
-                pairing_id,
-                server_nonce,
-                "phone-nonce",
-                None
-            ),
-        "both screens derive one code, got {}",
-        waiting.sas_code
+        waiting.get("code").is_none(),
+        "the one-time code is never echoed by the list: {waiting}"
     );
-    ensure!(waiting.status == PairingStatus::Pending, "{waiting:?}");
+    ensure!(
+        waiting["roles"] == json!(["presence"]),
+        "the granted roles are listed: {waiting}"
+    );
 
     let anonymous = host.anonymous();
-    let waiting = anonymous.poll_pairing(pairing_id, secret).await?;
-    ensure!(
-        waiting.status == PairingStatus::Pending && waiting.token.is_none(),
-        "no token before approval: {waiting:?}"
-    );
-    host.http.approve_pairing(pairing_id).await?;
-    // Whoever only knows the application id gets nothing, and takes nothing away
-    // from the device that holds the secret.
-    match anonymous.poll_pairing(pairing_id, "not-the-secret").await {
+    // A wrong code is unauthorized and consumes nothing: the real code still
+    // redeems below.
+    match anonymous
+        .redeem_pairing(&RedeemPairingRequest {
+            code: "not-the-code".to_owned(),
+            client_id: ClientId::from("phone"),
+            label: "Phone".to_owned(),
+        })
+        .await
+    {
         Err(ene_client_sdk::SdkError::Http { status, error }) => ensure!(
             status == 401 && error.reason == ErrorReason::Unauthorized,
-            "a wrong claim secret is unauthorized: {error:?}"
+            "a wrong code is unauthorized: {error:?}"
         ),
-        other => anyhow::bail!("a wrong claim secret must be refused: {other:?}"),
+        other => anyhow::bail!("a wrong code must be refused: {other:?}"),
     }
-    let token = anonymous
-        .poll_pairing(pairing_id, secret)
-        .await?
-        .token
-        .context("the token is handed out once")?;
-    let again = anonymous.poll_pairing(pairing_id, secret).await?;
+
+    let redeemed = anonymous
+        .redeem_pairing(&RedeemPairingRequest {
+            code: created.code.clone(),
+            client_id: ClientId::from("phone"),
+            label: "Phone".to_owned(),
+        })
+        .await?;
     ensure!(
-        again.status == PairingStatus::Consumed && again.token.is_none(),
-        "the token is never repeated: {again:?}"
+        redeemed.client_id.as_str() == "phone" && redeemed.roles == vec![ClientRole::Presence],
+        "the token is bound to the redeeming device: {redeemed:?}"
     );
     ensure!(
-        parked_tokens(&host)?.is_empty(),
-        "a collected token leaves no file behind"
-    );
-    ensure!(
-        host.with_token(&token)
+        host.with_token(&redeemed.token)
             .list_clients()
             .await?
             .iter()
             .any(|client| client.client_id.as_str() == "phone"),
-        "the paired device is listed"
+        "the redeemed token works and the device is listed"
     );
 
-    // A remote device may never apply for this device's own id: that is how it
-    // would inherit the local authority the backup route requires.
-    let impostor = host
-        .anonymous()
-        .create_pairing(&CreatePairingRequest {
+    // The code is one-time: the second redeem answers 401.
+    match anonymous
+        .redeem_pairing(&RedeemPairingRequest {
+            code: created.code.clone(),
+            client_id: ClientId::from("phone"),
+            label: "Phone".to_owned(),
+        })
+        .await
+    {
+        Err(ene_client_sdk::SdkError::Http { status, error }) => ensure!(
+            status == 401 && error.reason == ErrorReason::Unauthorized,
+            "a redeemed code is never accepted twice: {error:?}"
+        ),
+        other => anyhow::bail!("a redeemed code must be refused: {other:?}"),
+    }
+
+    // A remote device may never redeem for this device's own id: that is how
+    // it would inherit the local authority the backup route requires.
+    let impostor = create_pairing(&host, vec![ClientRole::Presence]).await?;
+    match anonymous
+        .redeem_pairing(&RedeemPairingRequest {
+            code: impostor.code,
             client_id: ClientId::from(LOCAL_CLIENT),
             label: "Impostor".to_owned(),
-            roles: vec![ClientRole::Presence],
-            client_nonce: "impostor-nonce".to_owned(),
         })
-        .await;
-    match impostor {
+        .await
+    {
         Err(ene_client_sdk::SdkError::Http { status, error }) => ensure!(
             status == 403 && error.reason == ErrorReason::Forbidden,
-            "an application for the local id is forbidden: {error:?}"
+            "a redeem for the local id is forbidden: {error:?}"
         ),
         other => anyhow::bail!("the local client id must be refused: {other:?}"),
     }
@@ -245,41 +248,34 @@ async fn a_pairing_shows_one_code_on_both_screens_and_hands_its_token_out_once()
 }
 
 #[tokio::test]
-async fn a_cancelled_pairing_hands_out_no_token_and_keeps_no_token_file() -> anyhow::Result<()> {
+async fn a_cancelled_invite_is_unlisted_and_redeems_nothing() -> anyhow::Result<()> {
     let host = TestHost::start().await?;
-    let waiting = create_pairing(
-        &host,
-        "tablet",
-        vec![ClientRole::Presence, ClientRole::Node],
-    )
-    .await?;
+    let waiting = create_pairing(&host, vec![ClientRole::Presence, ClientRole::Node]).await?;
     host.http.cancel_pairing(&waiting.pairing_id).await?;
-    let polled = host
+    let listed = host.http.list_pairings().await?;
+    ensure!(
+        listed
+            .iter()
+            .all(|item| item.pairing_id != waiting.pairing_id),
+        "a cancelled invite is removed from the list: {listed:?}"
+    );
+    match host
         .anonymous()
-        .poll_pairing(&waiting.pairing_id, &waiting.secret)
-        .await?;
-    ensure!(
-        polled.status == PairingStatus::Cancelled && polled.token.is_none(),
-        "a cancelled application never hands out a token: {polled:?}"
-    );
-    ensure!(
-        polled.roles.contains(&ClientRole::Node),
-        "the roles the device asked for are echoed back: {polled:?}"
-    );
-
-    // An application cancelled after it was approved takes its parked token
-    // with it, so a cancelled pairing leaves nothing usable on disk.
-    let approved = create_pairing(&host, "phone", vec![ClientRole::Presence]).await?;
-    host.http.approve_pairing(&approved.pairing_id).await?;
-    ensure!(
-        parked_tokens(&host)?.len() == 1,
-        "an approved pairing parks its token for the device"
-    );
-    host.http.cancel_pairing(&approved.pairing_id).await?;
-    ensure!(
-        parked_tokens(&host)?.is_empty(),
-        "a cancelled pairing keeps no token file"
-    );
+        .redeem_pairing(&RedeemPairingRequest {
+            code: waiting.code,
+            client_id: ClientId::from("tablet"),
+            label: "Tablet".to_owned(),
+        })
+        .await
+    {
+        Err(ene_client_sdk::SdkError::Http { status, error }) => ensure!(
+            status == 401 && error.reason == ErrorReason::Unauthorized,
+            "a cancelled invite hands out no token: {error:?}"
+        ),
+        other => anyhow::bail!("a cancelled invite must be refused: {other:?}"),
+    }
+    // Cancelling an invite that is already gone is not an error.
+    host.http.cancel_pairing(&waiting.pairing_id).await?;
     Ok(())
 }
 

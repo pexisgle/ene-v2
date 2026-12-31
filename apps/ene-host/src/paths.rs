@@ -17,7 +17,7 @@ pub const CONFIG_FILE_NAME: &str = "config.json";
 pub struct HostDirs {
     /// Persistent state directory (`ene.sqlite`, blobs, avatars, plugin data).
     pub state: PathBuf,
-    /// Owner-only runtime directory (`connection.json`, parked pairing tokens).
+    /// Owner-only runtime directory (`connection.json`).
     pub runtime: PathBuf,
     /// Unified `AppConfig` file (`<state>/config.json` unless overridden by `--config`).
     pub config: PathBuf,
@@ -84,11 +84,6 @@ impl HostDirs {
         self.runtime.join(DISCOVERY_FILE_NAME)
     }
 
-    /// The owner-only directory holding parked pairing tokens under `runtime`.
-    pub fn pairings_dir(&self) -> PathBuf {
-        self.runtime.join("pairings")
-    }
-
     /// This platform's local application data folder for `ene-host`.
     fn default_state_dir() -> anyhow::Result<PathBuf> {
         ProjectDirs::from("", "", "ene-host")
@@ -153,7 +148,6 @@ mod tests {
         assert_eq!(dirs.blobs_dir(), state.join("blobs"));
         assert_eq!(dirs.avatars_dir(), state.join("avatars"));
         assert_eq!(dirs.discovery_file(), state.join("runtime/connection.json"));
-        assert_eq!(dirs.pairings_dir(), state.join("runtime/pairings"));
 
         let custom_runtime = Path::new("/run/ene-host");
         let custom_config = Path::new("/etc/ene-host/config.json");
@@ -165,7 +159,6 @@ mod tests {
             split.discovery_file(),
             custom_runtime.join("connection.json")
         );
-        assert_eq!(split.pairings_dir(), custom_runtime.join("pairings"));
 
         let assets = AssetsDir::new("/usr/share/ene/assets");
         assert_eq!(

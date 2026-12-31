@@ -11,5 +11,3 @@
 pub mod control;
 pub mod envelope;
 pub mod http;
-
-pub use http::derive_pairing_sas;

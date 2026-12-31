@@ -94,11 +94,11 @@ Wire 仕様・内部ドメイン型・永続化スキーマを明確に分離し
 
 表の名前と役割は先に決め、列はその表を使う段階で決めます。後の段階の表は、マイグレーションで足します。どの表も `STRICT` とし、時刻は API と共通の RFC 3339（UTC）文字列（定期予定や静音時間帯の現地時刻計算用にホスト設定 `config.json` の `host.timezone` として IANA `timezone` を保持）、設定エンティティは `revision` による楽観的ロックを持ちます。
 
-検索・結合・外部キー・原子トランザクションが必要な領域は正規化テーブルに置き、件数が少なく丸ごと読み書きする内部状態エンティティ（`pairings`・`connection_check`・`compact_cursor`・`plugin_runtime_meta` 等）は `revision` 楽観ロック付きの汎用 `records(kind, id, revision, body_json, updated_at)` へ集約します。ペアリング済み端末（`clients`）はトークン照合と Node 有効フラグの原子更新のため正規化テーブルとして分離します。
+検索・結合・外部キー・原子トランザクションが必要な領域は正規化テーブルに置き、件数が少なく丸ごと読み書きする内部状態エンティティ（`connection_check`・`compact_cursor`・`plugin_runtime_meta` 等）は `revision` 楽観ロック付きの汎用 `records(kind, id, revision, body_json, updated_at)` へ集約します。ペアリング済み端末（`clients`）はトークン照合と Node 有効フラグの原子更新のため正規化テーブルとして分離します。
 
 | 段階 | 表 | 役割 |
 | --- | --- | --- |
-| 文字の会話 | `records` | ペアリング申請（`pairings`）・疎通結果（`connection_check`）・要約カーソル（`compact_cursor`）・プラグイン実行時メタデータ（`plugin_runtime_meta`：`critical_hooks` / `met_tools` 等）などの内部状態エンティティ（`kind` 別、`revision` 楽観ロック付き） |
+| 文字の会話 | `records` | 疎通結果（`connection_check`）・要約カーソル（`compact_cursor`）・プラグイン実行時メタデータ（`plugin_runtime_meta`：`critical_hooks` / `met_tools` 等）などの内部状態エンティティ（`kind` 別、`revision` 楽観ロック付き） |
 | | `clients` | ペアリング済み端末（`client_id` PK、`token_sha256` UNIQUE、`label`、`roles_json`、`node_enabled`、`node_revision`、`revision`、`paired_at`、`updated_at`） |
 | | `companions` | コンパニオン。`Profile`・声・アバター・居場所（端末・休み中か・世代番号）・「静かにして」の期限 |
 | | `messages` | 人とコンパニオンが実際に言ったこと（マスター発言ログ） |

@@ -208,55 +208,36 @@ pub async fn assign(http: &HostHttpClient, slots: &[&str]) -> anyhow::Result<()>
     .map_err(|error| anyhow::anyhow!("the assignment was refused: {error}"))
 }
 
-/// Pairs one device as this host's owner and answers its token.
-///
-/// The device half of the SAS material is made here, exactly as a real client
-/// would: the host's answer carries only its own nonce.
+/// Pairs one device as this host's owner and answers its token: this
+/// device's own presence issues a one-time invite code, and the new device
+/// redeems it exactly once, as a real client would.
 pub async fn pair_device(
     host: &TestHost,
     client_id: &str,
     roles: Vec<ClientRole>,
 ) -> anyhow::Result<String> {
-    let created = create_pairing(host, client_id, roles).await?;
-    host.http.approve_pairing(&created.pairing_id).await?;
-    host.anonymous()
-        .poll_pairing(&created.pairing_id, &created.secret)
-        .await?
-        .token
-        .context("the approved token was collected by the device")
+    let created = create_pairing(host, roles).await?;
+    let redeemed = host
+        .anonymous()
+        .redeem_pairing(&ene_protocol::http::RedeemPairingRequest {
+            code: created.code,
+            client_id: ClientId::from(client_id),
+            label: format!("{client_id} device"),
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("the invite was not redeemed: {error}"))?;
+    Ok(redeemed.token)
 }
 
-/// Applies for one device's token, without approving it.
+/// Issues one invite code, without redeeming it.
 pub async fn create_pairing(
     host: &TestHost,
-    client_id: &str,
     roles: Vec<ClientRole>,
 ) -> anyhow::Result<ene_protocol::http::CreatePairingResponse> {
     host.http
-        .create_pairing(&ene_protocol::http::CreatePairingRequest {
-            client_id: ClientId::from(client_id),
-            label: format!("{client_id} device"),
-            roles,
-            client_nonce: format!("{client_id}-nonce"),
-        })
+        .create_pairing(&ene_protocol::http::CreatePairingRequest { roles, label: None })
         .await
-        .map_err(|error| anyhow::anyhow!("the pairing was refused: {error}"))
-}
-
-/// The token files still waiting in `<runtime_dir>/pairings`.
-pub fn parked_tokens(host: &TestHost) -> anyhow::Result<Vec<PathBuf>> {
-    let folder = host.state_dir().join("runtime").join("pairings");
-    let mut found = Vec::new();
-    if !folder.exists() {
-        return Ok(found);
-    }
-    for entry in std::fs::read_dir(folder)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|name| name == "token") {
-            found.push(path);
-        }
-    }
-    Ok(found)
+        .map_err(|error| anyhow::anyhow!("the invite was refused: {error}"))
 }
 
 /// One answer a [`Model`] streams for a chat call.
