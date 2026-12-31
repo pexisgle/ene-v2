@@ -756,10 +756,12 @@ async fn a_restarted_host_closes_the_turn_it_left_open() {
         .await
         .expect("a turn was left running");
 
+    let settings = ene_store::SettingsStore::memory();
     ene_host_kernel::Kernel::new(
         store.clone(),
+        settings.clone(),
         ene_store::credentials::SecretStore::memory(),
-        registry_of(&store).await,
+        registry_with(&store, &settings).await,
         None,
     )
     .await

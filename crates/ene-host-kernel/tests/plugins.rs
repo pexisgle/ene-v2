@@ -535,21 +535,15 @@ async fn saving_what_the_settings_screen_shows_keeps_a_plugins_secret() {
     save(json!({ "token": "t-1", "name": "x" }))
         .await
         .expect("saved");
-    let stored = harness
-        .store
-        .get_record::<serde_json::Value>(
-            ene_host_kernel::plugins::KIND_PLUGIN_STATE,
-            plugin_id.as_str(),
-        )
-        .await
-        .expect("record read")
-        .expect("record exists");
+    let persisted = serde_json::to_value(harness.settings.persisted_snapshot()).expect("json");
     assert!(
-        !stored.value.to_string().contains("t-1"),
-        "the plaintext secret leaked into SQLite: {}",
-        stored.value
+        !persisted.to_string().contains("t-1"),
+        "the plaintext secret leaked into config.json: {persisted}"
     );
-    assert_eq!(stored.value["settings"]["token"], json!(null));
+    assert_eq!(
+        persisted["plugins"][plugin_id.as_str()]["settings"]["token"],
+        json!(null)
+    );
 
     save(json!({ "token": null, "name": "y" }))
         .await

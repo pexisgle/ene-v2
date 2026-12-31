@@ -450,6 +450,7 @@ async fn a_companion_left_on_a_vanished_device_lands_on_the_next_presence() {
         .expect("the presence is stored");
     let kernel = Kernel::new(
         harness.store.clone(),
+        harness.settings.clone(),
         SecretStore::memory(),
         harness.plugins.clone(),
         None,

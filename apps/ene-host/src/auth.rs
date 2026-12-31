@@ -9,7 +9,7 @@
 //!
 //! [`HostGuard`] is the second layer the doc asks for: a loopback (or
 //! explicitly named) `Host`, an `Origin` that is loopback or exactly listed in
-//! `ENE_HOST_ALLOWED_ORIGINS`, and CORS headers echoed for those origins only —
+//! `ENE_ALLOWED_ORIGINS`, and CORS headers echoed for those origins only —
 //! never `*`.
 
 use crate::error::{ApiError, ApiResult};

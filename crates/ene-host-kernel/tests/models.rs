@@ -15,32 +15,31 @@ use ene_domain::{
     types::{EmbeddingPurpose, ErrorReason, ModelPriority, Urgency},
 };
 use ene_host_kernel::models::{
-    KIND_MODEL_ASSIGNMENT, StoredConnection, StoredModelAssignment, list_connections,
-    put_connection,
+    StoredConnection, StoredModelAssignment, list_connections, put_connection,
 };
 use ene_plugin_abi::model::EmbeddingRequest;
-use ene_store::credentials::SecretStore;
+use ene_store::{SettingsStore, credentials::SecretStore, records::RecordReplacement};
 use serde_json::json;
 use std::sync::Arc;
 use support::*;
 
 /// One saved connection, as the settings screen reads it back.
 async fn saved(
-    store: &ene_store::CoreStore,
+    settings: &SettingsStore,
     secrets: &SecretStore,
     connection: StoredConnection,
     secret: Option<&'static str>,
     revision: u64,
 ) -> StoredConnection {
-    put_connection(store, secrets, &connection, secret, revision)
+    put_connection(settings, secrets, &connection, secret, revision)
         .await
         .expect("saved");
-    list_connections(store).await.expect("listed").remove(0)
+    list_connections(settings).remove(0)
 }
 
 #[tokio::test]
 async fn saving_a_connection_without_its_key_keeps_the_key() {
-    let store = ene_store::CoreStore::open_in_memory().await.expect("store");
+    let settings = SettingsStore::memory();
     let secrets = SecretStore::memory();
     let slot = "connection.test.api_key";
     let with_slot = StoredConnection {
@@ -48,12 +47,12 @@ async fn saving_a_connection_without_its_key_keeps_the_key() {
         ..connection()
     };
 
-    saved(&store, &secrets, with_slot, Some("sk-1"), 0).await;
+    saved(&settings, &secrets, with_slot, Some("sk-1"), 0).await;
     let renamed = StoredConnection {
         label: "a new name".to_owned(),
         ..connection()
     };
-    let kept = saved(&store, &secrets, renamed.clone(), None, 1).await;
+    let kept = saved(&settings, &secrets, renamed.clone(), None, 1).await;
     assert_eq!(kept.label, "a new name");
     assert_eq!(
         kept.secret_slot.as_deref(),
@@ -62,7 +61,7 @@ async fn saving_a_connection_without_its_key_keeps_the_key() {
     );
     assert_eq!(secrets.get(slot).await.expect("the key"), "sk-1");
 
-    let removed = saved(&store, &secrets, renamed, Some(""), 2).await;
+    let removed = saved(&settings, &secrets, renamed, Some(""), 2).await;
     assert_eq!(removed.secret_slot, None, "an empty key removes it");
     assert!(secrets.get(slot).await.is_err());
 }
@@ -83,11 +82,7 @@ async fn a_stale_assignment_revision_refuses_the_whole_save() {
         .expect_err("a stale revision is refused");
 
     assert_eq!(refused.reason, ErrorReason::ChangedElsewhere);
-    let kept = harness
-        .kernel
-        .list_model_assignments()
-        .await
-        .expect("assignments");
+    let kept = harness.kernel.list_model_assignments();
     assert_eq!(kept.len(), 1, "nothing was written: {kept:?}");
     assert_eq!(kept[0].model_id, "test-model");
 }
@@ -102,13 +97,20 @@ async fn a_host_wide_save_keeps_a_companion_override_it_cannot_name() {
         ..assignment("language", "companion-model")
     };
     harness
-        .store
-        .put_record(
-            KIND_MODEL_ASSIGNMENT,
-            &override_assignment.key(),
-            0,
-            &override_assignment,
-            "2026-01-01T00:00:00Z",
+        .settings
+        .replace_model_assignments(
+            vec![RecordReplacement {
+                id: override_assignment.key(),
+                expected_revision: 0,
+                value: ene_store::settings::ModelAssignmentData {
+                    slot: Some(override_assignment.slot.clone()),
+                    companion_id: override_assignment.companion_id.clone(),
+                    connection_id: override_assignment.connection_id.clone(),
+                    model_id: override_assignment.model_id.clone(),
+                    settings: override_assignment.settings.clone(),
+                },
+            }],
+            |_, _| false,
         )
         .await
         .expect("the override is stored");
@@ -124,11 +126,7 @@ async fn a_host_wide_save_keeps_a_companion_override_it_cannot_name() {
         .save_assignments(vec![assignment("language", "host-model")])
         .await;
 
-    let kept = harness
-        .kernel
-        .list_model_assignments()
-        .await
-        .expect("assignments");
+    let kept = harness.kernel.list_model_assignments();
     assert!(
         kept.iter().any(
             |entry| entry.companion_id == Some(CompanionId::from(COMPANION))

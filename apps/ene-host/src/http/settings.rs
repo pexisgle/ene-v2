@@ -307,7 +307,7 @@ const APPROVAL_PLUGIN: &str = "ene.approval";
 pub async fn get_host_settings(
     State(state): State<Arc<HostState>>,
 ) -> ApiResult<Json<HostSettingsView>> {
-    Ok(Json(state.kernel.host_settings().await?))
+    Ok(Json(state.kernel.host_settings()))
 }
 
 /// `PUT /v1/settings/host`: save the host-wide settings.

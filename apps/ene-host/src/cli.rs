@@ -1,18 +1,18 @@
-//! The command line: where the host listens and keeps its state, plus the
+//! The command line: optional overrides merged on top of `config.json` and
+//! `ENE_*` environment variables via `figment` into `AppConfig`, plus the
 //! headless management a host without a presence still needs.
 //!
-//! Every option also reads an `ENE_HOST_*` environment variable, so a systemd
-//! unit or a container can configure the host without arguments. The
-//! subcommands exist because `docs/api.md` 2-1 lets a person approve a pairing
-//! from the command line when no `presence` is connected yet.
+//! [`HostArgs`] is pure `clap` argument parsing; [`HostArgs::to_overrides`]
+//! converts the flags into the typed [`CliOverrides`] the config loader
+//! merges, so omitted flags never shadow `config.json` or `ENE_*`.
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use ene_domain::id::ClientId;
-use ene_host::HostConfig;
 use ene_host::auth::AuthStore;
-use ene_host::paths::{AssetsDir, HostDirs};
+use ene_host::config::{CliOverrides, ServerOverrides};
+use ene_host::paths::HostDirs;
 use ene_store::CoreStore;
-use ene_store::credentials::SecretStore;
+use ene_store::settings::CredentialsMode;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -24,64 +24,68 @@ use std::path::PathBuf;
     version
 )]
 pub(crate) struct HostArgs {
-    /// The address to listen on.
-    #[arg(long, env = "ENE_HOST_BIND", default_value = "127.0.0.1:0")]
-    bind: SocketAddr,
-    /// The state folder; defaults to this platform's data folder.
-    #[arg(long, global = true, env = "ENE_HOST_STATE_DIR")]
-    pub(crate) state_dir: Option<PathBuf>,
-    /// The private runtime folder; defaults to `<state_dir>/runtime`.
-    #[arg(long, global = true, env = "ENE_HOST_RUNTIME_DIR")]
-    pub(crate) runtime_dir: Option<PathBuf>,
-    /// Where API keys live.
-    #[arg(long, env = "ENE_HOST_CREDENTIALS", default_value = "keychain")]
-    credentials: CredentialsMode,
-    /// The folder holding `assets/characters/*/character.toml`.
-    #[arg(long, env = "ENE_HOST_ASSETS")]
-    assets_dir: Option<PathBuf>,
-    /// Comma-separated `Host` authorities trusted besides loopback.
-    #[arg(long, env = "ENE_HOST_ALLOWED_HOSTS", value_delimiter = ',')]
-    allowed_hosts: Vec<String>,
-    /// Comma-separated browser origins allowed strict CORS.
-    #[arg(long, env = "ENE_HOST_ALLOWED_ORIGINS", value_delimiter = ',')]
-    allowed_origins: Vec<String>,
+    /// Path to `config.json`; defaults to `<state_dir>/config.json` [env: ENE_CONFIG].
+    #[arg(long, global = true)]
+    pub(crate) config: Option<PathBuf>,
+    /// Server-level CLI overrides merged into `AppConfig.server`.
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
     /// Manage pairings, devices or history without a running presence.
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
 }
 
-impl TryFrom<HostArgs> for HostConfig {
-    type Error = anyhow::Error;
-
-    fn try_from(args: HostArgs) -> Result<Self, Self::Error> {
-        let dirs = HostDirs::resolve(args.state_dir.as_deref(), args.runtime_dir.as_deref())?;
-        let assets = args
-            .assets_dir
-            .map(AssetsDir::new)
-            .or_else(AssetsDir::discover);
-        let secrets = match args.credentials {
-            CredentialsMode::Keychain => SecretStore::System,
-            CredentialsMode::File => SecretStore::file(dirs.credentials_file()),
-            CredentialsMode::Memory => SecretStore::memory(),
-        };
-        Ok(Self {
-            bind: args.bind,
-            dirs,
-            secrets,
-            assets,
-            allowed_hosts: args.allowed_hosts,
-            allowed_origins: args.allowed_origins,
-            extra_plugins: Vec::new(),
-            // A device that drops keeps its companion's place for half a minute, so
-            // a short network hiccup does not move the companion away.
-            disconnect_grace: std::time::Duration::from_secs(30),
-        })
+impl HostArgs {
+    /// The flags as typed [`CliOverrides`] merged on top of `config.json`
+    /// and `ENE_*` env; omitted flags stay `None` and shadow nothing.
+    pub(crate) fn to_overrides(&self) -> CliOverrides {
+        CliOverrides {
+            server: ServerOverrides {
+                bind: self.server.bind,
+                state_dir: self.server.state_dir.clone(),
+                runtime_dir: self.server.runtime_dir.clone(),
+                credentials: self.server.credentials.map(|mode| match mode {
+                    CliCredentialsMode::Keychain => CredentialsMode::Keychain,
+                    CliCredentialsMode::File => CredentialsMode::File,
+                    CliCredentialsMode::Memory => CredentialsMode::Memory,
+                }),
+                assets_dir: self.server.assets_dir.clone(),
+                allowed_hosts: self.server.allowed_hosts.clone(),
+                allowed_origins: self.server.allowed_origins.clone(),
+            },
+        }
     }
 }
 
-/// Where the host keeps API keys.
+/// Optional CLI overrides matching `AppConfig.server`.
+#[derive(Clone, Debug, Default, Args)]
+pub(crate) struct ServerArgs {
+    /// The address to listen on; defaults to `127.0.0.1:0` [env: ENE_BIND].
+    #[arg(long)]
+    pub(crate) bind: Option<SocketAddr>,
+    /// The state folder; defaults to this platform's data folder [env: ENE_STATE_DIR].
+    #[arg(long, global = true)]
+    pub(crate) state_dir: Option<PathBuf>,
+    /// The private runtime folder; defaults to `<state_dir>/runtime` [env: ENE_RUNTIME_DIR].
+    #[arg(long, global = true)]
+    pub(crate) runtime_dir: Option<PathBuf>,
+    /// Where API keys live; defaults to `keychain` [env: ENE_CREDENTIALS].
+    #[arg(long)]
+    pub(crate) credentials: Option<CliCredentialsMode>,
+    /// The folder holding `assets/characters/*/character.toml` [env: ENE_ASSETS_DIR].
+    #[arg(long)]
+    pub(crate) assets_dir: Option<PathBuf>,
+    /// Comma-separated `Host` authorities trusted besides loopback [env: ENE_ALLOWED_HOSTS].
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) allowed_hosts: Option<Vec<String>>,
+    /// Comma-separated browser origins allowed strict CORS [env: ENE_ALLOWED_ORIGINS].
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) allowed_origins: Option<Vec<String>>,
+}
+
+/// Where the host keeps API keys (CLI `ValueEnum` matching `CredentialsMode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum CredentialsMode {
+pub(crate) enum CliCredentialsMode {
     /// The signed-in person's system keychain.
     Keychain,
     /// One owner-only JSON file inside the state folder.

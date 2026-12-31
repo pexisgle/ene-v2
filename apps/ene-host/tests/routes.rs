@@ -1078,3 +1078,131 @@ impl Extension for UnconfirmedDelete {
         Box::pin(async { Err(anyhow::anyhow!("this plugin never confirms")) })
     }
 }
+
+#[tokio::test]
+async fn config_persists_to_config_json_survives_restart_and_refuses_external_clobber()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let state_dir = temp.path().to_path_buf();
+    let config_path = state_dir.join("config.json");
+    let secrets = SecretStore::file(state_dir.join("private/credentials.json"));
+
+    // Boot #1: save host settings, a connection with an API key, a model
+    // assignment, and a plugin switch via HTTP.
+    let first = HostServer::start(
+        HostConfig::new(&state_dir)
+            .with_secrets(secrets.clone())
+            .with_assets(support::assets()),
+    )
+    .await?;
+    let http = ene_client_sdk::HostHttpClient::new(
+        first.base_url.clone(),
+        Some(first.local_token.clone()),
+    );
+
+    http.put_host_settings(&PutHostSettingsRequest {
+        timezone: "Asia/Tokyo".to_owned(),
+        lan_direct_enabled: true,
+        revision: 0,
+    })
+    .await?;
+    http.put_connection(
+        &ConnectionId::from("cloud"),
+        &PutConnectionRequest {
+            display_name: "Cloud OpenAI".to_owned(),
+            provider: PluginId::from("ene.providers"),
+            settings: connection_settings("https://api.example.invalid", Some("sk-super-secret")),
+            revision: 0,
+        },
+    )
+    .await?;
+    http.put_model_assignments(&ene_protocol::http::PutModelAssignmentsRequest {
+        assignments: vec![ene_protocol::control::ModelAssignmentEntry {
+            slot: "language".to_owned(),
+            connection_id: ConnectionId::from("cloud"),
+            model: "gpt-5".to_owned(),
+            settings: Default::default(),
+            revision: 0,
+        }],
+    })
+    .await?;
+    http.put_plugin(
+        &PluginId::from("ene.perception"),
+        &ene_protocol::http::PutPluginRequest {
+            enabled: false,
+            settings: Default::default(),
+            revision: 0,
+        },
+    )
+    .await?;
+
+    let raw_file = std::fs::read_to_string(&config_path)?;
+    ensure!(
+        !raw_file.contains("sk-super-secret"),
+        "API key must never be written to config.json: {raw_file}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&raw_file)?;
+    ensure!(parsed["host"]["timezone"] == json!("Asia/Tokyo"));
+    ensure!(parsed["connections"]["cloud"]["label"] == json!("Cloud OpenAI"));
+    ensure!(parsed["model_assignments"]["language"]["model_id"] == json!("gpt-5"));
+    ensure!(parsed["plugins"]["ene.perception"]["enabled"] == json!(false));
+
+    first.stop().await;
+
+    // Boot #2: restart over the same directory and verify everything restores
+    // from `config.json`.
+    let second = HostServer::start(
+        HostConfig::new(&state_dir)
+            .with_secrets(secrets)
+            .with_assets(support::assets()),
+    )
+    .await?;
+    let http2 = ene_client_sdk::HostHttpClient::new(
+        second.base_url.clone(),
+        Some(second.local_token.clone()),
+    );
+    let restored = http2.host_settings().await?;
+    ensure!(
+        restored.timezone == "Asia/Tokyo" && restored.lan_direct_enabled && restored.revision == 1,
+        "host settings restored from config.json: {restored:?}"
+    );
+    let connections = second.kernel.list_connections();
+    ensure!(
+        connections.len() == 1 && connections[0].id.as_str() == "cloud",
+        "connection restored from config.json: {connections:?}"
+    );
+    let assignments = second.kernel.list_model_assignments();
+    ensure!(
+        assignments.len() == 1 && assignments[0].model_id == "gpt-5",
+        "model assignment restored from config.json: {assignments:?}"
+    );
+
+    // Edit `config.json` externally while Boot #2 is running: the next HTTP
+    // write must be refused with `409 changed_elsewhere` without clobbering the
+    // manual edit on disk.
+    let manual = "{\n  \"host\": {\n    \"timezone\": \"Europe/Berlin\",\n    \"lan_direct_enabled\": false\n  }\n}\n";
+    std::fs::write(&config_path, manual)?;
+
+    let response = reqwest::Client::new()
+        .put(format!("{}v1/settings/host", second.base_url))
+        .bearer_auth(&second.local_token)
+        .json(&json!({
+            "timezone": "UTC",
+            "lan_direct_enabled": false,
+            "revision": restored.revision,
+        }))
+        .send()
+        .await?;
+    refusal(response).await?.expect(
+        409,
+        ErrorReason::ChangedElsewhere,
+        "external manual edit of config.json must refuse HTTP overwrite",
+    )?;
+    ensure!(
+        std::fs::read_to_string(&config_path)? == manual,
+        "manual edit on disk must remain intact"
+    );
+
+    second.stop().await;
+    Ok(())
+}

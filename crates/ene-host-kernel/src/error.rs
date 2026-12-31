@@ -132,6 +132,7 @@ impl From<StoreError> for KernelError {
                     None => format!("based on revision {expected}, the row is gone"),
                 })
             }
+            StoreError::ExternalConflict(detail) => Self::changed_elsewhere(detail),
             StoreError::NotFound(what) => Self::not_found(what),
             StoreError::Other(error) => Self::internal(error.to_string()),
         }
@@ -159,6 +160,12 @@ mod tests {
             actual: None,
         });
         assert_eq!(gone.reason, ErrorReason::ChangedElsewhere);
+
+        let external = KernelError::from(StoreError::ExternalConflict(
+            "config.json changed on disk".to_owned(),
+        ));
+        assert_eq!(external.reason, ErrorReason::ChangedElsewhere);
+        assert!(external.message.contains("config.json"));
 
         let missing = KernelError::from(StoreError::NotFound("companion ene".to_owned()));
         assert_eq!(missing.reason, ErrorReason::NotFound);

@@ -28,7 +28,7 @@ use ene_domain::{
         Urgency, WorkOrigin,
     },
 };
-use ene_host_kernel::models::{KIND_MODEL_ASSIGNMENT, StoredConnection, StoredModelAssignment};
+use ene_host_kernel::models::{StoredConnection, StoredModelAssignment};
 use ene_host_kernel::plugins::{PluginHealth, PluginRegistry};
 use ene_host_kernel::{BlobKeeper, ClientHello, Frame, Kernel, chat_payload};
 use ene_plugin_abi::{
@@ -54,8 +54,8 @@ use ene_protocol::control::{
     ChatMessagePayload, ServerControlMessage, TurnFailure, TurnPhase, TurnStatePayload,
 };
 use ene_store::{
-    CoreStore, companions::NewCompanion, credentials::SecretStore, inbox::InboxRecord,
-    timeline::StoredMessage, turns::TurnRecord, turns::TurnStepRecord,
+    CoreStore, SettingsStore, companions::NewCompanion, credentials::SecretStore,
+    inbox::InboxRecord, timeline::StoredMessage, turns::TurnRecord, turns::TurnStepRecord,
 };
 use serde_json::{Value, json};
 use std::{
@@ -932,6 +932,7 @@ impl BlobKeeper for TestBlobs {
 
 pub struct Harness {
     pub store: CoreStore,
+    pub settings: SettingsStore,
     pub kernel: Kernel,
     pub plugins: Arc<PluginRegistry>,
     pub blobs: Arc<TestBlobs>,
@@ -948,8 +949,9 @@ impl Harness {
     /// Starts the kernel with the given plugins already registered.
     pub async fn start_with(plugins: Vec<Arc<FakePlugin>>) -> Self {
         let store = CoreStore::open_in_memory().await.expect("memory store");
+        let settings = SettingsStore::memory();
         let blobs = Arc::new(TestBlobs::default());
-        let (kernel, plugins) = open(&store, &blobs, plugins).await;
+        let (kernel, plugins) = open(&store, &settings, &blobs, plugins).await;
         kernel
             .put_companion(companion(), 0)
             .await
@@ -966,6 +968,7 @@ impl Harness {
         let frames = kernel.subscribe().frames;
         Self {
             store,
+            settings,
             kernel,
             plugins,
             blobs,
@@ -974,10 +977,10 @@ impl Harness {
         }
     }
 
-    /// Restarts the kernel over the same store, as a new process would.
+    /// Restarts the kernel over the same store and settings, as a new process would.
     pub async fn restart(&mut self, plugins: Vec<Arc<FakePlugin>>) {
         self.kernel.shutdown().await;
-        let (kernel, registry) = open(&self.store, &self.blobs, plugins).await;
+        let (kernel, registry) = open(&self.store, &self.settings, &self.blobs, plugins).await;
         kernel.connect_client(hello()).await.expect("connects");
         self.frames = kernel.subscribe().frames;
         self.pending.clear();
@@ -988,11 +991,7 @@ impl Harness {
     /// Replaces the assignments at the revisions stored now, for tests that are
     /// not about a stale revision.
     pub async fn save_assignments(&self, assignments: Vec<StoredModelAssignment>) {
-        let stored = self
-            .store
-            .list_records::<StoredModelAssignment>(KIND_MODEL_ASSIGNMENT)
-            .await
-            .expect("the stored assignments");
+        let stored = self.kernel.list_model_assignments_versioned();
         let entries = assignments
             .into_iter()
             .map(|entry| {
@@ -1143,12 +1142,14 @@ impl Harness {
 
 async fn open(
     store: &CoreStore,
+    settings: &SettingsStore,
     blobs: &Arc<TestBlobs>,
     plugins: Vec<Arc<FakePlugin>>,
 ) -> (Kernel, Arc<PluginRegistry>) {
-    let registry = registry_of(store).await;
+    let registry = registry_with(store, settings).await;
     let kernel = Kernel::new(
         store.clone(),
+        settings.clone(),
         SecretStore::memory(),
         registry.clone(),
         Some(blobs.clone()),
@@ -1165,8 +1166,12 @@ async fn open(
 }
 
 pub async fn registry_of(store: &CoreStore) -> Arc<PluginRegistry> {
+    registry_with(store, &SettingsStore::memory()).await
+}
+
+pub async fn registry_with(store: &CoreStore, settings: &SettingsStore) -> Arc<PluginRegistry> {
     Arc::new(
-        PluginRegistry::load(store.clone(), SecretStore::memory())
+        PluginRegistry::load(store.clone(), settings.clone(), SecretStore::memory())
             .await
             .expect("plugin registry"),
     )

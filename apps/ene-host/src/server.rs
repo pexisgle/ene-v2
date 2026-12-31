@@ -22,8 +22,8 @@ use ene_plugin_host_tools::HostToolsPlugin;
 use ene_plugin_memory::MemoryPlugin;
 use ene_plugin_perception::PerceptionPlugin;
 use ene_plugin_providers::CloudProvidersPlugin;
-use ene_store::CoreStore;
 use ene_store::credentials::SecretStore;
+use ene_store::{CoreStore, SettingsStore};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,6 +40,15 @@ pub const LOCAL_CLIENT_LABEL: &str = "This device";
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Everything one host needs before it is listening.
+///
+/// Programmatic construction ([`HostConfig::new`] and the `with_*` builders)
+/// controls the transport/bootstrap settings (`bind`, `dirs`, `secrets`,
+/// `assets`, `allowed_hosts`, `allowed_origins`) directly: neither
+/// `config.json`'s `"server"` section nor `ENE_*` env vars are applied to
+/// them. Only [`crate::config::load_from_cli`] layers those sources in, and
+/// [`crate::config::load_for_embedded`] reads just the settings sections
+/// (`host`, `connections`, `model_assignments`, `plugins`) from
+/// `config.json`.
 #[derive(Clone)]
 pub struct HostConfig {
     /// Where to listen; `127.0.0.1:0` asks the OS for a free port.
@@ -48,6 +57,12 @@ pub struct HostConfig {
     pub dirs: HostDirs,
     /// Where API keys live.
     pub secrets: SecretStore,
+    /// Pre-loaded settings store (e.g. from `figment`); when `None`,
+    /// [`HostServer::start`] loads `<dirs.config>` directly without env
+    /// overlays via [`crate::config::load_for_embedded`], which reads only
+    /// the settings sections and never `config.json`'s `"server"` section or
+    /// `ENE_*` env vars.
+    pub settings: Option<SettingsStore>,
     /// Optional read-only bundled assets folder.
     pub assets: Option<AssetsDir>,
     /// `Host` authorities trusted besides loopback.
@@ -68,6 +83,7 @@ impl std::fmt::Debug for HostConfig {
         f.debug_struct("HostConfig")
             .field("bind", &self.bind)
             .field("dirs", &self.dirs)
+            .field("settings_loaded", &self.settings.is_some())
             .field("assets", &self.assets)
             .field("allowed_hosts", &self.allowed_hosts)
             .field("allowed_origins", &self.allowed_origins)
@@ -79,12 +95,16 @@ impl std::fmt::Debug for HostConfig {
 
 impl HostConfig {
     /// A host over `state_dir`, listening on a free loopback port with an
-    /// in-memory secret store: what an embedded host and a test want.
+    /// in-memory secret store: what an embedded host and a test want. The
+    /// transport/bootstrap settings are exactly what is constructed here —
+    /// `config.json`'s `"server"` section and `ENE_*` env vars are not
+    /// consulted.
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             dirs: HostDirs::from_state(state_dir),
             secrets: SecretStore::memory(),
+            settings: None,
             assets: None,
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
@@ -96,6 +116,12 @@ impl HostConfig {
     /// The same host with a different secret store.
     pub fn with_secrets(mut self, secrets: SecretStore) -> Self {
         self.secrets = secrets;
+        self
+    }
+
+    /// The same host with a pre-loaded settings store.
+    pub fn with_settings(mut self, settings: SettingsStore) -> Self {
+        self.settings = Some(settings);
         self
     }
 
@@ -192,10 +218,17 @@ impl HostServer {
             create_folder(parent)?;
         }
         let store = CoreStore::open(&config.dirs.state).await?;
+        let settings = match config.settings.clone() {
+            Some(loaded) => loaded,
+            None => crate::config::load_for_embedded(&config.dirs)?,
+        };
+        // Embedded and test hosts validate `host.timezone` at startup too, so
+        // a bad name in `config.json` fails fast instead of inside a prompt.
+        ene_host_kernel::settings::validate_startup(&settings)?;
         // One blob store serves both sides: the HTTP routes that accept an
         // upload, and the kernel's plugins, which read the bytes by id.
         let blobs = Arc::new(BlobStore::open(config.dirs.blobs_dir())?);
-        let kernel = open_kernel(&store, &config, blobs.clone()).await?;
+        let kernel = open_kernel(&store, &settings, &config, blobs.clone()).await?;
         kernel.refresh_all_blobs().await;
         let listener = tokio::net::TcpListener::bind(config.bind).await?;
         let addr = listener.local_addr()?;
@@ -250,11 +283,21 @@ impl HostServer {
 /// asks for them by id instead of being handed every byte of every message.
 async fn open_kernel(
     store: &CoreStore,
+    settings: &SettingsStore,
     config: &HostConfig,
     blobs: Arc<BlobStore>,
 ) -> anyhow::Result<Kernel> {
-    let registry = Arc::new(PluginRegistry::load(store.clone(), config.secrets.clone()).await?);
-    let kernel = Kernel::new(store.clone(), config.secrets.clone(), registry, Some(blobs)).await?;
+    let registry = Arc::new(
+        PluginRegistry::load(store.clone(), settings.clone(), config.secrets.clone()).await?,
+    );
+    let kernel = Kernel::new(
+        store.clone(),
+        settings.clone(),
+        config.secrets.clone(),
+        registry,
+        Some(blobs),
+    )
+    .await?;
     let built_in: [Arc<dyn HostPlugin>; 5] = [
         Arc::new(CloudProvidersPlugin::new()),
         Arc::new(MemoryPlugin::new()),

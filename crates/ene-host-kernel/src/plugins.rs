@@ -42,10 +42,11 @@ use ene_plugin_abi::{
     model::{EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse},
 };
 use ene_store::{
-    CoreStore,
+    CoreStore, SettingsStore,
     credentials::SecretStore,
     plugin_index::{PluginIndexDoc, PluginIndexQuery},
     plugin_kv::{DATA_CLASS_CONVERSATION, DATA_CLASS_SETTINGS},
+    settings::PluginSettingsData,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -61,8 +62,35 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// The `records` kind of one plugin's saved state.
-pub const KIND_PLUGIN_STATE: &str = "plugin_state";
+/// The `records` kind of one plugin's internal runtime metadata (critical hooks,
+/// previously seen bundled tools, and conversation-data flag). Human-facing
+/// settings (`enabled`, `settings`, `approved_tools`) live in [`SettingsStore`].
+pub const KIND_PLUGIN_RUNTIME_META: &str = "plugin_runtime_meta";
+
+/// Internal runtime metadata cached in SQLite so fail-closed critical hooks and
+/// offline history erasure still work when a plugin fails to load.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PluginRuntimeMeta {
+    #[serde(default)]
+    met_tools: Vec<String>,
+    #[serde(default)]
+    bundled_approved_tools: Vec<String>,
+    #[serde(default)]
+    critical_hooks: Vec<HookEvent>,
+    #[serde(default = "keeps_conversation_data")]
+    stores_conversation_data: bool,
+}
+
+impl Default for PluginRuntimeMeta {
+    fn default() -> Self {
+        Self {
+            met_tools: Vec::new(),
+            bundled_approved_tools: Vec::new(),
+            critical_hooks: Vec::new(),
+            stores_conversation_data: keeps_conversation_data(),
+        }
+    }
+}
 
 /// How long one `POST /v1/plugins/{id}/action` action may take: a person is
 /// waiting on the screen that asked for it.
@@ -169,11 +197,15 @@ pub enum OnStimulusOutcome {
 /// The plugins this host knows, and the state the person gave them.
 pub struct PluginRegistry {
     store: CoreStore,
+    settings: SettingsStore,
     secrets: SecretStore,
     loaded: RwLock<BTreeMap<PluginId, LoadedPlugin>>,
-    /// What `records` says, kept in memory so the hooks a plugin declared still
-    /// fail closed while it is off or failed to load.
+    /// Merged view of `SettingsStore` (human-facing settings) and
+    /// `plugin_runtime_meta` (SQLite internal metadata), kept in memory so
+    /// critical hooks still fail closed while a plugin is off or failed to load.
     persisted: RwLock<BTreeMap<PluginId, Arc<(StoredPluginState, u64)>>>,
+    /// SQLite `plugin_runtime_meta` records with their own SQLite revisions.
+    runtime_meta: RwLock<BTreeMap<PluginId, (PluginRuntimeMeta, u64)>>,
     /// The `static_prefix` each plugin last gave each companion, in memory only
     /// and what a failing `before_turn` hook is answered with, so one slow hook
     /// does not throw the provider's prefix cache away.
@@ -245,24 +277,53 @@ fn plugin_secret_slot(plugin_id: &PluginId) -> String {
 }
 
 impl PluginRegistry {
-    /// Loads the saved plugin state, before any plugin is registered.
-    pub async fn load(store: CoreStore, secrets: SecretStore) -> KernelResult<Self> {
-        let persisted = store
-            .list_records::<StoredPluginState>(KIND_PLUGIN_STATE)
+    /// Loads saved plugin settings and internal runtime metadata before any
+    /// plugin is registered.
+    pub async fn load(
+        store: CoreStore,
+        settings: SettingsStore,
+        secrets: SecretStore,
+    ) -> KernelResult<Self> {
+        let saved_settings = settings.list_plugins();
+        let saved_meta: BTreeMap<PluginId, (PluginRuntimeMeta, u64)> = store
+            .list_records::<PluginRuntimeMeta>(KIND_PLUGIN_RUNTIME_META)
             .await?
             .into_iter()
-            .map(|record| {
-                (
-                    PluginId::from(record.id),
-                    Arc::new((record.value, record.revision)),
-                )
-            })
+            .map(|record| (PluginId::from(record.id), (record.value, record.revision)))
             .collect();
+        let mut ids: std::collections::BTreeSet<PluginId> =
+            saved_settings.keys().cloned().collect();
+        ids.extend(saved_meta.keys().cloned());
+
+        let mut persisted = BTreeMap::new();
+        for id in ids {
+            let (pset, settings_rev) = saved_settings
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| (PluginSettingsData::default(), 0));
+            let meta = saved_meta
+                .get(&id)
+                .map_or_else(PluginRuntimeMeta::default, |(meta, _)| meta.clone());
+            let approved_tools = pset
+                .approved_tools
+                .unwrap_or_else(|| meta.bundled_approved_tools.clone());
+            let state = StoredPluginState {
+                enabled: pset.enabled,
+                settings: pset.settings,
+                approved_tools,
+                met_tools: meta.met_tools,
+                critical_hooks: meta.critical_hooks,
+                stores_conversation_data: meta.stores_conversation_data,
+            };
+            persisted.insert(id, Arc::new((state, settings_rev)));
+        }
         Ok(Self {
             store,
+            settings,
             secrets,
             loaded: RwLock::new(BTreeMap::new()),
             persisted: RwLock::new(persisted),
+            runtime_meta: RwLock::new(saved_meta),
             prefixes: RwLock::new(BTreeMap::new()),
             environment: RwLock::new(None),
         })
@@ -322,17 +383,32 @@ impl PluginRegistry {
         if let Err(error) = ene_domain::id::validate_plugin_id(plugin_id.as_str()) {
             return Err(KernelError::invalid("plugin_id", error.to_string()));
         }
-        let (mut state, revision) = self.persisted.read().get(&plugin_id).map_or_else(
+        let (mut state, mut settings_rev) = self.persisted.read().get(&plugin_id).map_or_else(
             || (StoredPluginState::first_install(), 0),
             |saved| (**saved).clone(),
         );
-        state.critical_hooks = descriptor
+        let (mut meta, meta_rev) = self
+            .runtime_meta
+            .read()
+            .get(&plugin_id)
+            .map_or_else(|| (PluginRuntimeMeta::default(), 0), Clone::clone);
+        let prev_meta = meta.clone();
+        let has_explicit_approved = self
+            .settings
+            .get_plugin(&plugin_id)
+            .is_some_and(|(data, _)| data.approved_tools.is_some());
+
+        meta.critical_hooks = descriptor
             .hooks
             .iter()
             .filter(|hook| hook.critical)
             .map(|hook| hook.event)
             .collect();
-        state.stores_conversation_data = descriptor.stores_conversation_data;
+        meta.stores_conversation_data = descriptor.stores_conversation_data;
+        state.critical_hooks = meta.critical_hooks.clone();
+        state.stores_conversation_data = meta.stores_conversation_data;
+
+        let mut approved_tools_changed = false;
         if bundled {
             for tool in descriptor
                 .tools
@@ -342,15 +418,25 @@ impl PluginRegistry {
                 // The person approves a bundled tool once, the first time the
                 // host meets its name; a name met before is left exactly as
                 // they left it, so a removed approval survives the next start.
-                if state.met_tools.iter().any(|name| name == &tool.name) {
+                if meta.met_tools.iter().any(|name| name == &tool.name) {
                     continue;
                 }
+                meta.met_tools.push(tool.name.clone());
                 state.met_tools.push(tool.name.clone());
+                if !meta
+                    .bundled_approved_tools
+                    .iter()
+                    .any(|name| name == &tool.name)
+                {
+                    meta.bundled_approved_tools.push(tool.name.clone());
+                }
                 if !state.approved_tools.iter().any(|name| name == &tool.name) {
                     state.approved_tools.push(tool.name.clone());
+                    approved_tools_changed = true;
                 }
             }
         }
+        let mut secrets_extracted = false;
         let (sanitized, extracted) = split_secrets(&descriptor.settings, &state.settings);
         if !extracted.is_empty() {
             let mut stored_secrets = self.load_plugin_secrets(&plugin_id).await;
@@ -358,13 +444,25 @@ impl PluginRegistry {
             self.save_plugin_secrets(&plugin_id, &stored_secrets)
                 .await?;
             state.settings = sanitized;
+            secrets_extracted = true;
+        }
+        if meta_rev == 0 || meta != prev_meta {
+            let new_meta_rev = self.save_meta(&plugin_id, &meta, meta_rev).await?;
+            self.runtime_meta
+                .write()
+                .insert(plugin_id.clone(), (meta, new_meta_rev));
+        }
+        if secrets_extracted || (has_explicit_approved && approved_tools_changed) {
+            let explicit_approved = has_explicit_approved.then(|| state.approved_tools.clone());
+            settings_rev = self
+                .save_settings(&plugin_id, &state, explicit_approved, settings_rev)
+                .await?;
         }
         let enabled = state.enabled;
         let saved_settings = state.settings.clone();
-        let new_revision = self.save(&plugin_id, &state, revision).await?;
         self.persisted
             .write()
-            .insert(plugin_id.clone(), Arc::new((state, new_revision)));
+            .insert(plugin_id.clone(), Arc::new((state, settings_rev)));
         let descriptor_settings = descriptor.settings.clone();
         self.loaded.write().insert(
             plugin_id.clone(),
@@ -463,7 +561,14 @@ impl PluginRegistry {
         state.enabled = enabled;
         state.approved_tools = approved_tools;
         let expected = expected_revision.unwrap_or(current_revision);
-        let new_revision = self.save(plugin_id, &state, expected).await?;
+        let new_revision = self
+            .save_settings(
+                plugin_id,
+                &state,
+                Some(state.approved_tools.clone()),
+                expected,
+            )
+            .await?;
         if let Some(secrets) = new_secrets {
             self.save_plugin_secrets(plugin_id, &secrets).await?;
         }
@@ -1134,19 +1239,37 @@ impl PluginRegistry {
         }
     }
 
-    async fn save(
+    async fn save_settings(
         &self,
         plugin_id: &PluginId,
         state: &StoredPluginState,
+        approved_tools: Option<Vec<String>>,
+        expected_revision: u64,
+    ) -> KernelResult<u64> {
+        let data = PluginSettingsData {
+            enabled: state.enabled,
+            settings: state.settings.clone(),
+            approved_tools,
+        };
+        Ok(self
+            .settings
+            .put_plugin(plugin_id.clone(), expected_revision, data)
+            .await?)
+    }
+
+    async fn save_meta(
+        &self,
+        plugin_id: &PluginId,
+        meta: &PluginRuntimeMeta,
         expected_revision: u64,
     ) -> KernelResult<u64> {
         let revision = self
             .store
             .put_record(
-                KIND_PLUGIN_STATE,
+                KIND_PLUGIN_RUNTIME_META,
                 plugin_id.as_str(),
                 expected_revision,
-                state,
+                meta,
                 &now_iso8601(),
             )
             .await?;
@@ -1358,6 +1481,7 @@ impl EraseGeneration {
 #[derive(Clone, Debug)]
 pub struct KernelEnvironment {
     pub store: CoreStore,
+    pub settings: SettingsStore,
     pub router: Arc<ModelRouter>,
     pub stimuli: StimulusHandle,
     pub erasures: EraseGeneration,
@@ -1605,11 +1729,7 @@ impl HostContext for KernelHostContext {
     /// The IANA timezone the person's day is counted in, read from the saved
     /// host settings: a schedule or quiet hours means nothing without it.
     fn host_timezone(&self) -> BoxFuture<'_, anyhow::Result<String>> {
-        Box::pin(async move {
-            Ok(crate::settings::load(&self.environment.store)
-                .await?
-                .timezone)
-        })
+        Box::pin(async move { Ok(crate::settings::load(&self.environment.settings).timezone) })
     }
 
     /// How many times conversation data has been erased, so a hook that started

@@ -48,7 +48,7 @@ needless_pass_by_value = "warn"
 anyhow = "1"
 apple-native-keyring-store = "1"
 axum = "0.8"
-clap = { version = "4.6", features = ["derive", "env"] }
+clap = { version = "4.6", features = ["derive"] }
 croner = { version = "5", default-features = false, features = ["std", "jiff"] }
 directories = "6"
 ene-client-sdk = { path = "crates/ene-client-sdk" }
@@ -62,6 +62,7 @@ ene-plugin-perception = { path = "plugins/builtin/ene-plugin-perception" }
 ene-plugin-providers = { path = "plugins/builtin/ene-plugin-providers" }
 ene-protocol = { path = "crates/ene-protocol" }
 ene-store = { path = "crates/ene-store" }
+figment = { version = "0.10", features = ["json"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 getrandom = "0.4"
 hex = "0.4"

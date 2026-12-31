@@ -43,7 +43,7 @@
 ### 2-2. トランスポート別の認証と CORS / Origin 保護
 - HTTP API：すべての `/v1/*` リクエスト（ペアリングの申請・受け取りと `GET /v1/health` を除く）で `Authorization: Bearer <token>` を必須とします。
 - WebSocket（Control WS / Voice WS）の初回 `hello` フレーム認証：WS アップグレード後、クライアントは 3 秒以内に最初のメッセージとして `hello`（`auth.token` を含む）を送信します。期限超過・トークン不一致・未認証接続数の上限超過は即座にクローズ（WS ステータス `4001 Unauthorized` / `4003 Forbidden` / `4008 Timeout`）します。トークンは URL クエリに含めません。なおネイティブクライアントでは HTTP アップグレード時に `Authorization: Bearer <token>` ヘッダーを付与することも許可します（その場合 `hello.auth` は省略可）。
-- CORS / `Host` / `Origin` 保護：ループバック以外の待ち受け時も Bearer 認証に加え、`Host` ヘッダー（または `ENE_HOST_ALLOWED_HOSTS`）と `Origin` 検証を維持します。ブラウザクライアント向けには `tower-http` の CORS レイヤーを用い、同一オリジン配信または `ENE_HOST_ALLOWED_ORIGINS` に明示許可されたオリジンに対してのみ厳格な CORS ヘッダー（`Access-Control-Allow-Origin`、プリフライト `OPTIONS`、`Authorization` / `Content-Type` 許可、`Access-Control-Allow-Origin: *` 禁止）を返します。遠隔接続は Tailscale Serve や Cloudflare Tunnel + Access 等の外部認証付き HTTPS / WSS 経路を前提とします。
+- CORS / `Host` / `Origin` 保護：ループバック以外の待ち受け時も Bearer 認証に加え、`Host` ヘッダー（または `ENE_ALLOWED_HOSTS`）と `Origin` 検証を維持します。ブラウザクライアント向けには `tower-http` の CORS レイヤーを用い、同一オリジン配信または `ENE_ALLOWED_ORIGINS` に明示許可されたオリジンに対してのみ厳格な CORS ヘッダー（`Access-Control-Allow-Origin`、プリフライト `OPTIONS`、`Authorization` / `Content-Type` 許可、`Access-Control-Allow-Origin: *` 禁止）を返します。遠隔接続は Tailscale Serve や Cloudflare Tunnel + Access 等の外部認証付き HTTPS / WSS 経路を前提とします。
 - 同じ LAN からの直結（既定はオフ）：ラズパイなどの機器が Tailscale なしで直接つながれるよう、利用者がオンにしたときだけ LAN へ待ち受けます。
   - 通信は `rcgen` + `tokio-rustls` による TLS で必ず暗号化します。ホストは最初にオンにしたとき自己署名の証明書を作り、端末はペアリングのときにその指紋（SHA-256）を覚えます。次からは指紋が同じ相手にだけつながり、違えば接続をやめて、ペアリングのやり直しを案内します。
   - 照合コード（SAS）はサーバーから通信で受け取らず、端末とホストの双方が `SHA-256(pairing_id || server_nonce || client_nonce || 観測したTLSサーバー証明書DER)`（または RFC 9266 TLS 1.3 Exporter）から独立に計算して表示します。途中で別の証明書に差し替えられていれば、両方の画面のコードが必ず不一致になります。
@@ -431,7 +431,7 @@ Presence のスピーカーは `(utterance_id, segment_id, caption, expressions,
 | | `GET /v1/history?companion_id=&before=&after=&limit=` | 履歴のページ取得および再接続時の前方差分取得。`companion_id` 指定時はそのキャラの連続タイムライン（`companion_timeline` 結合）、省略時はユーザー視点のマスター発言ログ（`witness_companion_ids`・`origin_client_id` 付き。内部ツール呼び出しや動的末尾は含めない） |
 | | `POST /v1/interactions/{id}/answer` / `POST /v1/interactions/{id}/defer` | 汎用確認への回答／「あとで答える」（[3-6](#3-6-汎用確認-interaction承認カード等のやり取り)） |
 | **作業** | `GET /v1/work/sessions` / `POST /v1/work/sessions/{id}/stop` | 作業セッション一覧の参照・作業の明示中断 |
-| **設定・接続** | `GET /v1/settings/host` / `PUT /v1/settings/host` | ホスト全体の設定（定期予定や静音時間帯の基準となる IANA `timezone`、LAN 直結の有効化等）の取得・保存 |
+| **設定・接続** | `GET /v1/settings/host` / `PUT /v1/settings/host` | ホスト全体の設定（定期予定や静音時間帯の基準となる IANA `timezone`、LAN 直結の有効化等）の取得・保存。設定本体は `config.json`（`AppConfig` として `Default < config.json < ENE_* 環境変数 < CLI 引数` を `figment` で解決）へアトミックに書き戻し、稼働中の外部手動編集を検知した場合は上書きせず `409 changed_elsewhere` を返す |
 | | `POST /v1/backup` | ホストを停止せずに `rusqlite` Online Backup API（`VACUUM INTO`）で状態 DB の整合スナップショットを作成（ローカル認可限定） |
 | | `PUT /v1/connections/{id}` / `DELETE /v1/connections/{id}` | プロバイダー接続と API キーの一括保存・削除（キーチェーン／Windows DPAPI 保護ファイルへ隔離） |
 | | `POST /v1/connections/{id}/probe` | 疎通確認（結果は `last_checks` に記録） |

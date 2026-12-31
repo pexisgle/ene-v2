@@ -1,10 +1,11 @@
-//! The `ene-host` binary: parse the command line, then serve or manage.
+//! The `ene-host` binary: parse the command line, resolve configuration via
+//! `figment`, then serve or manage.
 
 mod cli;
 
 use clap::Parser;
 use cli::HostArgs;
-use ene_host::paths::HostDirs;
+use ene_host::config::{load_dirs_for_command, load_from_cli};
 use ene_host::{HostConfig, HostServer};
 
 #[tokio::main]
@@ -13,21 +14,26 @@ async fn main() -> anyhow::Result<()> {
     init_tracing();
     match &args.command {
         Some(command) => {
-            let dirs = HostDirs::resolve(args.state_dir.as_deref(), args.runtime_dir.as_deref())?;
+            let dirs = load_dirs_for_command(args.config.clone(), &args.to_overrides())?;
             command.run(&dirs).await
         }
-        None => serve(args.try_into()?).await,
+        None => {
+            let config = load_from_cli(args.config.clone(), &args.to_overrides())?;
+            serve(config).await
+        }
     }
 }
 
 /// Runs the host until the person stops it with `ctrl_c` or a signal.
 async fn serve(config: HostConfig) -> anyhow::Result<()> {
     let discovery = config.dirs.discovery_file();
+    let config_file = config.dirs.config.clone();
     let host = HostServer::start(config).await?;
     tracing::info!(
         url = %host.base_url,
         client = %host.local_client_id,
         discovery = %discovery.display(),
+        config = %config_file.display(),
         "ene-host is ready; the discovery file holds this device's token"
     );
     // `ctrl_c` is how a foreground host is stopped.

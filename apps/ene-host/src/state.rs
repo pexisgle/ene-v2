@@ -12,10 +12,7 @@ use crate::server::{HostConfig, LOCAL_CLIENT_ID};
 use ene_domain::id::{ClientId, CompanionId};
 use ene_domain::settings::redact_secrets;
 use ene_domain::types::ClientRole;
-use ene_host_kernel::{
-    Kernel, PluginView, Subscription, chat_payload,
-    models::{KIND_CONNECTION, KIND_MODEL_ASSIGNMENT, StoredConnection, StoredModelAssignment},
-};
+use ene_host_kernel::{Kernel, PluginView, Subscription, chat_payload};
 use ene_protocol::control::{
     CompanionState, ConnectionCheckView, ConnectionRecordView, ModelAssignmentEntry, NodeState,
     PluginSettingsView, ServerControlMessage, StateSettingsPayload, StateSnapshotPayload,
@@ -380,9 +377,8 @@ impl HostState {
     pub async fn settings(&self) -> ApiResult<StateSettingsPayload> {
         Ok(StateSettingsPayload {
             connections: self
-                .store
-                .list_records::<StoredConnection>(KIND_CONNECTION)
-                .await?
+                .kernel
+                .list_connections_versioned()
                 .into_iter()
                 .map(|record| ConnectionRecordView {
                     connection_id: record.value.id,
@@ -396,9 +392,8 @@ impl HostState {
                 })
                 .collect(),
             model_assignments: self
-                .store
-                .list_records::<StoredModelAssignment>(KIND_MODEL_ASSIGNMENT)
-                .await?
+                .kernel
+                .list_model_assignments_versioned()
                 .into_iter()
                 .map(|record| ModelAssignmentEntry {
                     slot: record.value.slot,

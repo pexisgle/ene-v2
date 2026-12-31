@@ -55,6 +55,9 @@ pub enum StoreError {
         /// The revision actually stored, or `None` when the row is gone.
         actual: Option<u64>,
     },
+    /// The settings file on disk changed outside this host process since it was
+    /// last read or written.
+    ExternalConflict(String),
     /// A row that must exist does not.
     NotFound(String),
     /// Any other failure.
@@ -70,6 +73,7 @@ impl fmt::Display for StoreError {
                 }
                 None => write!(f, "revision mismatch: based on {expected}, row is gone"),
             },
+            Self::ExternalConflict(detail) => write!(f, "external settings conflict: {detail}"),
             Self::NotFound(what) => write!(f, "not found: {what}"),
             Self::Other(error) => write!(f, "{error}"),
         }

@@ -19,6 +19,7 @@ ene-plugin-perception.workspace = true
 ene-plugin-providers.workspace = true
 ene-protocol.workspace = true
 ene-store.workspace = true
+figment.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 jiff.workspace = true

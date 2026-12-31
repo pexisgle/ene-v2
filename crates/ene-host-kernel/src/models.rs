@@ -1,9 +1,10 @@
 //! Provider connections, model assignments, the pure slot resolver, and the
 //! four-modality router that calls the provider plugin a connection names.
-//! Everything is stored as `records` rows, so every rule about a slot lives here.
+//! Connections and model assignments live in [`SettingsStore`] (`config.json`),
+//! while every rule about a slot lives here.
 
 use crate::{
-    clock::{now_iso8601, today},
+    clock::today,
     error::{KernelError, KernelResult},
     plugins::PluginRegistry,
 };
@@ -24,7 +25,13 @@ use ene_plugin_abi::{
         blob_reference_id, image_media_type,
     },
 };
-use ene_store::{CoreStore, credentials::SecretStore, records::RecordReplacement, usage::UsageRow};
+use ene_store::{
+    CoreStore, SettingsStore,
+    credentials::SecretStore,
+    records::{RecordReplacement, VersionedRecord},
+    settings::{ConnectionData, ModelAssignmentData},
+    usage::UsageRow,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -36,11 +43,6 @@ use std::{
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-
-/// The `records` kind of one provider connection.
-pub const KIND_CONNECTION: &str = "connection";
-/// The `records` kind of one model assignment.
-pub const KIND_MODEL_ASSIGNMENT: &str = "model_assignment";
 
 /// The adapter id a local runtime declares.
 pub const LOCAL_ADAPTER: &str = "local";
@@ -427,6 +429,7 @@ pub struct EmbeddingCall<'a> {
 /// The four-modality model router.
 pub struct ModelRouter {
     store: CoreStore,
+    settings: SettingsStore,
     secrets: SecretStore,
     plugins: Arc<PluginRegistry>,
     /// The host's blob store, so a provider can read the bytes of a message's
@@ -444,17 +447,19 @@ impl std::fmt::Debug for ModelRouter {
 }
 
 impl ModelRouter {
-    /// A router over one store, one secret store, the plugin registry that
-    /// provides the connections' adapters, and the host's blob store when it
-    /// has one.
+    /// A router over one store, one settings store, one secret store, the
+    /// plugin registry that provides the connections' adapters, and the host's
+    /// blob store when it has one.
     pub fn new(
         store: CoreStore,
+        settings: SettingsStore,
         secrets: SecretStore,
         plugins: Arc<PluginRegistry>,
         blobs: Option<Arc<dyn BlobReader>>,
     ) -> Self {
         Self {
             store,
+            settings,
             secrets,
             plugins,
             blobs,
@@ -463,29 +468,16 @@ impl ModelRouter {
     }
 
     /// Every connection and assignment the resolver reads.
-    pub async fn catalog(
-        &self,
-    ) -> KernelResult<(Vec<StoredConnection>, Vec<StoredModelAssignment>)> {
-        let connections = self
-            .store
-            .list_records::<StoredConnection>(KIND_CONNECTION)
-            .await?
-            .into_iter()
-            .map(|record| record.value)
-            .collect();
-        let assignments = self
-            .store
-            .list_records::<StoredModelAssignment>(KIND_MODEL_ASSIGNMENT)
-            .await?
-            .into_iter()
-            .map(|record| record.value)
-            .collect();
-        Ok((connections, assignments))
+    pub fn catalog(&self) -> (Vec<StoredConnection>, Vec<StoredModelAssignment>) {
+        (
+            list_connections(&self.settings),
+            list_model_assignments(&self.settings),
+        )
     }
 
     /// Resolves one slot against what is stored now.
     pub async fn resolve(&self, request: &SlotRequest<'_>) -> KernelResult<ResolvedModel> {
-        let (connections, assignments) = self.catalog().await?;
+        let (connections, assignments) = self.catalog();
         let slots = self.plugins.model_slot_declarations();
         resolve_model_slot(
             &ModelCatalog {
@@ -503,7 +495,7 @@ impl ModelRouter {
         slot: &str,
         companion_id: Option<&CompanionId>,
     ) -> KernelResult<bool> {
-        let (connections, assignments) = self.catalog().await?;
+        let (connections, assignments) = self.catalog();
         Ok(is_slot_configured(
             &ModelCatalog {
                 connections: &connections,
@@ -520,7 +512,7 @@ impl ModelRouter {
         &self,
         request: &SlotRequest<'_>,
     ) -> KernelResult<Vec<ResolvedModel>> {
-        let (connections, assignments) = self.catalog().await?;
+        let (connections, assignments) = self.catalog();
         let slots = self.plugins.model_slot_declarations();
         resolve_model_candidates(
             &ModelCatalog {
@@ -789,7 +781,7 @@ impl ModelRouter {
         &self,
         connection_id: &ConnectionId,
     ) -> KernelResult<Vec<ProviderModelInfo>> {
-        let connection = self.connection(connection_id).await?;
+        let connection = self.connection(connection_id)?;
         let plugin = self
             .plugins
             .provider(&connection.adapter, None)
@@ -804,7 +796,7 @@ impl ModelRouter {
 
     /// Whether one connection answers, and what it offers.
     pub async fn probe(&self, connection_id: &ConnectionId) -> KernelResult<ProviderProbeResult> {
-        let connection = self.connection(connection_id).await?;
+        let connection = self.connection(connection_id)?;
         let plugin = self
             .plugins
             .provider(&connection.adapter, None)
@@ -818,11 +810,10 @@ impl ModelRouter {
     }
 
     /// One stored connection.
-    pub async fn connection(&self, connection_id: &ConnectionId) -> KernelResult<StoredConnection> {
-        self.store
-            .get_record::<StoredConnection>(KIND_CONNECTION, connection_id.as_str())
-            .await?
-            .map(|record| record.value)
+    pub fn connection(&self, connection_id: &ConnectionId) -> KernelResult<StoredConnection> {
+        self.settings
+            .get_connection(connection_id)
+            .map(|record| stored_connection_from(connection_id.clone(), record.value))
             .ok_or_else(|| KernelError::not_found(format!("connection {connection_id}")))
     }
 
@@ -1024,21 +1015,89 @@ impl Drop for InteractiveGuard<'_> {
     }
 }
 
+/// Converts one persisted connection entry back into [`StoredConnection`].
+fn stored_connection_from(id: ConnectionId, data: ConnectionData) -> StoredConnection {
+    let mut connection = StoredConnection {
+        id,
+        adapter: data.adapter,
+        label: data.label,
+        endpoint: data.endpoint,
+        secret_slot: data.secret_slot,
+        settings: data.settings,
+        is_local: false,
+    };
+    connection.is_local = is_local_connection(&connection);
+    connection
+}
+
+/// Converts one [`StoredConnection`] into the shape persisted in `config.json`.
+fn connection_data_of(connection: &StoredConnection) -> ConnectionData {
+    ConnectionData {
+        adapter: connection.adapter.clone(),
+        label: connection.label.clone(),
+        endpoint: connection.endpoint.clone(),
+        secret_slot: connection.secret_slot.clone(),
+        settings: connection.settings.clone(),
+    }
+}
+
+/// Converts one persisted assignment entry back into [`StoredModelAssignment`].
+fn stored_assignment_from(key: &str, data: ModelAssignmentData) -> StoredModelAssignment {
+    let (slot, companion_id) = data.resolve_scope(key);
+    StoredModelAssignment {
+        slot,
+        companion_id,
+        connection_id: data.connection_id,
+        model_id: data.model_id,
+        settings: data.settings,
+    }
+}
+
+/// Converts one [`StoredModelAssignment`] into the shape persisted in `config.json`.
+/// Standard host-wide slots omit redundant `slot` / `companion_id` fields since
+/// the map key carries them canonically.
+fn assignment_data_of(assignment: &StoredModelAssignment) -> ModelAssignmentData {
+    let explicit_scope = assignment.companion_id.is_some() || assignment.slot.contains(':');
+    ModelAssignmentData {
+        slot: explicit_scope.then(|| assignment.slot.clone()),
+        companion_id: assignment.companion_id.clone(),
+        connection_id: assignment.connection_id.clone(),
+        model_id: assignment.model_id.clone(),
+        settings: assignment.settings.clone(),
+    }
+}
+
 /// Every stored connection, in id order.
-pub async fn list_connections(store: &CoreStore) -> KernelResult<Vec<StoredConnection>> {
-    Ok(store
-        .list_records::<StoredConnection>(KIND_CONNECTION)
-        .await?
+pub fn list_connections(settings: &SettingsStore) -> Vec<StoredConnection> {
+    list_connections_versioned(settings)
         .into_iter()
         .map(|record| record.value)
-        .collect())
+        .collect()
+}
+
+/// Every stored connection with its optimistic-lock revision, in id order.
+pub fn list_connections_versioned(
+    settings: &SettingsStore,
+) -> Vec<VersionedRecord<StoredConnection>> {
+    settings
+        .list_connections()
+        .into_iter()
+        .map(|record| {
+            let id = ConnectionId::from(record.id.clone());
+            VersionedRecord {
+                id: record.id,
+                revision: record.revision,
+                value: stored_connection_from(id, record.value),
+            }
+        })
+        .collect()
 }
 
 /// Writes one connection, keeping its secret in the secret store. `secret` is
 /// `None` to leave the saved key alone, `Some("")` to remove it and anything else
 /// to replace it: saving a name or an address must not cost them the key.
 pub async fn put_connection(
-    store: &CoreStore,
+    settings: &SettingsStore,
     secrets: &SecretStore,
     connection: &StoredConnection,
     secret: Option<&str>,
@@ -1052,9 +1111,8 @@ pub async fn put_connection(
             "a connection needs the provider adapter it speaks",
         ));
     }
-    let saved_slot = store
-        .get_record::<StoredConnection>(KIND_CONNECTION, connection.id.as_str())
-        .await?
+    let saved_slot = settings
+        .get_connection(&connection.id)
         .and_then(|record| record.value.secret_slot);
     let removed = secret == Some("");
     let mut connection = connection.clone();
@@ -1063,13 +1121,11 @@ pub async fn put_connection(
     } else {
         connection.secret_slot.or_else(|| saved_slot.clone())
     };
-    let revision = store
-        .put_record(
-            KIND_CONNECTION,
-            connection.id.as_str(),
+    let revision = settings
+        .put_connection(
+            connection.id.clone(),
             expected_revision,
-            &connection,
-            &now_iso8601(),
+            connection_data_of(&connection),
         )
         .await?;
     if removed {
@@ -1084,44 +1140,56 @@ pub async fn put_connection(
 
 /// Removes one connection and its secret.
 pub async fn delete_connection(
-    store: &CoreStore,
+    settings: &SettingsStore,
     secrets: &SecretStore,
     connection_id: &ConnectionId,
 ) -> KernelResult<()> {
-    let stored = store
-        .get_record::<StoredConnection>(KIND_CONNECTION, connection_id.as_str())
-        .await?;
+    let stored = settings.get_connection(connection_id);
     if let Some(slot) = stored
         .as_ref()
         .and_then(|record| record.value.secret_slot.as_deref())
     {
         secrets.delete(slot).await?;
     }
-    store
-        .delete_record(KIND_CONNECTION, connection_id.as_str())
-        .await?;
+    settings.delete_connection(connection_id.clone()).await?;
     Ok(())
 }
 
-/// Every stored model assignment, in record id order.
-pub async fn list_model_assignments(store: &CoreStore) -> KernelResult<Vec<StoredModelAssignment>> {
-    Ok(store
-        .list_records::<StoredModelAssignment>(KIND_MODEL_ASSIGNMENT)
-        .await?
+/// Every stored model assignment, in key order.
+pub fn list_model_assignments(settings: &SettingsStore) -> Vec<StoredModelAssignment> {
+    list_model_assignments_versioned(settings)
         .into_iter()
         .map(|record| record.value)
-        .collect())
+        .collect()
+}
+
+/// Every stored model assignment with its optimistic-lock revision, in key order.
+pub fn list_model_assignments_versioned(
+    settings: &SettingsStore,
+) -> Vec<VersionedRecord<StoredModelAssignment>> {
+    settings
+        .list_model_assignments()
+        .into_iter()
+        .map(|record| {
+            let value = stored_assignment_from(&record.id, record.value);
+            VersionedRecord {
+                id: record.id,
+                revision: record.revision,
+                value,
+            }
+        })
+        .collect()
 }
 
 /// Replaces the assignments with exactly `assignments`, each paired with the
-/// revision it was edited from. The whole set moves in one transaction, so one
-/// stale revision refuses the save and changes nothing. A stored per-companion
+/// revision it was edited from. The whole set moves atomically, so one stale
+/// revision refuses the save and changes nothing. A stored per-companion
 /// override is never named by this call, so it is kept.
 pub async fn put_model_assignments(
-    store: &CoreStore,
+    settings: &SettingsStore,
     assignments: &[(StoredModelAssignment, u64)],
 ) -> KernelResult<()> {
-    let connections = list_connections(store).await?;
+    let connections = list_connections(settings);
     for (assignment, _) in assignments {
         if assignment.slot.trim().is_empty() {
             return Err(KernelError::invalid("slot", "an assignment needs a slot"));
@@ -1147,16 +1215,14 @@ pub async fn put_model_assignments(
         .map(|(assignment, revision)| RecordReplacement {
             id: assignment.key(),
             expected_revision: *revision,
-            value: assignment.clone(),
+            value: assignment_data_of(assignment),
         })
         .collect();
-    store
-        .replace_records(KIND_MODEL_ASSIGNMENT, entries, &now_iso8601(), |_, body| {
-            // Only a host-wide row may be deleted unnamed; an override the
-            // save cannot name stays, and a row that does not decode is kept
-            // rather than guessed at.
-            serde_json::from_str::<StoredModelAssignment>(body)
-                .is_ok_and(|stored| stored.companion_id.is_none())
+    settings
+        .replace_model_assignments(entries, |key, stored| {
+            // Only a host-wide row may be deleted unnamed; a per-companion
+            // override stays untouched.
+            stored.resolve_scope(key).1.is_none()
         })
         .await?;
     Ok(())

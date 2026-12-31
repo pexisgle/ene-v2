@@ -31,6 +31,7 @@ pub mod inbox;
 pub mod plugin_index;
 pub mod plugin_kv;
 pub mod records;
+pub mod settings;
 pub mod timeline;
 pub mod turns;
 pub mod usage;
@@ -39,3 +40,4 @@ pub(crate) mod japanese;
 mod migrations;
 
 pub use db::{CoreStore, Result, StoreError};
+pub use settings::{AppConfig, SettingsStore};

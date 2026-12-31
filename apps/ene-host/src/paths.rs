@@ -9,28 +9,42 @@ use std::path::{Path, PathBuf};
 
 /// File name of the owner-only local discovery file inside the runtime directory.
 pub const DISCOVERY_FILE_NAME: &str = "connection.json";
+/// File name of the unified `AppConfig` file inside the state directory.
+pub const CONFIG_FILE_NAME: &str = "config.json";
 
-/// The resolved writable directories for a host run.
+/// The resolved writable directories and config file path for a host run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostDirs {
     /// Persistent state directory (`ene.sqlite`, blobs, avatars, plugin data).
     pub state: PathBuf,
     /// Owner-only runtime directory (`connection.json`, parked pairing tokens).
     pub runtime: PathBuf,
+    /// Unified `AppConfig` file (`<state>/config.json` unless overridden by `--config`).
+    pub config: PathBuf,
 }
 
 impl HostDirs {
     /// A host layout rooted at `state`, with its private runtime folder at
-    /// `<state>/runtime`.
+    /// `<state>/runtime` and config file at `<state>/config.json`.
     pub fn from_state(state: impl Into<PathBuf>) -> Self {
         let state = state.into();
         let runtime = state.join("runtime");
-        Self { state, runtime }
+        let config = state.join(CONFIG_FILE_NAME);
+        Self {
+            state,
+            runtime,
+            config,
+        }
     }
 
-    /// Resolves the state and private runtime directories, falling back to
-    /// platform local-data defaults only when `state_dir` is omitted.
-    pub fn resolve(state_dir: Option<&Path>, runtime_dir: Option<&Path>) -> anyhow::Result<Self> {
+    /// Resolves the state directory, private runtime directory, and config
+    /// file path, falling back to platform local-data defaults only when
+    /// `state_dir` is omitted.
+    pub fn resolve(
+        state_dir: Option<&Path>,
+        runtime_dir: Option<&Path>,
+        config_file: Option<&Path>,
+    ) -> anyhow::Result<Self> {
         let state = match state_dir {
             Some(dir) => dir.to_path_buf(),
             None => Self::default_state_dir()?,
@@ -39,7 +53,15 @@ impl HostDirs {
             Some(dir) => dir.to_path_buf(),
             None => state.join("runtime"),
         };
-        Ok(Self { state, runtime })
+        let config = match config_file {
+            Some(path) => path.to_path_buf(),
+            None => state.join(CONFIG_FILE_NAME),
+        };
+        Ok(Self {
+            state,
+            runtime,
+            config,
+        })
     }
 
     /// The owner-only credentials file path under `state`.
@@ -121,8 +143,9 @@ mod tests {
     #[test]
     fn host_dirs_and_assets_dir_derive_their_child_paths() -> anyhow::Result<()> {
         let state = Path::new("/var/lib/ene-host");
-        let dirs = HostDirs::resolve(Some(state), None)?;
+        let dirs = HostDirs::resolve(Some(state), None, None)?;
         assert_eq!(dirs, HostDirs::from_state(state));
+        assert_eq!(dirs.config, state.join("config.json"));
         assert_eq!(
             dirs.credentials_file(),
             state.join("private/credentials.json")
@@ -133,9 +156,11 @@ mod tests {
         assert_eq!(dirs.pairings_dir(), state.join("runtime/pairings"));
 
         let custom_runtime = Path::new("/run/ene-host");
-        let split = HostDirs::resolve(Some(state), Some(custom_runtime))?;
+        let custom_config = Path::new("/etc/ene-host/config.json");
+        let split = HostDirs::resolve(Some(state), Some(custom_runtime), Some(custom_config))?;
         assert_eq!(split.state, state);
         assert_eq!(split.runtime, custom_runtime);
+        assert_eq!(split.config, custom_config);
         assert_eq!(
             split.discovery_file(),
             custom_runtime.join("connection.json")

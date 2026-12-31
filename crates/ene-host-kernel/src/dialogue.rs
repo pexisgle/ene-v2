@@ -491,7 +491,7 @@ async fn prepare(
         dynamic_tails.push((PluginId::from(KERNEL_NOTES), plan.notes.join("\n\n")));
     }
     let (tools, pinned_owners) = head_tools(inner);
-    let timezone = settings::load(&inner.store).await?.timezone;
+    let timezone = settings::load(&inner.settings).timezone;
     Ok(Some(PreparedTurn {
         companion,
         summary,
@@ -1037,7 +1037,7 @@ async fn quiet(
         crate::quiet::set(&inner.store, &plan.companion_id, None).await?;
         return Ok("静かにしておく期限を取り消しました。".to_owned());
     }
-    let timezone = settings::load(&inner.store).await?.timezone;
+    let timezone = settings::load(&inner.settings).timezone;
     let until = match arguments.get("until").and_then(Value::as_str) {
         Some(until) => crate::quiet::deadline(until, &timezone, now)?,
         None => crate::quiet::default_deadline(now),

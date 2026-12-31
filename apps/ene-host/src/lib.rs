@@ -4,6 +4,8 @@
 //! - [`auth`]: device tokens, pairing applications and the `Host` / `Origin` /
 //!   CORS guard of `docs/api.md` 2.
 //! - [`blobs`]: the short-lived blob store and the content-addressed avatars.
+//! - [`config`]: unified `AppConfig` loader via `figment`
+//!   (`Default < config.json < ENE_* env < CLI flags`).
 //! - [`http`]: every `/v1/*` route of `docs/api.md` 5.
 //! - [`paths`]: default directory layout, discovery file and bundled asset lookup.
 //! - [`server`]: [`HostServer::start`](server::HostServer::start), the one call
@@ -17,6 +19,7 @@
 
 pub mod auth;
 pub mod blobs;
+pub mod config;
 pub mod error;
 pub mod http;
 pub mod paths;

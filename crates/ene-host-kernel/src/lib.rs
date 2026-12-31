@@ -21,7 +21,8 @@ use crate::{
     dialogue::TurnPlan,
     models::{
         ModelRouter, StoredConnection, StoredModelAssignment, delete_connection, list_connections,
-        list_model_assignments, put_connection, put_model_assignments, query_usage,
+        list_connections_versioned, list_model_assignments, list_model_assignments_versioned,
+        put_connection, put_model_assignments, query_usage,
     },
     plugins::{
         EraseGeneration, KernelEnvironment, OnStimulusOutcome, PluginRegistry, StimulusHandle,
@@ -44,10 +45,11 @@ use ene_protocol::{
     http::{HostSettingsView, PutHostSettingsRequest},
 };
 use ene_store::{
-    CoreStore,
+    CoreStore, SettingsStore,
     companions::{NewCompanion, StoredCompanion},
     credentials::SecretStore,
     inbox::NewInboxItem,
+    records::VersionedRecord,
     timeline::{HistoryPage, NewMessage, StoredMessage},
     usage::UsageRow,
 };
@@ -70,7 +72,7 @@ pub use models::{
 };
 pub use plugins::{BeforeToolDecision, PluginHealth, PluginView};
 pub use prompt::{DialoguePrompt, build_dialogue_messages};
-pub use settings::{HOST_SETTINGS_ID, HostSettings, KIND_HOST_SETTINGS};
+pub use settings::HostSettings;
 pub use state::{ClientHello, CompanionResidency, Frame, chat_payload};
 
 /// The device a stimulus is shown as coming from when its sender is a plugin and
@@ -90,6 +92,7 @@ const SETTINGS_DIR: &str = "settings";
 /// What the kernel is made of, shared by every job it runs.
 pub(crate) struct KernelInner {
     pub(crate) store: CoreStore,
+    pub(crate) settings: SettingsStore,
     secrets: SecretStore,
     pub(crate) state: Mutex<CoreState>,
     pub(crate) plugins: Arc<PluginRegistry>,
@@ -218,6 +221,7 @@ impl Kernel {
     /// reads an image by id, and a turn keeps the blobs its history names.
     pub async fn new(
         store: CoreStore,
+        settings: SettingsStore,
         secrets: SecretStore,
         plugins: Arc<PluginRegistry>,
         blobs: Option<Arc<dyn BlobKeeper>>,
@@ -228,6 +232,7 @@ impl Kernel {
             .map(|blobs| Arc::clone(blobs) as Arc<dyn BlobReader>);
         let router = Arc::new(ModelRouter::new(
             store.clone(),
+            settings.clone(),
             secrets.clone(),
             plugins.clone(),
             reader.clone(),
@@ -238,6 +243,7 @@ impl Kernel {
         let erasures = EraseGeneration::default();
         plugins.attach_host(KernelEnvironment {
             store: store.clone(),
+            settings: settings.clone(),
             router: router.clone(),
             stimuli: stimuli.clone(),
             erasures: erasures.clone(),
@@ -266,6 +272,7 @@ impl Kernel {
         }
         let inner = Arc::new(KernelInner {
             store,
+            settings,
             secrets,
             state: Mutex::new(state),
             plugins,
@@ -591,11 +598,16 @@ impl Kernel {
     }
 
     /// Every provider connection, in id order.
-    pub async fn list_connections(&self) -> KernelResult<Vec<StoredConnection>> {
-        list_connections(&self.inner.store).await
+    pub fn list_connections(&self) -> Vec<StoredConnection> {
+        list_connections(&self.inner.settings)
     }
 
-    /// Writes one connection, keeping its secret out of the database.
+    /// Every provider connection together with its optimistic-lock revision.
+    pub fn list_connections_versioned(&self) -> Vec<VersionedRecord<StoredConnection>> {
+        list_connections_versioned(&self.inner.settings)
+    }
+
+    /// Writes one connection, keeping its secret out of the settings file.
     pub async fn put_connection(
         &self,
         connection: StoredConnection,
@@ -603,7 +615,7 @@ impl Kernel {
         expected_revision: u64,
     ) -> KernelResult<u64> {
         put_connection(
-            &self.inner.store,
+            &self.inner.settings,
             &self.inner.secrets,
             &connection,
             secret,
@@ -614,7 +626,7 @@ impl Kernel {
 
     /// Removes a connection and its secret.
     pub async fn delete_connection(&self, connection_id: &ConnectionId) -> KernelResult<()> {
-        delete_connection(&self.inner.store, &self.inner.secrets, connection_id).await
+        delete_connection(&self.inner.settings, &self.inner.secrets, connection_id).await
     }
 
     /// Asks one connection whether it answers.
@@ -633,9 +645,14 @@ impl Kernel {
         self.inner.router.list_models(connection_id).await
     }
 
-    /// Every model assignment, in record id order.
-    pub async fn list_model_assignments(&self) -> KernelResult<Vec<StoredModelAssignment>> {
-        list_model_assignments(&self.inner.store).await
+    /// Every model assignment, in key order.
+    pub fn list_model_assignments(&self) -> Vec<StoredModelAssignment> {
+        list_model_assignments(&self.inner.settings)
+    }
+
+    /// Every model assignment together with its optimistic-lock revision.
+    pub fn list_model_assignments_versioned(&self) -> Vec<VersionedRecord<StoredModelAssignment>> {
+        list_model_assignments_versioned(&self.inner.settings)
     }
 
     /// Replaces the assignments with exactly these, each with the revision it
@@ -645,7 +662,7 @@ impl Kernel {
         &self,
         assignments: Vec<(StoredModelAssignment, u64)>,
     ) -> KernelResult<()> {
-        put_model_assignments(&self.inner.store, &assignments).await
+        put_model_assignments(&self.inner.settings, &assignments).await
     }
 
     /// The daily usage rows in one day range.
@@ -658,8 +675,8 @@ impl Kernel {
     }
 
     /// The host-wide settings, with the revision a save must base on.
-    pub async fn host_settings(&self) -> KernelResult<HostSettingsView> {
-        settings::view(&self.inner.store).await
+    pub fn host_settings(&self) -> HostSettingsView {
+        settings::view(&self.inner.settings)
     }
 
     /// Saves the host-wide settings. An unknown IANA timezone is refused by
@@ -669,7 +686,7 @@ impl Kernel {
         &self,
         request: PutHostSettingsRequest,
     ) -> KernelResult<HostSettingsView> {
-        settings::save(&self.inner.store, request).await
+        settings::save(&self.inner.settings, request).await
     }
 
     /// Writes one consistent copy of the whole database to `dest`, answering

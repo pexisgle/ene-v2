@@ -18,7 +18,7 @@ use ene_plugin_abi::{
     hooks::EraseScope,
     host::IndexQuery,
 };
-use ene_store::{CoreStore, credentials::SecretStore};
+use ene_store::{CoreStore, SettingsStore, credentials::SecretStore};
 use serde_json::{Map, json};
 use std::sync::Arc;
 use support::*;
@@ -26,10 +26,12 @@ use support::*;
 /// A kernel over a store on disk, so a plugin's own files can be watched.
 async fn on_disk(folder: &tempfile::TempDir) -> (CoreStore, Kernel) {
     let store = CoreStore::open(folder.path()).await.expect("store");
+    let settings = SettingsStore::open_file(folder.path().join("config.json")).expect("settings");
     let kernel = Kernel::new(
         store.clone(),
+        settings.clone(),
         SecretStore::memory(),
-        registry_of(&store).await,
+        registry_with(&store, &settings).await,
         None,
     )
     .await
@@ -63,16 +65,8 @@ async fn erasing_the_history_keeps_the_settings_and_the_usage() {
     assert!(harness.texts().await.is_empty(), "the conversation is gone");
     let (companions, connections, assignments) = (
         harness.kernel.list_companions().await.expect("companions"),
-        harness
-            .kernel
-            .list_connections()
-            .await
-            .expect("connections"),
-        harness
-            .kernel
-            .list_model_assignments()
-            .await
-            .expect("assignments"),
+        harness.kernel.list_connections(),
+        harness.kernel.list_model_assignments(),
     );
     assert_eq!(
         (companions.len(), connections.len(), assignments.len()),
