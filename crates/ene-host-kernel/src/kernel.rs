@@ -10,12 +10,10 @@ mod presence;
 mod stimulus;
 
 use crate::{
-    clock::now_iso8601,
     error::KernelResult,
-    idle,
     models::{BlobKeeper, ModelRouter},
     plugins::{EraseGeneration, KernelEnvironment, PluginRegistry, StimulusHandle},
-    resident::{self, Order},
+    resident::{self, Order, clock::now_iso8601, idle},
     state::{CoreState, Frame},
 };
 use ene_domain::id::CompanionId;
@@ -122,7 +120,7 @@ impl KernelInner {
 
     /// Whether the companion is being kept quiet right now.
     pub(crate) async fn is_quiet(&self, companion_id: &CompanionId) -> bool {
-        crate::quiet::is_quiet(&self.store, companion_id).await
+        crate::resident::quiet::is_quiet(&self.store, companion_id).await
     }
 
     /// Records that conversation data was erased, so work computed over the old

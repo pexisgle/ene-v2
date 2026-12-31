@@ -6,20 +6,17 @@
 //! declares the modules and re-exports what the host app and the sibling modules
 //! read.
 
-pub mod clock;
-mod compact;
 mod dialogue;
 pub mod error;
-mod history;
-mod idle;
 mod kernel;
 pub mod models;
 pub mod plugins;
-pub mod prompt;
-mod quiet;
 mod resident;
 pub mod settings;
 pub mod state;
+
+pub use dialogue::prompt;
+pub use resident::clock;
 
 pub use error::{KernelError, KernelResult};
 pub use kernel::{Kernel, PluginConfig, Subscription};

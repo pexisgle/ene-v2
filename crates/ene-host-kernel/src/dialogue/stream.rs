@@ -254,7 +254,7 @@ fn strip_native_history(messages: &mut [Message]) -> bool {
             .content
             .iter()
             .any(|content| content.native_item().is_some());
-        *assistant = crate::history::without_native(assistant);
+        *assistant = super::history::without_native(assistant);
     }
     stripped
 }

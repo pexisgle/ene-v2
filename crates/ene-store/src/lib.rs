@@ -16,28 +16,20 @@
 //! One writer connection and a pool of read-only readers share the file in WAL
 //! mode ([`db`]), so writes never wait for a reader and readers never wait for
 //! each other. Both search indexes use the Japanese unigram/bigram tokenization
-//! of [`japanese`], so one- and two-character words match.
+//! of `db::japanese`, so one- and two-character words match.
 //!
 //! Erasure is physical: deleted rows are zeroed (`secure_delete`), the search
 //! indexes are rewritten and the write-ahead log is checkpointed away
-//! ([`db::CoreStore::flush_erasure`]), and the cached embeddings of the erased
+//! (`CoreStore::flush_erasure`), and the cached embeddings of the erased
 //! rows are dropped in the same call.
 
-pub mod clients;
-pub mod companions;
 pub mod credentials;
 pub mod db;
-pub mod inbox;
-pub mod plugin_index;
-pub mod plugin_kv;
-pub mod records;
+pub mod plugin;
 pub mod settings;
-pub mod timeline;
-pub mod turns;
-pub mod usage;
-
-pub(crate) mod japanese;
-mod migrations;
+pub mod tables;
 
 pub use db::{CoreStore, Result, StoreError};
+pub use plugin::{index as plugin_index, kv as plugin_kv};
 pub use settings::{AppConfig, SettingsStore};
+pub use tables::{clients, companions, inbox, records, timeline, turns, usage};

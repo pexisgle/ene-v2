@@ -12,8 +12,8 @@ use super::{
     },
 };
 use crate::{
-    clock::now_iso8601,
     error::{KernelError, KernelResult},
+    resident::clock::now_iso8601,
 };
 use ene_domain::{
     id::{CompanionId, PluginId},
@@ -647,7 +647,7 @@ impl PluginRegistry {
         self.secrets.delete(&plugin_secret_slot(plugin_id)).await?;
         // What the plugin was handed of any timeline describes data it no longer
         // keeps, and the prefix it gave describes data it no longer has.
-        crate::compact::forget_cursors(&self.store, None, Some(plugin_id)).await;
+        crate::dialogue::compact::forget_cursors(&self.store, None, Some(plugin_id)).await;
         self.forget_plugin_prefixes(plugin_id);
         if let Some(directory) = self.store.plugin_data_dir(plugin_id) {
             match std::fs::remove_dir_all(&directory) {

@@ -4,8 +4,8 @@
 
 use crate::{
     Kernel, KernelInner,
-    clock::now_iso8601,
     models::{LanguageCall, ModelRouter, SLOT_DECISION},
+    resident::clock::now_iso8601,
 };
 use ene_domain::{id::PluginId, safety::Stimulus};
 use ene_plugin_abi::{

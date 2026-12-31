@@ -7,8 +7,11 @@
 //! never wait for each other. An in-memory store keeps one connection for
 //! both, since every further connection would see a different database.
 
-use crate::migrations;
-use crate::plugin_index::VectorCache;
+pub(crate) mod japanese;
+mod migrations;
+
+use crate::plugin::index::VectorCache;
+use crate::tables::timeline;
 use ene_domain::id::PluginId;
 use parking_lot::Mutex;
 use rusqlite::backup::Backup;
@@ -430,8 +433,8 @@ fn open_memory() -> Result<Inner> {
 fn prepare(connection: &mut Connection) -> Result<()> {
     configure_writer(connection)?;
     migrations::run(connection)?;
-    crate::timeline::rebuild_message_index_if_needed(connection)?;
-    crate::plugin_index::rebuild_plugin_index_if_needed(connection)
+    timeline::rebuild_message_index_if_needed(connection)?;
+    crate::plugin::index::rebuild_plugin_index_if_needed(connection)
 }
 
 /// The pragmas of the one connection that writes.

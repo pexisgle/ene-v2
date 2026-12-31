@@ -6,13 +6,13 @@
 //! trailing message) or by erasure; there is no forgetting flag on the message
 //! itself.
 
+use crate::db::japanese::{tokenize_columns, tokenize_for_query};
 use crate::db::{
     CoreStore, EnumWords, Result, RowExt, StoreError, enum_column, enum_word, optional_query,
     other, placeholders_from, transaction,
 };
-use crate::japanese::{tokenize_columns, tokenize_for_query};
-use crate::plugin_index;
-use crate::plugin_kv::DATA_CLASS_CONVERSATION;
+use crate::plugin::index as plugin_index;
+use crate::plugin::kv::DATA_CLASS_CONVERSATION;
 use ene_domain::id::{ClientId, CompanionId, MessageId, TurnId, UtteranceId};
 use ene_domain::types::SpeakerKind;
 use rusqlite::{Connection, params, params_from_iter};

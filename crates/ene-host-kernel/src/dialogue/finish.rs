@@ -3,7 +3,7 @@
 
 use super::stream::TurnSink;
 use super::{Cut, PreparedTurn, ToolRun, TurnEnd, TurnPlan, phase_word, step_json};
-use crate::{KernelInner, clock::now_iso8601};
+use crate::{KernelInner, resident::clock::now_iso8601};
 use ene_domain::{
     id::{CompanionId, MessageId, TurnId},
     types::{ErrorReason, SpeakerKind},
@@ -88,11 +88,11 @@ pub(super) async fn finish(
         if error.reason == ErrorReason::ContextOverflow {
             // The answer did not fit the model, so the older history is folded
             // now rather than waiting for the soft thresholds.
-            crate::compact::spawn(inner.clone(), plan.companion_id.clone(), true);
+            super::compact::spawn(inner.clone(), plan.companion_id.clone(), true);
         }
     }
     if phase == TurnPhase::Completed {
-        crate::compact::spawn(inner.clone(), plan.companion_id.clone(), false);
+        super::compact::spawn(inner.clone(), plan.companion_id.clone(), false);
     }
     TurnEnd {
         phase,

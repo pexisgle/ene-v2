@@ -2,7 +2,7 @@
 //! revision checks and the atomic, SHA-256-guarded `config.json` persistence.
 
 use crate::db::{Result, StoreError, other};
-use crate::records::{RecordReplacement, VersionedRecord};
+use crate::tables::records::{RecordReplacement, VersionedRecord};
 use ene_domain::id::{ConnectionId, PluginId};
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;

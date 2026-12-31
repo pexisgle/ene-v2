@@ -8,8 +8,8 @@
 //! `messages` is the only order there is. A turn with no `ended_at` is still
 //! running, for restart recovery.
 
+use super::timeline::{NewMessage, StoredMessage, append_stored_message, retract_trailing_message};
 use crate::db::{CoreStore, EnumWords, Result, RowExt, StoreError, enum_column, enum_word};
-use crate::timeline::{NewMessage, StoredMessage, append_stored_message, retract_trailing_message};
 use ene_domain::id::{ClientId, CompanionId, ConnectionId, MessageId, TurnId, UtteranceId};
 use rusqlite::{Connection, params};
 

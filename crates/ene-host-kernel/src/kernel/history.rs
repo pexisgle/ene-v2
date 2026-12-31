@@ -4,7 +4,7 @@
 
 use super::{Kernel, SETTINGS_DIR, admin::plugin_list, companions::refresh_blobs};
 use crate::{
-    compact,
+    dialogue::compact,
     error::{KernelError, KernelResult},
     resident::Order,
 };

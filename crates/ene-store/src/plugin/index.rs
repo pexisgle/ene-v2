@@ -10,9 +10,9 @@
 //! history erasure takes every plugin's conversation-class index rows in the
 //! same transaction as the core history they came from.
 
+use crate::db::japanese::{tokenize_columns, tokenize_for_query};
 use crate::db::{CoreStore, Result, optional_query, placeholders_from, transaction};
-use crate::japanese::{tokenize_columns, tokenize_for_query};
-use crate::plugin_kv::DATA_CLASS_CONVERSATION;
+use crate::plugin::kv::DATA_CLASS_CONVERSATION;
 use ene_domain::id::{CompanionId, PluginId};
 use parking_lot::RwLock;
 use rusqlite::{Connection, ToSql, params, params_from_iter};

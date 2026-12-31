@@ -3,9 +3,8 @@
 
 use super::Kernel;
 use crate::{
-    clock::now_iso8601,
     error::{KernelError, KernelResult},
-    resident::Order,
+    resident::{Order, clock::now_iso8601},
     state::ClientHello,
 };
 use ene_domain::id::{ClientId, CompanionId};

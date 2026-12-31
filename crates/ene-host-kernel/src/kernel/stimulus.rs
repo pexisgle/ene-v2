@@ -4,12 +4,10 @@
 
 use super::{GESTURE_ONLY, HOST_CLIENT, Kernel, PROACTIVE, companions::refresh_blobs};
 use crate::{
-    clock::now_iso8601,
-    dialogue::TurnPlan,
+    dialogue::{TurnPlan, prompt},
     error::{KernelError, KernelResult},
     plugins::OnStimulusOutcome,
-    prompt,
-    resident::{Order, StopTarget},
+    resident::{Order, StopTarget, clock::now_iso8601},
     state,
 };
 use ene_domain::{

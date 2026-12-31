@@ -11,26 +11,26 @@ use rusqlite::Connection;
 /// version is its place in the list, so a new file is added at the end and an
 /// applied one is never edited.
 const MIGRATIONS: &[(&str, &str)] = &[
-    ("0001_init", include_str!("../migrations/0001_init.sql")),
+    ("0001_init", include_str!("../../migrations/0001_init.sql")),
     (
         "0002_utterance_id",
-        include_str!("../migrations/0002_utterance_id.sql"),
+        include_str!("../../migrations/0002_utterance_id.sql"),
     ),
     (
         "0003_japanese_fts_and_plugin_index",
-        include_str!("../migrations/0003_japanese_fts_and_plugin_index.sql"),
+        include_str!("../../migrations/0003_japanese_fts_and_plugin_index.sql"),
     ),
     (
         "0004_turn_order",
-        include_str!("../migrations/0004_turn_order.sql"),
+        include_str!("../../migrations/0004_turn_order.sql"),
     ),
     (
         "0005_fts_phrase_and_clients",
-        include_str!("../migrations/0005_fts_phrase_and_clients.sql"),
+        include_str!("../../migrations/0005_fts_phrase_and_clients.sql"),
     ),
     (
         "0006_drop_unused",
-        include_str!("../migrations/0006_drop_unused.sql"),
+        include_str!("../../migrations/0006_drop_unused.sql"),
     ),
 ];
 

@@ -193,17 +193,17 @@ async fn quiet(
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        crate::quiet::set(&inner.store, &plan.companion_id, None).await?;
+        crate::resident::quiet::set(&inner.store, &plan.companion_id, None).await?;
         return Ok("静かにしておく期限を取り消しました。".to_owned());
     }
     let timezone = settings::load(&inner.settings).timezone;
     let until = match arguments.get("until").and_then(Value::as_str) {
-        Some(until) => crate::quiet::deadline(until, &timezone, now)?,
-        None => crate::quiet::default_deadline(now),
+        Some(until) => crate::resident::quiet::deadline(until, &timezone, now)?,
+        None => crate::resident::quiet::default_deadline(now),
     };
-    crate::quiet::set(&inner.store, &plan.companion_id, Some(until)).await?;
+    crate::resident::quiet::set(&inner.store, &plan.companion_id, Some(until)).await?;
     Ok(format!(
         "{} までは静かにしています。",
-        crate::quiet::show_in(&timezone, until)
+        crate::resident::quiet::show_in(&timezone, until)
     ))
 }

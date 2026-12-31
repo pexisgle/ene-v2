@@ -7,10 +7,9 @@ use super::{
     history::{erase_outcome, plugins_left, resume_loops},
 };
 use crate::{
-    clock::now_iso8601,
-    compact,
+    dialogue::compact,
     error::{KernelError, KernelResult},
-    resident,
+    resident::{self, clock::now_iso8601},
 };
 use ene_domain::{
     character::BundledCharacter,

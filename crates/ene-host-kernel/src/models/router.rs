@@ -10,9 +10,9 @@ use super::{
     storage::{host_companion, list_connections, list_model_assignments, stored_connection_from},
 };
 use crate::{
-    clock::today,
     error::{KernelError, KernelResult},
     plugins::PluginRegistry,
+    resident::clock::today,
 };
 use ene_domain::{
     id::{BlobId, CompanionId, ConnectionId},

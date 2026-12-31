@@ -20,7 +20,7 @@ pub(crate) const PERIOD: Duration = Duration::from_secs(20 * 60);
 pub(crate) fn stimulus(companion_id: &CompanionId, quiet_for: Duration) -> Stimulus {
     let minutes = quiet_for.as_secs() / 60;
     Stimulus {
-        id: format!("idle:{companion_id}:{}", crate::clock::now_millis()),
+        id: format!("idle:{companion_id}:{}", super::clock::now_millis()),
         kind: StimulusKind::TimeIdle,
         urgency: Urgency::DropIfBusy,
         source_client_id: None,

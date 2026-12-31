@@ -15,20 +15,26 @@
 //! The parts live in the submodules beside this file: [`prepare`] reads
 //! everything one turn needs before the model is called and builds the prompt,
 //! [`stream`] streams the reply and runs the internal tool loop, [`tools`] runs
-//! one internal tool call, and [`finish`] ends the turn.
+//! one internal tool call, and [`finish`] ends the turn. [`prompt`] projects the
+//! four prompt layers, [`history`] replays the recorded turns into it, and
+//! [`compact`] folds the older half of the history into the summary behind the
+//! conversation.
 
+pub(crate) mod compact;
 mod finish;
+pub(crate) mod history;
 mod prepare;
+pub mod prompt;
 mod stream;
 mod tools;
 
+use self::history::ProjectedHistory;
 use crate::{
     KernelInner,
-    clock::now_iso8601,
     error::{KernelError, KernelResult},
     gesture_only,
-    history::ProjectedHistory,
     models::ResolvedModel,
+    resident::clock::now_iso8601,
     stimulus_kind_name, stimulus_text, word,
 };
 use ene_domain::{

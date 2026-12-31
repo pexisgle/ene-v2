@@ -7,10 +7,8 @@
 //! own is checked against it before any hook hears it
 //! ([core-concepts](docs/design/core-concepts.md) 3).
 
-use crate::{
-    clock::now_iso8601,
-    error::{KernelError, KernelResult},
-};
+use super::clock::now_iso8601;
+use crate::error::{KernelError, KernelResult};
 use ene_domain::id::CompanionId;
 use ene_store::CoreStore;
 use jiff::{SignedDuration, Timestamp, civil, tz::TimeZone};

@@ -8,9 +8,9 @@
 
 use crate::{
     KernelInner,
-    clock::now_iso8601,
     error::KernelResult,
     models::{LanguageCall, SLOT_SUMMARY},
+    resident::clock::now_iso8601,
 };
 use ene_domain::{
     id::{CompanionId, PluginId},

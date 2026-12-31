@@ -1,10 +1,10 @@
 //! The companions table: who a companion is, where it is present, and what
 //! deleting it takes with it.
 
+use super::timeline::delete_messages;
 use crate::db::{
     CoreStore, Result, RowExt, StoreError, db_int, json_column, optional_query, placeholders_from,
 };
-use crate::timeline::delete_messages;
 use ene_domain::id::{ClientId, CompanionId};
 use ene_domain::types::Profile;
 use rusqlite::{Connection, params, params_from_iter};
@@ -192,7 +192,7 @@ impl CoreStore {
             tx.execute("DELETE FROM companions WHERE id = ?1", params![id])?;
             // The inbox keeps a companion id without a foreign key.
             tx.execute("DELETE FROM inbox WHERE companion_id = ?1", params![id])?;
-            crate::plugin_index::erase_conversation_rows(tx, Some(&companion))
+            crate::plugin::index::erase_conversation_rows(tx, Some(&companion))
         })
         .await?;
         self.vectors().forget(None);

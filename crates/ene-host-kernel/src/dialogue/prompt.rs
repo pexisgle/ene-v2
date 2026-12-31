@@ -257,8 +257,7 @@ mod tests {
         }
     }
 
-    /// One morning the projector is given, as [`history`](crate::history)
-    /// would have built it.
+    /// One morning the projector is given, as `history` would have built it.
     fn history() -> Vec<Message> {
         vec![
             user_text("[ユーザー]: おはよう"),

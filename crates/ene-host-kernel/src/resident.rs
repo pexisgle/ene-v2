@@ -4,11 +4,20 @@
 //! The loop never awaits a model or the network. A turn runs in a cancellable
 //! job while the loop keeps reading orders, and the loop tells the clients once
 //! it has done everything the end of that turn implies.
+//!
+//! The parts live in the submodules beside this file: [`clock`] is the one
+//! clock the kernel reads, [`idle`] raises the `time.idle` stimulus a quiet
+//! companion may answer, and [`quiet`] keeps the deadline the person set with
+//! the `quiet` tool.
+
+pub mod clock;
+pub(crate) mod idle;
+pub(crate) mod quiet;
 
 use crate::{
     KernelInner,
     dialogue::{TurnEnd, TurnPlan, close_record, run_turn},
-    gesture_only, idle,
+    gesture_only,
     plugins::OnStimulusOutcome,
     state::RunningTurn,
     stimulus_text, word,

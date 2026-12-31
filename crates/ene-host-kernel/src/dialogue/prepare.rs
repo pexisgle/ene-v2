@@ -2,14 +2,15 @@
 //! the projected history, the model the slot resolves to, the hook prefixes and
 //! tails, and the tools the head keeps. The prompt is built here too.
 
-use super::{PreparedTurn, QUIET, SESSION_SEARCH, TurnContext, TurnPlan};
+use super::{
+    PreparedTurn, QUIET, SESSION_SEARCH, TurnContext, TurnPlan, history,
+    prompt::{DialoguePrompt, build_dialogue_messages},
+};
 use crate::{
     KernelInner,
-    clock::now_in_timezone,
     error::{KernelError, KernelResult},
-    history,
     models::SLOT_LANGUAGE,
-    prompt::{DialoguePrompt, build_dialogue_messages},
+    resident::clock::now_in_timezone,
     settings,
 };
 use ene_domain::{
