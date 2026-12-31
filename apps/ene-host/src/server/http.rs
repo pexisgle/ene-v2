@@ -9,14 +9,18 @@
 //! insufficient token into the typed `ErrorResponse` the clients already parse.
 
 pub mod chat;
+pub mod clients;
+pub mod companions;
 pub mod media;
 pub mod pairings;
+pub mod plugins;
+pub mod providers;
 pub mod resources;
 pub mod settings;
 
+use super::error::{ApiError, ApiResult};
+use super::state::HostState;
 use crate::auth::{AuthPrincipal, PAIRING_SECRET_HEADER};
-use crate::error::{ApiError, ApiResult};
-use crate::state::HostState;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State},
@@ -65,7 +69,7 @@ pub fn router(state: Arc<HostState>) -> Router {
         )
         // The socket authenticates itself: its upgrade header or its `hello`
         // carries the token, so it is not behind a role middleware.
-        .route("/v1/ws/control", get(crate::ws::control));
+        .route("/v1/ws/control", get(super::ws::control));
 
     let both_roles = Router::new()
         .route(
@@ -103,21 +107,21 @@ fn presence_routes() -> Router<Arc<HostState>> {
             "/v1/pairings/{pairing_id}/approve",
             post(pairings::approve_pairing),
         )
-        .route("/v1/clients", get(pairings::list_clients))
-        .route("/v1/clients/{client_id}", delete(pairings::revoke_client))
-        .route("/v1/nodes", get(pairings::list_nodes))
-        .route("/v1/nodes/{client_id}", put(pairings::set_node_enabled))
+        .route("/v1/clients", get(clients::list_clients))
+        .route("/v1/clients/{client_id}", delete(clients::revoke_client))
+        .route("/v1/nodes", get(clients::list_nodes))
+        .route("/v1/nodes/{client_id}", put(clients::set_node_enabled))
         .route(
             "/v1/companions/{companion_id}",
-            put(media::put_companion).delete(media::delete_companion),
+            put(companions::put_companion).delete(companions::delete_companion),
         )
         .route(
             "/v1/companions/{companion_id}/call",
-            post(media::call_companion),
+            post(companions::call_companion),
         )
         .route(
             "/v1/companions/{companion_id}/dismiss",
-            post(media::dismiss_companion),
+            post(companions::dismiss_companion),
         )
         .route(
             "/v1/avatars",
@@ -134,33 +138,33 @@ fn presence_routes() -> Router<Arc<HostState>> {
         )
         .route("/v1/turns/{turn_id}/stop", post(chat::stop_turn))
         .route("/v1/history", get(chat::history))
-        .route("/v1/history/erase", post(settings::erase_history))
+        .route("/v1/history/erase", post(chat::erase_history))
         .route(
             "/v1/connections/{connection_id}",
-            put(settings::put_connection).delete(settings::delete_connection),
+            put(providers::put_connection).delete(providers::delete_connection),
         )
         .route(
             "/v1/connections/{connection_id}/probe",
-            post(settings::probe_connection),
+            post(providers::probe_connection),
         )
         .route(
             "/v1/models/assignments",
-            put(settings::put_model_assignments),
+            put(providers::put_model_assignments),
         )
-        .route("/v1/usage", get(settings::usage))
+        .route("/v1/usage", get(providers::usage))
         .route(
             "/v1/providers/{connection_id}/models",
-            get(settings::provider_models),
+            get(providers::provider_models),
         )
-        .route("/v1/plugins", get(settings::list_plugins))
-        .route("/v1/plugins/{plugin_id}", put(settings::put_plugin))
+        .route("/v1/plugins", get(plugins::list_plugins))
+        .route("/v1/plugins/{plugin_id}", put(plugins::put_plugin))
         .route(
             "/v1/plugins/{plugin_id}/action",
-            post(settings::plugin_action),
+            post(plugins::plugin_action),
         )
         .route(
             "/v1/plugins/{plugin_id}/data",
-            delete(settings::erase_plugin_data),
+            delete(plugins::erase_plugin_data),
         )
         .route(
             "/v1/settings/host",

@@ -12,8 +12,8 @@
 //! `ENE_ALLOWED_ORIGINS`, and CORS headers echoed for those origins only —
 //! never `*`.
 
-use crate::error::{ApiError, ApiResult};
 use crate::paths::{DISCOVERY_FILE_NAME, HostDirs};
+use crate::server::error::{ApiError, ApiResult};
 use ene_domain::id::ClientId;
 use ene_domain::types::ClientRole;
 use ene_protocol::http::{

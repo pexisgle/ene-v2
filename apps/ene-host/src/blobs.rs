@@ -10,7 +10,7 @@
 //! forever.
 
 use crate::auth::AuthPrincipal;
-use crate::error::{ApiError, ApiResult};
+use crate::server::error::{ApiError, ApiResult};
 use ene_domain::id::{BlobId, ClientId, CompanionId};
 use ene_host_kernel::BlobKeeper;
 use ene_plugin_abi::host::{BlobData, BlobReader, BoxFuture};

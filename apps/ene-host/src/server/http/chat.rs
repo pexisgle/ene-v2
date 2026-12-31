@@ -7,9 +7,10 @@
 //! id the device made for the sentence: a resend is accepted once, and the turns
 //! that sentence started carry it as their `origin_utterance_id`.
 
+use super::CompanionQuery;
 use crate::auth::AuthPrincipal;
-use crate::error::{ApiError, ApiResult};
-use crate::state::HostState;
+use crate::server::error::{ApiError, ApiResult};
+use crate::server::state::HostState;
 use axum::{
     Json,
     extract::{Extension, Path, Query, State},
@@ -19,7 +20,9 @@ use ene_domain::id::{MessageId, TurnId, UtteranceId};
 use ene_domain::safety::{Attachment, Stimulus, StimulusKind};
 use ene_domain::types::Urgency;
 use ene_protocol::control::StimulusInput;
-use ene_protocol::http::{ChatSendRequest, HistoryQuery, HistoryResponse, StimulusRequest};
+use ene_protocol::http::{
+    ChatSendRequest, HistoryEraseResponse, HistoryQuery, HistoryResponse, StimulusRequest,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -209,4 +212,20 @@ async fn resolve_cursor(
                 "message {message_id} is no longer in this host's history"
             ))
         })
+}
+
+/// `POST /v1/history/erase`: physically erase conversation history while the
+/// host keeps running, then broadcast `history.erased`.
+pub async fn erase_history(
+    State(state): State<Arc<HostState>>,
+    Json(request): Json<CompanionQuery>,
+) -> ApiResult<Json<HistoryEraseResponse>> {
+    state
+        .kernel
+        .erase_history(request.companion_id.as_ref())
+        .await?;
+    Ok(Json(HistoryEraseResponse {
+        erased: true,
+        failed_plugins: Vec::new(),
+    }))
 }

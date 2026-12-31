@@ -9,8 +9,8 @@
 //! (`hello`, `client.update`, `node.event` and the keepalive).
 
 use crate::auth::AuthPrincipal;
-use crate::http::chat;
-use crate::state::{Area, Connection, HostState};
+use crate::server::http::chat;
+use crate::server::state::{Area, Connection, HostState};
 use axum::{
     extract::{
         State,
@@ -50,7 +50,7 @@ pub async fn control(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let bearer = crate::http::bearer_token(&headers);
+    let bearer = crate::server::http::bearer_token(&headers);
     upgrade.on_upgrade(move |socket| async move {
         serve_control(state, socket, bearer).await;
     })
@@ -780,7 +780,7 @@ fn begin_handshake(state: &HostState) -> Result<OwnedSemaphorePermit, Refusal> {
             ErrorReason::RateLimited,
             format!(
                 "{} connections already wait for their `hello`",
-                crate::state::MAX_PENDING_HANDSHAKES
+                crate::server::state::MAX_PENDING_HANDSHAKES
             ),
         )
     })

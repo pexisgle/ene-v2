@@ -640,7 +640,7 @@ async fn an_unreadable_state_leaves_no_presence_behind() -> anyhow::Result<()> {
     host.host
         .store
         .put_record(
-            ene_host::state::KIND_CONNECTION_CHECK,
+            ene_host::server::state::KIND_CONNECTION_CHECK,
             "broken",
             0,
             &json!({ "this": "is not a connection check" }),

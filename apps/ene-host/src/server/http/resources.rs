@@ -13,8 +13,8 @@
 //! object, fills that one field in (the path wins over a body field of the same
 //! name) and deserializes the protocol's own request from it.
 
-use crate::error::{ApiError, ApiResult};
-use crate::state::HostState;
+use crate::server::error::{ApiError, ApiResult};
+use crate::server::state::HostState;
 use axum::{
     Json,
     extract::{FromRequest, FromRequestParts, Path, Query, Request, State},

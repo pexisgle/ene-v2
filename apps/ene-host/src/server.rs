@@ -8,10 +8,20 @@
 //! plugin can be added through `extra_plugins`. It gives this device an
 //! owner-only token and returns a [`RunningHost`] whose `base_url` and
 //! `local_token` a client can talk to at once.
+//!
+//! The transport surface lives in the submodules beside this file:
+//! [`http`] serves every `/v1/*` route, [`ws`] the WebSocket endpoints,
+//! [`state`] what the transport remembers besides the kernel, and [`error`]
+//! the one typed refusal both transports share.
 
+pub mod error;
+pub mod http;
+pub mod state;
+pub mod ws;
+
+use self::state::HostState;
 use crate::blobs::BlobStore;
 use crate::paths::{AssetsDir, HostDirs};
-use crate::state::HostState;
 use ene_domain::character::{BundledCharacter, MANIFEST};
 use ene_domain::id::ClientId;
 use ene_host_kernel::Kernel;
@@ -255,12 +265,7 @@ impl HostServer {
             roles = ?issued.roles,
             "ene-host is listening"
         );
-        let join_handle = serve_listener(
-            listener,
-            crate::http::router(state),
-            kernel.clone(),
-            &shutdown,
-        );
+        let join_handle = serve_listener(listener, http::router(state), kernel.clone(), &shutdown);
         Ok(RunningHost {
             addr,
             base_url,

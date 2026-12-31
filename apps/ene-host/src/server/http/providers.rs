@@ -1,26 +1,25 @@
-//! Settings routes: provider connections, model assignments, usage, provider
-//! catalogues, plugin configuration and history erasure.
+//! The provider routes: `/v1/connections*` saves and probes model provider
+//! connections, `/v1/models/assignments` replaces the model assignments,
+//! `/v1/providers/{id}/models` lists a connection's catalogue, and `/v1/usage`
+//! reports the summed usage rows (`docs/api.md` section 5).
 //!
 //! Every write here is optimistic (`revision`, with `0` creating) and answers
-//! `409 changed_elsewhere` when the row moved; every view leaves a secret out.
+//! `409 changed_elsewhere` when the row moved; every view leaves a secret out —
+//! a connection's API key moves to the secret store and never into the record.
 
-use super::CompanionQuery;
-use crate::auth::AuthPrincipal;
-use crate::error::{ApiError, ApiResult};
-use crate::state::{Area, HostState};
+use crate::server::error::{ApiError, ApiResult};
+use crate::server::state::{Area, HostState};
 use axum::{
-    Extension, Json,
+    Json,
     extract::{Path, Query, State},
     http::StatusCode,
 };
 use ene_domain::id::{ConnectionId, PluginId};
-use ene_host_kernel::PluginConfig;
 use ene_host_kernel::models::{StoredConnection, StoredModelAssignment};
 use ene_protocol::control::ConnectionCheckView;
 use ene_protocol::http::{
-    BackupRequest, BackupResponse, HistoryEraseResponse, HostSettingsView, PluginActionRequest,
-    PluginActionResponse, PutConnectionRequest, PutHostSettingsRequest, PutModelAssignmentsRequest,
-    PutPluginRequest, UsageCost, UsageCostKind, UsageQuery, UsageResponse, UsageRowView,
+    PutConnectionRequest, PutModelAssignmentsRequest, UsageCost, UsageCostKind, UsageQuery,
+    UsageResponse, UsageRowView,
 };
 use jiff::Timestamp;
 use std::sync::Arc;
@@ -86,7 +85,10 @@ pub async fn delete_connection(
     state.kernel.delete_connection(&connection_id).await?;
     state
         .store
-        .delete_record(crate::state::KIND_CONNECTION_CHECK, connection_id.as_str())
+        .delete_record(
+            crate::server::state::KIND_CONNECTION_CHECK,
+            connection_id.as_str(),
+        )
         .await?;
     state.announce(Area::Settings).await;
     Ok(StatusCode::NO_CONTENT)
@@ -164,98 +166,6 @@ pub async fn provider_models(
     })))
 }
 
-/// `GET /v1/plugins`: every plugin and the state the person gave it.
-pub async fn list_plugins(
-    State(state): State<Arc<HostState>>,
-) -> ApiResult<Json<serde_json::Value>> {
-    Ok(Json(serde_json::json!({
-        "plugins": state.settings().await?.plugins,
-    })))
-}
-
-/// `PUT /v1/plugins/{id}`: enable or disable a plugin and save its settings.
-///
-/// A plugin is never turned off on the person's behalf: this body is only what
-/// they explicitly saved. Turning `ene.approval` off takes this device's own
-/// authority, because it is the guard every other call is screened by — the
-/// check runs before the revision or the lookup, so a remote presence can
-/// neither bypass it nor use it to probe which plugins exist.
-pub async fn put_plugin(
-    State(state): State<Arc<HostState>>,
-    Extension(principal): Extension<AuthPrincipal>,
-    Path(plugin_id): Path<PluginId>,
-    Json(request): Json<PutPluginRequest>,
-) -> ApiResult<StatusCode> {
-    if plugin_id.as_str() == APPROVAL_PLUGIN && !request.enabled && !state.is_local(&principal) {
-        return Err(ApiError::forbidden(
-            "disabling ene.approval requires local host authorization",
-        ));
-    }
-    let approved_tools = state
-        .kernel
-        .list_plugins()
-        .into_iter()
-        .find(|plugin| plugin.descriptor.id == plugin_id)
-        .map(|plugin| plugin.approved_tools)
-        .ok_or_else(|| ApiError::not_found(format!("plugin {plugin_id}")))?;
-    let config = PluginConfig {
-        settings: request.settings.into_iter().collect(),
-        enabled: request.enabled,
-        approved_tools,
-    };
-    state
-        .kernel
-        .configure_plugin(&plugin_id, config, Some(request.revision))
-        .await?;
-    state.announce(Area::Settings).await;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// `POST /v1/plugins/{id}/action`: the generic pass-through to a plugin action.
-pub async fn plugin_action(
-    State(state): State<Arc<HostState>>,
-    Path(plugin_id): Path<PluginId>,
-    Json(request): Json<PluginActionRequest>,
-) -> ApiResult<Json<PluginActionResponse>> {
-    Ok(Json(PluginActionResponse {
-        result: state
-            .kernel
-            .invoke_plugin_action(&plugin_id, &request.action, request.params)
-            .await?,
-    }))
-}
-
-/// `DELETE /v1/plugins/{id}/data`: erase what a plugin stored about the
-/// conversation, keeping its settings. With `?companion_id=` only that
-/// companion's data is announced.
-pub async fn erase_plugin_data(
-    State(state): State<Arc<HostState>>,
-    Path(plugin_id): Path<PluginId>,
-    Query(query): Query<CompanionQuery>,
-) -> ApiResult<StatusCode> {
-    state
-        .kernel
-        .erase_plugin_data(&plugin_id, query.companion_id.as_ref())
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// `POST /v1/history/erase`: physically erase conversation history while the
-/// host keeps running, then broadcast `history.erased`.
-pub async fn erase_history(
-    State(state): State<Arc<HostState>>,
-    Json(request): Json<CompanionQuery>,
-) -> ApiResult<Json<HistoryEraseResponse>> {
-    state
-        .kernel
-        .erase_history(request.companion_id.as_ref())
-        .await?;
-    Ok(Json(HistoryEraseResponse {
-        erased: true,
-        failed_plugins: Vec::new(),
-    }))
-}
-
 /// The adapter a connection names: the plugin's own adapter when it declares
 /// exactly one, the provider id itself when it names an adapter, and otherwise
 /// the plugin id, which the settings screen shows as unknown.
@@ -296,60 +206,4 @@ fn usage_row(row: ene_store::usage::UsageRow) -> UsageRowView {
         unknown_calls: row.unknown_calls,
         cost,
     }
-}
-
-/// The plugin that screens every tool call: turning it off is the person's own
-/// decision on this device, never a paired screen's.
-const APPROVAL_PLUGIN: &str = "ene.approval";
-
-/// `GET /v1/settings/host`: the host-wide settings, with the revision a save
-/// must base on.
-pub async fn get_host_settings(
-    State(state): State<Arc<HostState>>,
-) -> ApiResult<Json<HostSettingsView>> {
-    Ok(Json(state.kernel.host_settings()))
-}
-
-/// `PUT /v1/settings/host`: save the host-wide settings.
-///
-/// An unknown IANA timezone is `400 invalid_input` naming `timezone`, and a
-/// stale `revision` is `409 changed_elsewhere`; the kernel decides both and the
-/// types carry them here unchanged.
-pub async fn put_host_settings(
-    State(state): State<Arc<HostState>>,
-    Json(request): Json<PutHostSettingsRequest>,
-) -> ApiResult<StatusCode> {
-    state.kernel.put_host_settings(request).await?;
-    state.announce(Area::Settings).await;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// `POST /v1/backup`: write one consistent copy of the whole database to
-/// `path` while the host keeps serving.
-///
-/// This route touches the person's file system, so it is the one call a paired
-/// device may not make: a `presence` token on a phone is enough to talk to the
-/// companion, not to read this machine's disk.
-pub async fn backup(
-    State(state): State<Arc<HostState>>,
-    Extension(principal): Extension<AuthPrincipal>,
-    Json(request): Json<BackupRequest>,
-) -> ApiResult<Json<BackupResponse>> {
-    if !state.is_local(&principal) {
-        return Err(ApiError::forbidden(
-            "backup requires local host authorization",
-        ));
-    }
-    let path = request.path.trim();
-    if path.is_empty() {
-        return Err(ApiError::invalid("path", "a backup path is required"));
-    }
-    let bytes = state
-        .kernel
-        .backup_database(std::path::Path::new(path))
-        .await?;
-    Ok(Json(BackupResponse {
-        path: path.to_owned(),
-        bytes,
-    }))
 }
