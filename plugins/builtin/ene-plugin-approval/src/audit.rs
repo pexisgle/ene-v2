@@ -7,6 +7,7 @@
 
 use std::sync::LazyLock;
 
+use ene_domain::safety::CallTarget;
 use ene_plugin_abi::actions::{
     ActionError, AuditDecision, AuditEntry, AuditListRequest, AuditListResponse, audit_actions,
 };
@@ -18,7 +19,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::ApprovalPlugin;
-use crate::shape::Shape;
+use crate::inspect::shape::Shape;
 
 pub(crate) const AUDIT_PREFIX: &str = "audit/";
 
@@ -70,7 +71,7 @@ fn entry_of(input: &AfterToolInput, now: Timestamp) -> AuditEntry {
         id: uuid::Uuid::now_v7().to_string(),
         created_at: now.to_string(),
         tool_name: input.call.tool_name().to_owned(),
-        target: crate::target_name(input.call.target()),
+        target: target_name(input.call.target()),
         decision: match input.outcome {
             ToolOutcome::Succeeded => AuditDecision::Allowed,
             ToolOutcome::Failed => AuditDecision::Failed,
@@ -84,6 +85,14 @@ fn entry_of(input: &AfterToolInput, now: Timestamp) -> AuditEntry {
         command: shape.runs_commands,
         duration_ms: Some(input.duration_ms),
         answerer: input.answer.as_ref().map(|answer| answer.answerer),
+    }
+}
+
+fn target_name(target: &CallTarget) -> String {
+    match target {
+        CallTarget::Core => "core".to_owned(),
+        CallTarget::Plugin { plugin_id } => format!("plugin:{plugin_id}"),
+        CallTarget::Node { client_id } => format!("node:{client_id}"),
     }
 }
 
@@ -130,8 +139,8 @@ pub(crate) async fn invoke_action(
 ) -> anyhow::Result<Value> {
     match action {
         audit_actions::LIST => list(plugin, params).await,
-        crate::grants::LIST_ACTION => plugin.list_grants().await,
-        crate::grants::DELETE_ACTION => {
+        crate::policy::grants::LIST_ACTION => plugin.list_grants().await,
+        crate::policy::grants::DELETE_ACTION => {
             let id = params
                 .get("id")
                 .and_then(Value::as_str)

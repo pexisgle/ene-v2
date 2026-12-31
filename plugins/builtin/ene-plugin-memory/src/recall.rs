@@ -27,8 +27,9 @@ use ene_plugin_abi::hooks::{BeforeTurnInput, PromptContribution};
 use ene_plugin_abi::host::{HostContext, IndexHit};
 use ene_plugin_abi::model::{EmbeddingRequest, EmbeddingResponse};
 
+use crate::EMBEDDING_SLOT;
+use crate::plugin::MemoryPlugin;
 use crate::storage::{self, GrowthRecord};
-use crate::{EMBEDDING_SLOT, MemoryPlugin};
 
 /// How long the query embedding may take before recall falls back to the text
 /// side of the index: the person is waiting for an answer, not for a vector.

@@ -12,7 +12,7 @@ use ene_plugin_abi::actions::{
 };
 use ene_plugin_abi::host::{HostContext, IndexDocument, IndexHit};
 
-use crate::MemoryPlugin;
+use crate::plugin::MemoryPlugin;
 use crate::storage::{self, GrowthRecord, MemoryMetadata, Premise, PremiseRecord};
 
 use super::{changed_elsewhere, check_revision, internal, within};

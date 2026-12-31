@@ -9,8 +9,8 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::ApprovalPlugin;
-use crate::shape::{Shape, path_under};
-use crate::shell::program_name;
+use crate::inspect::shape::{Shape, path_under};
+use crate::inspect::shell::program_name;
 
 pub(crate) const GRANT_PREFIX: &str = "grants/";
 
@@ -99,7 +99,7 @@ fn covers(scopes: &Scopes, shape: &Shape) -> bool {
 fn names(scopes: &Scopes, shape: &Shape) -> bool {
     scopes.iter().any(|(kind, value)| match kind {
         GrantKind::Tool => value.eq_ignore_ascii_case(&shape.operand()),
-        GrantKind::Command => crate::actions::names(value, &shape.command),
+        GrantKind::Command => crate::inspect::actions::names(value, &shape.command),
         _ => false,
     })
 }

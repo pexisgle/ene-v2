@@ -1,7 +1,7 @@
 //! What one program does, read from its words. A program the tables do not name
 //! is left to the decision model, which is where an unknown program belongs.
 
-use crate::shell::{
+use super::shell::{
     Program, is_a_version_query, is_assignment, is_opaque, program, program_name, scan,
 };
 

@@ -28,7 +28,7 @@ use ene_plugin_abi::host::PluginToolCall;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::MemoryPlugin;
+use crate::plugin::MemoryPlugin;
 use crate::storage;
 
 /// The name of the head's memory tool.

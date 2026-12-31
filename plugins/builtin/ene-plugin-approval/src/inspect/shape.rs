@@ -11,9 +11,9 @@ use ene_domain::safety::FrozenCall;
 use ene_domain::types::{Risk, ToolDef};
 use serde_json::Value;
 
-use crate::actions;
-use crate::grants::GrantKind;
-use crate::shell::{Program, Scanned, holds_a_variable, is_opaque, program, scan};
+use super::actions;
+use super::shell::{Program, Scanned, holds_a_variable, is_opaque, program, scan};
+use crate::policy::grants::GrantKind;
 
 /// The argument names a command may arrive under.
 const COMMAND_KEYS: [&str; 5] = ["command", "cmd", "script", "shell", "line"];

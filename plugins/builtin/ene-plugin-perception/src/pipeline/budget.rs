@@ -13,7 +13,7 @@ use ene_domain::id::CompanionId;
 use ene_plugin_abi::descriptor::DataClass;
 use ene_plugin_abi::host::HostContext;
 
-use crate::throttle::{Budget, Key};
+use super::throttle::{Budget, Key};
 
 /// The key prefix every saved budget sits under; the budget of a stimulus with
 /// no target companion sits under the bare prefix.

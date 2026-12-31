@@ -12,7 +12,7 @@ use ene_plugin_abi::hooks::ToolCallOutput;
 use ene_plugin_abi::host::{HostContext, IndexDocument, PluginToolCall};
 use serde::Deserialize;
 
-use crate::MemoryPlugin;
+use crate::plugin::MemoryPlugin;
 use crate::skills::{self, Root};
 use crate::storage::{self, ContextMemoryRecord, MemoryMetadata, Premise};
 

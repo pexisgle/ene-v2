@@ -10,8 +10,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::BEFORE_TOOL_TIMEOUT_MS;
-use crate::decision::ToolClass;
-use crate::shape::{Shape, path_under};
+use crate::inspect::shape::{Shape, path_under};
+use crate::policy::decision::ToolClass;
 
 pub(crate) const DEFAULT_DECISION_TIMEOUT_MS: u64 = 10_000;
 
@@ -95,7 +95,7 @@ impl Settings {
     pub(crate) fn class_override(&self, shape: &Shape) -> Option<ToolClass> {
         let key = class_key(
             &shape.server,
-            crate::shape::bare_tool(&shape.server, &shape.tool),
+            crate::inspect::shape::bare_tool(&shape.server, &shape.tool),
         );
         self.classes.get(&key).copied()
     }

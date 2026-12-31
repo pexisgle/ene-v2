@@ -11,12 +11,12 @@ use ene_plugin_abi::model::{Effort, LanguageRequest, LanguageResponse, Message, 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::rules::{self, Judged};
 use crate::ApprovalPlugin;
 use crate::DECISION_SLOT;
 use crate::audit::{REDACTED, names_a_secret, scrub};
-use crate::rules::{self, Judged};
+use crate::inspect::shape::{Shape, annotated, bare_tool};
 use crate::settings::{Preset, Settings};
-use crate::shape::{Shape, annotated, bare_tool};
 
 pub(crate) const CLASS_PREFIX: &str = "mcp/class/";
 

@@ -6,11 +6,11 @@ use ene_domain::safety::{Answerer, ApprovalAnswer, InteractionChoice, Interactio
 use ene_domain::types::{LocalizedText, Risk, WorkOrigin};
 use ene_plugin_abi::hooks::{AskRequest, BeforeToolInput, BeforeToolVerdict};
 
+use super::decision::{self, Budget};
+use super::grants::{GrantKind, NewGrant};
 use crate::ApprovalPlugin;
-use crate::decision::{self, Budget};
-use crate::grants::{GrantKind, NewGrant};
+use crate::inspect::shape::{Escalation, Shape};
 use crate::settings::{Matched, Mode, Preset, Rule, Settings};
-use crate::shape::{Escalation, Shape};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Judged {
@@ -232,7 +232,8 @@ fn names(rule: &Rule, shape: &Shape) -> bool {
         if literal.is_empty() {
             return false;
         }
-        return crate::actions::sends(literal) || crate::actions::deletes(literal);
+        return crate::inspect::actions::sends(literal)
+            || crate::inspect::actions::deletes(literal);
     }
     rule.names_the_tool(&shape.tool)
 }
@@ -314,7 +315,7 @@ fn choices(judged: &Judged) -> Vec<InteractionChoice> {
         }
         Buttons::Named => {
             if let Some((kind, value)) = judged.shape.named_operation() {
-                let prefix = crate::actions::is_a_group_name(&value);
+                let prefix = crate::inspect::actions::is_a_group_name(&value);
                 choices.push(choice(
                     "always_allow",
                     localized("次回から常に許可", "Always allow"),

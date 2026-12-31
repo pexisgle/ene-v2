@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::MemoryPlugin;
+use crate::plugin::MemoryPlugin;
 use crate::skills::{self, Root};
 
 /// The key of the shared objective-facts premise memo.
