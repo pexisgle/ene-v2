@@ -272,24 +272,17 @@ pub(crate) fn pattern_matches(pattern: &str, text: &str) -> bool {
         })
 }
 
+/// Whether a `*` pattern matches a whole text, delegated to the `glob` crate
+/// with its default options (`case_sensitive: true`,
+/// `require_literal_separator: false`, so `*` also crosses `/` and `\\`).
+/// A pattern the crate cannot compile — an unbalanced `[` in a literal path
+/// or command, a `**` that is not a whole path component — falls back to an
+/// exact comparison, so a literal never panics the matcher.
 fn glob(pattern: &str, text: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    let Some((first, rest)) = parts.split_first() else {
-        return false;
-    };
-    let Some(mut text) = text.strip_prefix(first) else {
-        return false;
-    };
-    let Some((last, middle)) = rest.split_last() else {
-        return text.is_empty();
-    };
-    for part in middle {
-        match text.find(part) {
-            Some(at) => text = text.get(at + part.len()..).unwrap_or_default(),
-            None => return false,
-        }
+    match glob::Pattern::new(pattern) {
+        Ok(compiled) => compiled.matches_with(text, glob::MatchOptions::new()),
+        Err(_) => pattern == text,
     }
-    text.len() >= last.len() && text.ends_with(last)
 }
 
 pub(crate) fn setting_fields() -> Vec<SettingField> {
@@ -412,5 +405,38 @@ mod tests {
             assert_eq!(settings.decision_timeout_ms, given, "asked {asked}");
         }
         assert!(MAX_DECISION_TIMEOUT_MS < u64::from(BEFORE_TOOL_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn patterns_match_wildcards_and_bare_prefixes() {
+        // `*` matches any run of characters, across separators too.
+        assert!(pattern_matches("git *", "git push"));
+        assert!(pattern_matches("git*", "git"));
+        assert!(pattern_matches("*", "anything at all"));
+        assert!(pattern_matches("workspace.*", "workspace.read"));
+        assert!(pattern_matches("C:\\Users\\*", "C:\\Users\\ene\\note.txt"));
+        assert!(!pattern_matches("git *", "ls"));
+        assert!(!pattern_matches("workspace.*", "other.read"));
+        // A bare name also names a word of the text, on a word boundary.
+        assert!(pattern_matches("git", "git push"));
+        assert!(pattern_matches("git", "git"));
+        assert!(pattern_matches("workspace", "workspace.read"));
+        assert!(pattern_matches("workspace", "workspace/read"));
+        assert!(!pattern_matches("git", "github"));
+        assert!(!pattern_matches("git", "legit"));
+        // An empty pattern matches everything, an empty text nothing.
+        assert!(pattern_matches("", "anything"));
+        assert!(!pattern_matches("git", ""));
+    }
+
+    #[test]
+    fn an_invalid_pattern_falls_back_to_an_exact_comparison() {
+        // An unbalanced `[` cannot compile, so the pattern stays a literal.
+        assert!(pattern_matches("foo[bar", "foo[bar"));
+        assert!(!pattern_matches("foo[bar", "foo[barbaz"));
+        assert!(!pattern_matches("foo[bar*", "foo[barbaz"));
+        // A `**` that is not a whole path component cannot compile either.
+        assert!(pattern_matches("foo**bar", "foo**bar"));
+        assert!(!pattern_matches("foo**bar", "fooxbar"));
     }
 }

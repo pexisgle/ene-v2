@@ -122,32 +122,7 @@ pub fn is_local_connection(connection: &StoredConnection) -> bool {
         || connection
             .endpoint
             .as_deref()
-            .is_some_and(|endpoint| endpoint_host(endpoint).is_some_and(is_loopback_host))
-}
-
-/// The host of one endpoint or base URL.
-fn endpoint_host(endpoint: &str) -> Option<&str> {
-    let rest = endpoint
-        .split_once("://")
-        .map_or(endpoint, |(_, after_scheme)| after_scheme);
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.is_empty() {
-        return None;
-    }
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        return Some(bracketed.split(']').next().unwrap_or(bracketed));
-    }
-    Some(match authority.matches(':').count() {
-        0 => authority,
-        1 => authority.split(':').next().unwrap_or(authority),
-        // A bare IPv6 address keeps its colons.
-        _ => authority,
-    })
-}
-
-/// Whether a host name is this machine.
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+            .is_some_and(ene_domain::net::is_loopback_endpoint)
 }
 
 /// The slot a modality falls back to when nothing else is assigned.
@@ -1440,9 +1415,10 @@ mod tests {
             "openai-compatible",
             Some("http://localhost:8080/v1")
         )));
-        assert!(is_local_connection(&connection(
+        assert!(!is_local_connection(&connection(
             "c",
             "openai-compatible",
+            // No scheme: not a URL, so it never counts as this machine.
             Some("127.0.0.1:11434")
         )));
         assert!(is_local_connection(&connection(
@@ -1466,6 +1442,30 @@ mod tests {
             "openai-compatible",
             Some("http://127.0.0.1.evil.example")
         )));
+    }
+
+    #[test]
+    fn a_loopback_endpoint_smuggling_userinfo_is_not_local() {
+        for endpoint in [
+            "http://127.0.0.1:11434@evil.com/v1",
+            "http://localhost@evil.com/v1",
+            "http://0.0.0.0:11434/v1",
+        ] {
+            assert!(
+                !is_local_connection(&connection("x", "openai-compatible", Some(endpoint))),
+                "`{endpoint}` is not this machine"
+            );
+        }
+        for endpoint in [
+            "http://127.0.0.1:11434/v1",
+            "http://LOCALHOST:11434/v1",
+            "http://[::1]:11434/v1",
+        ] {
+            assert!(
+                is_local_connection(&connection("x", "openai-compatible", Some(endpoint))),
+                "`{endpoint}` is this machine"
+            );
+        }
     }
 
     #[test]

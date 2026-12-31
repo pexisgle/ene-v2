@@ -9,6 +9,7 @@ anyhow.workspace = true
 ene-domain.workspace = true
 ene-plugin-abi.workspace = true
 futures-util.workspace = true
+hound.workspace = true
 http.workspace = true
 reqwest.workspace = true
 rig-core.workspace = true

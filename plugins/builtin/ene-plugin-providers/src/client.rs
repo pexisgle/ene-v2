@@ -37,8 +37,6 @@ const DEFAULT_SPEAKER: &str = "3";
 const RAW_PCM_RATE: u32 = 24_000;
 /// The most one answer's body may carry, in bytes.
 const MAX_BODY: usize = 32 * 1024 * 1024;
-/// The bytes before the samples of a canonical WAV.
-const WAV_HEADER: usize = 44;
 
 /// One resolved connection: where it reaches, how it authenticates, and the
 /// Rig configuration its family speaks.
@@ -552,7 +550,7 @@ pub(crate) async fn stt(
 
 /// Posts one recording as a WAV multipart form and reads the transcript.
 async fn transcribe(conn: &Connection, request: &SttRequest) -> Result<SttResponse, ProviderError> {
-    let wav = encode_wav(request.sample_rate, &request.pcm_s16le);
+    let wav = encode_wav(request.sample_rate, &request.pcm_s16le)?;
     let mut form = reqwest::multipart::Form::new()
         .text("model", request.model.clone())
         .text("response_format", "json")
@@ -771,46 +769,104 @@ async fn read_bytes(response: reqwest::Response) -> Result<Vec<u8>, ProviderErro
 }
 
 /// Frames 16-bit mono PCM as a WAV the speech engines accept.
-fn encode_wav(rate: u32, pcm: &[u8]) -> Vec<u8> {
-    let mut wav = Vec::with_capacity(WAV_HEADER + pcm.len());
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&((pcm.len() + WAV_HEADER - 8) as u32).to_le_bytes());
-    wav.extend_from_slice(b"WAVE");
-    wav.extend_from_slice(b"fmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&rate.to_le_bytes());
-    wav.extend_from_slice(&(rate * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
-    wav.extend_from_slice(pcm);
-    wav
+fn encode_wav(rate: u32, pcm: &[u8]) -> Result<Vec<u8>> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    // The writer targets memory, so a failure here means the framing itself
+    // broke, not the transport.
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = hound::WavWriter::new(&mut cursor, spec)
+            .map_err(|error| anyhow!("the WAV header could not be written: {error}"))?;
+        for chunk in pcm.as_chunks::<2>().0 {
+            writer
+                .write_sample(i16::from_le_bytes(*chunk))
+                .map_err(|error| anyhow!("the WAV samples could not be written: {error}"))?;
+        }
+        writer
+            .finalize()
+            .map_err(|error| anyhow!("the WAV could not be finalized: {error}"))?;
+    }
+    Ok(cursor.into_inner())
 }
 
 /// The samples of a WAV answer and the rate its `fmt ` chunk names, or
-/// `None` when the answer is not a WAV.
+/// `None` when the answer is not a 16-bit integer WAV.
 fn strip_wav(bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
-    if bytes.len() < WAV_HEADER || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+    let mut reader = hound::WavReader::new(std::io::Cursor::new(bytes)).ok()?;
+    let spec = reader.spec();
+    if spec.sample_format != hound::SampleFormat::Int || spec.bits_per_sample != 16 {
         return None;
     }
-    let rate = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
-    let mut offset = 12;
-    while offset + 8 <= bytes.len() {
-        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
-        if &bytes[offset..offset + 4] == b"data" {
-            let start = offset + 8;
-            let end = (start + size).min(bytes.len());
-            return Some((bytes[start..end].to_vec(), rate));
-        }
-        offset += 8 + size + (size & 1);
+    let mut pcm = Vec::new();
+    for sample in reader.samples::<i16>() {
+        pcm.extend_from_slice(&sample.ok()?.to_le_bytes());
     }
-    None
+    Some((pcm, spec.sample_rate))
 }
 
 /// The samples an answer carries: a WAV's own, or raw PCM at the wire rate.
 fn pcm_of(bytes: &[u8]) -> (Vec<u8>, u32) {
     strip_wav(bytes).unwrap_or_else(|| (bytes.to_vec(), RAW_PCM_RATE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pcm_bytes(samples: &[i16]) -> Vec<u8> {
+        samples
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn a_wav_round_trip_preserves_the_samples_at_any_rate() {
+        let pcm = pcm_bytes(&[0, 1, -1, 32_767, -32_768, 12_345]);
+        for rate in [8_000, 16_000, 24_000, 44_100, 48_000] {
+            let wav = encode_wav(rate, &pcm).expect("the WAV is written to memory");
+            let (stripped, stripped_rate) = strip_wav(&wav).expect("the WAV reads back");
+            assert_eq!(stripped_rate, rate, "rate {rate}");
+            assert_eq!(stripped, pcm, "rate {rate}");
+        }
+    }
+
+    #[test]
+    fn an_empty_recording_still_round_trips() {
+        let wav = encode_wav(16_000, &[]).expect("the WAV is written to memory");
+        let (stripped, rate) = strip_wav(&wav).expect("the WAV reads back");
+        assert_eq!(rate, 16_000);
+        assert_eq!(stripped, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn a_wav_that_is_not_16_bit_integer_pcm_is_refused() {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 24_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = hound::WavWriter::new(&mut cursor, spec).expect("the header");
+            writer.write_sample(0.5f32).expect("the sample");
+            writer.finalize().expect("the finalize");
+        }
+        assert!(strip_wav(&cursor.into_inner()).is_none());
+    }
+
+    #[test]
+    fn non_wav_bytes_fall_back_to_raw_pcm_at_the_wire_rate() {
+        let bytes = b"not a wav at all";
+        assert!(strip_wav(bytes).is_none());
+        let (pcm, rate) = pcm_of(bytes);
+        assert_eq!(pcm, bytes);
+        assert_eq!(rate, RAW_PCM_RATE);
+    }
 }

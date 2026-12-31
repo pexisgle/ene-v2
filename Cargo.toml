@@ -65,8 +65,10 @@ ene-store = { path = "crates/ene-store" }
 figment = { version = "0.10", features = ["json"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 getrandom = "0.4"
+glob = "0.3"
 headers = "0.4"
 hex = "0.4"
+hound = "3.5"
 http = "1"
 jiff = "1"
 keyring-core = "1"
