@@ -5,7 +5,7 @@
 //! approving and cancelling sit behind the `presence` role. Device and node
 //! management lives in [`super::clients`].
 
-use super::pairing_secret;
+use crate::server::auth::middleware::pairing_secret;
 use crate::server::error::ApiResult;
 use crate::server::state::HostState;
 use axum::{
@@ -89,13 +89,12 @@ pub async fn approve_pairing(
 }
 
 /// `DELETE /v1/pairings/{id}`: cancel a waiting application. Cancelling one
-/// that is already gone is not an error.
+/// that is already gone is not an error. The route sits behind
+/// `require_presence`, so only a paired presence device reaches it.
 pub async fn cancel_pairing(
     State(state): State<Arc<HostState>>,
     Path(pairing_id): Path<String>,
-    headers: HeaderMap,
 ) -> ApiResult<StatusCode> {
-    super::presence_of(&state, &headers).await?;
     state.auth.cancel_pairing(&pairing_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -8,7 +8,7 @@
 //! person does is sent over HTTP; the socket carries what only a connection can
 //! (`hello`, `client.update`, `node.event` and the keepalive).
 
-use crate::auth::AuthPrincipal;
+use crate::server::auth::AuthPrincipal;
 use crate::server::http::chat;
 use crate::server::state::{Area, Connection, HostState};
 use axum::{
@@ -50,7 +50,7 @@ pub async fn control(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let bearer = crate::server::http::bearer_token(&headers);
+    let bearer = crate::server::auth::middleware::bearer_token(&headers);
     upgrade.on_upgrade(move |socket| async move {
         serve_control(state, socket, bearer).await;
     })

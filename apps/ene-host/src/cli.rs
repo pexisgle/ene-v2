@@ -8,7 +8,7 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ene_domain::id::ClientId;
-use ene_host::auth::AuthStore;
+use ene_host::AuthStore;
 use ene_host::config::{CliOverrides, ServerOverrides};
 use ene_host::paths::HostDirs;
 use ene_store::CoreStore;

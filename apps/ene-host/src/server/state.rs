@@ -5,9 +5,9 @@
 //! sessions, the pending disconnect grace timers, and a counter the settings
 //! screen uses as `host_version`.
 
+use super::auth::{AuthPrincipal, AuthStore, HostGuard};
 use super::error::ApiResult;
 use super::{HostConfig, LOCAL_CLIENT_ID};
-use crate::auth::{AuthPrincipal, AuthStore, HostGuard};
 use crate::blobs::{AvatarStore, BlobStore};
 use ene_domain::id::{ClientId, CompanionId};
 use ene_domain::settings::redact_secrets;

@@ -7,7 +7,7 @@
 //! the person's behalf: these bodies are only what they explicitly saved.
 
 use super::CompanionQuery;
-use crate::auth::AuthPrincipal;
+use crate::server::auth::AuthPrincipal;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::state::{Area, HostState};
 use axum::{

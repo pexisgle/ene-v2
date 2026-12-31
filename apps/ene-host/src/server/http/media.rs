@@ -6,8 +6,8 @@
 //! content-addressed by their SHA-256, so a model the host already holds is
 //! never uploaded twice.
 
-use crate::auth::AuthPrincipal;
 use crate::blobs::OCTET_STREAM;
+use crate::server::auth::AuthPrincipal;
 use crate::server::error::ApiResult;
 use crate::server::state::HostState;
 use axum::{

@@ -7,7 +7,7 @@
 //! assignments, usage and plugin configuration live in [`super::providers`]
 //! and [`super::plugins`].
 
-use crate::auth::AuthPrincipal;
+use crate::server::auth::AuthPrincipal;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::state::{Area, HostState};
 use axum::{Extension, Json, extract::State, http::StatusCode};

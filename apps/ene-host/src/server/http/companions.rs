@@ -6,7 +6,7 @@
 //! the device its token is bound to.
 
 use super::SharedMessagesQuery;
-use crate::auth::AuthPrincipal;
+use crate::server::auth::AuthPrincipal;
 use crate::server::error::ApiResult;
 use crate::server::state::{Area, HostState};
 use axum::{

@@ -8,7 +8,7 @@
 //! that sentence started carry it as their `origin_utterance_id`.
 
 use super::CompanionQuery;
-use crate::auth::AuthPrincipal;
+use crate::server::auth::AuthPrincipal;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::state::HostState;
 use axum::{
