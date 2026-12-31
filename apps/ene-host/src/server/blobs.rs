@@ -9,8 +9,8 @@
 //! SHA-256 of their bytes, so a companion's model is fetched once and verified
 //! forever.
 
-use crate::server::auth::AuthPrincipal;
-use crate::server::error::{ApiError, ApiResult};
+use super::auth::AuthPrincipal;
+use super::error::{ApiError, ApiResult};
 use ene_domain::id::{BlobId, ClientId, CompanionId};
 use ene_host_kernel::BlobKeeper;
 use ene_plugin_abi::host::{BlobData, BlobReader, BoxFuture};

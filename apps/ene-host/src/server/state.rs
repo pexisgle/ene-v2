@@ -6,9 +6,9 @@
 //! screen uses as `host_version`.
 
 use super::auth::{AuthPrincipal, AuthStore, HostGuard};
+use super::blobs::{AvatarStore, BlobStore};
 use super::error::ApiResult;
 use super::{HostConfig, LOCAL_CLIENT_ID};
-use crate::blobs::{AvatarStore, BlobStore};
 use ene_domain::id::{ClientId, CompanionId};
 use ene_domain::settings::redact_secrets;
 use ene_domain::types::ClientRole;

@@ -77,7 +77,7 @@ pub fn router(state: Arc<HostState>) -> Router {
             // Axum buffers a `Bytes` body up to 2 MiB by default, so the
             // route states the store's own bound; `BlobStore::put` still
             // refuses anything above it.
-            post(media::upload_blob).layer(DefaultBodyLimit::max(crate::blobs::MAX_BLOB_BYTES)),
+            post(media::upload_blob).layer(DefaultBodyLimit::max(super::blobs::MAX_BLOB_BYTES)),
         )
         .route("/v1/blobs/{blob_id}", get(media::download_blob))
         .route_layer(middleware::from_fn_with_state(
@@ -132,7 +132,7 @@ fn presence_routes() -> Router<Arc<HostState>> {
             "/v1/avatars",
             // A VRM model is much larger than a JSON body, so the route states
             // the avatar store's own bound instead of Axum's 2 MiB default.
-            put(media::put_avatar).layer(DefaultBodyLimit::max(crate::blobs::MAX_AVATAR_BYTES)),
+            put(media::put_avatar).layer(DefaultBodyLimit::max(super::blobs::MAX_AVATAR_BYTES)),
         )
         .route("/v1/avatars/{sha256}", get(media::get_avatar))
         .route("/v1/chat/send", post(chat::send_chat))

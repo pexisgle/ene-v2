@@ -282,7 +282,7 @@ async fn a_cancelled_invite_is_unlisted_and_redeems_nothing() -> anyhow::Result<
 #[tokio::test]
 async fn a_blob_round_trips_at_its_limit_and_one_byte_more_is_refused() -> anyhow::Result<()> {
     let host = TestHost::start().await?;
-    let limit = ene_host::blobs::MAX_BLOB_BYTES;
+    let limit = ene_host::server::blobs::MAX_BLOB_BYTES;
     let stored = host
         .http
         .upload_blob(vec![0x7f_u8; limit], "video/mp4")

@@ -11,19 +11,21 @@
 //!
 //! The transport surface lives in the submodules beside this file:
 //! [`auth`] holds the device tokens, the one-time pairing invites and the
-//! `Host` / `Origin` / CORS guard, [`http`] serves every `/v1/*` route,
+//! `Host` / `Origin` / CORS guard, [`blobs`] the short-lived blob store and
+//! the content-addressed avatars, [`http`] serves every `/v1/*` route,
 //! [`ws`] the WebSocket endpoints, [`state`] what the transport remembers
 //! besides the kernel, and [`error`] the one typed refusal both transports
 //! share.
 
 pub mod auth;
+pub mod blobs;
 pub mod error;
 pub mod http;
 pub mod state;
 pub mod ws;
 
+use self::blobs::BlobStore;
 use self::state::HostState;
-use crate::blobs::BlobStore;
 use crate::paths::{AssetsDir, HostDirs};
 use ene_domain::character::{BundledCharacter, MANIFEST};
 use ene_domain::id::ClientId;
