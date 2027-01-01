@@ -69,7 +69,8 @@
           {
             "bearer_auth": []
           }
-        ]
+        ],
+        "x-ene-query-schema": "AuditListRequest"
       }
     },
     "/v1/avatars": {
@@ -505,7 +506,8 @@
           {
             "bearer_auth": []
           }
-        ]
+        ],
+        "x-ene-query-schema": "DeleteCompanionQuery"
       }
     },
     "/v1/companions/{companion_id}/call": {
@@ -783,7 +785,8 @@
           {
             "bearer_auth": []
           }
-        ]
+        ],
+        "x-ene-query-schema": "HistoryQuery"
       }
     },
     "/v1/history/erase": {
@@ -910,7 +913,8 @@
           {
             "bearer_auth": []
           }
-        ]
+        ],
+        "x-ene-query-schema": "MemoryListRequest"
       }
     },
     "/v1/memories/{id}": {
@@ -1569,7 +1573,8 @@
           {
             "bearer_auth": []
           }
-        ]
+        ],
+        "x-ene-query-schema": "ErasePluginDataQuery"
       }
     },
     "/v1/providers/{connection_id}/models": {
@@ -1661,7 +1666,8 @@
           {
             "bearer_auth": []
           }
-        ]
+        ],
+        "x-ene-query-schema": "ScheduleListQuery"
       }
     },
     "/v1/schedules/{id}": {
@@ -1874,7 +1880,8 @@
           {
             "bearer_auth": []
           }
-        ]
+        ],
+        "x-ene-query-schema": "SkillListQuery"
       }
     },
     "/v1/skills/{name}": {
@@ -2019,7 +2026,8 @@
           {
             "bearer_auth": []
           }
-        ]
+        ],
+        "x-ene-query-schema": "SkillDeleteQuery"
       }
     },
     "/v1/stimuli": {
@@ -2134,7 +2142,8 @@
           {
             "bearer_auth": []
           }
-        ]
+        ],
+        "x-ene-query-schema": "UsageQuery"
       }
     },
     "/v1/utterances/{utterance_id}/stop": {

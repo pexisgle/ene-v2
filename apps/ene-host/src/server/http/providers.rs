@@ -190,6 +190,7 @@ pub async fn put_model_assignments(
     tag = "providers",
     operation_id = "usage",
     security(("bearer_auth" = [])),
+    extensions(("x-ene-query-schema" = json!("UsageQuery"))),
     responses((
         status = 200,
         description = "One row per day, purpose, companion, connection and model",

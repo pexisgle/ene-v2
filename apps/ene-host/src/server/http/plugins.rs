@@ -131,6 +131,7 @@ pub async fn plugin_action(
     tag = "plugins",
     operation_id = "erase_plugin_data",
     security(("bearer_auth" = [])),
+    extensions(("x-ene-query-schema" = json!("ErasePluginDataQuery"))),
     responses((status = 204, description = "The plugin's conversation data is erased"))
 )]
 pub async fn erase_plugin_data(

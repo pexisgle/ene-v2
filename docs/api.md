@@ -416,6 +416,7 @@ Presence のスピーカーは `(utterance_id, segment_id, caption, expressions,
 | 領域 | メソッド・パス | 用途 |
 | --- | --- | --- |
 | 基本・疎通 | `GET /v1/health` | ホスト稼働状態・対応するプロトコルの版の確認 |
+| | `GET /v1/openapi.json` | サーバー実装から自動生成された OpenAPI 3.1 スキーマ（HTTP 全ルート＋Control WS 共有型。認証不要） |
 | 画面の配信 | `GET /` | 公式の Web 版を同一オリジンで配信するために空けておく。Web 版ができるまでは `404` |
 | ペアリング・端末 | `POST /v1/pairings` / `GET /v1/pairings` / `DELETE /v1/pairings/{id}` / `POST /v1/pairings/redeem` | `presence` による短命ワンタイム招待コードの発行・一覧（コード非表示）・取消、および新規端末・Node による招待コードとトークンの 1 回限り交換 |
 | | `GET /v1/clients` / `DELETE /v1/clients/{client_id}` | ペアリング済み端末の一覧・トークン失効 |
@@ -461,3 +462,26 @@ Presence のスピーカーは `(utterance_id, segment_id, caption, expressions,
   }
 }
 ```
+
+---
+
+## 6. スキーマ自動生成とクライアントコード生成
+
+HTTP（`/v1/*`）と Control WS（`/v1/ws/control`）の契約は、`ene-domain` / `ene-protocol` の Rust 型定義と `apps/ene-host` の `utoipa-axum` ルート定義を単一ソースとして自動生成します。
+
+- **OpenAPI 3.1**（`schemas/openapi.json`）：全 HTTP オペレーション・エラー応答（`ErrorResponse`）・型付き ID パスパラメータに加え、`components.schemas` へ Control WS フレーム（`ClientControlFrame` / `ServerControlFrame`）も統合出力します。稼働中のホストは同じドキュメントを `GET /v1/openapi.json` で返します。
+- **AsyncAPI 3.0**（`schemas/asyncapi.json`）：`/v1/ws/control` チャネル、送受信メッセージ、対応バージョン、`ControlCloseCode` と再接続規約を出力します。`components.schemas` は OpenAPI 3.1 と同一のスキーマを共有します。
+
+```bash
+# スキーマの再生成（DB・設定ファイルを開かずに即時出力）
+just schemas
+
+# Rust SDK（crates/ene-client-sdk/src/http/generated.rs）の再生成
+just codegen
+```
+
+### 各プラットフォームからの利用
+
+- **Rust（`crates/ene-client-sdk`）**：`tools/ene-codegen` が `schemas/openapi.json` から `HostHttpClient` の全エンドポイントメソッドを `ene-protocol` / `ene-domain` の実型へ直接バインドして生成します。Control WS（`ControlSession`）は `reqwest-websocket`（Native / WASM 互換）上で `ControlAuthMode::HelloOnly`、`split()`、UUIDv7 相関 `request()`、型付き `ControlClose` を提供します。
+- **Web / スマホ PWA / React Native（TypeScript）**：`schemas/openapi.json` に `@hey-api/openapi-ts`（または `openapi-typescript` ＋ `openapi-fetch`）を通すことで、HTTP クライアント型・関数と Control WS フレームの判別共用体型を型重複なしで一括生成できます。
+- **ネイティブモバイル（Swift / Kotlin）**：同じ `schemas/openapi.json`（OpenAPI 3.1）を Apple 公式 `swift-openapi-generator` や `openapi-generator`（Kotlin / Ktor）へそのまま入力できます。

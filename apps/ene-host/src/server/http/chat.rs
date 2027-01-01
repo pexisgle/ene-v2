@@ -218,6 +218,7 @@ pub async fn stop_turn(
     tag = "chat",
     operation_id = "history",
     security(("bearer_auth" = [])),
+    extensions(("x-ene-query-schema" = json!("HistoryQuery"))),
     responses((
         status = 200,
         description = "One page of the timeline, newest last",

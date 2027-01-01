@@ -21,7 +21,10 @@ use ene_plugin_abi::host::{
 };
 use ene_protocol::control::{ServerControlMessage, StateSettingsPayload};
 use ene_protocol::http::{
-    PutCompanionRequest, PutConnectionRequest, PutHostSettingsRequest, RedeemPairingRequest,
+    AuditListRequest, DeleteCompanionQuery, MemoryListRequest, PutCompanionRequest,
+    PutConnectionRequest, PutHostSettingsRequest, PutMindRequest, PutScheduleRequest,
+    PutSkillRequest, RedeemPairingRequest, ScheduleListQuery, SetNodeEnabledRequest,
+    SkillDeleteQuery, SkillListQuery,
 };
 use ene_store::CoreStore;
 use ene_store::credentials::SecretStore;
@@ -208,6 +211,7 @@ async fn an_invite_code_is_shown_once_and_redeems_exactly_once() -> anyhow::Resu
         host.with_token(&redeemed.token)
             .list_clients()
             .await?
+            .clients
             .iter()
             .any(|client| client.client_id.as_str() == "phone"),
         "the redeemed token works and the device is listed"
@@ -254,7 +258,7 @@ async fn a_cancelled_invite_is_unlisted_and_redeems_nothing() -> anyhow::Result<
     let host = TestHost::start().await?;
     let waiting = create_pairing(&host, vec![ClientRole::Presence, ClientRole::Node]).await?;
     host.http.cancel_pairing(&waiting.pairing_id).await?;
-    let listed = host.http.list_pairings().await?;
+    let listed = host.http.list_pairings().await?.pairings;
     ensure!(
         listed
             .iter()
@@ -307,28 +311,22 @@ async fn a_blob_round_trips_at_its_limit_and_one_byte_more_is_refused() -> anyho
 #[tokio::test]
 async fn an_avatar_round_trips_and_a_companion_wears_it() -> anyhow::Result<()> {
     let host = TestHost::start().await?;
-    let raw = RawHttp::local(&host);
     // Well over the 2 MiB body Axum buffers by default, so the avatar store's
     // own bound is what decides.
     let bytes = vec![0x5a_u8; 3 * 1024 * 1024];
-    let stored: Value = raw
-        .send_bytes("PUT", "/v1/avatars", "model/gltf-binary", bytes.clone())
-        .await?
-        .json()
-        .await?;
-    let sha256 = stored["sha256"].as_str().context("the digest")?.to_owned();
+    let sha256 = host.http.put_avatar(bytes.clone()).await?.sha256;
     ensure!(sha256.len() == 64, "an avatar is named by its SHA-256");
     ensure!(
-        raw.get_bytes(&format!("/v1/avatars/{sha256}")).await? == bytes,
+        host.http.get_avatar(&sha256).await? == bytes,
         "the avatar comes back as it went in"
     );
-    ensure!(
-        raw.send("GET", &format!("/v1/avatars/{}", "0".repeat(64)))
-            .await?
-            .status()
-            == reqwest::StatusCode::NOT_FOUND,
-        "an unknown avatar is a 404"
-    );
+    match host.http.get_avatar(&"0".repeat(64)).await {
+        Err(ene_client_sdk::SdkError::Http { status, error }) => ensure!(
+            status == 404 && error.reason == ErrorReason::NotFound,
+            "an unknown avatar is a 404: {error:?}"
+        ),
+        other => anyhow::bail!("an unknown avatar must be refused: {other:?}"),
+    }
 
     host.http
         .put_companion(
@@ -345,15 +343,179 @@ async fn an_avatar_round_trips_and_a_companion_wears_it() -> anyhow::Result<()> 
         "the new companion exists"
     );
     host.http
-        .delete_companion(&CompanionId::from("shizuku"), true)
+        .delete_companion(
+            &CompanionId::from("shizuku"),
+            &DeleteCompanionQuery {
+                shared_messages: Some("delete".to_owned()),
+            },
+        )
         .await?;
     host.http
-        .delete_companion(&CompanionId::from("shizuku"), false)
+        .delete_companion(
+            &CompanionId::from("shizuku"),
+            &DeleteCompanionQuery::default(),
+        )
         .await?;
     let left = companion_ids(&host).await;
     ensure!(
         !left.contains(&"shizuku".to_owned()) && left.contains(&COMPANION.to_owned()),
         "deleting a companion is idempotent and leaves the bundled one: {left:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_generated_client_lists_the_plugins_and_pages_the_memories() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+
+    // The plugin page is the document's `PluginListResponse`, not a bare array.
+    let plugins = host.http.list_plugins().await?.plugins;
+    ensure!(
+        plugins
+            .iter()
+            .any(|plugin| plugin.plugin_id.as_str() == "ene.memory" && plugin.enabled),
+        "the bundled plugins are listed: {plugins:?}"
+    );
+
+    // A page of memories travels with its typed query DTO.
+    let memories = host
+        .http
+        .list_memories(&MemoryListRequest {
+            limit: Some(1),
+            ..MemoryListRequest::default()
+        })
+        .await?;
+    ensure!(
+        memories.items.len() <= 1,
+        "the page honours the limit it was asked for: {memories:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_generated_client_reads_and_saves_a_mind_and_a_skill() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let companion = CompanionId::from(COMPANION);
+
+    // The mind reads and saves at the revision it came with.
+    let mind = host.http.get_mind(&companion).await?;
+    ensure!(
+        mind.revision == 0 && mind.emotion.is_empty(),
+        "a fresh mind is empty: {mind:?}"
+    );
+    let saved = host
+        .http
+        .put_mind(
+            &companion,
+            &PutMindRequest {
+                emotion: Some("わくわく".to_owned()),
+                relationship: None,
+                tendency: None,
+                interest: None,
+                base_revision: mind.revision,
+            },
+        )
+        .await?;
+    ensure!(
+        saved.revision == 1 && saved.emotion == "わくわく",
+        "the mind is saved at the next revision: {saved:?}"
+    );
+
+    // A skill round trips by the name the path carries.
+    let written = host
+        .http
+        .put_skill(
+            "deploy",
+            &PutSkillRequest {
+                description: Some("配備の手順".to_owned()),
+                context: None,
+                body: "# Deploy".to_owned(),
+            },
+        )
+        .await?;
+    ensure!(
+        written.name == "deploy" && written.body == "# Deploy",
+        "the document comes back as written: {written:?}"
+    );
+    ensure!(
+        host.http.get_skill("deploy").await?.body == "# Deploy",
+        "the document reads back by name"
+    );
+    ensure!(
+        host.http
+            .list_skills(&SkillListQuery::default())
+            .await?
+            .skills
+            .iter()
+            .any(|skill| skill.name == "deploy"),
+        "the saved skill is listed"
+    );
+    host.http
+        .delete_skill("deploy", &SkillDeleteQuery::default())
+        .await?;
+    ensure!(
+        !host
+            .http
+            .list_skills(&SkillListQuery::default())
+            .await?
+            .skills
+            .iter()
+            .any(|skill| skill.name == "deploy"),
+        "the deleted skill is gone"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_generated_client_round_trips_a_schedule_and_reads_the_audit_log() -> anyhow::Result<()>
+{
+    let host = TestHost::start().await?;
+
+    // A schedule round trips by the id the path carries.
+    let schedule = host
+        .http
+        .put_schedule(
+            "standup",
+            &PutScheduleRequest {
+                title: "朝会".to_owned(),
+                run_at: "0 9 * * 1-5".to_owned(),
+                text: "朝会の時間です".to_owned(),
+                ttl_seconds: None,
+                enabled: true,
+                companion_id: Some(CompanionId::from(COMPANION)),
+            },
+        )
+        .await?;
+    ensure!(
+        schedule.id == "standup" && schedule.enabled,
+        "the schedule is saved as it was sent: {schedule:?}"
+    );
+    ensure!(
+        host.http
+            .list_schedules(&ScheduleListQuery::default())
+            .await?
+            .entries
+            .iter()
+            .any(|entry| entry.id == "standup"),
+        "the saved schedule is listed"
+    );
+    host.http.delete_schedule("standup").await?;
+    ensure!(
+        !host
+            .http
+            .list_schedules(&ScheduleListQuery::default())
+            .await?
+            .entries
+            .iter()
+            .any(|entry| entry.id == "standup"),
+        "the deleted schedule is gone"
+    );
+
+    // No tool has run here, and the audit page still answers its typed shape.
+    let audit = host.http.list_audit(&AuditListRequest::default()).await?;
+    ensure!(
+        audit.entries.is_empty() && audit.next_cursor.is_none(),
+        "nothing has been audited yet: {audit:?}"
     );
     Ok(())
 }
@@ -807,19 +969,26 @@ async fn every_refusal_is_typed_and_names_what_it_blames() -> anyhow::Result<()>
 #[tokio::test]
 async fn a_node_is_paused_and_resumed_at_its_revision() -> anyhow::Result<()> {
     let host = TestHost::start().await?;
-    let nodes = host.http.list_nodes().await?;
+    let nodes = host.http.list_nodes().await?.nodes;
     let local = nodes
         .iter()
         .find(|node| node.client_id.as_str() == LOCAL_CLIENT)
         .with_context(|| format!("this device is a node: {nodes:?}"))?;
     ensure!(local.enabled, "a freshly paired node takes calls");
     host.http
-        .set_node_enabled(&local.client_id, false, local.revision)
+        .set_node_enabled(
+            &local.client_id,
+            &SetNodeEnabledRequest {
+                enabled: false,
+                revision: local.revision,
+            },
+        )
         .await?;
     ensure!(
         host.http
             .list_nodes()
             .await?
+            .nodes
             .iter()
             .any(|node| node.client_id == local.client_id && !node.enabled),
         "the node is paused"

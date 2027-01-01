@@ -25,7 +25,9 @@ use ene_protocol::envelope::{
     CLOSE_UNSUPPORTED_DATA, CLOSE_UNSUPPORTED_VERSION, MAX_CONTROL_FRAME_BYTES,
 };
 use ene_protocol::http::UsageQuery;
-use ene_protocol::http::{ChatSendRequest, HistoryQuery, PutCompanionRequest, StimulusRequest};
+use ene_protocol::http::{
+    ChatSendRequest, HistoryEraseRequest, HistoryQuery, PutCompanionRequest, StimulusRequest,
+};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -804,7 +806,7 @@ async fn a_client_update_cannot_grant_a_role_the_token_never_had() -> anyhow::Re
     })
     .await?;
 
-    let clients = host.http.list_clients().await?;
+    let clients = host.http.list_clients().await?.clients;
     let phone = clients
         .iter()
         .find(|client| client.client_id == ClientId::from("phone"))
@@ -900,7 +902,9 @@ async fn the_snapshot_carries_the_history_epoch_and_an_erase_moves_it() -> anyho
     let mut desk = ControlSession::connect(&host.desk()).await?;
     let before = snapshot(&mut desk).await?.history_epoch;
 
-    host.http.erase_history(None).await?;
+    host.http
+        .erase_history(&HistoryEraseRequest::default())
+        .await?;
     wait_for(&mut desk, |message| {
         matches!(message, ServerControlMessage::HistoryErased { .. })
     })

@@ -14,7 +14,7 @@ use ene_domain::id::{CompanionId, UtteranceId};
 use ene_domain::safety::StimulusKind;
 use ene_domain::types::{ErrorReason, Urgency};
 use ene_protocol::control::StimulusInput;
-use ene_protocol::http::{ChatSendRequest, StimulusRequest};
+use ene_protocol::http::{ChatSendRequest, HistoryEraseRequest, StimulusRequest};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -327,7 +327,9 @@ async fn erasing_history_respects_data_classes() -> anyhow::Result<()> {
 
     // Every companion's conversation goes: memory, mind, learned skills and the
     // dialogue itself. What the person saved stays.
-    host.http.erase_history(None).await?;
+    host.http
+        .erase_history(&HistoryEraseRequest::default())
+        .await?;
 
     ensure!(
         raw.get_json("/v1/memories").await?["items"]

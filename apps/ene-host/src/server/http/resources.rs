@@ -140,6 +140,7 @@ fn params_of<T: Serialize>(request: &T) -> ApiResult<Value> {
     operation_id = "list_memories",
     security(("bearer_auth" = [])),
     params(MemoryListRequest),
+    extensions(("x-ene-query-schema" = json!("MemoryListRequest"))),
     responses((
         status = 200,
         description = "One page of memories, premise memos and growth notes",
@@ -284,6 +285,7 @@ pub async fn put_mind(
     operation_id = "list_skills",
     security(("bearer_auth" = [])),
     params(SkillListQuery),
+    extensions(("x-ene-query-schema" = json!("SkillListQuery"))),
     responses((
         status = 200,
         description = "Every saved `SKILL.md` document",
@@ -364,6 +366,7 @@ pub async fn put_skill(
     operation_id = "delete_skill",
     security(("bearer_auth" = [])),
     params(SkillDeleteQuery),
+    extensions(("x-ene-query-schema" = json!("SkillDeleteQuery"))),
     responses((status = 204, description = "The document is gone"))
 )]
 pub async fn delete_skill(
@@ -392,6 +395,7 @@ pub async fn delete_skill(
     operation_id = "list_schedules",
     security(("bearer_auth" = [])),
     params(ScheduleListQuery),
+    extensions(("x-ene-query-schema" = json!("ScheduleListQuery"))),
     responses((
         status = 200,
         description = "Every saved schedule",
@@ -474,6 +478,7 @@ pub async fn delete_schedule(
     operation_id = "list_audit",
     security(("bearer_auth" = [])),
     params(AuditListRequest),
+    extensions(("x-ene-query-schema" = json!("AuditListRequest"))),
     responses((
         status = 200,
         description = "One page of audited tool calls, newest first",

@@ -877,6 +877,16 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "ene-codegen"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde_json",
 ]
 
 [[package]]

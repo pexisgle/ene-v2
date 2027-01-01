@@ -55,6 +55,7 @@ pub async fn put_companion(
     tag = "companions",
     operation_id = "delete_companion",
     security(("bearer_auth" = [])),
+    extensions(("x-ene-query-schema" = json!("DeleteCompanionQuery"))),
     responses((status = 204, description = "The companion is gone"))
 )]
 pub async fn delete_companion(

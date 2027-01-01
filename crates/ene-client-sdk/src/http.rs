@@ -2,20 +2,17 @@
 //! transport shares. Bodies and answers are the [`ene_protocol::http`] DTOs; a
 //! refusal with the typed `ErrorResponse` body is [`SdkError::Http`], an
 //! ill-formed answer is [`SdkError::Transport`] or [`SdkError::Protocol`].
+//!
+//! This module holds the transport and nothing else: the endpoint methods live
+//! in the `generated` submodule, which `tools/ene-codegen` renders from
+//! `schemas/openapi.json`, so a route and its client method cannot drift apart.
+
+mod generated;
 
 use std::fmt;
 
-use ene_domain::id::{BlobId, ClientId, CompanionId, ConnectionId, PluginId, TurnId, UtteranceId};
-use ene_protocol::control::{ConnectionCheckView, ErrorPayload, NodeState};
-use ene_protocol::http::{
-    BackupRequest, BackupResponse, BlobUploadResponse, ChatSendRequest, ClientSummary,
-    CreatePairingRequest, CreatePairingResponse, ErrorResponse, HealthResponse,
-    HistoryEraseResponse, HistoryQuery, HistoryResponse, HostSettingsView, PairingListResponse,
-    PairingSummary, PluginActionRequest, PluginActionResponse, PutCompanionRequest,
-    PutConnectionRequest, PutHostSettingsRequest, PutModelAssignmentsRequest, PutPluginRequest,
-    RedeemPairingRequest, RedeemPairingResponse, SetNodeEnabledRequest, StimulusRequest,
-    UsageQuery, UsageResponse,
-};
+use ene_protocol::control::ErrorPayload;
+use ene_protocol::http::ErrorResponse;
 use reqwest::{Method, RequestBuilder};
 use serde::{Serialize, de::DeserializeOwned};
 use url::Url;
@@ -78,22 +75,6 @@ impl fmt::Display for RemoteError {
 
 impl std::error::Error for RemoteError {}
 
-#[derive(Debug, serde::Deserialize)]
-struct ClientListResponse {
-    clients: Vec<ClientSummary>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct NodeListResponse {
-    nodes: Vec<NodeState>,
-}
-
-#[derive(Debug, Serialize)]
-struct HistoryEraseRequest<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    companion_id: Option<&'a CompanionId>,
-}
-
 /// A typed client for the host's `/v1/*` HTTP API. `base_url` is normalized to
 /// end in `/`; the token goes out as `Authorization: Bearer <token>` when present.
 #[derive(Debug, Clone)]
@@ -125,28 +106,52 @@ impl HostHttpClient {
         }
     }
 
-    fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, SdkError> {
-        let url = self
-            .base
-            .join(path)
-            .map_err(|e| SdkError::protocol(format!("bad endpoint path `{path}`: {e}")))?;
-        let builder = self.client.request(method, url);
+    /// The URL of one endpoint: the base URL with `segments` pushed onto its
+    /// path.
+    ///
+    /// Every segment is percent-encoded by `url`, so an id holding `/`, `?`, `#`
+    /// or a space addresses one path segment and can never escape the base path
+    /// — including a base that carries a prefix of its own.
+    fn endpoint(&self, segments: &[&str]) -> Result<Url, SdkError> {
+        let mut url = self.base.clone();
+        {
+            let mut path = url.path_segments_mut().map_err(|()| {
+                SdkError::protocol(format!("the base URL `{}` takes no path", self.base))
+            })?;
+            // The base always ends in `/`, so its last segment is the empty
+            // remainder the next push would otherwise follow.
+            path.pop_if_empty();
+            for segment in segments {
+                path.push(segment);
+            }
+        }
+        Ok(url)
+    }
+
+    /// Builds an authenticated request for one endpoint.
+    pub(crate) fn request_segments(
+        &self,
+        method: Method,
+        segments: &[&str],
+    ) -> Result<RequestBuilder, SdkError> {
+        let builder = self.client.request(method, self.endpoint(segments)?);
         Ok(match &self.token {
             Some(token) => builder.bearer_auth(token),
             None => builder,
         })
     }
 
-    /// Builds a request with a JSON body (the workspace `reqwest` lacks its `json` feature).
-    fn request_json(
+    /// Builds an authenticated request with a JSON body (the workspace
+    /// `reqwest` lacks its `json` feature).
+    pub(crate) fn request_json_segments(
         &self,
         method: Method,
-        path: &str,
+        segments: &[&str],
         body: &impl Serialize,
     ) -> Result<RequestBuilder, SdkError> {
         let bytes = serde_json::to_vec(body).map_err(SdkError::protocol)?;
         Ok(self
-            .request(method, path)?
+            .request_segments(method, segments)?
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(bytes))
     }
@@ -165,257 +170,95 @@ impl HostHttpClient {
         serde_json::from_slice(&self.roundtrip(builder).await?).map_err(SdkError::protocol)
     }
 
-    async fn send<T: DeserializeOwned>(&self, method: Method, path: &str) -> Result<T, SdkError> {
-        self.decode(self.request(method, path)?).await
-    }
-
-    async fn send_json<T: DeserializeOwned>(
+    /// One `GET`-like call: the JSON answer, decoded.
+    pub(crate) async fn send_segments<T: DeserializeOwned>(
         &self,
         method: Method,
-        path: &str,
+        segments: &[&str],
+    ) -> Result<T, SdkError> {
+        self.decode(self.request_segments(method, segments)?).await
+    }
+
+    /// One call filtered by a typed query DTO: the JSON answer, decoded.
+    pub(crate) async fn send_query_segments<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &impl Serialize,
+    ) -> Result<T, SdkError> {
+        self.decode(self.request_segments(method, segments)?.query(query))
+            .await
+    }
+
+    /// One call carrying a JSON body: the JSON answer, decoded.
+    pub(crate) async fn send_json_segments<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
         body: &impl Serialize,
     ) -> Result<T, SdkError> {
-        self.decode(self.request_json(method, path, body)?).await
+        self.decode(self.request_json_segments(method, segments, body)?)
+            .await
     }
 
-    async fn send_empty(&self, method: Method, path: &str) -> Result<(), SdkError> {
-        let builder = self.request(method, path)?;
-        self.roundtrip(builder).await.map(|_| ())
-    }
-
-    async fn send_empty_json(
+    /// One call carrying raw bytes under `content_type`: the JSON answer, decoded.
+    pub(crate) async fn send_binary_segments<T: DeserializeOwned>(
         &self,
         method: Method,
-        path: &str,
-        body: &impl Serialize,
-    ) -> Result<(), SdkError> {
-        let builder = self.request_json(method, path, body)?;
-        self.roundtrip(builder).await.map(|_| ())
-    }
-
-    pub async fn health(&self) -> Result<HealthResponse, SdkError> {
-        self.send(Method::GET, "v1/health").await
-    }
-
-    /// `POST /v1/pairings`: an existing `presence` device issues a one-time invite code.
-    pub async fn create_pairing(
-        &self,
-        request: &CreatePairingRequest,
-    ) -> Result<CreatePairingResponse, SdkError> {
-        self.send_json(Method::POST, "v1/pairings", request).await
-    }
-
-    /// `POST /v1/pairings/redeem`: a new device exchanges the one-time code for a bearer token.
-    pub async fn redeem_pairing(
-        &self,
-        request: &RedeemPairingRequest,
-    ) -> Result<RedeemPairingResponse, SdkError> {
-        self.send_json(Method::POST, "v1/pairings/redeem", request)
-            .await
-    }
-
-    pub async fn list_pairings(&self) -> Result<Vec<PairingSummary>, SdkError> {
-        let list: PairingListResponse = self.send(Method::GET, "v1/pairings").await?;
-        Ok(list.pairings)
-    }
-
-    pub async fn cancel_pairing(&self, pairing_id: &str) -> Result<(), SdkError> {
-        let path = format!("v1/pairings/{pairing_id}");
-        self.send_empty(Method::DELETE, &path).await
-    }
-
-    pub async fn list_clients(&self) -> Result<Vec<ClientSummary>, SdkError> {
-        let list: ClientListResponse = self.send(Method::GET, "v1/clients").await?;
-        Ok(list.clients)
-    }
-
-    pub async fn revoke_client(&self, client_id: &ClientId) -> Result<(), SdkError> {
-        let path = format!("v1/clients/{client_id}");
-        self.send_empty(Method::DELETE, &path).await
-    }
-
-    pub async fn list_nodes(&self) -> Result<Vec<NodeState>, SdkError> {
-        let list: NodeListResponse = self.send(Method::GET, "v1/nodes").await?;
-        Ok(list.nodes)
-    }
-
-    /// `PUT /v1/nodes/{client_id}`: the body carries the `revision` locking expects.
-    pub async fn set_node_enabled(
-        &self,
-        client_id: &ClientId,
-        enabled: bool,
-        revision: u64,
-    ) -> Result<(), SdkError> {
-        let body = SetNodeEnabledRequest { enabled, revision };
-        let path = format!("v1/nodes/{client_id}");
-        self.send_empty_json(Method::PUT, &path, &body).await
-    }
-
-    pub async fn upload_blob(
-        &self,
+        segments: &[&str],
         bytes: Vec<u8>,
         content_type: &str,
-    ) -> Result<BlobUploadResponse, SdkError> {
-        let mut builder = self.request(Method::POST, "v1/blobs")?;
-        builder = builder.header(reqwest::header::CONTENT_TYPE, content_type);
-        self.decode(builder.body(bytes)).await
-    }
-
-    pub async fn download_blob(&self, blob_id: &BlobId) -> Result<Vec<u8>, SdkError> {
-        let path = format!("v1/blobs/{blob_id}");
-        self.roundtrip(self.request(Method::GET, &path)?).await
-    }
-
-    pub async fn put_companion(
-        &self,
-        id: &CompanionId,
-        request: &PutCompanionRequest,
-    ) -> Result<(), SdkError> {
-        let path = format!("v1/companions/{id}");
-        self.send_empty_json(Method::PUT, &path, request).await
-    }
-
-    /// `DELETE /v1/companions/{id}`: `delete_shared_messages` also erases words shared with others.
-    pub async fn delete_companion(
-        &self,
-        id: &CompanionId,
-        delete_shared_messages: bool,
-    ) -> Result<(), SdkError> {
-        let mut builder = self.request(Method::DELETE, &format!("v1/companions/{id}"))?;
-        if delete_shared_messages {
-            builder = builder.query(&[("shared_messages", "delete")]);
-        }
-        self.roundtrip(builder).await.map(|_| ())
-    }
-
-    /// `POST /v1/chat/send`: accepted once per `utterance_id`; reply via the Control WS.
-    pub async fn send_chat(&self, request: &ChatSendRequest) -> Result<(), SdkError> {
-        self.send_empty_json(Method::POST, "v1/chat/send", request)
-            .await
-    }
-
-    pub async fn send_stimulus(&self, request: &StimulusRequest) -> Result<(), SdkError> {
-        self.send_empty_json(Method::POST, "v1/stimuli", request)
-            .await
-    }
-
-    pub async fn call_companion(&self, id: &CompanionId) -> Result<(), SdkError> {
-        let path = format!("v1/companions/{id}/call");
-        self.send_empty(Method::POST, &path).await
-    }
-
-    pub async fn dismiss_companion(&self, id: &CompanionId) -> Result<(), SdkError> {
-        let path = format!("v1/companions/{id}/dismiss");
-        self.send_empty(Method::POST, &path).await
-    }
-
-    pub async fn stop_utterance(&self, utterance_id: &UtteranceId) -> Result<(), SdkError> {
-        let path = format!("v1/utterances/{utterance_id}/stop");
-        self.send_empty(Method::POST, &path).await
-    }
-
-    pub async fn stop_turn(&self, turn_id: &TurnId) -> Result<(), SdkError> {
-        let path = format!("v1/turns/{turn_id}/stop");
-        self.send_empty(Method::POST, &path).await
-    }
-
-    pub async fn history(&self, query: &HistoryQuery) -> Result<HistoryResponse, SdkError> {
-        let builder = self.request(Method::GET, "v1/history")?.query(query);
+    ) -> Result<T, SdkError> {
+        let builder = self
+            .request_segments(method, segments)?
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes);
         self.decode(builder).await
     }
 
-    pub async fn put_connection(
+    /// One call whose answer is raw bytes rather than JSON.
+    pub(crate) async fn download_segments(
         &self,
-        id: &ConnectionId,
-        request: &PutConnectionRequest,
-    ) -> Result<(), SdkError> {
-        let path = format!("v1/connections/{id}");
-        self.send_empty_json(Method::PUT, &path, request).await
-    }
-
-    pub async fn delete_connection(&self, id: &ConnectionId) -> Result<(), SdkError> {
-        let path = format!("v1/connections/{id}");
-        self.send_empty(Method::DELETE, &path).await
-    }
-
-    pub async fn probe_connection(
-        &self,
-        id: &ConnectionId,
-    ) -> Result<ConnectionCheckView, SdkError> {
-        self.send(Method::POST, &format!("v1/connections/{id}/probe"))
+        method: Method,
+        segments: &[&str],
+    ) -> Result<Vec<u8>, SdkError> {
+        self.roundtrip(self.request_segments(method, segments)?)
             .await
     }
 
-    pub async fn put_model_assignments(
+    /// One call with no body and no answer (a `202` or `204`).
+    pub(crate) async fn send_empty_segments(
         &self,
-        request: &PutModelAssignmentsRequest,
+        method: Method,
+        segments: &[&str],
     ) -> Result<(), SdkError> {
-        self.send_empty_json(Method::PUT, "v1/models/assignments", request)
+        self.roundtrip(self.request_segments(method, segments)?)
             .await
+            .map(|_| ())
     }
 
-    pub async fn usage(&self, query: &UsageQuery) -> Result<UsageResponse, SdkError> {
-        let builder = self.request(Method::GET, "v1/usage")?.query(query);
-        self.decode(builder).await
-    }
-
-    pub async fn host_settings(&self) -> Result<HostSettingsView, SdkError> {
-        self.send(Method::GET, "v1/settings/host").await
-    }
-
-    /// `PUT /v1/settings/host`: a stale `revision` is answered `409`.
-    pub async fn put_host_settings(
+    /// One call carrying a JSON body and answering nothing (`204`).
+    pub(crate) async fn send_empty_json_segments(
         &self,
-        request: &PutHostSettingsRequest,
+        method: Method,
+        segments: &[&str],
+        body: &impl Serialize,
     ) -> Result<(), SdkError> {
-        self.send_empty_json(Method::PUT, "v1/settings/host", request)
+        self.roundtrip(self.request_json_segments(method, segments, body)?)
             .await
+            .map(|_| ())
     }
 
-    /// `POST /v1/backup`: online snapshot of the state DB (local authorization only).
-    pub async fn backup(&self, request: &BackupRequest) -> Result<BackupResponse, SdkError> {
-        self.send_json(Method::POST, "v1/backup", request).await
-    }
-
-    pub async fn put_plugin(
+    /// One call filtered by a typed query DTO and answering nothing (`204`).
+    pub(crate) async fn send_empty_query_segments(
         &self,
-        id: &PluginId,
-        request: &PutPluginRequest,
+        method: Method,
+        segments: &[&str],
+        query: &impl Serialize,
     ) -> Result<(), SdkError> {
-        let path = format!("v1/plugins/{id}");
-        self.send_empty_json(Method::PUT, &path, request).await
-    }
-
-    pub async fn plugin_action(
-        &self,
-        id: &PluginId,
-        request: &PluginActionRequest,
-    ) -> Result<PluginActionResponse, SdkError> {
-        let path = format!("v1/plugins/{id}/action");
-        self.send_json(Method::POST, &path, request).await
-    }
-
-    /// `DELETE /v1/plugins/{id}/data`: physically erase saved data, optionally one companion's.
-    pub async fn erase_plugin_data(
-        &self,
-        id: &PluginId,
-        companion_id: Option<&CompanionId>,
-    ) -> Result<(), SdkError> {
-        let mut builder = self.request(Method::DELETE, &format!("v1/plugins/{id}/data"))?;
-        if let Some(companion_id) = companion_id {
-            builder = builder.query(&[("companion_id", companion_id.as_str())]);
-        }
-        self.roundtrip(builder).await.map(|_| ())
-    }
-
-    /// `POST /v1/history/erase`: physically erase history — one companion's, or all.
-    pub async fn erase_history(
-        &self,
-        companion_id: Option<&CompanionId>,
-    ) -> Result<HistoryEraseResponse, SdkError> {
-        let body = HistoryEraseRequest { companion_id };
-        self.send_json(Method::POST, "v1/history/erase", &body)
+        self.roundtrip(self.request_segments(method, segments)?.query(query))
             .await
+            .map(|_| ())
     }
 }
 
@@ -427,5 +270,57 @@ async fn decode_error(response: reqwest::Response) -> SdkError {
     match parsed.map(|body| body.error) {
         Some(error) => SdkError::Http { status, error },
         None => SdkError::protocol(format!("HTTP {status}: not an ErrorResponse body")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The URL one path is addressed at, under `base`.
+    fn url_of(base: &str, segments: &[&str]) -> anyhow::Result<String> {
+        let base: Url = base.parse()?;
+        let client = HostHttpClient::new(base, None);
+        Ok(client.endpoint(segments)?.to_string())
+    }
+
+    #[test]
+    fn path_segments_are_pushed_onto_a_bare_base() -> anyhow::Result<()> {
+        assert_eq!(
+            url_of("http://host:8080", &["v1", "health"])?,
+            "http://host:8080/v1/health"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn path_segments_keep_the_bases_own_prefix() -> anyhow::Result<()> {
+        assert_eq!(
+            url_of("http://host:8080/ene/", &["v1", "health"])?,
+            "http://host:8080/ene/v1/health"
+        );
+        assert_eq!(
+            url_of("http://host/ene", &["v1", "health"])?,
+            "http://host/ene/v1/health"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_segment_holding_path_syntax_stays_one_segment() -> anyhow::Result<()> {
+        assert_eq!(
+            url_of("http://host", &["v1", "companions", "a/b?c#d e", "call"])?,
+            "http://host/v1/companions/a%2Fb%3Fc%23d%20e/call"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_base_query_and_fragment_are_dropped() -> anyhow::Result<()> {
+        assert_eq!(
+            url_of("http://host/ene/?x=1#y", &["v1"])?,
+            "http://host/ene/v1"
+        );
+        Ok(())
     }
 }
