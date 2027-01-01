@@ -16,7 +16,7 @@ ene は開発専用ツールではなく日常と実務全般を支える常駐�
 | 責務 | 持ち主 | 内容 |
 | --- | --- | --- |
 | 並列セッション・中断・復旧 | `ene-host-kernel`（コア） | 並列実行可能な `WorkSession` とセッション内 `WorkRun` の正規化永続化（同時稼働・待ち行列上限管理、既存作業への追加指示・停止は `session_id` 指定）、中断トークン、無報告滞留の検出（既定 120 秒）、再起動で途切れた `WorkRun` の成否不明（`unknown`）確定（確認待ちでチェックポイント保存済みのものは [3-3](#3-3-確認待ちの保存と再開worksession-への一本化) のとおり再開できる）、`inbox` へのトランザクション投入 |
-| 作業の進め方（推論〜ツール実行ループ） | `ene-plugin-work`（標準 Host プラグイン） | 標準のツール実行ループ（往復上限 100 回）、複雑作業時の `skill_nudge`（スキル保存の軽い促し）、作業の重さ別モデル枠（`work.light` / `work.standard` / `work.deep`）の宣言。外部 ACP エージェント等の別戦略も同じ [`WorkHarness` 契約](plugins.md#5-6-作業戦略workharnessの契約) のプラグインとして対等に差し替え可能 |
+| 作業の進め方（推論〜ツール実行ループ） | `ene-plugin-work`（標準 Host プラグイン） | 標準のツール実行ループ（往復上限 100 回）、複雑作業時の `skill_nudge`（スキル保存の軽い促し）、作業の重さ別モデル枠（`work.light` / `work.standard` / `work.deep`）の宣言。外部 ACP エージェント等の別戦略も同じ [`WorkHarness` 契約](plugins.md#5-5-作業戦略workharnessの契約) のプラグインとして対等に差し替え可能 |
 | 複数 Node 横断とツール提供 | コア `ToolRegistry` + 各 Node / Host プラグイン | Node・MCP・ファイル・コマンド・Web 検索などの外部操作は単発でもすべて「手（`WorkSession`）」が実行する。オンラインの全 Node と有効な Host プラグインのツールを横断して利用し、画面のマウス・キーボード操作など物理的に同時実行できない操作のみ対象 Node 単位で排他待ちにする |
 
 - 「手」には `Profile` や個人のエピソード `Memory` / `Mind` の書き換え権限を渡さず、作業先固有の環境メモ `context_memory` と再利用手順書 `SKILL.md`（`skill_manage` ツール）だけを自律管理させます。心・`Growth`・利用者についての記憶は会話の整理（`on_compact`）と「頭」の `memory` ツールだけが更新します（[心と記憶の設計](mind.md#3-長期知識の階層分離エピソード-memory過去会話検索hermes-型-skillmd--context_memory)）。

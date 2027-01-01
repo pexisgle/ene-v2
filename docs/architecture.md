@@ -33,19 +33,19 @@ flowchart TB
     end
   end
 
-  subgraph Host["公式 ene-host（唯一のマイクロカーネル & 二層プラグイン基盤）"]
+  subgraph Host["公式 ene-host（唯一のマイクロカーネル & 単一 remoc プラグイン基盤）"]
     NET["Transport 境界<br/>Control WS / Voice WS / HTTP OpenAPI"]
     ATTN["統一 Stimulus & Attention 層<br/>時間経過・4優先度 / 汎用Watch / 排他Presence & 事前ルーティング+リレー"]
     CORE["Host Kernel（コンパニオンごとの常駐ループ）<br/>・連続タイムライン(messages + companion_timeline) & 背景並列 Compact<br/>・頭と手の完全分業 & 並列 WorkSession / inbox / 中断<br/>・統一ツール実行パイプライン（会話+観測文脈付き before_tool 判定集約）<br/>・インライン Expression 3分岐パーサ<br/>・基本4モダリティ窓口（rig-core ネイティブ型・優先度制御）"]
     DB["永続化境界（単一 rusqlite: 1 Writer + N Readers）<br/>正規化コア表 + プラグイン名前空間 KV / 日本語 FTS5 & Vector 索引"]
 
-    subgraph HPlugins["Host プラグイン群（独立クレート In-Process Rust + 宣言的 plugin.json）"]
+    subgraph HPlugins["Host プラグイン群（remoc 統一契約：組み込みインメモリ / 外部 Rust 子プロセス）"]
       P_APPR["承認 & 監査プラグイン<br/>（静的ルール → 会話文脈付きAuto判断LLM → 頭/本人）"]
       P_MEM["記憶・心・成長・SKILL.md プラグイン<br/>（並列 on_compact・Hermes型スキル管理）"]
       P_PERC["見守り・イベント選別プラグイン<br/>（advisory on_stimulus）"]
       P_WORK["Work 戦略プラグイン（標準ループ / 固定メタツール / ACP等）"]
       P_MOD["クラウドプロバイダープラグイン (rig-core)<br/>+ ローカル推論プラグイン（llama-server 等の直接子プロセス管理）"]
-      P_EXT["スケジュール / Host Workspace / 外部 plugin.json (MCP・ACP・1往復Hook)"]
+      P_EXT["スケジュール / Host Workspace / 外部 MCP ブリッジ (rmcp)"]
     end
   end
 
@@ -73,8 +73,8 @@ flowchart TB
 5. 「頭」と「手」の分業・インライン `Expression` 3 分岐パーサ：「頭」は内部即時ツール（外部へ出ないと宣言し利用者が認めた `head_pinned` ツール＋コア操作）と非同期 `work` 委譲のみを持って対話の応答性を最優先し、外部ツールと固定メタツールによる段階的開示（`tool_search` / `tool_load` / `tool_call`）はすべて「手（`WorkSession`）」へ隔離します。LLM 出力ストリームの `[[kind:name]]` タグ（`expr` / `motion` / `look` / `effect` の 4 種、および無言 `[[silent]]`）は表示・TTS・Body 演出へリアルタイム分離します。
 6. 基本 4 モダリティのモデル呼び出し機能（`rig-core` ネイティブ型・優先度付き）と犠牲ゼロのプラグイン ABI：コアは `Language` / `Embedding` / `Stt` / `Tts` の基本呼び出し（`rig-core` の推論署名リプレイと `BlobStore` 画像参照を直接連携）と既定モデルを持ち、`HostContext` を通じて単一 `rusqlite` 上の名前空間付き KV と日本語ハイブリッド検索索引を各プラグインへ提供します。標準管理リソース（記憶・心・スキル・予定・監査）は有効なプラグインへディスパッチされる型付き OpenAPI ルートとして公開し、On/Off 切り替え・差し替えと型安全性を両立します。
 
-### 標準 Host プラグインと外部 `plugin.json` パッケージ
-承認・監査（`ene-plugin-approval`）、記憶・心・成長・スキル（`ene-plugin-memory`）、見守り・イベント選別（`ene-plugin-perception`）、作業実行ループおよび外部 ACP ブリッジ（`ene-plugin-work`）、クラウド・互換プロバイダー（`ene-plugin-providers`）、ローカル推論ランタイム（`ene-plugin-local-runtime`、Cargo feature で選択可）、予定・ホスト側作業フォルダー・外部拡張ブリッジ（`ene-plugin-host-tools`）はそれぞれ独立した Rust クレートとして `HostPlugin` を実装します。さらに再コンパイルなしで追加できる外部 `plugin.json` パッケージは、独自の双方向 `stdio` JSON-RPC ではなく、業界標準の **MCP（`mcp_servers`）・ACP（`acp_agent`）・単発 1 往復 Hook（`hooks`）・スキル手順書（`SKILL.md`）** で構成します（[プラグイン拡張の設計](design/plugins.md)）。
+### 標準 Host プラグインと外部 Rust プラグイン
+承認・監査（`ene-plugin-approval`）、記憶・心・成長・スキル（`ene-plugin-memory`）、見守り・イベント選別（`ene-plugin-perception`）、作業実行ループおよび外部 ACP ブリッジ（`ene-plugin-work`）、クラウド・互換プロバイダー（`ene-plugin-providers`）、ローカル推論ランタイム（`ene-plugin-local-runtime`、Cargo feature で選択可）、予定・ホスト側作業フォルダー・外部 MCP ブリッジ（`ene-plugin-host-tools`）はそれぞれ独立した Rust クレートとして `HostPlugin` を実装します。さらにホスト本体を再コンパイルせずに後から追加する外部 Rust プラグインも、組み込みとまったく同じ **`remoc` による単一の型付き双方向 RPC 契約**（組み込みは同一プロセス内のローカル直結、外部は Named Pipe / Unix Domain Socket の専用 IPC 子プロセス・CBOR エンコード）で接続します。非 Rust の外部 MCP サーバー（`rmcp`）や外部 ACP エージェント、OpenAI 互換推論サーバーは各標準プラグインの接続機能として扱い、カーネルに第 2 のプラグイン形式は持ちません（[プラグイン拡張の設計](design/plugins.md)）。
 
 ---
 
@@ -133,7 +133,7 @@ Wire 仕様・内部ドメイン型・永続化スキーマを明確に分離し
 flowchart TD
   DOMAIN["ene-domain<br/>純粋ドメイン型・Stimulus・Expressionパーサ・安全不変条件"]
   PROTO["ene-protocol<br/>Presence/Node(rmcp互換) ロール型定義・WS/HTTP OpenAPI DTO"]
-  PABI["ene-plugin-abi<br/>In-Process Extension / ModelProvider / WorkHarness + HostContext 契約"]
+  PABI["ene-plugin-abi<br/>remoc 統一 Extension / ModelProvider / WorkHarness + HostContext 契約"]
 
   WORKSP["ene-workspace<br/>cap-std フォルダー限定ファイル操作ライブラリ"]
   SIDECAR["ene-sidecar<br/>子プロセス閉じ込め・軽量OSサンドボックス・検証付きダウンロード"]
@@ -148,7 +148,7 @@ flowchart TD
   PW["ene-plugin-work<br/>標準Workループ + ACPブリッジ"]
   PP["ene-plugin-providers<br/>クラウド・互換APIプロバイダー (rig-core)"]
   PLOCAL["ene-plugin-local-runtime<br/>ローカル推論管理（llama-server等の直接子プロセス監視・feature選択可）"]
-  PE["ene-plugin-host-tools<br/>スケジュール / Host Workspace / MCP・1往復Hookブリッジ"]
+  PE["ene-plugin-host-tools<br/>スケジュール / Host Workspace / 外部MCPブリッジ"]
 
   HOSTAPP["apps/ene-host<br/>axum + tower-http + OpenAPI サーバー配線 + 標準プラグイン組込"]
   CUAHELP["apps/ene-node-computer-use<br/>画面操作ヘルパー（Desktopが子プロセス管理・単体Node起動も可）"]
@@ -207,11 +207,11 @@ flowchart TD
 | --- | --- | --- |
 | `ene-domain` | 純粋ドメイン型、`Stimulus`、`Expression` パーサ、5 つの安全不変条件の型 | 通信・DB・OS I/O に一切依存しない |
 | `ene-protocol` | `Presence` / `Node`（`rmcp` MCP 互換）の型契約、Control WS / Voice WS / HTTP DTO、OpenAPI スキーマ定義 | `ene-domain`（および標準 MCP スキーマ型）のみ |
-| `ene-plugin-abi` | 全プラグイン共通の宣言と、In-Process の役割別 3 契約（`Extension`・`ModelProvider`・`WorkHarness`）および `HostContext`（`rig-core` 呼び出し・`BlobStore` 参照・名前空間付き KV／ハイブリッド検索索引） | `ene-domain`（および `rig-core` / `rmcp` の共通型）のみ |
+| `ene-plugin-abi` | 全プラグイン共通の宣言と、`remoc`（`#[rtc::remote]` ＋ `serde`）で統一された役割別 3 契約（`Extension`・`ModelProvider`・`WorkHarness`）および `HostContext`（`rig-core` 呼び出し・名前空間付き KV／ハイブリッド検索索引） | `ene-domain`（および `remoc` / `rig-core` / `rmcp` の共通型）のみ |
 | `ene-client-sdk` | Rust で `Presence` や `Node` を実装するための薄い Trait ＋ WS/HTTP クライアント | `ene-protocol`（および `ene-domain` の純粋 ID/値型）のみ（ホスト非依存・プラグイン基盤なし） |
 | `ene-store` | 単一 `rusqlite`（1 Writer + N Readers）コア DB、マイグレーション、日本語 unigram/bigram FTS5、名前空間プラグイン KV・Vector 索引、Online Backup、キーチェーン境界 | `ene-domain` |
 | `ene-host-kernel` | コンパニオンごとの常駐ループ、Attention 層、ツール安全パイプライン、`WorkSession`、モデル窓口、クライアントへの通知とスナップショットの作成 | `ene-domain`, `ene-protocol`, `ene-plugin-abi`, `ene-store`（HTTP / WebSocket の送受信そのものは持たない） |
-| `ene-plugin-*` | 独立クレート群としての標準 Host プラグイン（承認・記憶・見守り/イベント選別・作業+ACP・クラウドプロバイダー・ローカル推論ランタイム・ホストツール/MCP/1往復Hook） | `ene-plugin-abi` と汎用インフラ部品（`ene-workspace` / `ene-sidecar`）および外部標準クレートのみ（**カーネル内部・`ene-store`・他プラグインへの依存をコンパイラで禁止**） |
+| `ene-plugin-*` | 独立クレート群としての標準 Host プラグイン（承認・記憶・見守り/イベント選別・作業+ACP・クラウドプロバイダー・ローカル推論ランタイム・ホストツール/MCPブリッジ） | `ene-plugin-abi` と汎用インフラ部品（`ene-workspace` / `ene-sidecar`）および外部標準クレートのみ（**カーネル内部・`ene-store`・他プラグインへの依存をコンパイラで禁止**） |
 | `ene-workspace` / `ene-sidecar` | `cap-std` によるフォルダー限定ファイル操作、`~/ene` 限定の非特権 OS 軽量サンドボックスと子プロセス閉じ込め、検証付きダウンロード | 汎用インフラ部品 |
 | `ene-platform-os` / `ene-vrm-wgpu` / `ene-audio` | OS 窓・トレイ・観測（`unsafe` 集約）、VRM 描画、クロックドリフト補償・ループバック参照 AEC 付き音声 DSP パイプライン | クライアント専用部品 |
 | `apps/ene-host` | `axum` + `tower-http` + OpenAPI サーバーと標準プラグインの薄い配線バイナリ（`local-runtime` 等は Cargo feature で切替可） | 配線のみ（ビジネスロジックを持たない） |
@@ -231,7 +231,7 @@ flowchart TD
 | 段階 | 範囲 |
 | --- | --- |
 | 最初の到達点 | デスクトップ 1 台・コンパニオン 1 体・ローカルホスト。文字の会話 → 記憶 → 作業と承認 → 音声 → アバターの順に作る |
-| 乗り換えの条件 | 最初の到達点に加えて、複数のコンパニオン、離れたホスト、MCP（[ログイン](design/plugins.md#5-7-外部サービスへのログインリモート-mcp-の-oauth)を含む）、予定、画面操作、Web 検索、見守り |
+| 乗り換えの条件 | 最初の到達点に加えて、複数のコンパニオン、離れたホスト、MCP（[ログイン](design/plugins.md#5-6-外部サービスへのログインリモート-mcp-の-oauth)を含む）、予定、画面操作、Web 検索、見守り |
 | 乗り換えの後 | コンパニオン同士の掛け合い、ACP、端末の JavaScript プラグイン、外部プラグインの公開、公式の Web 版、同じ LAN の機器の直結、Opus |
 
 ### 既存データの扱い
@@ -270,7 +270,7 @@ macOS は使う人が少ないからではなく、実機での確認と署名�
 | LLM・外部ツール・エージェント標準 | `rig-core`（推論署名リプレイ対応）、`rmcp`（MCP 公式 SDK、`Node` ツール契約も共通化）、`agent-client-protocol`（ACP 公式 SDK）、`jiff` + `croner`（IANA TZ 対応予定） | 実績ある外部クレートをそのまま内部標準として活用し、プロバイダー差異吸収・MCP/ACP 連携の自作変換コードとバグを最小化する |
 | 永続化・検索 | 組み込み `rusqlite`（1 Writer `BEGIN IMMEDIATE` ＋ N Readers、WAL・`secure_delete`・Online Backup・日本語文字 unigram/bigram FTS5 ＋ メモリキャッシュ付き Vector） | 単一 SQLite 上で正規化コア表とプラグイン名前空間 KV／ハイブリッド索引を一括管理し、書き込み中も詰まらない並列読み取りと 100% 原子的な物理消去・無停止バックアップを実現する |
 | 秘密情報保護 | OS キーチェーン／Windows の状態フォルダー内 DPAPI 暗号化ファイル（`ME` 整合性保護）／ヘッドレス向け所有者限定格納先 | Low-IL サンドボックスや SQLite・平文設定から資格情報を確実に隔離する |
-| 拡張・子プロセス・サンドボックス | In-Process `ene-plugin-abi`（役割別 3 契約）＋ 宣言的 `plugin.json`（MCP・ACP・単発 1 往復 Hook・`SKILL.md`）、`cap-std`（フォルダー限定 I/O）、`process-wrap`、`~/ene` 限定の OS 非特権サンドボックス（Windows Low IL + Job Object、Linux `bubblewrap` / Landlock、macOS `sandbox-exec`） | 既存ユーザーフォルダーの権限ラベルを汚さずに専用作業フォルダー外への誤書き込みを防ぎ、子プロセスの確実な回収を保証する |
+| 拡張・子プロセス・サンドボックス | `remoc` 統一の `ene-plugin-abi`（役割別 3 契約、組み込みインメモリ／外部 Rust 子プロセス共通）、`cap-std`（フォルダー限定 I/O）、`process-wrap`、`~/ene` 限定の OS 非特権サンドボックス（Windows Low IL + Job Object、Linux `bubblewrap` / Landlock、macOS `sandbox-exec`） | 組み込みとホスト再コンパイル不要の外部プラグインを 1 系統で堅牢に統一し、既存ユーザーフォルダーの権限ラベルを汚さずに専用作業フォルダー外への誤書き込み防止と子プロセスの確実な回収を保証する |
 | 公式デスクトップ UI・音・3D・GPU 検出 | `GPUI`（`gpui::component`）、`cpal`・`sonora`（AEC）・`rubato`（クロックドリフト補償リサンプル）・`earshot`・ONNX Runtime（Smart Turn）、`ene-vrm-wgpu`（`wgpu` アダプタ情報による内蔵/単体 GPU 検出も共用） | 透過アバター表示、デバイス間ドリフトやヘッドホン利用に配慮した発話切り出し、単一テーマの UI を実現する |
 
 詳細は [中核概念モデル](design/core-concepts.md)、[ホスト API](api.md)、[プラグイン拡張の設計](design/plugins.md)、[心と記憶](design/mind.md)、[作業実行の設計](design/work.md)、[クライアント設計](design/client.md)、[モデルとプロバイダー](design/models.md) を参照してください。

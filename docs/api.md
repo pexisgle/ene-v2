@@ -443,7 +443,7 @@ Presence のスピーカーは `(utterance_id, segment_id, caption, expressions,
 | | `GET /v1/skills` / `GET /v1/skills/{name}` / `PUT /v1/skills/{name}` / `DELETE /v1/skills/{name}` | 有効中のスキル提供 `HostPlugin`（`skill.v1`）が管理する `SKILL.md` の一覧・取得・保存・削除 |
 | | `GET /v1/schedules` / `PUT /v1/schedules/{id}` / `DELETE /v1/schedules/{id}` | 有効中の予定提供 `HostPlugin`（`schedule.v1`）が管理する単発・定期予定の一覧・保存・削除。`companion_id` で知らせるコンパニオンを選べる（省略すると、保存済みの予定は元の相手のまま、新しい予定は知らせる時点で一緒にいるコンパニオン） |
 | | `GET /v1/audit` | 有効中の監査提供 `HostPlugin`（`audit.v1`）が記録したツール監査ログの参照 |
-| **プラグイン管理** | `GET /v1/plugins` / `PUT /v1/plugins/{id}` / `POST /v1/plugins/install` / `DELETE /v1/plugins/{id}` | Host プラグイン（組み込み `HostPlugin` と外部 `plugin.json` パッケージ）の一覧・有効/無効化・宣言的 `SettingField` 設定保存・アーカイブ導入（ネイティブコマンド実行を含む導入や `ene.approval` 無効化はローカル認可限定）・アンインストール |
+| **プラグイン管理** | `GET /v1/plugins` / `PUT /v1/plugins/{id}` / `POST /v1/plugins/install` / `DELETE /v1/plugins/{id}` | Host プラグイン（組み込み・外部追加の `remoc` 統一 Rust `HostPlugin`）の一覧・有効/無効化・宣言的 `SettingField` 設定保存・アーカイブ導入（外部実行ファイルやローカル MCP 子プロセスの導入、および `ene.approval` 無効化はローカル認可限定）・アンインストール |
 | | `DELETE /v1/plugins/{id}/data` | 指定プラグインが保存しているデータ（`plugin_kv`・`plugin_index`・専用ディレクトリの会話由来と設定の両方）の原子的初期化・物理消去（任意の `?companion_id=` 指定可、無効中のプラグインにも有効） |
 | | `POST /v1/plugins/{id}/action` | OAuth ログイン開始/完了（`mcp.login_start` / `mcp.login_finish`）やサードパーティ独自プラグインの拡張操作への JSON アクション窓口 |
 | **履歴消去** | `POST /v1/history/erase` | ホストを止めずに進行中処理を停止し、単一 `rusqlite` トランザクション内でコア履歴と全プラグイン（無効中を含む）の `conversation` 区分データを一括物理消去して `PRAGMA wal_checkpoint(TRUNCATE)` を実行し、`history.erased` を同報。予定・承認ルール・監査ログ・利用者追加スキルなど[設定に区分したデータ](design/plugins.md#4-プラグイン専用ストレージ秘密情報確実な物理消去)は残す |

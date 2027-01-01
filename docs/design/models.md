@@ -44,10 +44,10 @@
 
 ## 2. プロバイダーのプラグイン化（クラウドもローカルも同じ契約）
 
-モデルの通信プロトコル実装はコアに持たず、`ene-plugin-abi` の In-Process `HostPlugin` プロバイダー契約を実装する独立クレートとして分離します。
+モデルの通信プロトコル実装はコアに持たず、`ene-plugin-abi` の `HostPlugin` プロバイダー契約（`remoc` 統一契約）を実装する独立クレートとして分離します。
 
 - `ene-plugin-providers`（標準組み込み・クラウド／互換 API プラグイン）は `rig-core` をネイティブ活用し、OpenAI（Responses / Chat Completions）、OpenAI 互換（Ollama・vLLM・独自の推論サーバー等）、OpenRouter、Anthropic、Gemini、さくらの AI Engine、VOICEVOX 互換、Raw STT などの標準アダプターをテーブル駆動で提供します。読み上げ（OpenAI 互換）は `sentence`（文単位 `POST /audio/speech`）と `stream`（WebSocket `/audio/speech/stream`）を設定で切替可能です。
-- `plugins/builtin/ene-plugin-local-runtime`（標準プラグイン・ローカル推論ランタイム）は中間 sidecar プロセスを挟まず、他の標準プラグインと同じ独立 Rust クレートの In-Process `HostPlugin`（ID: `ene.local-runtime`）として動作します。llama.cpp・whisper.cpp・speech.cpp・VOICEVOX の検証付きダウンロード（および任意カスタム GGUF の登録）、`wgpu` による GPU 検出、資源予算管理、子プロセス（`127.0.0.1` ローカル HTTP サーバー）の直接起動・監視を担い、同じ設定画面から On/Off できます（[ローカル推論ランタイムの設計](local-models.md)）。クラウド API のみの軽量 VPS 向けビルドでは Cargo feature `local-runtime` を外すことでバイナリからも除外でき、カーネルからは他の接続とまったく同じ 1 つのプロバイダー接続（`ene-local`）として見えます。
+- `plugins/builtin/ene-plugin-local-runtime`（標準プラグイン・ローカル推論ランタイム）は中間 sidecar プロセスを挟まず、他の標準プラグインと同じ独立 Rust クレートの `HostPlugin`（ID: `ene.local-runtime`）として動作します。llama.cpp・whisper.cpp・speech.cpp・VOICEVOX の検証付きダウンロード（および任意カスタム GGUF の登録）、`wgpu` による GPU 検出、資源予算管理、子プロセス（`127.0.0.1` ローカル HTTP サーバー）の直接起動・監視を担い、同じ設定画面から On/Off できます（[ローカル推論ランタイムの設計](local-models.md)）。クラウド API のみの軽量 VPS 向けビルドでは Cargo feature `local-runtime` を外すことでバイナリからも除外でき、カーネルからは他の接続とまったく同じ 1 つのプロバイダー接続（`ene-local`）として見えます。
 - 独自の外部推論エンジンを追加したい利用者は、OpenAI 互換・Anthropic 互換・VOICEVOX 互換・Raw STT のいずれかのローカル／リモート HTTP エンドポイントとして再コンパイルなしで接続できます。
 
 ### `ModelProvider` の契約
@@ -140,7 +140,7 @@
 
 ### 7-1. 呼び出しと応答
 
-`Language` の呼び出しは、`rig-core` と重複する独自シリアライズ DTO 層を二重に作らず、In-Process `HostPlugin` 境界（`ene-plugin-abi`）上で **`rig-core`（`0.47+`）のメッセージ・ツール・ストリーミング型を直接連携**します。これにより自作の変換ボイラープレートを最小化し、画像添付やプロバイダー固有の推論署名メタデータが境界で欠落する問題を根絶します。画像バイト列の解決はコア側で済ませてから渡すため、`ModelProvider::language` へ `BlobReader` ハンドルは渡しません。
+`Language` の呼び出しは、`rig-core` と重複する独自シリアライズ DTO 層を二重に作らず、`ene-plugin-abi`（`remoc` ＋ `serde`）上で **`rig-core`（`0.47+`）のメッセージ・ツール・ストリーミング型をそのまま連携**します。これにより自作の変換ボイラープレートを最小化し、画像添付やプロバイダー固有の推論署名メタデータが境界で欠落する問題を根絶します。画像バイト列の解決はコア側で済ませてから渡すため、`ModelProvider::language` へ `BlobReader` ハンドルは渡しません。
 
 | もの | 中身 |
 | --- | --- |

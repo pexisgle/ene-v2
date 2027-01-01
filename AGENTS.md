@@ -53,7 +53,7 @@ The detailed specs (types, DB columns, states, frames, limits) are a starting po
 
 **Crate boundaries** ([architecture](docs/architecture.md))
 
-- Separate `ene-domain` (pure types and invariants), `ene-protocol` (HTTP/OpenAPI + WebSocket DTOs, MCP-aligned `Node` tool schemas), `ene-plugin-abi` (in-process `Extension`, `ModelProvider`, `WorkHarness`, and `HostContext` contracts), `ene-store` (single `rusqlite` DB with 1 Writer + N Readers, Japanese FTS5, and namespaced plugin KV/index) and `ene-host-kernel`.
+- Separate `ene-domain` (pure types and invariants), `ene-protocol` (HTTP/OpenAPI + WebSocket DTOs, MCP-aligned `Node` tool schemas), `ene-plugin-abi` (`remoc`-unified `Extension`, `ModelProvider`, `WorkHarness`, and `HostContext` contracts), `ene-store` (single `rusqlite` DB with 1 Writer + N Readers, Japanese FTS5, and namespaced plugin KV/index) and `ene-host-kernel`.
 - `ene-host-kernel` builds client notifications and snapshots directly as `ene-protocol` types. It holds no HTTP or WebSocket transport.
 - Built-in Host plugins (`plugins/builtin/ene-plugin-*`, including optional `ene-plugin-local-runtime`) are independent crates that depend only on `ene-plugin-abi`, `ene-workspace`, `ene-sidecar`, and external ecosystem crates (`rig-core`, `rmcp`, `agent-client-protocol`, `wgpu`): never on the kernel, `ene-store` or each other.
 - `ene-client-sdk` depends only on `ene-protocol` (and pure ID/value types from `ene-domain`).
@@ -83,7 +83,7 @@ The detailed specs (types, DB columns, states, frames, limits) are a starting po
 
 **Plugins** ([plugins](docs/design/plugins.md))
 
-- Keep every Host plugin (`plugins/builtin/ene-plugin-*`, including `ene-plugin-memory`, `ene-plugin-approval`, and `ene-plugin-local-runtime`) independently toggleable and replaceable through `Extension` / `ModelProvider` / `WorkHarness` and `HostContext` (sharing atomic single-`rusqlite` namespaced KV & hybrid search index, `rig-core` native messages, and `BlobStore`), while runtime `plugin.json` packages compose MCP (`mcp_servers`), ACP (`acp_agent`), stateless 1-roundtrip Hooks (`hooks`), and `SKILL.md` (`skills/`). Typed standard resource routes (`/v1/memories`, `/v1/mind`, `/v1/skills`, `/v1/schedules`, `/v1/audit`) dispatch to the active capability-providing plugin (returning a disabled error when turned off).
+- Keep every Host plugin (`plugins/builtin/ene-plugin-*`, including `ene-plugin-memory`, `ene-plugin-approval`, and `ene-plugin-local-runtime`, as well as external Rust plugin executables under `<state>/plugins/<id>/`) independently toggleable and replaceable through one unified `remoc` contract (`Extension` / `ModelProvider` / `WorkHarness` and `HostContext`, sharing atomic single-`rusqlite` namespaced KV & hybrid search index and `rig-core` native messages). Non-Rust integrations (external MCP servers via `rmcp`, external ACP agents, and OpenAI-compatible inference servers) connect through the corresponding standard Rust plugins rather than a separate plugin layer. Typed standard resource routes (`/v1/memories`, `/v1/mind`, `/v1/skills`, `/v1/schedules`, `/v1/audit`) dispatch to the active capability-providing plugin (returning a disabled error when turned off).
 - `before_tool` hooks only return verdicts (`Allow` / `Ask` / `Deny`). The kernel owns the confirmation card, its storage and the resume.
 - Never turn a plugin off on the person's behalf.
 

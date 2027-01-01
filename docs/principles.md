@@ -72,10 +72,11 @@ ene は `Codex` や `Claude Code` のような開発者向けのコード実装�
 - どの `Presence`（スマホ・PC・Web）からでも、ホスト側の環境と接続中の任意の `Node`（自宅 PC・別機器等）を横断操作できるようにします（同一 PC でデスクトップがローカルホストを自動起動した構成では、同じマシンのワークスペースが二重公開されないよう整理します）。
 - Host ⇔ `Node` のツール宣言と実行は MCP（`rmcp` の `Tool` / `ToolAnnotations` / `CallToolResult`）互換の JSON 形式を用いた単純な 1 往復（`node.invoke` → `node.result` / `node.cancel`）に保ち、ローカル MCP サーバー束ねや画面操作バックエンドを変換なしで中継できるようにします。画面操作での送信・購入確認も直前ステップの画面情報を受け取った Host 側の `before_tool`（Auto判断LLM）で行い、端末側は「`ene` 自身や OS 権限画面への操作ロックアウト」と「`Esc` 緊急停止」の物理安全装置に徹します（連続操作 `run_steps` は、送信に当たる手順の手前で止めて Host の判定へ戻します）。
 
-### 原則 4：Host へのプラグイン集約と二層拡張（役割別 In-Process 契約 ＋ 標準規格 `plugin.json`）
+### 原則 4：Host へのプラグイン集約と `remoc` による単一契約統一
 - 拡張基盤（`ene-plugin-abi`）は Host のみに置き、`Node` にプラグイン基盤を強制しません（公式デスクトップ固有の演出・観測解釈はクライアント内部に閉じます）。
-- 記憶・心・承認・見守り/イベント選別・作業戦略・モデルプロバイダー・ローカル推論管理・予定は、役割ごとの 3 契約（`Extension`・`ModelProvider`・`WorkHarness`）のうち必要なものだけを実装する独立 Rust クレート（`plugins/builtin/ene-plugin-*`）として分離・On/Off 可能にします。同一プロセス内で `HostContext` 越しに単一 `rusqlite` の名前空間付きストレージ／日本語ハイブリッド検索索引・`rig-core` ネイティブ型・`BlobStore` を損失ゼロで共有し、履歴消去の完全なトランザクション原子性を保証します。
-- 利用者が再コンパイルなしで追加する実行時プラグイン（`plugin.json` パッケージ）は、独自の双方向 `stdio` JSON-RPC を作らず、業界標準の **MCP（`mcp_servers`）・ACP（`acp_agent`）・コールバック不要の単発 1 往復 Hook（`hooks`）・スキル手順書（`SKILL.md`）** の組み合わせに統一します（独自推論サーバーは互換 HTTP 接続で追加します）。
+- 記憶・心・承認・見守り/イベント選別・作業戦略・モデルプロバイダー・ローカル推論管理・予定は、役割ごとの 3 契約（`Extension`・`ModelProvider`・`WorkHarness`）のうち必要なものだけを実装する独立 Rust クレート（`plugins/builtin/ene-plugin-*`）として分離・On/Off 可能にします。さらにホストを再コンパイルせずに後から追加する外部 Rust プラグインも、まったく同じ 1 つの型付き双方向 RPC 契約（`remoc`：組み込みは同一プロセス内のローカル直結、外部は専用 IPC 子プロセス）に統一します。
+- すべての Host プラグインは `HostContext` 越しに単一 `rusqlite` の名前空間付きストレージ／日本語ハイブリッド検索索引・`rig-core` ネイティブ型（`serde` 直結）・ストリーミングチャンネルを型変換レイヤーなしで共有し、DB をホスト 1 か所に留めることで履歴消去の完全なトランザクション原子性を保証します。
+- 非 Rust の外部連携のために第 2 のプラグイン形式は設けず、外部 MCP サーバー（`rmcp`）はホストツールプラグイン、外部 ACP エージェントは作業戦略プラグイン、独自推論サーバーはプロバイダープラグイン（OpenAI 互換 HTTP 等）の接続機能として扱います。
 
 ### 原則 5：複数キャラ同席時の事前ルーティングと掛け合いリレー
 - ローカル推論利用時は同時稼働 1 体を推奨します。複数コンパニオン同席時は全員のフルコンテキスト推論を同時に走らせて捨てるのではなく、① 名前呼び判定 → ② 直近対話文脈／軽量 `decision` ルーター（または順番制）によって **発話担当の 1 体を事前に決めて即座に推論を開始**します。1 体目の発話が確定して同席全員の `companion_timeline` に記録された後、他コンパニオンへ掛け合いリレー（`companion.relay`：無言表現 `[[silent]]` または補足発話）を繋ぎます。
@@ -103,7 +104,7 @@ ene は `Codex` や `Claude Code` のような開発者向けのコード実装�
 | `docs/architecture.md` | 物理/論理分離の全体図、クレート境界と非循環依存グラフ、単一 `rusqlite` コア DB と名前空間プラグイン索引の責務、作り替えの段階、対応する OS、ライセンス |
 | `docs/design/core-concepts.md` | `Presence`×`Node`（MCP 互換）、`Expression` 文法、統一 `Stimulus`、コンパニオンごとの常駐ループと連続タイムライン・排他常駐・事前ルーティング＋掛け合いリレーの概念モデル |
 | `docs/api.md` | HTTP/OpenAPI / Control WS / Voice WS の Wire スキーマとエンドポイント仕様 |
-| `docs/design/plugins.md` | `ene-plugin-abi`（役割別 3 契約・`HostContext`）と外部 `plugin.json`（MCP / ACP / 1 往復 Hook / `SKILL.md`）・`WorkHarness` 仕様 |
+| `docs/design/plugins.md` | `ene-plugin-abi`（`remoc` 統一の役割別 3 契約・`HostContext`・外部 Rust プラグイン子プロセス接続・MCP/ACP ブリッジ・`WorkHarness` 仕様） |
 | `docs/design/mind.md` | `Profile` / `Growth` / `Mind` / `Memory` / `SKILL.md`、並列 `on_compact`、一時想起を焼き込まない 4 層プロンプト配置 |
 | `docs/design/work.md` | 「頭」と並列 `WorkSession` の分業、固定メタツール段階的開示、`inbox`、会話文脈付き 3 段 Auto-First 承認、アクセス保護境界 |
 | `docs/design/client.md` / `computer-use.md` | クライアント SDK、音声 DSP・ドリフト補償 AEC、VRM 表現同期、MCP 互換 1 往復画面操作ヘルパーとローカルロックアウト |

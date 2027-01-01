@@ -13,23 +13,24 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 
 | 対象 | 拡張の考え方 |
 | --- | --- |
-| Host（`ene-host`） | 唯一の統一プラグイン基盤（`ene-plugin-abi`）を持つ。標準機能群（承認・記憶/心/成長・見守り選別・作業戦略・クラウドプロバイダー・ローカル推論ランタイム・予定/ホストツール）は独立クレート（`plugins/builtin/ene-plugin-*`）の **In-Process Rust `HostPlugin`** として同一プロセス内で損失ゼロ連携・個別の On/Off 管理を行い、利用者が再コンパイルなしで実行時に追加する拡張は **標準規格ベースの `plugin.json` パッケージ（MCP・ACP・単発 1 往復 Hook・`SKILL.md`）** で提供する。 |
+| Host（`ene-host`） | 唯一の統一プラグイン基盤（`ene-plugin-abi`）を持つ。標準機能群（承認・記憶/心/成長・見守り選別・作業戦略・クラウドプロバイダー・ローカル推論ランタイム・予定/ホストツール）も、利用者がホストを再コンパイルせずに後から追加する外部 Rust プラグインも、**すべて同じ 1 つの型付き双方向 RPC 契約（`remoc`）** で接続・On/Off 管理する。非 Rust の外部 MCP サーバーはホストツールプラグイン（`rmcp`）が束ね、独自推論サーバーはプロバイダープラグイン（OpenAI 互換 HTTP 等）で接続するため、カーネル側に第 2 のプラグイン形式は持たない。 |
 | Node（プロトコルロール） | プラグイン基盤を持たない。`Node` は MCP（`rmcp`）互換の純粋な通信仕様（型定義とメソッド）であり、端末アプリ（公式デスクトップ等）が複数のローカル `Node` 機能（ワークスペース・画面操作子プロセス・ローカル MCP サーバー等）を束ねて申告することも、別機器の単体 `Node` を追加接続することもできる。 |
 | Presence（各 Client 実装） | 各 Client 実装の自由（Host は一切関知しない）。公式デスクトップ（`apps/ene-desktop`）は、演出と観測の解釈を足せる[端末のプラグイン](client.md#5-3-端末のプラグイン演出と観測の解釈)を持つが、デスクトップアプリ内部に閉じる。 |
 
-### 犠牲のないクリーンなコア境界（In-Process `HostPlugin` ＋ 標準外部パッケージ）
+### 犠牲のないクリーンな単一境界（`remoc` 統一 Rust `HostPlugin`）
 コア（`ene-host-kernel`）は「連続タイムライン（`messages` + `companion_timeline`、日本語 FTS5 全文検索 `session_search` 付き）・バックグラウンド要約スナップショット・不変 `Profile`・並列 `WorkSession`・統一 `Stimulus`/Attention・薄い安全不変条件・基本 4 モダリティ呼び出し（`rig-core` ネイティブ型・優先度付き）」だけを単一所有します。
 
-一方で、すべての機能を無理に別プロセス（双方向 `stdio` JSON-RPC）相当のシリアライズ DTO 境界へ押し込めて DB 分断や型情報の欠落を招くことはしません。
-- **組み込み機能（In-Process `HostPlugin`）**：同一プロセス内で `HostContext` を通じて、単一 `rusqlite` 上の **名前空間付き KV（`plugin_kv`）と日本語ハイブリッド検索索引（`plugin_index`）**、**`rig-core` ネイティブのメッセージ型（推論署名リプレイ対応）**、および **`BlobStore` 読み取りハンドル（画像参照）** を直接共有します。これにより 100% 原子的な履歴消去トランザクションとゼロコピー連携を保ったまま、機能ごとの綺麗な分離と On/Off 切り替えを実現します。
+組み込み機能と外部追加プラグインで別の拡張仕組みを二重管理することはせず、**すべての Host プラグインを `remoc`（`#[rtc::remote]` ＋ `serde`）による 1 つの型付き双方向 RPC 契約に統一**します。
+- **組み込みも外部も同じ 1 本の契約**：組み込みプラグイン（`plugins/builtin/ene-plugin-*`）は `remoc` のローカル直結（`PluginHandle::local`：トランスポート・シリアライズなしの同一プロセス内接続）で直接動作し、利用者がホストを再コンパイルせずに追加する外部 Rust プラグインは専用 IPC（Windows Named Pipe / Linux Unix Domain Socket・CBOR エンコード）越しに子プロセスとして接続します。カーネルのレジストリ・安全パイプライン・テストは 1 系統だけで済み、外部プラグインがクラッシュしてもホスト本体を巻き込みません。
+- **型変換ゼロ・DB 原子性の維持**：`HostContext` 自体を `remoc` のリモートオブジェクトとして渡すことで、単一 `rusqlite` 上の **名前空間付き KV（`plugin_kv`）と日本語ハイブリッド検索索引（`plugin_index`）**、**`rig-core` ネイティブのメッセージ型（`serde` 直結で推論署名リプレイ対応）**、ストリーミング用リモートチャンネル（`remoc::rch::mpsc`）、履歴消去世代のプッシュ通知（`remoc::rch::watch`）、および大容量 PCM 音声用のバイナリチャンネル（`remoc::rch::bin`）を独自の変換レイヤーなしで直接やり取りします。DB の所有権はホスト 1 か所に留まるため、100% 原子的な履歴消去トランザクションをそのまま保てます。
 - **標準管理リソースの型付き OpenAPI 公開**：設定・管理画面で扱う標準リソース（記憶・心・スキル・予定・監査ログ）は、有効な `HostPlugin`（`action_sets` 対応）へディスパッチされる型付き OpenAPI ルート（`/v1/memories`・`/v1/mind`・`/v1/skills`・`/v1/schedules`・`/v1/audit`）として公開し、プラグイン無効時は明確に `409 plugin_disabled` を返します（プラグイン管理・データ初期化・OAuth 等の拡張アクションには `/v1/plugins/*` を使います）。
-- **実行時の外部拡張（`plugin.json`）**：25 メソッドの手書き双方向 `stdio` JSON-RPC は設けず、利用者が追加する外部パッケージは業界標準の **MCP（`mcp_servers`）・ACP（`acp_agent`）・コールバック不要の単発 1 往復 Hook（`hooks`）・スキル手順書（`skills/`）** で構成します。
+- **非 Rust の外部ツール・推論サーバーは標準プラグインの接続機能へ集約**：既存の外部 MCP サーバー（Python / TypeScript / リモート HTTP 等）はホストツールプラグイン（`rmcp`）、外部 ACP エージェントは作業戦略プラグイン（`agent-client-protocol`）、独自推論サーバーはプロバイダープラグイン（OpenAI 互換 HTTP 等）が接続を受け持ち、カーネルに第 2 のプラグイン層を増やしません。
 
 ---
 
 ## 2. Host プラグインが宣言・提供できる能力（`PluginDescriptor`）
 
-すべての Host プラグイン（組み込み Rust クレート・宣言的 `plugin.json` パッケージ）は、起動時に単一の `PluginDescriptor` を宣言します。ホストはこの宣言をメモリ上のレジストリに単一所有し、呼び出しごとのディスク走査は行いません。
+すべての Host プラグイン（組み込み・外部追加を問わず）は、接続直後のハンドシェイクで単一の `PluginDescriptor` を宣言します。ホストはこの宣言をメモリ上のレジストリに単一所有し、呼び出しごとのディスク走査は行いません。
 
 ```jsonc
 {
@@ -70,7 +71,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 | `WorkHarness` | 1 回の `WorkRun` の進め方 | 受け持っている `WorkRun` のツール実行、報告、質問、状態の保存 | 標準の作業ループ、ACP ブリッジ |
 
 - 共通：起動と終了、設定、専用ストレージ、宣言した `model_slots` でのモデル呼び出しは、どの契約でも使えます。
-- フックは 1 つずつ専用の入出力を持つ型付きメソッドにします（例：`before_tool` は `BeforeToolVerdict` だけを返す）。違うフックの戻り値を返す誤りは、組み込みではコンパイル時に、外部の単発 1 往復 Hook では受け取るときの検証で分かります。検証に落ちた応答は、そのフックの失敗として扱います。
+- フックは 1 つずつ専用の入出力を持つ型付きメソッドにします（例：`before_tool` は `BeforeToolVerdict` だけを返す）。違うフックの戻り値を返す誤りは、組み込み・外部追加を問わず同じ `ene-plugin-abi` の型契約によりコンパイル時に防げます。
 - `ModelProvider` の入出力は [モデルとプロバイダーの設計](models.md#modelprovider-の契約) に定めます。
 
 ### オプショナル拡張能力（`capabilities`）
@@ -83,7 +84,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 
 ### 契約の版と表示する文言
 
-- 版：1.0 までは、版をまたぐ互換を約束しません。`abi` がホストの対応する版と合わないプラグインは読み込まず、設定画面に理由とホストの版を示します。設定・データ・有効の印はそのまま残すので、対応する版へ更新すれば元どおり使えます。承認プラグインのような `critical` フックを持つものが読み込めないときの扱いは [3-5](#3-5-有効な-critical-プラグインが落ちているときの扱い) と同じです。
+- 版：1.0 までは、版をまたぐ互換を約束しません。外部プラグインとの接続時は、ハンドシェイク先頭の固定メッセージで `abi` 版を照合します。`abi` がホストの対応する版と合わないプラグインは読み込まず、設定画面に理由とホストの版を示します。設定・データ・有効の印はそのまま残すので、対応する版へ更新すれば元どおり使えます。承認プラグインのような `critical` フックを持つものが読み込めないときの扱いは [3-5](#3-5-有効な-critical-プラグインが落ちているときの扱い) と同じです。
 - 文言：`name`・`description`・`label` など画面に出す文字は、1 つの文字列か、言語別の組（`{ "ja": "確認モード", "en": "Approval mode" }`）で書けます。文字列はどの言語でもそのまま出します。組に画面の言語がなければ、英語、日本語、残りのどれかの順で選びます（[画面の言語](client.md#5-4-画面の言語)）。
 
 ### 「頭」に固定するツール（`head_pinned`）の条件
@@ -94,7 +95,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 - 短時間で返る：`timeout_ms`（目安 3 秒以下）を宣言します。過ぎたらエラーとして「頭」へ返し、会話を続けます。
 - 利用者が認めている：導入時に、該当するツールの名前と説明を示して確かめます。認めないとき、および更新で新しく増えたときは、認められるまで `work` として扱います。同梱の標準プラグインは最初から認めた状態で始めます。利用者が後から外した許可は、再起動しても戻しません。
 
-`after_tool` の監査は「頭」のツールにもかけます。外部コマンドを起動する `mcp_servers` や `hooks` のツールは外部 I/O を伴うため `head_pinned` にはできず、すべて `work` として扱います。
+`after_tool` の監査は「頭」のツールにもかけます。外部コマンドや外部 MCP サーバーを介するツールは外部 I/O を伴うため `head_pinned` にはできず、すべて `work` として扱います。
 
 ---
 
@@ -126,7 +127,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 1. 拒否権（Veto）：`before_tool` の戻り値は `Allow` / `Ask` / `Deny` のみで、コアは全フックの判定のうち最も厳しいものを採ります。1 つでも `Deny` があれば拒否が確定し、ほかのフックの許可や、利用者・「頭」の回答でも覆りません。
 2. Fail-Closed 区分：利用者が有効にしているプラグインの `critical: true` フック（例：承認プラグイン）が応答できないときは処理を進めません（`before_tool` は `Deny`）。一方、見守り選別などの `critical: false`（`advisory`）フックは一時的な未起動やタイムアウト時も警告ログを出して続行します。詳細は [3-5](#3-5-有効な-critical-プラグインが落ちているときの扱い) に示します。
 3. 実行引数の凍結と会話・観測文脈の読み取り付与：フック鎖へ入る前に「対象（Node / プラグイン ID）・ツール名・正規化済み引数・実行スコープ」を `FrozenCall` として固定し、フック通過後に引数が差し替わらないことを保証します。あわせて `before_tool` には作業の目的・発端・直前ステップの画面/観測情報・直近会話ターン（`ToolApprovalContext`）を読み取り専用で添え、1 往復のまま高精度な自動スクリーニングを可能にします。
-4. プラグイン管理境界と `on_stimulus` 改ざん禁止：プラグイン自体の導入・有効化・設定変更・データ消去は `presence` ロールの HTTP API のみが受け付け（特にネイティブ子プロセスを起動するプラグインの導入や `ene.approval` 無効化はローカル認可に限定）、AI のツールとしては公開しません。また `on_stimulus` の `Mutate` は本文のマスク・要約・メタデータ付与のみを許し、`kind`（`user.text` への偽装等）・`source`・`urgency` の上位昇格は拒否します。確認への返事はフックを通す前の原文で受け取ります。
+4. プラグイン管理境界と `on_stimulus` 改ざん禁止：プラグイン自体の導入・有効化・設定変更・データ消去は `presence` ロールの HTTP API のみが受け付け（特に外部プラグイン実行ファイルやローカル MCP 子プロセスの導入、および `ene.approval` 無効化はローカル認可に限定）、AI のツールとしては公開しません。また `on_stimulus` の `Mutate` は本文のマスク・要約・メタデータ付与のみを許し、`kind`（`user.text` への偽装等）・`source`・`urgency` の上位昇格は拒否します。確認への返事はフックを通す前の原文で受け取ります。
 5. 回答者の区別：確認要求の `answerer` が `user` のものは、利用者本人のカード操作（`POST /v1/interactions/{id}/answer`：カーネルが直接検証）か、確認を出した後に届いた本人の発言（`user.text`：発話 ID の実在と順序をカーネルが検証し、賛否意味解釈はモデルが担う）がなければ通しません。`companion` のものは「頭」が会話文脈から代わりに承認するか、迷う場合は `user` へ明示昇格させます。どちらにするかは確認を出すフックが決め、フックの間で分かれたときは `user` を採ります。
 
 ### 3-3. 判定のまとめ方と確認待ち
@@ -208,97 +209,50 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 1. 名前空間付き KV API（`storage.get / set / delete / list / compare_and_set`）：プラグイン ID と `data_class` で隔離されたキー・バリュー領域（`plugin_kv` テーブル）です。予定・承認ルール・`Mind`・`Growth`・前提メモ・監査ログなどはこれで完結します。この領域では、読んだ値から作った変更は `compare_and_set` で書き、読んだ後に利用者や別の処理が変えていれば書きません（次の検索インデックスには同じ仕組みがなく、後から書いたほうが残ります）。
 2. 名前空間付きハイブリッド検索索引（`index.put / get / delete / search`）：プラグイン ID と `data_class`・`companion_id` で隔離された **日本語文字 unigram/bigram FTS5 ＋ メモリキャッシュ付き埋め込みベクトル検索基盤**（`plugin_index` テーブル）です。記憶プラグイン（`ene-plugin-memory`）は `ene-store` に直接依存することなく、1〜2 文字の日本語もヒットする高速ハイブリッド検索を利用できます。
 3. 専用データディレクトリ（`<state>/plugins-data/<plugin_id>/`）：人間がエディタで直接開ける `SKILL.md` ファイル群や、ローカル推論プラグイン（`ene-plugin-local-runtime`）がダウンロードするエンジン・GGUF モデルファイルなど、実ファイル配置が必要な用途に使います。
-4. 秘密情報（`type: "secret"`）：`SettingField` で `secret` と宣言された項目はホストのキーチェーン（Windows では `ME` 整合性保護された状態フォルダー内の DPAPI 暗号化ファイル）へ隔離保存され、設定一覧 API には「設定済みかどうか」しか返しません。外部子プロセス（MCP サーバーや単発 Hook）へは起動時の `env` のみで渡し、コマンドライン引数への展開は禁止します。
+4. 秘密情報（`type: "secret"`）：`SettingField` で `secret` と宣言された項目はホストのキーチェーン（Windows では `ME` 整合性保護された状態フォルダー内の DPAPI 暗号化ファイル）へ隔離保存され、設定一覧 API には「設定済みかどうか」しか返しません。プラグインへは専用 IPC 経路の初期化設定（`settings`）でのみ渡し、MCP ブリッジが起動する外部子プロセスへ渡す場合も `env` のみに限定し、コマンドライン引数やログへの展開は禁止します。
 5. 原子的かつ確実な物理消去（`DELETE /v1/plugins/{id}/data` / `POST /v1/history/erase` / `on_companion_deleted`）：
    - すべての DB データ（コア履歴・`plugin_kv`・`plugin_index`）が単一の `rusqlite` DB 上で `plugin_id` と `data_class` を持って管理されているため、履歴全消去（`POST /v1/history/erase`）やプラグインデータ初期化（`DELETE /v1/plugins/{id}/data`）は、**プラグインが有効か無効かにかかわらず 1 つの `BEGIN IMMEDIATE ... COMMIT` トランザクションで 100% 原子的に一括消去**され、続けて全文検索の索引の作り直し（FTS5 の `optimize`。行を消しただけでは索引に単語が残る）、`PRAGMA wal_checkpoint(TRUNCATE)` と該当ファイル領域の削除およびメモリキャッシュ破棄を行います。
    - 会話データを持たないプラグイン（ローカル推論など）はマニフェストで `stores_conversation_data: false` を宣言し、履歴全消去時のファイル走査対象から外れます。プラグイン自体をアンインストールするときは専用データディレクトリも削除します。
 
 ---
 
-## 5. 二層のプラグイン実装形態（In-Process Rust クレート群 ＋ 標準規格ベース `plugin.json`）
+## 5. 単一のプラグイン実装形態（`remoc` 統一 Rust `HostPlugin`）
 
-`deepseek-harness`（Cordis）・`Pi`・`Claude Code` の実績にならい、**ホスト内蔵のモジュール拡張（In-Process Rust `HostPlugin`）** と **再コンパイル不要のユーザー追加パッケージ（`plugin.json`）** を無理な双方向 `stdio` JSON-RPC で混ぜず、それぞれに最適な契約で構成します。
+ホスト側のプラグイン基盤は、組み込み・外部追加を問わず **`remoc`（`#[rtc::remote]` ＋ `serde`）による単一の型付き双方向 RPC 契約**に統一します。`ene-domain` や `rig-core` の型、および `bytes::Bytes` の音声・バイナリを独自の IDL へ詰め替えずにそのままやり取りでき、接続形態（同一プロセス内のローカル直結か専用 IPC か）を切り替えるだけで組み込みプラグインとホスト再コンパイル不要の外部 Rust プラグインを同一のコードパスで扱えます（`tokio::io::duplex` はワイヤ経路の結合テストに使用します）。
 
 ### 5-1. 組み込み Rust プラグイン（独立クレート `plugins/builtin/ene-plugin-*`）
-標準のコア周辺機能はそれぞれ独立した Rust クレートとして、[3 つの契約](#役割ごとの-3-つの契約)（`Extension`・`ModelProvider`・`WorkHarness`）のうち必要な trait を実装し、`apps/ene-host` で配線します。ワークスペース内で依存してよいのは `ene-plugin-abi` と汎用インフラ部品（`ene-workspace` / `ene-sidecar`）、および外部標準ライブラリ（`rig-core` / `rmcp` / `agent-client-protocol` / `wgpu` 等）だけです。**カーネル内部・`ene-store`・他のプラグインクレートへの依存は Cargo の依存グラフ（および `cargo deny`）で物理的に禁止**されているため、どのプラグインを Off にしたり別実装へ差し替えたりしても他方が壊れません。また同一プロセス内であるため、`HostContext` 経由で `rig-core` のメッセージ型（推論署名リプレイ対応）と `BlobStore` 画像参照をゼロコピーで扱えます。
+標準のコア周辺機能はそれぞれ独立した Rust クレートとして、[3 つの契約](#役割ごとの-3-つの契約)（`Extension`・`ModelProvider`・`WorkHarness`）のうち必要な trait を実装し、`apps/ene-host` で配線します。ワークスペース内で依存してよいのは `ene-plugin-abi` と汎用インフラ部品（`ene-workspace` / `ene-sidecar`）、および外部標準ライブラリ（`rig-core` / `rmcp` / `agent-client-protocol` / `wgpu` 等）だけです。**カーネル内部・`ene-store`・他のプラグインクレートへの依存は Cargo の依存グラフ（および `cargo deny`）で物理的に禁止**されているため、どのプラグインを Off にしたり別実装へ差し替えたりしても他方が壊れません。組み込みプラグインは `remoc` のローカル直結（`PluginHandle::local`）によりシリアライズなしで低オーバーヘッドに動かせる一方、契約・テスト・障害管理は外部プラグインと完全に共通です。
 
 | 標準プラグインクレート | 主な役割 |
 | --- | --- |
 | `ene-plugin-approval` | Auto-First の `critical` `before_tool` 承認ゲート（おまかせ自動・慎重・全承認、会話文脈付き Decision Model `approval.decision` による Auto 安全確認と MCP ツール自動 3 分類、広い許可スコープ、サーバー別プリセット、プラグイン `SettingField` ルール設定）＋ `after_tool` 監査ログ（`audit.v1`） |
 | `ene-plugin-memory` | 3 層人格の `Growth` / `Mind`、2 枠のユーザー前提メモ、エピソード `Memory`（`HostContext` の日本語ハイブリッド検索索引を利用）、Hermes 型 `SKILL.md` と `context_memory`、並列 `on_compact` 整理・長期熟成 `Slow Reflection`、`memory` / `skill_manage` / `context_memory` ツール（`memory.v1`, `skill.v1`） |
 | `ene-plugin-perception` | `presence.observation`（画面・ウィンドウ見守り）・`node.event`（センサー・外部通知）・時間経過（ハートビート／アイドル）等の能動 `Stimulus` を対象とする `advisory`（`critical: false`）の `on_stimulus` 見守り・イベント選別（プライバシーマスク・重複/頻度制御・Decision Model `attention.triage` による軽量トリアージ、`local_only` の観測は要約だけを通す） |
-| `ene-plugin-work` | 標準ツール実行ループ（固定メタツール段階的開示・複雑作業時の `skill_nudge`・作業の重さ別モデル枠 `work.light` / `work.standard` / `work.deep`）、および `agent-client-protocol` を用いる外部 ACP エージェントブリッジ（[5-6](#5-6-作業戦略workharnessの契約)） |
+| `ene-plugin-work` | 標準ツール実行ループ（固定メタツール段階的開示・複雑作業時の `skill_nudge`・作業の重さ別モデル枠 `work.light` / `work.standard` / `work.deep`）、および `agent-client-protocol` を用いる外部 ACP エージェントブリッジ（[5-5](#5-5-作業戦略workharnessの契約)） |
 | `ene-plugin-providers` | `rig-core` をネイティブ活用するクラウド・互換 API プロバイダー（OpenAI / OpenAI 互換 / OpenRouter / Anthropic / Gemini / さくらの AI Engine / VOICEVOX 互換 / Raw STT 等） |
 | `ene-plugin-local-runtime` | ローカル推論ランタイム（`llama-server`・`whisper-server`・`speech`・`voicevox`）のカタログ検証導入・任意 GGUF 登録・`wgpu` による GPU 検出・資源予算と子プロセス直接管理（ヘッドレス VPS 向けビルドでは Cargo feature `local-runtime` で除外可） |
-| `ene-plugin-host-tools` | IANA `timezone` 対応の単発/定期スケジュール（`schedule.v1`）、ホスト側作業フォルダー（`ene-workspace` ＋ `~/ene` 軽量サンドボックス）、および外部 `plugin.json`（MCP サーバー・単発 1 往復 Hook）の実行ブリッジ |
+| `ene-plugin-host-tools` | IANA `timezone` 対応の単発/定期スケジュール（`schedule.v1`）、ホスト側作業フォルダー（`ene-workspace` ＋ `~/ene` 軽量サンドボックス）、および外部 MCP サーバー（ローカル `stdio`・リモート Streamable HTTP / OAuth）の接続ブリッジ（`rmcp`） |
 
-### 5-2. 再コンパイル不要の外部パッケージ（`plugin.json`：MCP・ACP・単発 1 往復 Hook・`SKILL.md`）
-利用者が設定画面や配置フォルダーから追加できる外部プラグインは、独自の双方向 `stdio` JSON-RPC を実装させるのではなく、`plugin.json` マニフェスト 1 つで以下の標準要素を束ねて配布・On/Off 管理できるパッケージ形式とします。
+### 5-2. ホスト再コンパイル不要の外部 Rust プラグイン（子プロセス接続）
+利用者が後から Host プラグインを追加・差し替えたい場合も、`ene-host` 本体の再コンパイルは不要です。`ene-plugin-abi` に対してビルドした Rust 実行ファイルを配置するだけで、組み込みプラグインとまったく同じ `HostPlugin` 契約として動かせます。
 
-1. **宣言型 MCP サーバー（`mcp_servers`）**：公式 SDK `rmcp` を用い、ローカル `stdio` 子プロセスまたはリモート Streamable HTTP（OAuth 対応）の MCP サーバーを接続します（同梱の `web-search`（今のソースは `legacy/plugins/web-search`）もこの形式で動作します）。
-2. **外部 ACP エージェント（`acp_agent`）**：公式 SDK `agent-client-protocol` を用い、Claude Code・Codex・OpenCode 等の外部エージェントを `WorkHarness` の選択肢として追加します。
-3. **単発 1 往復の外部スクリプト／Webhook Hook（`hooks`）**：Python・TypeScript・Shell 等の任意言語でカスタム承認ガードレール・監査転送・イベントマスク・プロンプト追記を足せるよう、**双方向コールバックを持たないシンプルな 1 往復 JSON 入出力**（コマンドの `stdin → stdout` またはローカル HTTP POST）として `on_stimulus` / `before_tool` / `after_tool` / `before_turn` フックを開放します。
-4. **同梱スキルと宣言的設定（`skills/` ＋ `settings`）**：`SKILL.md` 手順書の同梱と、`SettingField`（`secret` のキーチェーン隔離と `${setting.*}` / `${secret.*}` 環境変数展開）を統合します。
+- **配置と導入**：`<state>/plugins/<id>/`（同梱オプションは `<exe>/host-plugins/<id>/`）に実行ファイルを配置するか、管理 API（`POST /v1/plugins/install`）からアーカイブを取り込みます（パストラバーサル・シンボリックリンク・サイズ上限を検証。外部実行ファイルの導入はローカル認可に限定します）。最初から同梱されているオプションプラグインは初期値オフですが、利用者が能動的に追加導入したプラグインはその場で有効化されます。
+- **専用 IPC 通信路とログ分離**：ホストと外部プラグイン間の `remoc` 通信路には、`stdio` ではなく **専用 IPC（Windows は Named Pipe、Linux は Unix Domain Socket）** を使います。依存クレートの不用意な標準出力で RPC ストリームが壊れる事故を防ぎ、`stdout` / `stderr` はすべてホスト側のログ回収へ回します。
+- **起動ハンドシェイクと版照合**：子プロセス起動直後の先頭フレームで `abi` 版を照合し、一致した場合のみ `PluginDescriptor` を受け取ってレジストリへ登録します。独自マニフェスト（`plugin.json`）でメタデータや Hook 定義を二重管理する必要はありません。
 
-### 5-3. `plugin.json` パッケージの配置とマニフェスト例
-- 配置と導入：`<state>/plugins/<id>/plugin.json`（同梱は `<exe>/host-plugins/<id>/`）に配置し、管理 API（`POST /v1/plugins/install`）から zip で取り込み可能です（パストラバーサル・シンボリックリンク・サイズ上限を検証。なおローカルで子プロセスを起動する `stdio` `mcp_servers`・`acp_agent`・コマンド `hooks` を含むパッケージの導入はローカル認可に限定し、リモート端末からは宣言的リモート MCP や `SKILL.md` パッケージのみ許可します）。最初から同梱されているオプションプラグイン（Web 検索等）は初期値オフですが、利用者が能動的に追加導入したプラグインはその場で有効化されます。
-- 宣言型 MCP ＋ 単発 Hook パッケージのマニフェスト例（`legacy/plugins/web-search/plugin.json` 互換）は次のとおりです。
-  ```jsonc
-  {
-    "id": "web-search",
-    "name": "Web 検索",
-    "version": "1.0.0",
-    "settings": [
-      {
-        "key": "provider", "label": "検索サービス", "type": "choice", "default_value": "mwmbl", "required": true,
-        "choices": [
-          { "value": "mwmbl", "label": "mwmbl" },
-          { "value": "searxng", "label": "SearXNG" },
-          { "value": "brave", "label": "Brave" },
-          { "value": "tavily", "label": "Tavily" },
-          { "value": "exa", "label": "Exa" }
-        ]
-      },
-      { "key": "endpoint", "label": "接続先 URL", "type": "text" },
-      { "key": "api_key", "label": "API キー", "type": "secret" }
-    ],
-    "mcp_servers": {
-      "search": {
-        "command": ["./ene-web-search"],
-        "env": {
-          "ENE_WEB_SEARCH_PROVIDER": "${setting.provider}",
-          "ENE_WEB_SEARCH_ENDPOINT": "${setting.endpoint}",
-          "ENE_WEB_SEARCH_API_KEY": "${secret.api_key}"
-        }
-      }
-    }
-  }
-  ```
-- 単発 1 往復 Hook を持つカスタムガードレールパッケージの例は次のとおりです。
-  ```jsonc
-  {
-    "id": "custom-policy-guard",
-    "name": "カスタム承認ガード",
-    "version": "1.0.0",
-    "hooks": [
-      {
-        "event": "before_tool",
-        "critical": true,
-        "timeout_ms": 5000,
-        "command": ["python3", "./guard.py"]    // stdin に BeforeToolInput JSON を受け取り、stdout に BeforeToolVerdict JSON (Allow/Ask/Deny) を 1 回返して終了（または url: "http://127.0.0.1:..."）
-      }
-    ]
-  }
-  ```
+### 5-3. 外部 MCP サーバー・ACP エージェント・独自推論サーバーの扱い
+非 Rust の外部ツールや推論サーバーを繋ぐためにカーネルへ別のプラグイン形式は増やさず、標準 Rust プラグインの接続機能として扱います。
+
+1. **外部 MCP サーバー（`rmcp`）**：`ene-plugin-host-tools` がローカル `stdio` 子プロセス（追加はローカル認可限定）またはリモート Streamable HTTP（OAuth 対応）の MCP サーバーを接続・管理します（Web 検索などの任意ツールもこの接続またはオプションプラグインとして利用できます）。
+2. **外部 ACP エージェント（`agent-client-protocol`）**：`ene-plugin-work` の ACP ブリッジが Claude Code・Codex・OpenCode 等の外部エージェントを `WorkHarness` の選択肢として提供します。
+3. **独自推論サーバー**：OpenAI 互換・Anthropic 互換・VOICEVOX 互換・Raw STT のいずれかのローカル／リモート HTTP エンドポイントとして `ene-plugin-providers` の接続設定に追加します。
+4. **スキル手順書（`SKILL.md`）**：`ene-plugin-memory`（`skill.v1`）が管理・読み込みます。
 
 ### 5-4. ライフサイクルとサーキットブレーカー
-- **ライフサイクル**：有効化時に組み込み `HostPlugin::initialize` を呼び、常駐 MCP サーバー等の子プロセスは `ene-sidecar`（プロセスグループ / Windows Job Object）内で起動します。設定変更・無効化・削除時は `shutdown` の後にプロセスツリーごと確実に回収します（アップデートや設定変更で既存の承認ルールを自動剥奪することはしません）。
-- **クラッシュとサーキットブレーカー**：外部子プロセスやフックが失敗・タイムアウトした場合、実行中だった呼び出しは「成否不明」またはエラーとして終了（自動再実行しない）し、`critical` フックは即座に Fail-Closed（拒否）として機能します。常駐 MCP 子プロセス等の再起動は指数バックオフ（1 秒・2 秒・4 秒…）で行い、**一定回数（例：5 分以内に 5 回）連続失敗した場合はサーキットブレーカーが発動して再起動を中止**し、「障害中」として理由を状態同期でクライアントへ通知します。設定は有効のまま変えないため、`critical` フックの対象は実行されません（[3-5](#3-5-有効な-critical-プラグインが落ちているときの扱い)）。
+- **ライフサイクル**：有効化時に `HostPlugin::start`（`PluginFactory::start`）へ `HostContext` と設定を渡し、初期化済みのセッション（`Extension` / `ModelProvider` と任意の `SessionControl::shutdown`）をケーパビリティとして受け取ります。外部プラグイン子プロセスや常駐 MCP サーバー等は `ene-sidecar`（プロセスグループ / Windows Job Object）内で起動します。設定変更・無効化・削除時は、有限タイムアウト付きで `SessionControl::shutdown`（`#[no_cancel]`）を待ったうえでセッションクライアントを破棄し、`HostContext` を失効させて（実行中の `#[no_cancel]` 書き込みは完了させつつ新規呼び出しを拒否）プロセスツリーごと確実に回収します（アップデートや設定変更で既存の承認ルールを自動剥奪することはしません）。
+- **クラッシュとサーキットブレーカー**：外部プラグイン子プロセスや常駐 MCP サーバーが失敗・切断・タイムアウトした場合、実行中だった呼び出しは「成否不明」またはエラーとして終了（自動再実行しない）し、`critical` フックは即座に Fail-Closed（拒否）として機能します。再起動は指数バックオフ（1 秒・2 秒・4 秒…）で行い、**一定回数（例：5 分以内に 5 回）連続失敗した場合はサーキットブレーカーが発動して再起動を中止**し、「障害中」として理由を状態同期でクライアントへ通知します。設定は有効のまま変えないため、`critical` フックの対象は実行されません（[3-5](#3-5-有効な-critical-プラグインが落ちているときの扱い)）。
 
-### 5-5. 将来の WASM アダプター余地
-`ene-plugin-abi` のフック入出力（`HookInput` / `HookOutput`）やツール定義はシリアライズ可能なデータ型として保たれているため、将来ポータブル配布や強いサンドボックスを備えたインプロセス拡張が求められた際は、カーネルや既存プラグインを変更せずに **WASM Component Model（WASI 0.3 / WIT）アダプター**を 1 クレート追加して同じ `HostPlugin` 契約へ接続できます。
-
-### 5-6. 作業戦略（`WorkHarness`）の契約
+### 5-5. 作業戦略（`WorkHarness`）の契約
 「手」の進め方は `HostPlugin` の `WorkHarness` 能力（標準は `ene-plugin-work`）が受け持ちます。
 
 | 向き | メソッド | 内容 |
@@ -315,7 +269,7 @@ ene ではプラグイン基盤の入れ子（マトリョーシカ構造）を�
 - 呼び出しはすべて `run_id` に結び付けます。受け持っていない、または終わった `WorkRun` からの呼び出しは断ります。
 - **外部の ACP エージェント**は、`ene-plugin-work` の ACP ブリッジ（`agent-client-protocol` クレート使用）がこの契約へ読み替えます。ene のツールは 1 つの MCP サーバーとして `session/new` で渡し、エージェントからの `session/request_permission` は `before_tool` へ回します。どの ACP エージェントもそのまま動きます。ただし、エージェントが自前のツールを許可を求めずに使った分は、ene の承認にも監査にも現れません。接続の設定画面でそのことを示します。
 
-### 5-7. 外部サービスへのログイン（リモート MCP の OAuth）
+### 5-6. 外部サービスへのログイン（リモート MCP の OAuth）
 
 メール・予定・メモなどの外部サービスは、サービスごとの専用プラグインを作らず、OAuth に対応したリモート MCP サーバーとしてつなぎます。ログインは `ene-plugin-host-tools` の MCP ブリッジが受け持ちます。コアに専用の経路は足しません。
 

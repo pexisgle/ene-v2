@@ -8,8 +8,8 @@
 <a id="alpha-rig"></a>
 ### ホストカーネルとプラグイン境界（`ene-host-kernel` ＋ `ene-plugin-abi`）
 
-初期検討では `rig-ecs` への全面委譲や、すべての内部プラグインを双方向 `stdio` JSON-RPC sidecar と同一のシリアライズ DTO 境界に閉じ込める案も比較しました。しかし `deepseek-harness`（Cordis）・`Pi`・`OpenCode`・`Claude Code` の実績ある構造にならい、コンパニオンごとの常駐ループを持つ最小マイクロカーネル（`ene-host-kernel`）の上に、**「同一プロセス内の役割別型付きプラグイン（`Extension` / `ModelProvider` / `WorkHarness` を実装する個別クレート `plugins/builtin/ene-plugin-*`）」と「標準規格ベースの外部 `plugin.json` パッケージ（MCP・ACP・単発 1 往復 Hook・`SKILL.md`）」を明確に分ける二層設計**を採用します。
-これにより、コアを最小核に保ったまま、組み込みプラグイン（承認・記憶・見守り選別・作業戦略・クラウドプロバイダー・ローカル推論ランタイム・ホストツール）は `HostContext` 越しに単一 `rusqlite` の名前空間ストレージ／日本語ハイブリッド検索索引・`rig-core` ネイティブ型・`BlobStore` を損失ゼロかつ原子的なトランザクションで共有でき、実行時に利用者が追加する拡張も独自 RPC を学ばずに MCP・ACP・1 往復 Hook で完結します。接続・状態同期・停止制御は [全体アーキテクチャ](architecture.md) と [ホスト API](api.md) に定めます。
+初期検討では `rig-ecs` への全面委譲や、手書きの双方向 `stdio` JSON-RPC による独自プロトコル、あるいは組み込み Rust プラグインと外部 `plugin.json` パッケージの二層構成も比較しました。しかしホスト側の保守性と堅牢性を最優先し、コンパニオンごとの常駐ループを持つ最小マイクロカーネル（`ene-host-kernel`）の上に、**`remoc`（`#[rtc::remote]` ＋ `serde`）による単一の型付き双方向 RPC 契約で組み込み Rust プラグイン（同一プロセス内ローカル直結）とホスト再コンパイル不要の外部 Rust プラグイン（専用 IPC 子プロセス接続）を 1 系統に統一する設計**を採用します。
+これにより、コアを最小核に保ったまま、すべての Host プラグイン（承認・記憶・見守り選別・作業戦略・クラウドプロバイダー・ローカル推論ランタイム・ホストツールおよび外部追加プラグイン）は `HostContext` 越しに単一 `rusqlite` の名前空間ストレージ／日本語ハイブリッド検索索引・`rig-core` ネイティブ型・ストリーミングチャンネルを型変換レイヤーなし・原子的なトランザクションのまま共有でき、非 Rust の外部 MCP サーバー（`rmcp`）・外部 ACP エージェント・OpenAI 互換推論サーバーも各標準プラグインの接続機能として統一的に扱えます。接続・状態同期・停止制御は [全体アーキテクチャ](architecture.md) と [ホスト API](api.md) に定めます。
 
 <a id="alpha-mind"></a>
 ### 人格・心
@@ -53,7 +53,7 @@ MCP サーバーは [MCP のツール注釈](https://blog.modelcontextprotocol.i
 <a id="alpha-work"></a>
 ### 作業相手と ACP・MCP
 
-[ACP セッション](https://agentclientprotocol.com/protocol/session-setup)、[prompt turn](https://agentclientprotocol.com/protocol/prompt-turn)、[公式 Rust SDK](https://agentclientprotocol.com/libraries/rust) を基準に、ene の `WorkSession`・入力・更新・停止を `WorkHarness` 仕様のアダプターへ対応づけます。ACP v1 の型には `agent-client-protocol-schema` を利用でき、ホストプラグインの `WorkHarness` として外部エージェントを差し替え可能にします。外部常駐プロセス（MCP サーバー・ACP エージェント・ローカル推論エンジン・単発 Hook）の閉じ込め・kill-on-drop は `ene-sidecar`（`process-wrap`）に委譲し、MCP 接続・宣言型 MCP ラッパー（`mcp_servers`）・および `Node` ツール契約の共通型には [MCP 公式 Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)（`rmcp`）を用います。
+[ACP セッション](https://agentclientprotocol.com/protocol/session-setup)、[prompt turn](https://agentclientprotocol.com/protocol/prompt-turn)、[公式 Rust SDK](https://agentclientprotocol.com/libraries/rust) を基準に、ene の `WorkSession`・入力・更新・停止を `WorkHarness` 仕様のアダプターへ対応づけます。ACP v1 の型には `agent-client-protocol-schema` を利用でき、ホストプラグインの `WorkHarness` として外部エージェントを差し替え可能にします。外部常駐プロセス（外部 Rust プラグイン・MCP サーバー・ACP エージェント・ローカル推論エンジン）の閉じ込め・kill-on-drop は `ene-sidecar`（`process-wrap`）に委譲し、MCP 接続および `Node` ツール契約の共通型には [MCP 公式 Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)（`rmcp`）を用います。
 
 <a id="alpha-evaluation"></a>
 ### 評価の採り方

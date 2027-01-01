@@ -2,13 +2,13 @@
 
 > **ステータス: 目標とする設計（一部だけ実装済み）**　ここに書くのは ene の理想の姿で、クレート名・API・画面は現行のコードにまだ存在しないものを含みます。現在の動作はソースコードとテストを確かめてください。
 
-この文書では独立クレートの標準 In-Process `HostPlugin` である `plugins/builtin/ene-plugin-local-runtime`（プラグイン ID `ene.local-runtime`、ヘッドレス VPS 等では Cargo feature `local-runtime` で除外可能）が導入・起動・更新を担うローカル推論ランタイムをまとめます。中間に別バイナリの supervisor sidecar プロセスを挟む二重管理は行わず、`ene-plugin-abi` の `providers` および `model_lifecycle` 能力を同一プロセス内で実装し、`ene-sidecar` を用いて各推論エンジン子プロセス（`127.0.0.1:<空きポート>` のローカル HTTP サーバー）を直接起動・監視します。利用者は「既定のモデル」でモデルを選ぶだけで、埋め込み・判定（安全確認やイベント選別）・見守り・対話・作業・音声認識・読み上げを手元のハードウェアで動かせます。ene は常駐するソフトなので、ローカルモデルも普通のアプリ程度の資源に収まることを優先し、ローカル LLM 利用時は同時稼働コンパニオンを 1 体に絞る運用を推奨します。
+この文書では独立クレートの標準 `HostPlugin` である `plugins/builtin/ene-plugin-local-runtime`（プラグイン ID `ene.local-runtime`、ヘッドレス VPS 等では Cargo feature `local-runtime` で除外可能）が導入・起動・更新を担うローカル推論ランタイムをまとめます。中間に別バイナリの supervisor sidecar プロセスを挟む二重管理は行わず、`ene-plugin-abi` の `providers` および `model_lifecycle` 能力を実装し、`ene-sidecar` を用いて各推論エンジン子プロセス（`127.0.0.1:<空きポート>` のローカル HTTP サーバー）を直接起動・監視します。利用者は「既定のモデル」でモデルを選ぶだけで、埋め込み・判定（安全確認やイベント選別）・見守り・対話・作業・音声認識・読み上げを手元のハードウェアで動かせます。ene は常駐するソフトなので、ローカルモデルも普通のアプリ程度の資源に収まることを優先し、ローカル LLM 利用時は同時稼働コンパニオンを 1 体に絞る運用を推奨します。
 
 ## 構成
 
 ```
 plugins/builtin/ene-plugin-local-runtime（独立クレートの HostPlugin。ene-plugin-abi と ene-sidecar に依存）
-  plugin                  In-Process HostPlugin 実装（providers / model_lifecycle 契約）
+  plugin                  HostPlugin 実装（providers / model_lifecycle 契約）
   local                   導入済みかどうかの判定、モデルの一覧、起動の依頼
   local/catalog           エンジンの違いと、このマシンで動くビルド・用途ごとのおすすめモデルを選ぶ規則
   local/catalog/builds    エンジンのビルドの表（バージョン・OS・GPU・URL・サイズ・SHA-256）
