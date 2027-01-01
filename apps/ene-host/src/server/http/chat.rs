@@ -7,7 +7,6 @@
 //! id the device made for the sentence: a resend is accepted once, and the turns
 //! that sentence started carry it as their `origin_utterance_id`.
 
-use super::CompanionQuery;
 use crate::server::auth::AuthPrincipal;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::state::HostState;
@@ -21,7 +20,8 @@ use ene_domain::safety::{Attachment, Stimulus, StimulusKind};
 use ene_domain::types::Urgency;
 use ene_protocol::control::StimulusInput;
 use ene_protocol::http::{
-    ChatSendRequest, HistoryEraseResponse, HistoryQuery, HistoryResponse, StimulusRequest,
+    ChatSendRequest, HistoryEraseRequest, HistoryEraseResponse, HistoryQuery, HistoryResponse,
+    StimulusRequest,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -29,6 +29,15 @@ use std::sync::Arc;
 
 /// `POST /v1/chat/send`: a typed sentence, accepted as the utterance its device
 /// made. The answer is `202` with no body: the reply arrives over the Control WS.
+#[utoipa::path(
+    post,
+    path = "/v1/chat/send",
+    tag = "chat",
+    operation_id = "send_chat",
+    security(("bearer_auth" = [])),
+    request_body = ChatSendRequest,
+    responses((status = 202, description = "The sentence was accepted"))
+)]
 pub async fn send_chat(
     State(state): State<Arc<HostState>>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -68,6 +77,15 @@ pub async fn send_chat(
 
 /// `POST /v1/stimuli`: a touch or an observation. The person's own words and a
 /// node's events have entrances of their own, so they are refused here.
+#[utoipa::path(
+    post,
+    path = "/v1/stimuli",
+    tag = "chat",
+    operation_id = "send_stimulus",
+    security(("bearer_auth" = [])),
+    request_body = StimulusRequest,
+    responses((status = 202, description = "The stimulus was accepted"))
+)]
 pub async fn send_stimulus(
     State(state): State<Arc<HostState>>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -151,22 +169,41 @@ pub(crate) async fn submit(
 }
 
 /// `POST /v1/utterances/{id}/stop`: stop every turn one sentence started.
+#[utoipa::path(
+    post,
+    path = "/v1/utterances/{utterance_id}/stop",
+    tag = "chat",
+    operation_id = "stop_utterance",
+    security(("bearer_auth" = [])),
+    responses((status = 204, description = "Every turn of the sentence is stopped"))
+)]
 pub async fn stop_utterance(
     State(state): State<Arc<HostState>>,
-    Path(utterance_id): Path<UtteranceId>,
+    Path(utterance_id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    state.kernel.stop_utterance(&utterance_id).await?;
+    state
+        .kernel
+        .stop_utterance(&UtteranceId::from(utterance_id))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /v1/turns/{id}/stop`: stop one turn.
 ///
 /// A turn this host never streamed, or one that already ended, is a `404`.
+#[utoipa::path(
+    post,
+    path = "/v1/turns/{turn_id}/stop",
+    tag = "chat",
+    operation_id = "stop_turn",
+    security(("bearer_auth" = [])),
+    responses((status = 204, description = "The turn is stopped"))
+)]
 pub async fn stop_turn(
     State(state): State<Arc<HostState>>,
-    Path(turn_id): Path<TurnId>,
+    Path(turn_id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    state.kernel.stop_turn(&turn_id).await?;
+    state.kernel.stop_turn(&TurnId::from(turn_id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -175,6 +212,18 @@ pub async fn stop_turn(
 /// its gap without duplicates. A message that is no longer in the log is a
 /// `410 Gone` (`reason: "cursor_gone"`), telling the client to read the history
 /// again rather than to stop (docs/api.md 3-1).
+#[utoipa::path(
+    get,
+    path = "/v1/history",
+    tag = "chat",
+    operation_id = "history",
+    security(("bearer_auth" = [])),
+    responses((
+        status = 200,
+        description = "One page of the timeline, newest last",
+        body = HistoryResponse
+    ))
+)]
 pub async fn history(
     State(state): State<Arc<HostState>>,
     Query(query): Query<HistoryQuery>,
@@ -215,10 +264,24 @@ async fn resolve_cursor(
 }
 
 /// `POST /v1/history/erase`: physically erase conversation history while the
-/// host keeps running, then broadcast `history.erased`.
+/// host keeps running, then broadcast `history.erased`. An empty body erases
+/// every companion's history.
+#[utoipa::path(
+    post,
+    path = "/v1/history/erase",
+    tag = "chat",
+    operation_id = "erase_history",
+    security(("bearer_auth" = [])),
+    request_body = HistoryEraseRequest,
+    responses((
+        status = 200,
+        description = "What was erased, and which plugin could not erase its part",
+        body = HistoryEraseResponse
+    ))
+)]
 pub async fn erase_history(
     State(state): State<Arc<HostState>>,
-    Json(request): Json<CompanionQuery>,
+    Json(request): Json<HistoryEraseRequest>,
 ) -> ApiResult<Json<HistoryEraseResponse>> {
     state
         .kernel

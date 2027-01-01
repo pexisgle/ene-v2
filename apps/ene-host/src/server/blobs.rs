@@ -13,7 +13,7 @@ use super::auth::AuthPrincipal;
 use super::error::{ApiError, ApiResult};
 use ene_domain::id::{BlobId, ClientId, CompanionId};
 use ene_host_kernel::BlobKeeper;
-use ene_plugin_abi::host::{BlobData, BlobReader, BoxFuture};
+use ene_plugin_abi::host::{BlobData, BlobReader, BoxFuture, Bytes};
 use ene_protocol::http::BlobUploadResponse;
 use jiff::Timestamp;
 use parking_lot::Mutex;
@@ -199,7 +199,7 @@ impl BlobStore {
     pub fn read(&self, blob_id: &BlobId) -> Option<BlobData> {
         let blob = self.live(blob_id).ok()?;
         Some(BlobData {
-            bytes: self.bytes(blob_id)?,
+            bytes: Bytes::from(self.bytes(blob_id)?),
             media_type: blob.content_type,
         })
     }
@@ -479,7 +479,7 @@ mod tests {
         }
         let reopened = store(state.path(), MAX_BLOB_TOTAL, BLOB_TTL);
         let data = reopened.read(&uploaded.blob_id).expect("the blob reloaded");
-        assert_eq!(data.bytes, b"png");
+        assert_eq!(data.bytes, Bytes::from_static(b"png"));
         assert_eq!(data.media_type, "image/png");
         assert!(
             reopened.read(&BlobId::new_uuid()).is_none(),

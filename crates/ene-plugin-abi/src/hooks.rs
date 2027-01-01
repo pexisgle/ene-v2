@@ -9,9 +9,10 @@ use ene_domain::safety::{
     ToolApprovalContext,
 };
 use ene_domain::types::{LocalizedText, SpeakerKind, ToolDef};
+use serde::{Deserialize, Serialize};
 
 /// The input of an `on_stimulus` hook.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OnStimulusInput {
     pub stimulus: Stimulus,
 }
@@ -19,7 +20,7 @@ pub struct OnStimulusInput {
 /// What an `on_stimulus` hook may answer. `Mutate` may only mask or annotate
 /// the payload: the kind, source and urgency of a stimulus cannot be forged
 /// or raised ([`StimulusPatch`] has no field for them).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum OnStimulusOutput {
     Continue,
     Mutate { patch: StimulusPatch },
@@ -27,7 +28,7 @@ pub enum OnStimulusOutput {
 }
 
 /// The input of a `before_turn` hook.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BeforeTurnInput {
     pub companion_id: CompanionId,
     /// Whether the prompt is built for a work session rather than the head.
@@ -44,7 +45,7 @@ pub struct BeforeTurnInput {
 
 /// The only two slots a `before_turn` hook may write into. Contributions are
 /// joined deterministically by plugin id so the prompt prefix cache holds.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PromptContribution {
     /// Static head, cached across sessions (after `Profile`).
     pub static_prefix: Option<String>,
@@ -54,7 +55,7 @@ pub struct PromptContribution {
 
 /// The input of a `before_tool` hook: the frozen call plus the read-only
 /// approval context of the work session.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BeforeToolInput {
     pub call: FrozenCall,
     pub context: ToolApprovalContext,
@@ -62,7 +63,7 @@ pub struct BeforeToolInput {
 
 /// What a `before_tool` hook may answer. The kernel takes the strictest verdict
 /// of the whole chain (`Allow` < `Ask` < `Deny`), so one `Deny` is final.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BeforeToolVerdict {
     Allow,
     Ask(AskRequest),
@@ -71,7 +72,7 @@ pub enum BeforeToolVerdict {
 
 /// One confirmation a `before_tool` hook asks for. The kernel builds the card,
 /// saves it and resumes the call; the hook only says what to ask and of whom.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AskRequest {
     pub reason: LocalizedText,
     pub answerer: Answerer,
@@ -80,7 +81,8 @@ pub struct AskRequest {
 }
 
 /// How a tool call ended. `Denied` and `Cancelled` mean it never ran.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolOutcome {
     Succeeded,
     Failed,
@@ -89,7 +91,7 @@ pub enum ToolOutcome {
 }
 
 /// The input of an `after_tool` hook (notification only, no output).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AfterToolInput {
     pub call: FrozenCall,
     pub outcome: ToolOutcome,
@@ -104,7 +106,7 @@ pub struct AfterToolInput {
 }
 
 /// One message of the raw log fragment an `on_compact` hook receives.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompactMessage {
     pub id: MessageId,
     pub speaker_kind: SpeakerKind,
@@ -116,7 +118,7 @@ pub struct CompactMessage {
 
 /// The input of an `on_compact` hook, fired in parallel with the core
 /// summary over the same message range.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OnCompactInput {
     pub companion_id: CompanionId,
     pub start_message_id: MessageId,
@@ -125,7 +127,8 @@ pub struct OnCompactInput {
 }
 
 /// How much history an erase removed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EraseScope {
     /// A history erase: only conversation-derived data goes.
     Conversation,
@@ -134,7 +137,7 @@ pub enum EraseScope {
 }
 
 /// The input of an `on_history_erased` hook.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OnHistoryErasedInput {
     pub scope: EraseScope,
     /// Set when only one companion's data was reset.
@@ -142,13 +145,13 @@ pub struct OnHistoryErasedInput {
 }
 
 /// The input of an `on_companion_deleted` hook.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OnCompanionDeletedInput {
     pub companion_id: CompanionId,
 }
 
 /// The result of one tool run, returned to the model.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallOutput {
     pub text: String,
     pub is_error: bool,

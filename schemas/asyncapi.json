@@ -1,0 +1,3033 @@
+{
+  "asyncapi": "3.0.0",
+  "channels": {
+    "control": {
+      "address": "/v1/ws/control",
+      "messages": {
+        "clientFrame": {
+          "$ref": "#/components/messages/ClientControlFrame"
+        },
+        "serverFrame": {
+          "$ref": "#/components/messages/ServerControlFrame"
+        }
+      }
+    }
+  },
+  "components": {
+    "messages": {
+      "ClientControlFrame": {
+        "contentType": "application/json",
+        "name": "ClientControlFrame",
+        "payload": {
+          "$ref": "#/components/schemas/ClientControlFrame"
+        },
+        "title": "A frame a client sends on the Control WS"
+      },
+      "ServerControlFrame": {
+        "contentType": "application/json",
+        "name": "ServerControlFrame",
+        "payload": {
+          "$ref": "#/components/schemas/ServerControlFrame"
+        },
+        "title": "A frame the host sends on the Control WS"
+      }
+    },
+    "schemas": {
+      "ActiveTurnState": {
+        "description": "One turn still in flight, with the output confirmed so far.",
+        "properties": {
+          "buffered_text": {
+            "type": "string"
+          },
+          "companion_id": {
+            "$ref": "#/components/schemas/CompanionId"
+          },
+          "origin_utterance_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UtteranceId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "phase": {
+            "$ref": "#/components/schemas/TurnPhase"
+          },
+          "turn_id": {
+            "$ref": "#/components/schemas/TurnId"
+          }
+        },
+        "required": [
+          "companion_id",
+          "turn_id",
+          "phase"
+        ],
+        "type": "object"
+      },
+      "Answerer": {
+        "description": "Who may answer a confirmation request.",
+        "enum": [
+          "companion",
+          "user"
+        ],
+        "type": "string"
+      },
+      "Attachment": {
+        "description": "A UTF-8 text attachment that came with a stimulus.",
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "content"
+        ],
+        "type": "object"
+      },
+      "AuditDecision": {
+        "description": "How one audited tool call ended.",
+        "enum": [
+          "allowed",
+          "denied",
+          "failed",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "AuditEntry": {
+        "description": "One audit log entry as listed by `audit.list`.",
+        "properties": {
+          "answerer": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Answerer",
+                "description": "Who answered the confirmation the call waited on, when it waited on one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "command": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "decision": {
+            "$ref": "#/components/schemas/AuditDecision"
+          },
+          "duration_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "risk": {
+            "$ref": "#/components/schemas/Risk"
+          },
+          "target": {
+            "description": "Who the call targeted, e.g. a plugin id or a node client id.",
+            "type": "string"
+          },
+          "tool_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "tool_name",
+          "target",
+          "decision",
+          "risk"
+        ],
+        "type": "object"
+      },
+      "AuditListResponse": {
+        "description": "The response of `audit.list`.",
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Present when more pages exist.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "BackupRequest": {
+        "description": "`POST /v1/backup`: where to write the online snapshot of the state DB\n(local authorization only).",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "BackupResponse": {
+        "description": "What `POST /v1/backup` wrote: the path and the size in bytes.",
+        "properties": {
+          "bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "BlobId": {
+        "description": "One short-lived binary blob.",
+        "format": "uuid",
+        "type": "string"
+      },
+      "BlobUploadResponse": {
+        "description": "`POST /v1/blobs`: the short-lived id an uploaded binary got.",
+        "properties": {
+          "blob_id": {
+            "$ref": "#/components/schemas/BlobId"
+          },
+          "expires_at": {
+            "description": "RFC 3339 until when an unreferenced blob is kept.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "blob_id",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "BodyCatalog": {
+        "description": "The expressions a device's body can show, declared in `hello.presence.body`.",
+        "properties": {
+          "effects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "expressions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "looks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "motions": {
+            "items": {
+              "$ref": "#/components/schemas/MotionInfo"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ChatMessagePayload": {
+        "description": "One confirmed message, the normalized payload both the live stream and\n`GET /v1/history` use.",
+        "properties": {
+          "attachments": {
+            "description": "The UTF-8 text attachments the message carries.",
+            "items": {
+              "$ref": "#/components/schemas/Attachment"
+            },
+            "type": "array"
+          },
+          "cause": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MessageCause",
+                "description": "The heading when something other than the person's own words caused\nthe turn that produced this message."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "companion_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CompanionId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_at": {
+            "description": "RFC 3339 timestamp.",
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/MessageId"
+          },
+          "input": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MessageInput",
+                "description": "How the person's message reached the host, when the speaker is the\nperson."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "interrupted": {
+            "description": "Whether the person interrupted the turn that produced this message.",
+            "type": "boolean"
+          },
+          "origin_client_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClientId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "origin_utterance_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UtteranceId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "speaker_kind": {
+            "$ref": "#/components/schemas/SpeakerKind"
+          },
+          "speaker_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "turn_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TurnId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "witness_companion_ids": {
+            "items": {
+              "$ref": "#/components/schemas/CompanionId"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "speaker_kind",
+          "text",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "ChatSendRequest": {
+        "description": "`POST /v1/chat/send`: a typed sentence. `utterance_id` is the id the\nclient made for it; every turn of the sentence carries it as\n`origin_utterance_id`, and a resend is accepted once.",
+        "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/Attachment"
+            },
+            "type": "array"
+          },
+          "blob_ids": {
+            "items": {
+              "$ref": "#/components/schemas/BlobId"
+            },
+            "type": "array"
+          },
+          "companion_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CompanionId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "utterance_id": {
+            "$ref": "#/components/schemas/UtteranceId"
+          }
+        },
+        "required": [
+          "utterance_id",
+          "text"
+        ],
+        "type": "object"
+      },
+      "ClientControlFrame": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ClientControlMessage"
+          },
+          {
+            "properties": {
+              "id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "v": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "One full Control WS frame a client sends: the envelope version, an\noptional correlation id, and the message flattened beside them, so the\nJSON is exactly `{ \"v\", \"id\"?, \"type\", \"payload\"? }`."
+      },
+      "ClientControlMessage": {
+        "description": "Every frame a client can send on the Control WS.",
+        "oneOf": [
+          {
+            "properties": {
+              "payload": {
+                "$ref": "#/components/schemas/HelloPayload"
+              },
+              "type": {
+                "enum": [
+                  "hello"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "$ref": "#/components/schemas/ClientUpdatePayload"
+              },
+              "type": {
+                "enum": [
+                  "client.update"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "$ref": "#/components/schemas/StimulusInput"
+              },
+              "type": {
+                "enum": [
+                  "node.event"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "ping"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "pong"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ClientId": {
+        "description": "Which paired device a connection or token belongs to.",
+        "type": "string"
+      },
+      "ClientListResponse": {
+        "description": "`GET /v1/clients`: every paired device.",
+        "properties": {
+          "clients": {
+            "items": {
+              "$ref": "#/components/schemas/ClientSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "clients"
+        ],
+        "type": "object"
+      },
+      "ClientRole": {
+        "description": "The two roles a paired device can hold.",
+        "enum": [
+          "presence",
+          "node"
+        ],
+        "type": "string"
+      },
+      "ClientSummary": {
+        "description": "One paired device in `GET /v1/clients`.",
+        "properties": {
+          "client_id": {
+            "$ref": "#/components/schemas/ClientId"
+          },
+          "label": {
+            "type": "string"
+          },
+          "paired_at": {
+            "description": "RFC 3339 when the device was paired.",
+            "type": "string"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/ClientRole"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "client_id",
+          "label",
+          "roles",
+          "paired_at",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "ClientUpdatePayload": {
+        "description": "A re-declaration of what a connected client is, on the same connection.\n`presence` and `node` are full replacements, not partial patches: the\nclient sends each whole value, not just the changed parts, and the host\nreplaces the stored declaration wholesale. An absent or `null` field\nleaves the current declaration unchanged.",
+        "properties": {
+          "label": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "default": null,
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NodeCaps"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "presence": {
+            "default": null,
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PresenceCaps"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CompanionId": {
+        "description": "Which companion a message, turn or stimulus belongs to.",
+        "type": "string"
+      },
+      "CompanionState": {
+        "description": "One companion as the host knows it.",
+        "properties": {
+          "companion_id": {
+            "$ref": "#/components/schemas/CompanionId"
+          },
+          "name": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "companion_id",
+          "name",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "ConnectionCheckView": {
+        "description": "The last probe result of a connection.",
+        "properties": {
+          "checked_at": {
+            "type": "string"
+          },
+          "connection_id": {
+            "$ref": "#/components/schemas/ConnectionId"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "connection_id",
+          "ok",
+          "checked_at"
+        ],
+        "type": "object"
+      },
+      "ConnectionId": {
+        "description": "Which provider connection a model is reached through.",
+        "type": "string"
+      },
+      "ConnectionRecordView": {
+        "description": "A saved provider connection. Values of `secret` setting fields are\nredacted to `null`; the keychain keeps the real ones.",
+        "properties": {
+          "connection_id": {
+            "$ref": "#/components/schemas/ConnectionId"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/PluginId"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settings": {
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "connection_id",
+          "display_name",
+          "provider",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "ControlCloseCode": {
+        "description": "One documented Control WS close code (`docs/api.md` section 3-1, 上限と切断),\nas a typed value instead of a bare `u16`.",
+        "enum": [
+          "UnsupportedData",
+          "MessageTooBig",
+          "StateUnavailable",
+          "ServiceRestart",
+          "Unauthorized",
+          "Forbidden",
+          "Replaced",
+          "UnsupportedVersion",
+          "Timeout",
+          "Lagged"
+        ],
+        "type": "string"
+      },
+      "CreatePairingRequest": {
+        "description": "`POST /v1/pairings`: an existing `presence` device issues a short-lived\none-time invite code that a new device exchanges for a bearer token.",
+        "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/ClientRole"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "roles"
+        ],
+        "type": "object"
+      },
+      "CreatePairingResponse": {
+        "description": "`POST /v1/pairings` response: the invite id, the one-time code (shown\nonce and never returned by `GET /v1/pairings`), its granted roles, and\nits RFC 3339 expiry.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "RFC 3339 expiry of the invite.",
+            "type": "string"
+          },
+          "pairing_id": {
+            "type": "string"
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/ClientRole"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pairing_id",
+          "code",
+          "roles",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "ErrorPayload": {
+        "description": "The typed error both transports return: a stable machine-readable\n`reason`, a developer-facing `message` (never credentials or private\nmemory), and optional extra context.",
+        "properties": {
+          "field": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/ErrorReason"
+          },
+          "supported_versions": {
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ErrorReason": {
+        "description": "Why a request was refused, as a stable machine-readable reason.",
+        "enum": [
+          "unauthorized",
+          "forbidden",
+          "not_found",
+          "not_present",
+          "cursor_gone",
+          "invalid_input",
+          "changed_elsewhere",
+          "conflict",
+          "unsupported_version",
+          "rate_limited",
+          "unavailable",
+          "timeout",
+          "partial_erase_failed",
+          "plugin_disabled",
+          "internal",
+          "provider_auth",
+          "context_overflow",
+          "unsupported_input"
+        ],
+        "type": "string"
+      },
+      "ErrorResponse": {
+        "description": "The error body every refused `/v1/*` request returns.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorPayload"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "Expression": {
+        "description": "One body expression embedded in a reply.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/ExpressionKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "params": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "kind",
+          "name"
+        ],
+        "type": "object"
+      },
+      "ExpressionKind": {
+        "description": "The four kinds of inline body expression, written `[[<kind>:<name>]]`.",
+        "enum": [
+          "expr",
+          "motion",
+          "look",
+          "effect"
+        ],
+        "type": "string"
+      },
+      "HealthResponse": {
+        "description": "`GET /v1/health`: the host is up and which protocol versions it speaks.",
+        "properties": {
+          "status": {
+            "description": "Always `\"ok\"` when the host answers at all.",
+            "type": "string"
+          },
+          "supported_versions": {
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "The host's own version.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "version",
+          "supported_versions"
+        ],
+        "type": "object"
+      },
+      "HelloAuth": {
+        "description": "The bearer token a `hello` carries when the HTTP upgrade did not\nauthenticate the connection already.",
+        "properties": {
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "type": "object"
+      },
+      "HelloPayload": {
+        "description": "The first frame a client sends on a Control WS connection.",
+        "properties": {
+          "auth": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HelloAuth"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "client_id": {
+            "$ref": "#/components/schemas/ClientId"
+          },
+          "label": {
+            "type": "string"
+          },
+          "node": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NodeCaps"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "presence": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PresenceCaps"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "client_id",
+          "label"
+        ],
+        "type": "object"
+      },
+      "HistoryEraseRequest": {
+        "description": "`POST /v1/history/erase`: whose history to erase. Absent means every\ncompanion's.",
+        "properties": {
+          "companion_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CompanionId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "HistoryEraseResponse": {
+        "description": "`POST /v1/history/erase`: what was physically erased. Settings-class\ndata (schedules, approval rules, audit logs) is kept; a plugin that\nfailed to erase its conversation-derived data is named, and the request\nanswers with `reason: \"partial_erase_failed\"`.",
+        "properties": {
+          "erased": {
+            "type": "boolean"
+          },
+          "failed_plugins": {
+            "items": {
+              "$ref": "#/components/schemas/PluginId"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "erased"
+        ],
+        "type": "object"
+      },
+      "HistoryResponse": {
+        "description": "One page of history, in the same normalized shape as the live\n`chat.message` frames.",
+        "properties": {
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ChatMessagePayload"
+            },
+            "type": "array"
+          },
+          "next_before": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MessageId",
+                "description": "Pass as `before` to read the next older page."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "type": "object"
+      },
+      "HostSettingsView": {
+        "description": "`GET /v1/settings/host`: the host-wide settings, with the `revision`\noptimistic locking expects on save.",
+        "properties": {
+          "lan_direct_enabled": {
+            "description": "Whether the host listens on the LAN directly (default off).",
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timezone": {
+            "description": "The IANA timezone schedules and quiet hours are based on.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "timezone",
+          "lan_direct_enabled",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "MemoryItem": {
+        "description": "One memory, premise memo or `Growth` note as the settings screen shows\nand edits it.",
+        "properties": {
+          "companion_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CompanionId",
+                "description": "The companion this item belongs to; absent for shared items."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "importance": {
+            "description": "`0` means forgotten (excluded from recall); usually `2..=9`.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MemoryKind"
+          },
+          "revision": {
+            "description": "Bumped on every update; updates carrying a stale revision lose to the\nperson's direct edit.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_message_ids": {
+            "description": "The messages this item was built from.",
+            "items": {
+              "$ref": "#/components/schemas/MessageId"
+            },
+            "type": "array"
+          },
+          "text": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "text",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "MemoryKind": {
+        "description": "Which long-term knowledge one memory item belongs to.",
+        "enum": [
+          "episodic",
+          "premise_shared",
+          "premise_companion",
+          "growth"
+        ],
+        "type": "string"
+      },
+      "MemoryListResponse": {
+        "description": "The response of `memory.list`.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MemoryItem"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Present when more pages exist.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "MessageCause": {
+        "description": "The heading of what started a turn that did not begin with the person's\nown words — a schedule, a work report — shown above the companion's\nmessage (`docs/api.md` section 3-5). The full cause stays in the turn\nrecord; this normalized label serves both the per-character continuous\nview and the parallel cross-device UI.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/StimulusKind"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "label"
+        ],
+        "type": "object"
+      },
+      "MessageId": {
+        "description": "One stored message in the master log.",
+        "format": "uuid",
+        "type": "string"
+      },
+      "MessageInput": {
+        "description": "How the person's message reached the host.",
+        "enum": [
+          "typed",
+          "voice"
+        ],
+        "type": "string"
+      },
+      "MindState": {
+        "description": "The companion's current `Mind`: emotion, relationship, tendency and\ninterest.",
+        "properties": {
+          "companion_id": {
+            "$ref": "#/components/schemas/CompanionId"
+          },
+          "emotion": {
+            "type": "string"
+          },
+          "interest": {
+            "type": "string"
+          },
+          "relationship": {
+            "type": "string"
+          },
+          "revision": {
+            "description": "Bumped on every update; used as the optimistic lock.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tendency": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "companion_id",
+          "emotion",
+          "relationship",
+          "tendency",
+          "interest",
+          "revision",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "Modality": {
+        "description": "The four basic ways a model is called.",
+        "enum": [
+          "language",
+          "embedding",
+          "stt",
+          "tts"
+        ],
+        "type": "string"
+      },
+      "ModelAssignmentEntry": {
+        "description": "One model assignment: which connection and model fill a slot (the\ndefaults, the decision model, or a plugin-declared slot), with the usage\nsettings such as `context_length`.",
+        "properties": {
+          "connection_id": {
+            "$ref": "#/components/schemas/ConnectionId"
+          },
+          "model": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settings": {
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "slot": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slot",
+          "connection_id",
+          "model",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "MotionInfo": {
+        "description": "One motion a body can play.",
+        "properties": {
+          "loop": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "resting": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "NodeCaps": {
+        "description": "What a node declares in `hello.node`. The role alone, until a node offers\ntools.",
+        "type": "object"
+      },
+      "NodeListResponse": {
+        "description": "`GET /v1/nodes`: every paired node and whether it may take calls.",
+        "properties": {
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/NodeState"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "nodes"
+        ],
+        "type": "object"
+      },
+      "NodeState": {
+        "description": "One paired node and whether it may take calls.",
+        "properties": {
+          "client_id": {
+            "$ref": "#/components/schemas/ClientId"
+          },
+          "connected": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "client_id",
+          "label",
+          "enabled",
+          "connected",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "PairingListResponse": {
+        "description": "`GET /v1/pairings`: active pairing invites waiting to be redeemed.",
+        "properties": {
+          "pairings": {
+            "items": {
+              "$ref": "#/components/schemas/PairingSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pairings"
+        ],
+        "type": "object"
+      },
+      "PairingSummary": {
+        "description": "One active pairing invite returned by `GET /v1/pairings`.\nThe one-time code itself is never echoed here.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pairing_id": {
+            "type": "string"
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/ClientRole"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pairing_id",
+          "roles",
+          "created_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "PluginActionRequest": {
+        "description": "`POST /v1/plugins/{id}/action`: the generic JSON pass-through to an\naction a plugin publishes (skill list edits, audit log reads, ...).",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "params": {}
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "PluginActionResponse": {
+        "description": "The plugin's answer to a [`PluginActionRequest`].",
+        "properties": {
+          "result": {}
+        },
+        "required": [
+          "result"
+        ],
+        "type": "object"
+      },
+      "PluginId": {
+        "description": "Which host plugin provides a tool or setting.",
+        "type": "string"
+      },
+      "PluginListResponse": {
+        "description": "`GET /v1/plugins`: every host plugin with its saved state.",
+        "properties": {
+          "plugins": {
+            "items": {
+              "$ref": "#/components/schemas/PluginSettingsView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "plugins"
+        ],
+        "type": "object"
+      },
+      "PluginSettingsView": {
+        "description": "One host plugin's saved state.",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "plugin_id": {
+            "$ref": "#/components/schemas/PluginId"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settings": {
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "plugin_id",
+          "enabled",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "PresenceCaps": {
+        "description": "What a presence declares in `hello.presence`: the body expression catalog\nit can play.",
+        "properties": {
+          "body": {
+            "default": null,
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BodyCatalog"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PresenceState": {
+        "description": "One connected presence and the companions currently placed on it.",
+        "properties": {
+          "active_companion_ids": {
+            "items": {
+              "$ref": "#/components/schemas/CompanionId"
+            },
+            "type": "array"
+          },
+          "client_id": {
+            "$ref": "#/components/schemas/ClientId"
+          },
+          "connected": {
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/ClientRole"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "client_id",
+          "label",
+          "connected"
+        ],
+        "type": "object"
+      },
+      "Profile": {
+        "description": "Who a companion is, as its model is told. Immutable once created.",
+        "properties": {
+          "background": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "examples": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "expressions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "facets": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "persona": {
+            "type": "string"
+          },
+          "speech": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "persona",
+          "speech"
+        ],
+        "type": "object"
+      },
+      "ProviderModelInfo": {
+        "description": "One model a provider connection offers, as the settings screen lists it.",
+        "properties": {
+          "context_length": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "max_output_tokens": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "modalities": {
+            "items": {
+              "$ref": "#/components/schemas/Modality"
+            },
+            "type": "array"
+          },
+          "supports_images": {
+            "type": "boolean"
+          },
+          "supports_tools": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "modalities",
+          "supports_images",
+          "supports_tools"
+        ],
+        "type": "object"
+      },
+      "ProviderModelsResponse": {
+        "description": "`GET /v1/connections/{id}/models`: the models one provider connection\noffers, as the settings screen lists them.",
+        "properties": {
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderModelInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "models"
+        ],
+        "type": "object"
+      },
+      "PutAvatarResponse": {
+        "description": "`PUT /v1/avatars/{sha256}`: the content hash an avatar was stored under.",
+        "properties": {
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha256"
+        ],
+        "type": "object"
+      },
+      "PutCompanionRequest": {
+        "description": "`PUT /v1/companions/{id}`: create or replace a companion. The id comes\nfrom the path; a work-in-progress companion answers `409`.",
+        "properties": {
+          "avatar_sha256": {
+            "description": "The SHA-256 id of an avatar registered through `PUT /v1/avatars`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profile": {
+            "$ref": "#/components/schemas/Profile"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "profile",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "PutConnectionRequest": {
+        "description": "`PUT /v1/connections/{id}`: save a provider connection and its API key in\none request. `settings` holds the values of the provider's declared\n[`SettingField`](ene_domain::settings::SettingField)s; secret values move\nto the keychain and are redacted in every view.",
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/PluginId"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settings": {
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "display_name",
+          "provider",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "PutHostSettingsRequest": {
+        "description": "`PUT /v1/settings/host`: save the host-wide settings. The `revision`\nmust match the current one or the request answers `409`.",
+        "properties": {
+          "lan_direct_enabled": {
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timezone": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "timezone",
+          "lan_direct_enabled",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "PutMemoryRequest": {
+        "description": "`PUT /v1/memories/{id}`: edit one memory or premise memo. Absent fields\nstay unchanged.",
+        "properties": {
+          "base_revision": {
+            "description": "The revision the edit is based on (optimistic lock).",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "importance": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PutMindRequest": {
+        "description": "`PUT /v1/mind/{companion_id}`: update the companion's `Mind`. Absent areas\nstay unchanged.",
+        "properties": {
+          "base_revision": {
+            "description": "The revision the update is based on (optimistic lock).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "emotion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "interest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relationship": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tendency": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "base_revision"
+        ],
+        "type": "object"
+      },
+      "PutModelAssignmentsRequest": {
+        "description": "`PUT /v1/models/assignments`: replace the whole set of model assignments\n(the defaults and each plugin-declared slot). Every entry carries its own\n`revision`.",
+        "properties": {
+          "assignments": {
+            "items": {
+              "$ref": "#/components/schemas/ModelAssignmentEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "assignments"
+        ],
+        "type": "object"
+      },
+      "PutPluginRequest": {
+        "description": "`PUT /v1/plugins/{id}`: enable or disable a host plugin and save its\ndeclarative settings in one request. A plugin is never turned off on the\nperson's behalf; this body is only what the person explicitly saved.",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settings": {
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "enabled",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "PutScheduleRequest": {
+        "description": "`PUT /v1/schedules/{id}`: create or overwrite one schedule. The id comes\nfrom the path.",
+        "properties": {
+          "companion_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CompanionId",
+                "description": "The companion the schedule fires for; absent for a host-wide one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "run_at": {
+            "description": "When it fires: an ISO 8601 datetime for a one-shot schedule or a cron\nexpression for a repeating one.",
+            "type": "string"
+          },
+          "text": {
+            "description": "The stimulus text delivered when the schedule fires.",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "ttl_seconds": {
+            "description": "How long a missed firing stays deliverable.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "title",
+          "run_at",
+          "text"
+        ],
+        "type": "object"
+      },
+      "PutSkillRequest": {
+        "description": "`PUT /v1/skills/{name}`: create or overwrite one `SKILL.md` document. The\nname comes from the path.",
+        "properties": {
+          "body": {
+            "description": "The markdown body of the `SKILL.md` file.",
+            "type": "string"
+          },
+          "context": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "body"
+        ],
+        "type": "object"
+      },
+      "RawEnvelope": {
+        "description": "One wire frame as it travels: the version, the dot-separated message type,\nan optional correlation id and the type-specific payload.\n\nThere is no host sequence number: a connection starts from the snapshot it\nis sent, and nothing before it is replayed.",
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payload": {},
+          "type": {
+            "type": "string"
+          },
+          "v": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "v",
+          "type"
+        ],
+        "type": "object"
+      },
+      "RedeemPairingRequest": {
+        "description": "`POST /v1/pairings/redeem`: a new device exchanges a one-time invite\ncode for a bearer token bound to its `client_id`.",
+        "properties": {
+          "client_id": {
+            "$ref": "#/components/schemas/ClientId"
+          },
+          "code": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "client_id",
+          "label"
+        ],
+        "type": "object"
+      },
+      "RedeemPairingResponse": {
+        "description": "`POST /v1/pairings/redeem` response: the freshly minted device token and\nthe roles bound to it.",
+        "properties": {
+          "client_id": {
+            "$ref": "#/components/schemas/ClientId"
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/ClientRole"
+            },
+            "type": "array"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id",
+          "roles",
+          "token"
+        ],
+        "type": "object"
+      },
+      "ReplyPayload": {
+        "description": "The one reply the host returns for every client frame that carries an\n`id` (`docs/api.md` section 3-1, 返事（`reply`）). `ok` says whether the\nhost accepted the frame, and `error` uses the same shape as the HTTP error\nformat. The outcome of the turn or work itself arrives as its own\nevents, never here. A frame sent without an `id` gets no reply, and\n`hello` is answered with `welcome` instead.",
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ErrorPayload"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "Risk": {
+        "description": "How much a tool call can change or reach out.",
+        "enum": [
+          "read_only",
+          "mutating",
+          "external"
+        ],
+        "type": "string"
+      },
+      "ScheduleEntry": {
+        "description": "One schedule as listed by `schedule.list`.",
+        "properties": {
+          "companion_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CompanionId",
+                "description": "The companion the schedule fires for; absent for a host-wide one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "run_at": {
+            "description": "When it fires: an ISO 8601 datetime for a one-shot schedule or a cron\nexpression for a repeating one.",
+            "type": "string"
+          },
+          "text": {
+            "description": "The stimulus text delivered when the schedule fires.",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "ttl_seconds": {
+            "description": "How long a missed firing stays deliverable.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "run_at",
+          "text",
+          "enabled",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "ScheduleListResponse": {
+        "description": "The response of `schedule.list`.",
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/ScheduleEntry"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ServerControlFrame": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ServerControlMessage"
+          },
+          {
+            "properties": {
+              "id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "v": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "One full Control WS frame the host sends: the envelope version, an\noptional correlation id, and the message flattened beside them, so the\nJSON is exactly `{ \"v\", \"id\"?, \"type\", \"payload\"? }`."
+      },
+      "ServerControlMessage": {
+        "description": "Every frame the host can send on the Control WS.",
+        "oneOf": [
+          {
+            "properties": {
+              "payload": {
+                "$ref": "#/components/schemas/WelcomePayload"
+              },
+              "type": {
+                "enum": [
+                  "welcome"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "$ref": "#/components/schemas/ErrorPayload"
+              },
+              "type": {
+                "enum": [
+                  "error"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The one answer to a client frame that carried an `id`.",
+            "properties": {
+              "payload": {
+                "$ref": "#/components/schemas/ReplyPayload",
+                "description": "The one answer to a client frame that carried an `id`."
+              },
+              "type": {
+                "enum": [
+                  "reply"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "$ref": "#/components/schemas/StateSnapshotPayload"
+              },
+              "type": {
+                "enum": [
+                  "state.snapshot"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "$ref": "#/components/schemas/StateSettingsPayload"
+              },
+              "type": {
+                "enum": [
+                  "state.settings"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "properties": {
+                  "companions": {
+                    "items": {
+                      "$ref": "#/components/schemas/CompanionState"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "companions"
+                ],
+                "type": "object"
+              },
+              "type": {
+                "enum": [
+                  "state.companions"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "properties": {
+                  "presences": {
+                    "items": {
+                      "$ref": "#/components/schemas/PresenceState"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "presences"
+                ],
+                "type": "object"
+              },
+              "type": {
+                "enum": [
+                  "state.presences"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "properties": {
+                  "nodes": {
+                    "items": {
+                      "$ref": "#/components/schemas/NodeState"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "nodes"
+                ],
+                "type": "object"
+              },
+              "type": {
+                "enum": [
+                  "state.nodes"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "$ref": "#/components/schemas/TurnStatePayload"
+              },
+              "type": {
+                "enum": [
+                  "turn.state"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "$ref": "#/components/schemas/TurnDeltaPayload"
+              },
+              "type": {
+                "enum": [
+                  "turn.delta"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "$ref": "#/components/schemas/TurnExpressionPayload"
+              },
+              "type": {
+                "enum": [
+                  "turn.expression"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "$ref": "#/components/schemas/ChatMessagePayload"
+              },
+              "type": {
+                "enum": [
+                  "chat.message"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "payload": {
+                "properties": {
+                  "companion_id": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/CompanionId",
+                        "description": "`None` means every companion's history was erased; the `null` is\nwritten explicitly because it carries that meaning."
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "type": {
+                "enum": [
+                  "history.erased"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "payload",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "ping"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "pong"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SetNodeEnabledRequest": {
+        "description": "`PUT /v1/nodes/{client_id}`: pause or resume one node.",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "SkillDocument": {
+        "description": "One `SKILL.md` document as read by `skill.get` and written by\n`skill.save`.",
+        "properties": {
+          "body": {
+            "description": "The markdown body of the `SKILL.md` file.",
+            "type": "string"
+          },
+          "context": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "body",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "SkillListResponse": {
+        "description": "The response of `skill.list`.",
+        "properties": {
+          "skills": {
+            "items": {
+              "$ref": "#/components/schemas/SkillSummary"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "SkillSummary": {
+        "description": "One `SKILL.md` document as listed by `skill.list`.",
+        "properties": {
+          "context": {
+            "description": "The work context the skill is bound to; absent for global skills.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "description": "The one-line summary injected into work session prompts.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "SpeakerKind": {
+        "description": "Who spoke a stored message.",
+        "enum": [
+          "user",
+          "companion",
+          "system"
+        ],
+        "type": "string"
+      },
+      "StateSettingsPayload": {
+        "description": "The settings a presence receives after a snapshot.",
+        "properties": {
+          "connections": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectionRecordView"
+            },
+            "type": "array"
+          },
+          "last_checks": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectionCheckView"
+            },
+            "type": "array"
+          },
+          "model_assignments": {
+            "items": {
+              "$ref": "#/components/schemas/ModelAssignmentEntry"
+            },
+            "type": "array"
+          },
+          "plugins": {
+            "items": {
+              "$ref": "#/components/schemas/PluginSettingsView"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "StateSnapshotPayload": {
+        "description": "The full host state a freshly connected client receives.",
+        "properties": {
+          "active_turns": {
+            "items": {
+              "$ref": "#/components/schemas/ActiveTurnState"
+            },
+            "type": "array"
+          },
+          "companions": {
+            "items": {
+              "$ref": "#/components/schemas/CompanionState"
+            },
+            "type": "array"
+          },
+          "history_epoch": {
+            "description": "Moves on whenever messages disappear, so a client that missed one\nknows to read its history again.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "host_version": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "latest_message_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MessageId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/NodeState"
+            },
+            "type": "array"
+          },
+          "presences": {
+            "items": {
+              "$ref": "#/components/schemas/PresenceState"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "host_version",
+          "history_epoch"
+        ],
+        "type": "object"
+      },
+      "StimulusInput": {
+        "description": "What a touch, an observation or a node event carries. The host sets the\nkind from the entrance.",
+        "properties": {
+          "app": {
+            "description": "The application this observation is about, when the device names one:\nthe host keeps it as the stimulus' `app` metadata.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "blob_ids": {
+            "items": {
+              "$ref": "#/components/schemas/BlobId"
+            },
+            "type": "array"
+          },
+          "local_only": {
+            "type": "boolean"
+          },
+          "target_companion_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CompanionId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "urgency": {
+            "$ref": "#/components/schemas/Urgency"
+          }
+        },
+        "required": [
+          "urgency"
+        ],
+        "type": "object"
+      },
+      "StimulusKind": {
+        "description": "Where a stimulus came from.",
+        "enum": [
+          "user.text",
+          "presence.touch",
+          "presence.observation",
+          "presence.returned",
+          "node.event",
+          "time.idle",
+          "schedule.due",
+          "plugin.event"
+        ],
+        "type": "string"
+      },
+      "StimulusRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/StimulusInput"
+          },
+          {
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/StimulusKind"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "`POST /v1/stimuli`: a touch or an observation. The body is a `node.event`\npayload plus the kind, which the route checks against the entrance."
+      },
+      "TurnDeltaPayload": {
+        "description": "One piece of streamed display text, or a `cleared` mark that resets it.",
+        "properties": {
+          "cleared": {
+            "type": "boolean"
+          },
+          "companion_id": {
+            "$ref": "#/components/schemas/CompanionId"
+          },
+          "origin_utterance_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UtteranceId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "turn_id": {
+            "$ref": "#/components/schemas/TurnId"
+          }
+        },
+        "required": [
+          "companion_id",
+          "turn_id"
+        ],
+        "type": "object"
+      },
+      "TurnExpressionPayload": {
+        "description": "Body expressions the presence plays.",
+        "properties": {
+          "companion_id": {
+            "$ref": "#/components/schemas/CompanionId"
+          },
+          "expressions": {
+            "items": {
+              "$ref": "#/components/schemas/Expression"
+            },
+            "type": "array"
+          },
+          "origin_utterance_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UtteranceId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "turn_id": {
+            "$ref": "#/components/schemas/TurnId"
+          }
+        },
+        "required": [
+          "companion_id",
+          "turn_id"
+        ],
+        "type": "object"
+      },
+      "TurnFailure": {
+        "description": "Why a turn failed, and the text that was retracted with it.",
+        "properties": {
+          "reason": {
+            "$ref": "#/components/schemas/ErrorReason"
+          },
+          "retracted_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "TurnId": {
+        "description": "One dialogue turn of one companion.",
+        "format": "uuid",
+        "type": "string"
+      },
+      "TurnPhase": {
+        "description": "The phase a dialogue turn is in.",
+        "enum": [
+          "thinking",
+          "speaking",
+          "completed",
+          "stopped",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "TurnStatePayload": {
+        "description": "A turn's phase change.",
+        "properties": {
+          "companion_id": {
+            "$ref": "#/components/schemas/CompanionId"
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TurnFailure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "origin_client_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClientId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "origin_utterance_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UtteranceId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "phase": {
+            "$ref": "#/components/schemas/TurnPhase"
+          },
+          "turn_id": {
+            "$ref": "#/components/schemas/TurnId"
+          }
+        },
+        "required": [
+          "companion_id",
+          "turn_id",
+          "phase"
+        ],
+        "type": "object"
+      },
+      "Urgency": {
+        "description": "How insistently a stimulus asks for a turn.",
+        "enum": [
+          "background",
+          "drop_if_busy",
+          "queue",
+          "interrupt"
+        ],
+        "type": "string"
+      },
+      "UsageCost": {
+        "description": "A cost figure, only present when it is known. An estimate is not a bill.",
+        "properties": {
+          "amount": {
+            "format": "double",
+            "type": "number"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/UsageCostKind"
+          }
+        },
+        "required": [
+          "amount",
+          "currency",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "UsageCostKind": {
+        "description": "Whether a cost figure came from the provider or was estimated from a\nunit price the person entered.",
+        "enum": [
+          "actual",
+          "estimate"
+        ],
+        "type": "string"
+      },
+      "UsageResponse": {
+        "description": "`GET /v1/usage`: the summed rows.",
+        "properties": {
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/UsageRowView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rows"
+        ],
+        "type": "object"
+      },
+      "UsageRowView": {
+        "description": "One day's usage for one purpose, companion, connection and model. The\nunit of the counters follows `modality`: tokens for `language` and\n`embedding`, seconds for `stt`, characters for `tts`. Calls whose provider\nreturned no usage count in `unknown_calls`, never as guessed numbers.",
+        "properties": {
+          "cached_units": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "companion_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CompanionId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "connection_id": {
+            "$ref": "#/components/schemas/ConnectionId"
+          },
+          "cost": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UsageCost"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "date": {
+            "description": "The day, as `YYYY-MM-DD`.",
+            "type": "string"
+          },
+          "input_units": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "modality": {
+            "$ref": "#/components/schemas/Modality"
+          },
+          "model": {
+            "type": "string"
+          },
+          "output_units": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "purpose": {
+            "description": "The usage slot: `dialogue`, `decision`, or a plugin-declared slot.",
+            "type": "string"
+          },
+          "unknown_calls": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "date",
+          "purpose",
+          "connection_id",
+          "model",
+          "modality",
+          "input_units",
+          "cached_units",
+          "output_units",
+          "unknown_calls"
+        ],
+        "type": "object"
+      },
+      "UtteranceId": {
+        "description": "One user utterance a turn originates from.",
+        "format": "uuid",
+        "type": "string"
+      },
+      "WelcomePayload": {
+        "description": "The host's answer to `hello`: a fresh session id of its own, and the\nprotocol versions this host speaks.",
+        "properties": {
+          "session_id": {
+            "type": "string"
+          },
+          "supported_versions": {
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "session_id",
+          "supported_versions"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "description": "The Control WS of ene-host: pure JSON text frames carrying notifications, snapshots and `Node` traffic. A reconnect starts from a snapshot plus the missing history; no event is replayed.",
+    "title": "ene-host Control WebSocket API",
+    "version": "0.1.8"
+  },
+  "operations": {
+    "receiveControlFrame": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/control"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/control/messages/serverFrame"
+        }
+      ]
+    },
+    "sendControlFrame": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/control"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/control/messages/clientFrame"
+        }
+      ]
+    }
+  },
+  "x-ene-protocol": {
+    "close_codes": [
+      {
+        "code": 1003,
+        "description": "The frame was binary or otherwise unsupported data. Do not reconnect.",
+        "name": "UnsupportedData",
+        "reconnect": false
+      },
+      {
+        "code": 1009,
+        "description": "The frame exceeded the size limit. Reconnect, but do not resend the same frame.",
+        "name": "MessageTooBig",
+        "reconnect": true
+      },
+      {
+        "code": 1011,
+        "description": "The host could not read the state this connection starts from. Reconnect.",
+        "name": "StateUnavailable",
+        "reconnect": true
+      },
+      {
+        "code": 1012,
+        "description": "The host is restarting. Reconnect.",
+        "name": "ServiceRestart",
+        "reconnect": true
+      },
+      {
+        "code": 4001,
+        "description": "Authentication failed. Do not reconnect; guide the person through pairing.",
+        "name": "Unauthorized",
+        "reconnect": false
+      },
+      {
+        "code": 4003,
+        "description": "The token grants no permission for this. Do not reconnect; guide the person through pairing.",
+        "name": "Forbidden",
+        "reconnect": false
+      },
+      {
+        "code": 4004,
+        "description": "A newer connection of the same device replaced this one. Do not reconnect.",
+        "name": "Replaced",
+        "reconnect": false
+      },
+      {
+        "code": 4006,
+        "description": "The protocol version does not match. Do not reconnect; guide the person to update.",
+        "name": "UnsupportedVersion",
+        "reconnect": false
+      },
+      {
+        "code": 4008,
+        "description": "The first `hello` never arrived. Reconnect.",
+        "name": "Timeout",
+        "reconnect": true
+      },
+      {
+        "code": 4009,
+        "description": "The receiver fell behind and the resend buffer overflowed. Reconnect and take the current state again.",
+        "name": "Lagged",
+        "reconnect": true
+      }
+    ],
+    "max_frame_bytes": 1048576,
+    "protocol_version": 1,
+    "supported_versions": [
+      1
+    ]
+  }
+}

@@ -5,18 +5,16 @@
 )]
 
 //! Helpers that drive `HostToolsPlugin` through its public contract: a fake host
-//! in one IANA timezone, the plugin started with its ticker on or off, and one
+//! in one IANA timezone, a session started with its ticker on or off, and one
 //! clock a paused test can move.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use ene_domain::id::CompanionId;
-use ene_plugin_abi::host::{HostContext, HostPlugin};
-use ene_plugin_host_tools::HostToolsPlugin;
 use ene_plugin_host_tools::schedule::NewSchedule;
+use ene_plugin_host_tools::{HostToolsPlugin, HostToolsSession};
 use jiff::{SignedDuration, Timestamp};
-use serde_json::Map;
 
 pub(crate) use ene_plugin_abi::testing::FakeHost;
 
@@ -25,11 +23,6 @@ pub(crate) fn with_timezone(timezone: &str) -> Arc<FakeHost> {
     let host = FakeHost::new();
     host.set_timezone(timezone);
     Arc::new(host)
-}
-
-/// The plugin's callback surface for `host`.
-pub(crate) fn dyn_context(host: &Arc<FakeHost>) -> Arc<dyn HostContext> {
-    host.clone()
 }
 
 /// A one-shot schedule of `ene` that fires at `run_at`.
@@ -71,19 +64,17 @@ pub(crate) async fn settle() {
     }
 }
 
-/// A plugin initialized on `host` with its ticker off, so only a firing the test
+/// A session started on `host` with its ticker off, so only a firing the test
 /// asks for moves the schedules.
-pub(crate) async fn initialized_plugin(host: &Arc<FakeHost>) -> anyhow::Result<HostToolsPlugin> {
-    let plugin = HostToolsPlugin::detached();
-    plugin.initialize(dyn_context(host), Map::new()).await?;
-    Ok(plugin)
+pub(crate) async fn initialized_plugin(
+    host: &Arc<FakeHost>,
+) -> anyhow::Result<Arc<HostToolsSession>> {
+    Ok(HostToolsPlugin::detached().start_session(host.context()))
 }
 
-/// A plugin initialized on `host` with its ticker running.
-pub(crate) async fn ticking_plugin(host: &Arc<FakeHost>) -> anyhow::Result<HostToolsPlugin> {
-    let plugin = HostToolsPlugin::new();
-    plugin.initialize(dyn_context(host), Map::new()).await?;
-    Ok(plugin)
+/// A session started on `host` with its ticker running.
+pub(crate) async fn ticking_plugin(host: &Arc<FakeHost>) -> anyhow::Result<Arc<HostToolsSession>> {
+    Ok(HostToolsPlugin::new().start_session(host.context()))
 }
 
 /// Waits until `condition` holds or `deadline` passes.

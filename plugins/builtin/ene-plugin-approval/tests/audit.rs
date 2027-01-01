@@ -12,10 +12,13 @@ use ene_domain::safety::{Answerer, ApprovalAnswer, CallScope, CallTarget, Frozen
 use ene_domain::types::Risk;
 use ene_plugin_abi::actions::{AuditDecision, AuditEntry, AuditListResponse};
 use ene_plugin_abi::hooks::{AfterToolInput, ToolOutcome};
-use ene_plugin_abi::host::Extension;
-use ene_plugin_approval::ApprovalPlugin;
+use ene_plugin_abi::host::{Extension, HostContext};
+use ene_plugin_abi::rpc::generation_channel;
+use ene_plugin_abi::testing::FakeHost;
+use ene_plugin_approval::{ApprovalPlugin, ApprovalSession};
 use jiff::Timestamp;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
 use support::*;
 
 /// One finished run of `tool`, with the arguments the call carried.
@@ -51,8 +54,8 @@ fn run_saying(summary: &str) -> AfterToolInput {
 }
 
 /// Reads one page of the log.
-async fn list(plugin: &ApprovalPlugin, request: Value) -> AuditListResponse {
-    let response = action(plugin, "audit.list", request)
+async fn list(session: &ApprovalSession, request: Value) -> AuditListResponse {
+    let response = action(session, "audit.list", request)
         .await
         .expect("readable");
     serde_json::from_value(response).expect("the log answers its own shape")
@@ -299,9 +302,12 @@ async fn an_unknown_action_is_reported_as_missing() {
 }
 
 #[tokio::test]
-async fn a_plugin_that_was_never_started_cannot_record() {
-    let plugin = ApprovalPlugin::new();
-    let error = plugin.after_tool(run(ToolOutcome::Succeeded)).await;
+async fn a_session_whose_host_was_let_go_cannot_record() {
+    let host = Arc::new(FakeHost::new());
+    let (context, handle) = HostContext::serve(host, None, generation_channel(0).1);
+    drop(handle);
+    let session = ApprovalPlugin::new().start_session(context, Map::new());
+    let error = session.after_tool(run(ToolOutcome::Succeeded)).await;
     assert!(
         error
             .expect_err("nowhere to record it")

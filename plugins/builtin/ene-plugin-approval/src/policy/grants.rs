@@ -8,7 +8,7 @@ use ene_plugin_abi::host::HostContext;
 use jiff::Timestamp;
 use serde_json::Value;
 
-use crate::ApprovalPlugin;
+use crate::ApprovalSession;
 use crate::inspect::shape::{Shape, path_under};
 use crate::inspect::shell::program_name;
 
@@ -143,7 +143,7 @@ impl Grants {
     }
 }
 
-async fn listed(context: &dyn HostContext) -> anyhow::Result<Scopes> {
+async fn listed(context: &HostContext) -> anyhow::Result<Scopes> {
     let keys = context.storage_list(Some(GRANT_PREFIX)).await?;
     Ok(keys
         .iter()
@@ -156,14 +156,14 @@ async fn listed(context: &dyn HostContext) -> anyhow::Result<Scopes> {
 
 /// The saved grants a call is judged with: none while they cannot be read, so
 /// the call is asked about instead of passing.
-async fn stored(context: &dyn HostContext) -> Scopes {
+async fn stored(context: &HostContext) -> Scopes {
     listed(context).await.unwrap_or_else(|error| {
         tracing::warn!(%error, "the saved approval grants could not be listed");
         Scopes::new()
     })
 }
 
-async fn save(context: &dyn HostContext, kind: GrantKind, value: &str) -> anyhow::Result<()> {
+async fn save(context: &HostContext, kind: GrantKind, value: &str) -> anyhow::Result<()> {
     let key = format!("{GRANT_PREFIX}{}/{value}", kind.key());
     let stored = serde_json::json!({
         "kind": kind.key(),
@@ -173,7 +173,7 @@ async fn save(context: &dyn HostContext, kind: GrantKind, value: &str) -> anyhow
     context.storage_set(&key, stored, DataClass::Settings).await
 }
 
-impl ApprovalPlugin {
+impl ApprovalSession {
     pub(crate) async fn record_grant(&self, grant: &NewGrant) {
         if !grant.permanent {
             self.grants
@@ -181,10 +181,7 @@ impl ApprovalPlugin {
                 .insert(&grant.session, grant.kind, &grant.value);
             return;
         }
-        let Ok(context) = self.host() else {
-            return;
-        };
-        if let Err(error) = save(context.as_ref(), grant.kind, &grant.value).await {
+        if let Err(error) = save(self.host(), grant.kind, &grant.value).await {
             tracing::warn!(%error, "an approval grant could not be saved");
         }
     }
@@ -193,17 +190,11 @@ impl ApprovalPlugin {
         if self.grants.lock().covers(session, shape) {
             return true;
         }
-        let Ok(context) = self.host() else {
-            return false;
-        };
-        covers(&stored(context.as_ref()).await, shape)
+        covers(&stored(self.host()).await, shape)
     }
 
     pub(crate) async fn granted_operation(&self, shape: &Shape) -> bool {
-        let Ok(context) = self.host() else {
-            return false;
-        };
-        names(&stored(context.as_ref()).await, shape)
+        names(&stored(self.host()).await, shape)
     }
 
     /// Drops one lasting grant from storage.
@@ -226,15 +217,10 @@ impl ApprovalPlugin {
                 "`{id}` names no grant this plugin keeps"
             )))
         };
-        let Ok(context) = self.host() else {
-            return Err(missing());
-        };
+        let context = self.host();
         // By key, never by value: a grant whose value cannot be read still passes
         // calls, so it must still be possible to take it back.
-        if !listed(context.as_ref())
-            .await?
-            .contains(&(kind, value.to_owned()))
-        {
+        if !listed(context).await?.contains(&(kind, value.to_owned())) {
             return Err(missing());
         }
         context
@@ -244,11 +230,9 @@ impl ApprovalPlugin {
     }
 
     pub(crate) async fn list_grants(&self) -> anyhow::Result<Value> {
-        let Ok(context) = self.host() else {
-            return Ok(serde_json::json!({ "grants": [] }));
-        };
+        let context = self.host();
         let mut grants = Vec::new();
-        for (kind, value) in listed(context.as_ref()).await? {
+        for (kind, value) in listed(context).await? {
             let key = format!("{GRANT_PREFIX}{}/{value}", kind.key());
             let created_at = context
                 .storage_get(&key)

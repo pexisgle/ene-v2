@@ -9,7 +9,7 @@ use ene_domain::{
 };
 use ene_plugin_abi::{
     descriptor::{HookEvent, HookSubscription, PluginDescriptor},
-    host::HostPlugin,
+    host::PluginHandle,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -148,7 +148,7 @@ pub enum OnStimulusOutcome {
 /// One plugin this run holds, with its declaration and health.
 #[derive(Clone)]
 pub(super) struct LoadedPlugin {
-    pub(super) plugin: Arc<dyn HostPlugin>,
+    pub(super) plugin: Arc<PluginHandle>,
     pub(super) descriptor: PluginDescriptor,
     pub(super) health: PluginHealth,
 }
@@ -158,7 +158,7 @@ pub(super) struct LoadedPlugin {
 pub(super) struct HookRun {
     pub(super) plugin_id: PluginId,
     pub(super) subscription: HookSubscription,
-    pub(super) plugin: Arc<dyn HostPlugin>,
+    pub(super) plugin: Arc<PluginHandle>,
 }
 
 /// One plugin as the registry holds it: the state the person left it in, and the

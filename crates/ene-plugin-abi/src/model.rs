@@ -12,8 +12,12 @@
 //!
 //! API keys never travel inside these requests; the host keeps them.
 
+use crate::rpc::{BinaryReceiver, RpcError};
+pub use bytes::Bytes;
 use ene_domain::id::{BlobId, CompanionId, ConnectionId};
-use ene_domain::types::{EmbeddingPurpose, Modality, ModelPriority, ToolDef};
+pub use ene_domain::types::ProviderModelInfo;
+use ene_domain::types::{EmbeddingPurpose, ModelPriority, ToolDef};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub use rig_core::completion::message::{
@@ -56,7 +60,7 @@ pub fn image_media_type(media_type: &str) -> Option<ImageMediaType> {
 /// What one model call consumed. Absent numbers stay absent: the host
 /// counts them as unknown rather than guessing. `cost_usd` is only set when
 /// the provider returned a per-call cost or the person gave a unit price.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
@@ -75,7 +79,7 @@ pub struct TokenUsage {
 /// The message list is `rig-core`'s own, so a past turn is sent back exactly
 /// as the provider produced it: reasoning, signatures and `native` items
 /// included.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LanguageRequest {
     pub model: String,
     pub messages: Vec<Message>,
@@ -100,7 +104,7 @@ pub struct LanguageRequest {
 }
 
 /// The collected answer of a language call.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LanguageResponse {
     /// The turn as the provider produced it, ready to replay as a `Message`.
     pub message: AssistantMessage,
@@ -175,7 +179,7 @@ fn first_balanced_object(text: &str) -> Option<&str> {
 
 /// One embedding call. `purpose` selects which side of the vector space the
 /// vectors belong to.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EmbeddingRequest {
     pub model: String,
     pub input: Vec<String>,
@@ -186,7 +190,7 @@ pub struct EmbeddingRequest {
 
 /// The answer of an embedding call. `space_id` identifies the vector space
 /// (connection, model, settings, preprocessing version) the vectors live in.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EmbeddingResponse {
     pub vectors: Vec<Vec<f32>>,
     pub space_id: String,
@@ -194,24 +198,53 @@ pub struct EmbeddingResponse {
 }
 
 /// One speech-to-text call over 16 kHz mono PCM.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// The PCM travels as a [`BinaryReceiver`] rather than inside this request, so a
+/// multi-megabyte recording crosses the plugin link in chunks instead of as one
+/// item; [`SttRequest::into_parts`] hands the call both halves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SttRequest {
     pub model: String,
-    pub pcm_s16le: Vec<u8>,
+    pub pcm_s16le: Bytes,
+    pub sample_rate: u32,
+    pub language: Option<String>,
+    pub priority: ModelPriority,
+}
+
+impl SttRequest {
+    /// The parameters the call carries, and the PCM it streams.
+    pub fn into_parts(self) -> (SttMeta, Bytes) {
+        (
+            SttMeta {
+                model: self.model,
+                sample_rate: self.sample_rate,
+                language: self.language,
+                priority: self.priority,
+            },
+            self.pcm_s16le,
+        )
+    }
+}
+
+/// What one speech-to-text call asks for, without the audio: the model, how the
+/// audio was recorded, and how urgent the answer is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SttMeta {
+    pub model: String,
     pub sample_rate: u32,
     pub language: Option<String>,
     pub priority: ModelPriority,
 }
 
 /// The answer of a speech-to-text call.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SttResponse {
     pub text: String,
     pub duration_seconds: f64,
 }
 
 /// One text-to-speech call.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TtsRequest {
     pub model: String,
     pub text: String,
@@ -221,16 +254,42 @@ pub struct TtsRequest {
 }
 
 /// The answer of a text-to-speech call: 24 kHz mono PCM.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TtsResponse {
-    pub pcm_s16le: Vec<u8>,
+    pub pcm_s16le: Bytes,
     pub sample_rate: u32,
     pub characters: u64,
 }
 
+/// The answer of a text-to-speech call as the provider hands it over: the audio
+/// still streaming, rather than one buffer against `remoc`'s item ceiling.
+///
+/// [`TtsAudio::into_response`] reads it into the [`TtsResponse`] the rest of the
+/// host works with, under the ceiling the caller names.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TtsAudio {
+    pub pcm_s16le: BinaryReceiver,
+    pub sample_rate: u32,
+    pub characters: u64,
+}
+
+impl TtsAudio {
+    /// Reads the audio and answers the response the host plays.
+    ///
+    /// `max_bytes` bounds what the host holds: a provider that streams more than
+    /// it may answer with is refused instead of buffered.
+    pub async fn into_response(self, max_bytes: usize) -> Result<TtsResponse, RpcError> {
+        Ok(TtsResponse {
+            pcm_s16le: crate::rpc::recv_bytes(self.pcm_s16le, max_bytes).await?,
+            sample_rate: self.sample_rate,
+            characters: self.characters,
+        })
+    }
+}
+
 /// How the host reaches one provider connection. The API key is filled in
 /// by the host at call time and is never stored in a plugin's own state.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderConnectionConfig {
     pub connection_id: ConnectionId,
     /// The provider type id the plugin declared in `providers`.
@@ -240,21 +299,10 @@ pub struct ProviderConnectionConfig {
     pub settings: Map<String, Value>,
 }
 
-/// One model a provider connection offers, as the settings screen lists it.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
-pub struct ProviderModelInfo {
-    pub id: String,
-    pub label: String,
-    pub modalities: Vec<Modality>,
-    pub context_length: Option<u32>,
-    pub max_output_tokens: Option<u32>,
-    pub supports_images: bool,
-    pub supports_tools: bool,
-}
-
 /// What went wrong with one provider call, as the host decides what to do
 /// about it: ask for a new key, start a compaction, move to a fallback.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProviderErrorKind {
     /// The key is wrong, expired or lacks the permission.
     Auth,
@@ -272,7 +320,7 @@ pub enum ProviderErrorKind {
 
 /// One failed provider call: its kind, a message that never carries the key
 /// or the provider's own body, and the wait it asked for when it named one.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderError {
     pub kind: ProviderErrorKind,
     pub message: String,

@@ -3,7 +3,7 @@
 use crate::adapters;
 use anyhow::{Result, anyhow};
 use ene_domain::types::Modality;
-use ene_plugin_abi::host::LanguageDeltaSink;
+use ene_plugin_abi::host::DeltaSender;
 use ene_plugin_abi::model::{
     AssistantMessage, EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse,
     Message, ProviderError, ProviderErrorKind, StreamEvent, TokenUsage, ToolDefinition, ToolName,
@@ -15,16 +15,17 @@ use rig_core::completion::{CachePoint, CompletionRequest, CompletionResponse};
 use rig_core::providers::registry::ProviderConfig;
 use rig_core::schemars::Schema;
 use rig_core::streaming::Item;
-use std::sync::Arc;
 
 use super::Connection;
 
-/// One language call, streaming deltas to `sink` as they arrive. The host
-/// resolves every blob reference to raw image bytes before calling.
+/// One language call, streaming deltas to `delta_tx` as they arrive. The host
+/// resolves every blob reference to raw image bytes before calling. A receiver
+/// that closed stops the sends: the remaining tokens are still collected into
+/// the answer, but no further delta is attempted.
 pub(crate) async fn language(
     conn: &Connection,
     request: LanguageRequest,
-    sink: Option<Arc<dyn LanguageDeltaSink>>,
+    mut delta_tx: Option<DeltaSender>,
 ) -> Result<LanguageResponse, ProviderError> {
     conn.require(Modality::Language, "language calls")?;
     let model = conn.rig_config()?.completion_model(
@@ -38,10 +39,14 @@ pub(crate) async fn language(
         .map_err(|error| conn.rig_failure(&error))?;
     while let Some(item) = stream.next().await {
         let item = item.map_err(|error| conn.rig_failure(&error))?;
-        if let Item::Event(StreamEvent::Text { text, .. }) = item
-            && let Some(sink) = &sink
-        {
-            sink.on_text(&text);
+        if let Item::Event(StreamEvent::Text { text, .. }) = item {
+            let closed = match &delta_tx {
+                Some(tx) => tx.send(text).await.is_err(),
+                None => false,
+            };
+            if closed {
+                delta_tx = None;
+            }
         }
     }
     let response = stream

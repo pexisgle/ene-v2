@@ -18,8 +18,8 @@ use ene_domain::id::{ConnectionId, PluginId};
 use ene_host_kernel::models::{StoredConnection, StoredModelAssignment};
 use ene_protocol::control::ConnectionCheckView;
 use ene_protocol::http::{
-    PutConnectionRequest, PutModelAssignmentsRequest, UsageCost, UsageCostKind, UsageQuery,
-    UsageResponse, UsageRowView,
+    ProviderModelsResponse, PutConnectionRequest, PutModelAssignmentsRequest, UsageCost,
+    UsageCostKind, UsageQuery, UsageResponse, UsageRowView,
 };
 use jiff::Timestamp;
 use std::sync::Arc;
@@ -29,9 +29,18 @@ use std::sync::Arc;
 ///
 /// A request without `api_key`, or with the `null` a view shows, leaves the
 /// saved key alone; an empty one removes it.
+#[utoipa::path(
+    put,
+    path = "/v1/connections/{connection_id}",
+    tag = "providers",
+    operation_id = "put_connection",
+    security(("bearer_auth" = [])),
+    request_body = PutConnectionRequest,
+    responses((status = 204, description = "The connection and its key are saved"))
+)]
 pub async fn put_connection(
     State(state): State<Arc<HostState>>,
-    Path(connection_id): Path<ConnectionId>,
+    Path(connection_id): Path<String>,
     Json(request): Json<PutConnectionRequest>,
 ) -> ApiResult<StatusCode> {
     if request.display_name.trim().is_empty() {
@@ -51,6 +60,7 @@ pub async fn put_connection(
         .get("endpoint")
         .and_then(|value| value.as_str())
         .map(str::to_owned);
+    let connection_id = ConnectionId::from(connection_id);
     // The kernel keeps the slot the saved key lives under when this request
     // carries none, and drops it when the key is emptied.
     let secret_slot = secret.is_some().then(|| secret_slot_of(&connection_id));
@@ -78,10 +88,19 @@ fn secret_slot_of(connection_id: &ConnectionId) -> String {
 }
 
 /// `DELETE /v1/connections/{id}`: remove a connection and its secret.
+#[utoipa::path(
+    delete,
+    path = "/v1/connections/{connection_id}",
+    tag = "providers",
+    operation_id = "delete_connection",
+    security(("bearer_auth" = [])),
+    responses((status = 204, description = "The connection and its secret are gone"))
+)]
 pub async fn delete_connection(
     State(state): State<Arc<HostState>>,
-    Path(connection_id): Path<ConnectionId>,
+    Path(connection_id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    let connection_id = ConnectionId::from(connection_id);
     state.kernel.delete_connection(&connection_id).await?;
     state
         .store
@@ -96,10 +115,23 @@ pub async fn delete_connection(
 
 /// `POST /v1/connections/{id}/probe`: ask a connection whether it answers, and
 /// keep the result as its `last_checks` row.
+#[utoipa::path(
+    post,
+    path = "/v1/connections/{connection_id}/probe",
+    tag = "providers",
+    operation_id = "probe_connection",
+    security(("bearer_auth" = [])),
+    responses((
+        status = 200,
+        description = "Whether the connection answered, and when it was asked",
+        body = ConnectionCheckView
+    ))
+)]
 pub async fn probe_connection(
     State(state): State<Arc<HostState>>,
-    Path(connection_id): Path<ConnectionId>,
+    Path(connection_id): Path<String>,
 ) -> ApiResult<Json<ConnectionCheckView>> {
+    let connection_id = ConnectionId::from(connection_id);
     let probed = state.kernel.probe_connection(&connection_id).await?;
     let check = ConnectionCheckView {
         connection_id,
@@ -115,6 +147,15 @@ pub async fn probe_connection(
 /// `PUT /v1/models/assignments`: replace every model assignment at once. Every
 /// entry names the revision it was edited from, so a stale screen cannot undo
 /// what another device saved; the kernel checks them all in one transaction.
+#[utoipa::path(
+    put,
+    path = "/v1/models/assignments",
+    tag = "providers",
+    operation_id = "put_model_assignments",
+    security(("bearer_auth" = [])),
+    request_body = PutModelAssignmentsRequest,
+    responses((status = 204, description = "Every assignment took the new value"))
+)]
 pub async fn put_model_assignments(
     State(state): State<Arc<HostState>>,
     Json(request): Json<PutModelAssignmentsRequest>,
@@ -143,6 +184,18 @@ pub async fn put_model_assignments(
 }
 
 /// `GET /v1/usage`: the summed usage rows for a day range.
+#[utoipa::path(
+    get,
+    path = "/v1/usage",
+    tag = "providers",
+    operation_id = "usage",
+    security(("bearer_auth" = [])),
+    responses((
+        status = 200,
+        description = "One row per day, purpose, companion, connection and model",
+        body = UsageResponse
+    ))
+)]
 pub async fn usage(
     State(state): State<Arc<HostState>>,
     Query(query): Query<UsageQuery>,
@@ -157,13 +210,28 @@ pub async fn usage(
 }
 
 /// `GET /v1/providers/{connection_id}/models`: the models a connection offers.
+#[utoipa::path(
+    get,
+    path = "/v1/providers/{connection_id}/models",
+    tag = "providers",
+    operation_id = "provider_models",
+    security(("bearer_auth" = [])),
+    responses((
+        status = 200,
+        description = "The models this connection offers",
+        body = ProviderModelsResponse
+    ))
+)]
 pub async fn provider_models(
     State(state): State<Arc<HostState>>,
-    Path(connection_id): Path<ConnectionId>,
-) -> ApiResult<Json<serde_json::Value>> {
-    Ok(Json(serde_json::json!({
-        "models": state.kernel.list_provider_models(&connection_id).await?,
-    })))
+    Path(connection_id): Path<String>,
+) -> ApiResult<Json<ProviderModelsResponse>> {
+    Ok(Json(ProviderModelsResponse {
+        models: state
+            .kernel
+            .list_provider_models(&ConnectionId::from(connection_id))
+            .await?,
+    }))
 }
 
 /// The adapter a connection names: the plugin's own adapter when it declares

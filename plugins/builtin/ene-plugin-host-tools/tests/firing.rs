@@ -12,7 +12,7 @@ use ene_plugin_host_tools::schedule::{self, NewSchedule};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
-use common::{FakeHost, dyn_context, initialized_plugin, one_shot, with_timezone, with_ttl};
+use common::{FakeHost, initialized_plugin, one_shot, with_timezone, with_ttl};
 
 fn ts(text: &str) -> anyhow::Result<Timestamp> {
     Ok(text.parse::<Timestamp>()?)
@@ -47,7 +47,7 @@ fn emitted_ids(host: &FakeHost) -> Vec<String> {
 #[tokio::test]
 async fn a_one_shot_fires_once_and_is_deleted() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
-    let context = dyn_context(&host);
+    let context = host.context();
     schedule::save_schedule(
         &context,
         one_shot("s1", "2026-01-16T09:00:00Z"),
@@ -93,7 +93,7 @@ async fn a_one_shot_fires_once_and_is_deleted() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_cron_moves_on_and_collapses_missed_occurrences() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
-    let context = dyn_context(&host);
+    let context = host.context();
     let daily = one_shot("daily", "0 9 * * *");
     schedule::save_schedule(&context, daily, ts("2026-01-15T12:00:00Z")?).await?;
 
@@ -138,7 +138,7 @@ async fn a_firing_past_its_delivery_window_is_skipped() -> anyhow::Result<()> {
         ("2026-01-16T09:00:00Z", 3600, 1, None),
     ] {
         let host = with_timezone("UTC");
-        let context = dyn_context(&host);
+        let context = host.context();
         let windowed = with_ttl(one_shot("ttl", run_at), ttl);
         schedule::save_schedule(&context, windowed, ts("2026-01-15T12:00:00Z")?).await?;
 
@@ -160,7 +160,7 @@ async fn a_firing_past_its_delivery_window_is_skipped() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_stimulus_carries_the_expiry_and_the_proactive_mark() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
-    let context = dyn_context(&host);
+    let context = host.context();
     let now = ts("2026-01-15T12:00:00Z")?;
     // The companion's own: a 24-hour window it never named, and the mark.
     let own = NewSchedule {
@@ -198,7 +198,7 @@ async fn a_stimulus_carries_the_expiry_and_the_proactive_mark() -> anyhow::Resul
 #[tokio::test]
 async fn a_change_made_while_it_fires_wins() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
-    let context = dyn_context(&host);
+    let context = host.context();
     let now = ts("2026-01-15T12:00:00Z")?;
     for id in ["edited", "gone"] {
         schedule::save_schedule(&context, one_shot(id, "2026-01-16T09:00:00Z"), now).await?;
@@ -244,7 +244,7 @@ async fn a_change_made_while_it_fires_wins() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_failed_emit_is_delivered_by_a_later_tick_exactly_once() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
-    let context = dyn_context(&host);
+    let context = host.context();
     let retried = with_ttl(one_shot("retried", "2026-01-16T09:00:00Z"), 3600);
     schedule::save_schedule(&context, retried, ts("2026-01-15T12:00:00Z")?).await?;
     host.refuse_emit("no such companion: ene");
@@ -283,7 +283,7 @@ async fn a_failed_emit_is_delivered_by_a_later_tick_exactly_once() -> anyhow::Re
 #[tokio::test]
 async fn a_failing_schedule_does_not_stop_the_others() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
-    let context = dyn_context(&host);
+    let context = host.context();
     let now = ts("2026-01-15T12:00:00Z")?;
     for id in ["refused", "delivered"] {
         schedule::save_schedule(&context, one_shot(id, "2026-01-16T09:00:00Z"), now).await?;
@@ -317,7 +317,7 @@ async fn a_failing_schedule_does_not_stop_the_others() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_disabled_schedule_never_fires() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
-    let context = dyn_context(&host);
+    let context = host.context();
     let off = NewSchedule {
         enabled: false,
         ..one_shot("off-1", "2026-01-16T09:00:00Z")

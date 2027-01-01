@@ -9,20 +9,20 @@
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode, Uri, header, header::CONTENT_TYPE};
 use axum::response::IntoResponse;
 use axum::routing::{MethodRouter, get, post};
 use ene_domain::settings::SettingType;
 use ene_domain::types::Modality::{self, *};
 use ene_domain::types::{EmbeddingPurpose, ModelPriority, ToolDef};
-use ene_plugin_abi::host::{HostPlugin, LanguageDeltaSink, ModelProvider};
+use ene_plugin_abi::host::{HostPlugin, MAX_AUDIO_BYTES, ModelProvider, send_bytes};
 use ene_plugin_abi::model::{
-    AssistantContent, AssistantMessage, EmbeddingRequest, FinishReason, LanguageRequest, Message,
-    ProviderConnectionConfig, ProviderError, ProviderErrorKind, SttRequest, ToolChoice, TtsRequest,
-    UserContent,
+    AssistantContent, AssistantMessage, Bytes, EmbeddingRequest, FinishReason, LanguageRequest,
+    Message, ProviderConnectionConfig, ProviderError, ProviderErrorKind, SttMeta, ToolChoice,
+    TtsRequest, UserContent,
 };
-use ene_plugin_providers::CloudProvidersPlugin;
+use ene_plugin_abi::rpc::delta_channel;
+use ene_plugin_providers::{CloudProvidersPlugin, CloudProvidersSession};
 use serde_json::{Value, json};
 
 /// The requests a mock server recorded: headers and body of each POST.
@@ -115,11 +115,6 @@ fn answering(asked: &Queries, content_type: &'static str, answer: Vec<u8>) -> Me
     })
 }
 
-/// The plugin's provider contract.
-fn provider(plugin: &CloudProvidersPlugin) -> &dyn ModelProvider {
-    plugin.model_provider().expect("provider")
-}
-
 /// A connection of `adapter` reaching the mock at `base`.
 fn connection(adapter: &str, base: &str, key: Option<&str>) -> ProviderConnectionConfig {
     ProviderConnectionConfig {
@@ -159,15 +154,19 @@ fn tool_def(name: &str) -> ToolDef {
     .expect("tool")
 }
 
-/// One transcription request.
-fn stt_request() -> SttRequest {
-    SttRequest {
+/// One transcription call: what it asks for, and the PCM it streams.
+fn stt_meta() -> SttMeta {
+    SttMeta {
         model: "whisper-1".to_owned(),
-        pcm_s16le: vec![1, 0, 2, 0],
         sample_rate: 16_000,
         language: Some("ja".to_owned()),
         priority: ModelPriority::Work,
     }
+}
+
+/// The PCM one transcription call streams: two 16-bit samples.
+fn stt_pcm() -> Bytes {
+    Bytes::from(vec![1, 0, 2, 0])
 }
 
 /// One speech request with no voice settings.
@@ -186,34 +185,29 @@ fn authorized(headers: &HeaderMap) -> Option<String> {
     Some(value.to_str().ok()?.to_owned())
 }
 
-/// Collects the deltas a streaming call pushes.
-#[derive(Default)]
-struct Collector(Mutex<Vec<String>>);
-
-impl LanguageDeltaSink for Collector {
-    fn on_text(&self, text: &str) {
-        if let Ok(mut deltas) = self.0.lock() {
-            deltas.push(text.to_owned());
-        }
-    }
-}
-
 /// A canonical 44-byte-header WAV of the 6 PCM bytes [1, 0, 2, 0, 3, 0] at
 /// 24 kHz: RIFF size 42, fmt chunk (PCM, mono, 24000 Hz, 48000 B/s), data 6.
 const WAV: &[u8] = b"RIFF\x2a\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00\x02\x00\x10\x00data\x06\x00\x00\x00\x01\x00\x02\x00\x03\x00";
 
-/// A compatible server streams text, a tool call and usage through the sink.
+/// A compatible server streams text, a tool call and usage through the delta
+/// channel.
 #[tokio::test]
 async fn a_compatible_server_streams_text_tool_calls_and_usage() -> anyhow::Result<()> {
     let (base, asked) = sse_mock("/v1/chat/completions", STREAM).await?;
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     let conn = connection("openai_compatible", &format!("{base}/v1"), Some("sk-test"));
-    let collector = Arc::new(Collector::default());
 
     let request = language_request("hi");
-    let sink: Option<Arc<dyn LanguageDeltaSink>> = Some(collector.clone());
-    let response = provider.language(&conn, request, sink).await?;
+    let (delta_tx, mut delta_rx) = delta_channel();
+    let call = session.language(conn, request, Some(delta_tx));
+    let (response, deltas) = tokio::join!(call, async {
+        let mut deltas = Vec::new();
+        while let Ok(Some(delta)) = delta_rx.recv().await {
+            deltas.push(delta);
+        }
+        deltas
+    });
+    let response = response?;
 
     assert_eq!(response.text(), "Hello world");
     assert!(response.message.origin.is_some());
@@ -229,7 +223,7 @@ async fn a_compatible_server_streams_text_tool_calls_and_usage() -> anyhow::Resu
     let content = &response.message.content;
     assert!(content.iter().any(|b| b.native_item().is_some()));
 
-    assert_eq!(*collector.0.lock().unwrap(), ["Hello", " world"]);
+    assert_eq!(deltas, ["Hello", " world"]);
 
     let asked = asked.lock().unwrap();
     assert_eq!(authorized(&asked[0].0).as_deref(), Some("Bearer sk-test"));
@@ -243,12 +237,11 @@ async fn a_compatible_server_streams_text_tool_calls_and_usage() -> anyhow::Resu
 #[tokio::test]
 async fn a_past_assistant_turn_replays_into_the_next_request() -> anyhow::Result<()> {
     let (base, asked) = sse_mock("/v1/chat/completions", STREAM).await?;
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     let conn = connection("openai_compatible", &format!("{base}/v1"), Some("sk-test"));
 
     let request = language_request("hi");
-    let first = provider.language(&conn, request, None).await?;
+    let first = session.language(conn.clone(), request, None).await?;
     let turn = first.message.clone();
     let call = turn.tool_calls().next().expect("call").clone();
 
@@ -261,7 +254,7 @@ async fn a_past_assistant_turn_replays_into_the_next_request() -> anyhow::Result
         Message::tool_result(call.id.clone(), call.function.name.clone(), "sunny"),
         Message::user("again"),
     ];
-    provider.language(&conn, request, None).await?;
+    session.language(conn, request, None).await?;
 
     let asked = asked.lock().unwrap();
     let sent = String::from_utf8_lossy(&asked[1].1);
@@ -274,13 +267,12 @@ async fn a_past_assistant_turn_replays_into_the_next_request() -> anyhow::Result
 #[tokio::test]
 async fn tool_choice_none_keeps_the_tools_in_the_request() -> anyhow::Result<()> {
     let (base, asked) = sse_mock("/v1/chat/completions", STREAM).await?;
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     let conn = connection("openai_compatible", &format!("{base}/v1"), Some("sk-test"));
     let mut request = language_request("hi");
     request.tools = vec![tool_def("search")];
     request.tool_choice = ToolChoice::None;
-    provider.language(&conn, request, None).await?;
+    session.language(conn, request, None).await?;
 
     let asked = asked.lock().unwrap();
     let sent = String::from_utf8_lossy(&asked[0].1);
@@ -303,8 +295,7 @@ async fn the_api_mode_choice_selects_the_completion_route() -> anyhow::Result<()
         }
     });
     let base = serve(router).await?;
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     let modes = [
         ("chat_completions", "/v1/chat/completions"),
         ("responses", "/v1/responses"),
@@ -313,7 +304,7 @@ async fn the_api_mode_choice_selects_the_completion_route() -> anyhow::Result<()
         let mut conn = connection("openai_compatible", &format!("{base}/v1"), None);
         conn.settings.insert("api_mode".to_owned(), json!(mode));
         let request = language_request("hi");
-        let result = provider.language(&conn, request, None).await;
+        let result = session.language(conn, request, None).await;
         assert!(result.is_err(), "{mode}");
         let guard = paths.lock().unwrap();
         let last = guard.last().map(String::as_str);
@@ -327,8 +318,7 @@ async fn the_api_mode_choice_selects_the_completion_route() -> anyhow::Result<()
 #[tokio::test]
 async fn the_output_schema_is_forwarded_and_an_invalid_one_refused() -> anyhow::Result<()> {
     let (base, asked) = sse_mock("/v1/chat/completions", STREAM).await?;
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     let conn = connection("openai_compatible", &format!("{base}/v1"), Some("sk-test"));
 
     let mut request = language_request("hi");
@@ -337,7 +327,7 @@ async fn the_output_schema_is_forwarded_and_an_invalid_one_refused() -> anyhow::
         "properties": { "answer": { "type": "string" } },
         "required": ["answer"],
     }));
-    provider.language(&conn, request, None).await?;
+    session.language(conn.clone(), request, None).await?;
 
     let sent = {
         let recorded = asked.lock().unwrap();
@@ -349,9 +339,10 @@ async fn the_output_schema_is_forwarded_and_an_invalid_one_refused() -> anyhow::
 
     let mut request = language_request("hi");
     request.output_schema = Some(json!("not a schema"));
-    let Err(error) = provider.language(&conn, request, None).await else {
+    let Err(error) = session.language(conn, request, None).await else {
         panic!("an invalid schema was accepted");
     };
+    let error = error.into_provider_error();
     assert_eq!(error.kind, ProviderErrorKind::Other);
     assert!(error.message.contains("output schema"));
     assert_eq!(asked.lock().unwrap().len(), 1);
@@ -363,12 +354,11 @@ async fn the_output_schema_is_forwarded_and_an_invalid_one_refused() -> anyhow::
 #[tokio::test]
 async fn an_unknown_finish_reason_keeps_the_providers_spelling() -> anyhow::Result<()> {
     let (base, _asked) = sse_mock("/v1/chat/completions", UNKNOWN_FINISH_STREAM).await?;
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     let conn = connection("openai_compatible", &format!("{base}/v1"), Some("sk-test"));
 
     let request = language_request("hi");
-    let response = provider.language(&conn, request, None).await?;
+    let response = session.language(conn, request, None).await?;
 
     let pause = Some(FinishReason::Other("pause".to_owned()));
     assert_eq!(response.finish_reason, pause);
@@ -393,8 +383,7 @@ async fn embedding_space_id_ignores_the_api_key() -> anyhow::Result<()> {
         }),
     );
     let base = serve(router).await?;
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     let conn = |key: Option<&str>| connection("openai_compatible", &format!("{base}/v1"), key);
     let req = |model: &str| EmbeddingRequest {
         model: model.to_owned(),
@@ -405,9 +394,9 @@ async fn embedding_space_id_ignores_the_api_key() -> anyhow::Result<()> {
     };
 
     let a = conn(Some("sk-a"));
-    let first = provider.embedding(&a, req("emb")).await?;
-    let second = provider.embedding(&conn(Some("sk-b")), req("emb")).await?;
-    let other = provider.embedding(&a, req("other")).await?;
+    let first = session.embedding(a.clone(), req("emb")).await?;
+    let second = session.embedding(conn(Some("sk-b")), req("emb")).await?;
+    let other = session.embedding(a, req("other")).await?;
 
     assert_eq!(first.space_id, second.space_id);
     assert_ne!(first.space_id, other.space_id);
@@ -437,30 +426,33 @@ async fn listing_and_probing_never_leak_the_key() -> anyhow::Result<()> {
         }),
     );
     let base = serve(router).await?;
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     let good = connection("openai_compatible", &format!("{base}/v1"), Some("sk-good"));
     let bad = connection("openai_compatible", &format!("{base}/v1"), Some("sk-bad"));
 
-    let models = provider.list_models(&good).await?;
+    let models = session.list_models(good.clone()).await?;
     assert_eq!(models.len(), 2);
     assert_eq!(models[0].id, "m1");
 
-    let probe = provider.probe(&good).await?;
+    let probe = session.probe(good).await?;
     assert!(probe.reachable);
     assert_eq!(probe.models.len(), 2);
 
-    let error = provider.list_models(&bad).await.expect_err("bad key");
+    let error = session
+        .list_models(bad.clone())
+        .await
+        .expect_err("bad key")
+        .into_provider_error();
     assert!(error.message.contains("401"));
     assert!(!error.message.contains("sk-bad"));
 
-    let probe = provider.probe(&bad).await?;
+    let probe = session.probe(bad).await?;
     assert!(!probe.reachable);
     let detail = probe.detail.unwrap_or_default();
     assert!(detail.contains("401"));
     assert!(!detail.contains("sk-bad"));
 
-    let debug = format!("{plugin:?}");
+    let debug = format!("{session:?}");
     assert!(!debug.contains("sk-good") && !debug.contains("sk-bad"));
     Ok(())
 }
@@ -494,8 +486,7 @@ fn assert_failure(error: &ProviderError, kind: ProviderErrorKind) {
 /// listing call through our HTTP client, and a rate limit keeps the wait.
 #[tokio::test]
 async fn every_failure_kind_is_named_and_keeps_the_retry_after_wait() -> anyhow::Result<()> {
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     for (status, kind) in [
         (StatusCode::UNAUTHORIZED, ProviderErrorKind::Auth),
         (StatusCode::FORBIDDEN, ProviderErrorKind::Auth),
@@ -515,14 +506,16 @@ async fn every_failure_kind_is_named_and_keeps_the_retry_after_wait() -> anyhow:
     ] {
         let conn = failing(status).await?;
         let request = language_request("hi");
-        let result = provider.language(&conn, request, None).await;
-        let language_error = result.expect_err("refused");
-        let result = provider.list_models(&conn).await;
-        let listing_error = result.expect_err("refused");
-        let result = provider.stt(&conn, stt_request()).await;
-        let stt_error = result.expect_err("refused");
-        let result = provider.tts(&conn, tts_request("tts", "hi")).await;
-        let tts_error = result.expect_err("refused");
+        let result = session.language(conn.clone(), request, None).await;
+        let language_error = result.expect_err("refused").into_provider_error();
+        let result = session.list_models(conn.clone()).await;
+        let listing_error = result.expect_err("refused").into_provider_error();
+        let result = session
+            .stt(conn.clone(), stt_meta(), send_bytes(stt_pcm()))
+            .await;
+        let stt_error = result.expect_err("refused").into_provider_error();
+        let result = session.tts(conn, tts_request("tts", "hi")).await;
+        let tts_error = result.expect_err("refused").into_provider_error();
         let wait = (kind == ProviderErrorKind::RateLimited).then_some(7_000);
         for error in [&language_error, &listing_error, &stt_error, &tts_error] {
             assert_failure(error, kind);
@@ -535,8 +528,8 @@ async fn every_failure_kind_is_named_and_keeps_the_retry_after_wait() -> anyhow:
     drop(listener);
     let conn = connection("openai_compatible", &format!("{dead}/v1"), Some(KEY));
     let request = language_request("hi");
-    let result = provider.language(&conn, request, None).await;
-    let error = result.expect_err("nothing listens");
+    let result = session.language(conn, request, None).await;
+    let error = result.expect_err("nothing listens").into_provider_error();
     assert_eq!(error.kind, ProviderErrorKind::Unreachable);
     Ok(())
 }
@@ -547,13 +540,16 @@ async fn every_failure_kind_is_named_and_keeps_the_retry_after_wait() -> anyhow:
 async fn openai_speech_posts_the_text_and_reads_the_pcm() -> anyhow::Result<()> {
     let pcm: &'static [u8] = &[1, 0, 2, 0, 3, 0];
     let (base, asked) = mock("/v1/audio/speech", "audio/pcm", pcm).await?;
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     let conn = connection("openai", &format!("{base}/v1"), Some("sk-test"));
 
-    let response = provider.tts(&conn, tts_request("tts-1", "hello")).await?;
+    let response = session
+        .tts(conn, tts_request("tts-1", "hello"))
+        .await?
+        .into_response(MAX_AUDIO_BYTES)
+        .await?;
 
-    assert_eq!(response.pcm_s16le.as_slice(), pcm);
+    assert_eq!(response.pcm_s16le, Bytes::from_static(pcm));
     assert_eq!(response.sample_rate, 24_000);
     let asked = asked.lock().unwrap();
     let sent = String::from_utf8_lossy(&asked[0].1);
@@ -570,13 +566,16 @@ async fn gemini_speech_posts_an_interaction_and_reads_the_audio() -> anyhow::Res
     let answer =
         r#"{"steps":[{"type":"model_output","content":[{"type":"audio","data":"AQACAAMA"}]}]}"#;
     let (base, asked) = mock("/v1beta/interactions", JSON, answer.as_bytes()).await?;
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     let conn = connection("gemini", &base, Some("sk-test"));
 
-    let response = provider.tts(&conn, tts_request("tts", "hello")).await?;
+    let response = session
+        .tts(conn, tts_request("tts", "hello"))
+        .await?
+        .into_response(MAX_AUDIO_BYTES)
+        .await?;
 
-    assert_eq!(response.pcm_s16le, vec![1, 0, 2, 0, 3, 0]);
+    assert_eq!(response.pcm_s16le, Bytes::from(vec![1, 0, 2, 0, 3, 0]));
     assert_eq!(response.sample_rate, 24_000);
     let asked = asked.lock().unwrap();
     let key = asked[0]
@@ -600,17 +599,20 @@ async fn voicevox_tts_runs_query_then_synthesis() -> anyhow::Result<()> {
         .route("/audio_query", answering(&asked, JSON, query_answer))
         .route("/synthesis", answering(&asked, "audio/wav", WAV.to_vec()));
     let base = serve(router).await?;
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     let conn = connection("voicevox", &base, None);
     let mut request = tts_request("voicevox", "hello");
     request
         .voice_settings
         .insert("speaker".to_owned(), json!("3"));
 
-    let response = provider.tts(&conn, request).await?;
+    let response = session
+        .tts(conn, request)
+        .await?
+        .into_response(MAX_AUDIO_BYTES)
+        .await?;
 
-    assert_eq!(response.pcm_s16le, vec![1, 0, 2, 0, 3, 0]);
+    assert_eq!(response.pcm_s16le, Bytes::from(vec![1, 0, 2, 0, 3, 0]));
     assert_eq!(response.sample_rate, 24_000);
     let asked = asked.lock().unwrap();
     assert_eq!(asked.len(), 2);
@@ -628,12 +630,10 @@ async fn voicevox_tts_runs_query_then_synthesis() -> anyhow::Result<()> {
 async fn openai_stt_uploads_a_wav_and_reads_the_transcript() -> anyhow::Result<()> {
     let answer = "{\"text\": \"こんにちは\"}";
     let (base, asked) = mock("/v1/audio/transcriptions", JSON, answer.as_bytes()).await?;
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     let conn = connection("openai", &format!("{base}/v1"), Some("sk-test"));
-    let request = stt_request();
 
-    let response = provider.stt(&conn, request).await?;
+    let response = session.stt(conn, stt_meta(), send_bytes(stt_pcm())).await?;
 
     assert_eq!(response.text, "こんにちは");
     assert!((response.duration_seconds - 0.000_125).abs() < 1e-9);
@@ -704,8 +704,7 @@ async fn anthropic_places_cache_control_at_cache_prefix_end() -> anyhow::Result<
         }),
     );
     let base = serve(router).await?;
-    let plugin = CloudProvidersPlugin::new();
-    let provider = provider(&plugin);
+    let session = CloudProvidersSession::new();
     let conn = connection("anthropic", &base, Some("sk-ant-test"));
     let mut request = language_request("what now?");
     request.model = "claude-sonnet-4-6".to_owned();
@@ -723,7 +722,7 @@ async fn anthropic_places_cache_control_at_cache_prefix_end() -> anyhow::Result<
         },
     ];
 
-    provider.language(&conn, request, None).await?;
+    session.language(conn, request, None).await?;
 
     let sent = captured.lock().unwrap().pop().expect("captured");
     assert_eq!(sent["system"].as_array().map(Vec::len), Some(1));

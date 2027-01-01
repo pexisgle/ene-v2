@@ -17,4 +17,4 @@ mod config;
 mod pipeline;
 mod plugin;
 
-pub use plugin::PerceptionPlugin;
+pub use plugin::{PerceptionPlugin, PerceptionSession};

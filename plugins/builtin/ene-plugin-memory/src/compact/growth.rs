@@ -2,7 +2,6 @@
 //! across recent memories into `Growth`, run only once a chunk is already
 //! settled, so a slow model costs one round's growth and never the chunk.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -12,7 +11,7 @@ use ene_plugin_abi::model::Message;
 
 use super::erase_counts;
 use super::prompt::{GrowthAnswer, language_call};
-use crate::plugin::MemoryPlugin;
+use crate::plugin::MemorySession;
 use crate::recall;
 use crate::settings::Settings;
 use crate::storage::{self, GrowthRecord};
@@ -34,17 +33,43 @@ const SLOW_REFLECTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Runs Slow Reflection, and restarts its days only when it succeeded.
 pub(super) async fn reflect_slowly(
-    plugin: &MemoryPlugin,
-    context: &Arc<dyn HostContext>,
+    session: &MemorySession,
+    context: &HostContext,
     companion: &CompanionId,
     before: &GrowthRecord,
     read_at: (u64, u64),
 ) -> Result<()> {
-    let Some(tendencies) = slow_tendencies(context, companion).await else {
+    // An erase that lands while the slow model thinks cancels the call at once,
+    // so a hung distillation never holds the chunk hostage.
+    let mut watch = context.erase_watch();
+    // The generation `read_at` already holds is accounted for: only a bump from
+    // here on interrupts the thinking. An erase that landed while the chunk
+    // settled is caught here rather than marked seen and missed.
+    let current = {
+        let current = watch.borrow_and_update().map_err(|error| {
+            anyhow::anyhow!("the host closed the erase generation it was pushing: {error}")
+        })?;
+        *current
+    };
+    if current != read_at.0 {
+        return Ok(());
+    }
+    let tendencies = tokio::select! {
+        tendencies = slow_tendencies(context, companion) => tendencies,
+        changed = watch.changed() => {
+            return match changed {
+                Ok(()) => Ok(()),
+                Err(error) => Err(anyhow::anyhow!(
+                    "the host closed the erase generation it was pushing: {error}"
+                )),
+            };
+        }
+    };
+    let Some(tendencies) = tendencies else {
         return Ok(());
     };
-    let erasures = plugin.erasures.lock().await;
-    if erase_counts(context, &erasures) != read_at {
+    let erasures = session.erasures.lock().await;
+    if erase_counts(context, &erasures)? != read_at {
         return Ok(());
     }
     let now = storage::now_iso8601();
@@ -80,10 +105,7 @@ pub(super) fn slow_reflection_due(
 
 /// Distils the tendencies repeated across recent memories, or `None` when no
 /// model answers with any: the `Growth` the companion has then stays as it is.
-async fn slow_tendencies(
-    context: &Arc<dyn HostContext>,
-    companion: &CompanionId,
-) -> Option<Vec<String>> {
+async fn slow_tendencies(context: &HostContext, companion: &CompanionId) -> Option<Vec<String>> {
     let asked = async {
         let growth = storage::load_growth(context, companion).await.ok()?;
         let memories = storage::search_memories(context, companion, None, None, DISTILLED_MEMORIES)
@@ -127,7 +149,7 @@ async fn slow_tendencies(
 /// Writes the tendencies distilled into `Growth`, unless the person edited it
 /// while the model thought.
 async fn write_growth(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     before: &GrowthRecord,
     tendencies: &[String],

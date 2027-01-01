@@ -355,7 +355,7 @@ async fn a_plugin_with_a_malformed_id_is_refused() {
 
     let refused = harness
         .kernel
-        .register_plugin(Arc::new(FakePlugin::hook("../bad")), false)
+        .register_plugin(handle(&Arc::new(FakePlugin::hook("../bad"))), false)
         .await
         .expect_err("a plugin id may not walk out of its namespace");
 

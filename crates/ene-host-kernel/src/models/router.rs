@@ -20,7 +20,8 @@ use ene_domain::{
 };
 use ene_plugin_abi::{
     host::{
-        BlobData, BlobReader, HostPlugin, LanguageDeltaSink, ModelProvider, ProviderProbeResult,
+        BlobData, BlobReader, DeltaSender, MAX_AUDIO_BYTES, ModelProvider, ModelProviderClient,
+        PluginHandle, ProviderProbeResult, ProviderRpcError, WireCodec, send_bytes,
     },
     model::{
         Effort, EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse, Message,
@@ -97,7 +98,9 @@ pub struct LanguageCall<'a> {
     pub priority: ModelPriority,
     pub local_only: bool,
     pub cache_prefix_end: Option<usize>,
-    pub sink: Option<Arc<dyn LanguageDeltaSink>>,
+    /// The channel the provider streams the answer's text deltas into, when the
+    /// caller shows them as they arrive.
+    pub delta_tx: Option<DeltaSender>,
 }
 
 impl std::fmt::Debug for LanguageCall<'_> {
@@ -246,7 +249,7 @@ impl ModelRouter {
         .await
     }
 
-    /// One language call on the slot's connection, streamed to `sink`.
+    /// One language call on the slot's connection, streamed to its deltas.
     pub async fn language(
         &self,
         call: LanguageCall<'_>,
@@ -302,11 +305,12 @@ impl ModelRouter {
                 companion_id: call.companion_id.cloned(),
             };
             let result = tokio::select! {
-                result = provider.language(&connection, request, call.sink.clone()) => result,
+                result = provider.language(connection, request, call.delta_tx.clone()) => result,
                 () = cancel.cancelled() => {
                     return Err(KernelError::timeout("the language call was cancelled"));
                 }
             };
+            let result = result.map_err(ProviderRpcError::into_provider_error);
             match result {
                 Ok(response) => {
                     self.record(
@@ -363,12 +367,13 @@ impl ModelRouter {
             priority: call.priority,
             local_only: call.local_only,
         };
-        let response = answer(
-            &serving,
-            "embedding",
-            cancel,
-            serving.provider()?.embedding(&serving.connection, request),
-        )
+        let provider = serving.provider()?;
+        let embedding = provider.embedding(serving.connection.clone(), request);
+        let response = answer(&serving, "embedding", cancel, async move {
+            embedding
+                .await
+                .map_err(ProviderRpcError::into_provider_error)
+        })
         .await?;
         self.record(
             &serving.resolved,
@@ -395,12 +400,19 @@ impl ModelRouter {
             requires_images: false,
         };
         let serving = self.serving(&slot).await?;
-        let response = answer(
-            &serving,
-            "speech-to-text",
-            cancel,
-            serving.provider()?.stt(&serving.connection, request),
-        )
+        let provider = serving.provider()?;
+        // The recording streams in on its own channel: a real utterance is far
+        // past one wire item.
+        let (meta, pcm_s16le) = request.into_parts();
+        // Boxed: the call carries the audio channel, and a boxed future keeps the
+        // caller's own frame small.
+        let transcript =
+            Box::pin(provider.stt(serving.connection.clone(), meta, send_bytes(pcm_s16le)));
+        let response = answer(&serving, "speech-to-text", cancel, async move {
+            transcript
+                .await
+                .map_err(ProviderRpcError::into_provider_error)
+        })
         .await?;
         let counts = Counts {
             audio_seconds: response.duration_seconds,
@@ -426,12 +438,20 @@ impl ModelRouter {
             requires_images: false,
         };
         let serving = self.serving(&slot).await?;
-        let response = answer(
-            &serving,
-            "text-to-speech",
-            cancel,
-            serving.provider()?.tts(&serving.connection, request),
-        )
+        let provider = serving.provider()?;
+        let speech = provider.tts(serving.connection.clone(), request);
+        // The answer streams back the same way, under the ceiling the host
+        // holds for one reply — and inside the answered future, so cancelling
+        // the call stops the stream read as well as the provider call.
+        let response = answer(&serving, "text-to-speech", cancel, async move {
+            let audio = speech
+                .await
+                .map_err(ProviderRpcError::into_provider_error)?;
+            audio
+                .into_response(MAX_AUDIO_BYTES)
+                .await
+                .map_err(|error| ProviderRpcError::from(error).into_provider_error())
+        })
         .await?;
         let counts = Counts {
             tts_characters: response.characters,
@@ -470,7 +490,7 @@ impl ModelRouter {
                 }
                 *part = match read.get(&blob_id) {
                     Some(Some(blob)) => UserContent::image_raw(
-                        blob.bytes.clone(),
+                        blob.bytes.to_vec(),
                         image_media_type(&blob.media_type),
                         None,
                     ),
@@ -493,9 +513,9 @@ impl ModelRouter {
         let provider = provider_of(&plugin, &connection.adapter)?;
         let config = self.connection_config(&connection).await;
         provider
-            .list_models(&config)
+            .list_models(config)
             .await
-            .map_err(|error| refused(&connection.adapter, &error))
+            .map_err(|error| refused(&connection.adapter, &error.into_provider_error()))
     }
 
     /// Whether one connection answers, and what it offers.
@@ -508,9 +528,9 @@ impl ModelRouter {
         let provider = provider_of(&plugin, &connection.adapter)?;
         let config = self.connection_config(&connection).await;
         provider
-            .probe(&config)
+            .probe(config)
             .await
-            .map_err(|error| refused(&connection.adapter, &error))
+            .map_err(|error| refused(&connection.adapter, &error.into_provider_error()))
     }
 
     /// One stored connection.
@@ -548,7 +568,7 @@ impl ModelRouter {
         &self,
         adapter: &str,
         modality: Option<Modality>,
-    ) -> KernelResult<Arc<dyn HostPlugin>> {
+    ) -> KernelResult<Arc<PluginHandle>> {
         self.plugins
             .provider(adapter, modality)
             .ok_or_else(|| missing_provider(adapter))
@@ -603,13 +623,13 @@ const EXPIRED_IMAGE: &str = "（画像は期限切れのため、もう見られ
 /// One resolved slot with the plugin and the configuration that serve it.
 struct Serving {
     resolved: ResolvedModel,
-    plugin: Arc<dyn HostPlugin>,
+    plugin: Arc<PluginHandle>,
     connection: ProviderConnectionConfig,
 }
 
 impl Serving {
     /// The provider contract of the serving plugin.
-    fn provider(&self) -> KernelResult<&dyn ModelProvider> {
+    fn provider(&self) -> KernelResult<ModelProviderClient<WireCodec>> {
         provider_of(&self.plugin, &self.resolved.connection.adapter)
     }
 }
@@ -642,10 +662,10 @@ fn reply_ceiling(settings: &Map<String, Value>) -> u32 {
 
 /// The provider contract of one plugin, refused as a missing provider when the
 /// plugin declares an adapter but offers no provider.
-fn provider_of<'a>(
-    plugin: &'a Arc<dyn HostPlugin>,
+fn provider_of(
+    plugin: &Arc<PluginHandle>,
     adapter: &str,
-) -> KernelResult<&'a dyn ModelProvider> {
+) -> KernelResult<ModelProviderClient<WireCodec>> {
     plugin
         .model_provider()
         .ok_or_else(|| missing_provider(adapter))

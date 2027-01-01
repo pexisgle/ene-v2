@@ -9,7 +9,6 @@
 //! read a record before such an erase cannot write it back.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use anyhow::Result;
 use ene_domain::id::{CompanionId, MessageId};
@@ -21,7 +20,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::plugin::MemoryPlugin;
+use crate::plugin::MemorySession;
 use crate::skills::{self, Root};
 
 /// The key of the shared objective-facts premise memo.
@@ -163,7 +162,7 @@ impl Premise {
     }
 
     /// The memo as it is stored now.
-    pub(crate) async fn load(&self, context: &Arc<dyn HostContext>) -> Result<PremiseRecord> {
+    pub(crate) async fn load(&self, context: &HostContext) -> Result<PremiseRecord> {
         load(context, &self.name()).await
     }
 }
@@ -366,10 +365,7 @@ pub(crate) fn clamp_chars(text: &str, budget: usize) -> String {
 }
 
 /// One KV record, or the default one when it was never written.
-async fn load<T: DeserializeOwned + Default>(
-    context: &Arc<dyn HostContext>,
-    key: &str,
-) -> Result<T> {
+async fn load<T: DeserializeOwned + Default>(context: &HostContext, key: &str) -> Result<T> {
     let Some(value) = context.storage_get(key).await? else {
         return Ok(T::default());
     };
@@ -397,7 +393,7 @@ pub(crate) enum Change {
 /// and answers what to keep, or `None` to leave the record exactly as another
 /// writer left it. A write another writer beat is retried from a fresh read.
 pub(crate) async fn change<T>(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     key: &str,
     mut change: impl FnMut(Option<&T>) -> Option<T>,
 ) -> Result<Change>
@@ -432,7 +428,7 @@ where
 
 /// A companion's `Growth`.
 pub(crate) async fn load_growth(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
 ) -> Result<GrowthRecord> {
     load(context, &growth_key(companion)).await
@@ -440,7 +436,7 @@ pub(crate) async fn load_growth(
 
 /// A companion's `Mind`, when it has one.
 pub(crate) async fn load_mind(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
 ) -> Result<Option<MindRecord>> {
     let Some(value) = context.storage_get(&mind_key(companion)).await? else {
@@ -457,10 +453,7 @@ pub(crate) async fn load_mind(
 
 /// A companion's `Mind` as the prompt and the settings page read it, with an
 /// emotion that has faded left out.
-pub(crate) async fn mind_view(
-    context: &Arc<dyn HostContext>,
-    companion: &CompanionId,
-) -> Result<MindState> {
+pub(crate) async fn mind_view(context: &HostContext, companion: &CompanionId) -> Result<MindState> {
     Ok(load_mind(context, companion)
         .await?
         .map_or_else(|| empty_mind(companion), |record| record.view()))
@@ -481,7 +474,7 @@ pub(crate) fn empty_mind(companion: &CompanionId) -> MindState {
 
 /// One work context's environment memo.
 pub(crate) async fn load_context_memory(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     scope: &str,
 ) -> Result<ContextMemoryRecord> {
     load(context, &context_key(scope)).await
@@ -490,7 +483,7 @@ pub(crate) async fn load_context_memory(
 /// The environment memos of `scopes`, most specific first, each with the scope
 /// it was written for. A scope nobody wrote is left out.
 pub(crate) async fn context_memories(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     scopes: &[String],
 ) -> Result<Vec<(String, String)>> {
     let mut memos = Vec::new();
@@ -509,7 +502,7 @@ pub(crate) async fn context_memories(
 
 /// A companion's reflection bookkeeping.
 pub(crate) async fn load_reflection_state(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
 ) -> Result<ReflectionState> {
     load(context, &reflection_key(companion)).await
@@ -549,7 +542,7 @@ pub(crate) fn memory_document(
 /// taken right before the write and touches only the fields `change` names: a
 /// weight the person set between a compaction's read and this write stays theirs.
 pub(crate) async fn change_memory(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     id: &str,
     change: impl FnOnce(&mut MemoryMetadata),
 ) -> Result<()> {
@@ -571,7 +564,7 @@ pub(crate) async fn change_memory(
 
 /// Searches the episodic memories one companion may recall.
 pub(crate) async fn search_memories(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     text: Option<String>,
     embedding: Option<(Vec<f32>, String)>,
@@ -596,7 +589,7 @@ pub(crate) async fn search_memories(
 /// Every document of the index one query may see, one page at a time, so no
 /// listing stops at a fixed count.
 pub(crate) async fn paged(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: Option<&CompanionId>,
     include_shared: bool,
 ) -> Result<Vec<IndexHit>> {
@@ -624,7 +617,7 @@ pub(crate) async fn paged(
 /// Every episodic memory one companion may see, shared ones included; `None`
 /// lists the whole host.
 pub(crate) async fn all_memories(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: Option<&CompanionId>,
 ) -> Result<Vec<IndexHit>> {
     paged(context, companion, true).await
@@ -641,11 +634,7 @@ fn companion_keys(companion: &CompanionId) -> Vec<String> {
 }
 
 /// Removes every key of `keys`, and every memory of `hits`.
-async fn erase_all(
-    context: &Arc<dyn HostContext>,
-    keys: Vec<String>,
-    hits: Vec<IndexHit>,
-) -> Result<()> {
+async fn erase_all(context: &HostContext, keys: Vec<String>, hits: Vec<IndexHit>) -> Result<()> {
     for key in keys {
         context.storage_delete(&key).await?;
     }
@@ -666,43 +655,43 @@ async fn erase_all(
 /// The erase count moves first and stays held to the end, so a compaction already
 /// holding these records discards its reflection instead of writing them back.
 pub(crate) async fn on_history_erased(
-    plugin: &MemoryPlugin,
+    session: &MemorySession,
     input: OnHistoryErasedInput,
 ) -> Result<()> {
-    let context = plugin.context()?;
-    let mut erasures = plugin.erasures.lock().await;
+    let context = session.host();
+    let mut erasures = session.erasures.lock().await;
     *erasures += 1;
     match (input.scope, input.companion_id) {
         (EraseScope::All, _) => {
             erase_all(
-                &context,
+                context,
                 context.storage_list(None).await?,
-                all_memories(&context, None).await?,
+                all_memories(context, None).await?,
             )
             .await?;
             skills::erase(context.data_dir(), &[Root::Conversation, Root::Settings])?;
             // An erase of everything takes every companion's records, so no
             // cached prompt may outlive it, whatever the input named.
-            plugin.forget_every_companion();
+            session.forget_every_companion();
         }
         (EraseScope::Conversation, Some(companion)) => {
             erase_all(
-                &context,
+                context,
                 companion_keys(&companion),
-                paged(&context, Some(&companion), false).await?,
+                paged(context, Some(&companion), false).await?,
             )
             .await?;
-            plugin.forget_companion(&companion);
+            session.forget_companion(&companion);
         }
         (EraseScope::Conversation, None) => {
             erase_all(
-                &context,
+                context,
                 context.storage_list(None).await?,
-                all_memories(&context, None).await?,
+                all_memories(context, None).await?,
             )
             .await?;
             skills::erase(context.data_dir(), &[Root::Conversation])?;
-            plugin.forget_every_companion();
+            session.forget_every_companion();
         }
     }
     Ok(())
@@ -711,19 +700,19 @@ pub(crate) async fn on_history_erased(
 /// Answers a companion deletion: its own memories and records go, the shared
 /// facts and the saved skills stay.
 pub(crate) async fn on_companion_deleted(
-    plugin: &MemoryPlugin,
+    session: &MemorySession,
     input: OnCompanionDeletedInput,
 ) -> Result<()> {
-    let context = plugin.context()?;
-    let mut erasures = plugin.erasures.lock().await;
+    let context = session.host();
+    let mut erasures = session.erasures.lock().await;
     *erasures += 1;
     let companion = &input.companion_id;
     erase_all(
-        &context,
+        context,
         companion_keys(companion),
-        paged(&context, Some(companion), false).await?,
+        paged(context, Some(companion), false).await?,
     )
     .await?;
-    plugin.forget_companion(companion);
+    session.forget_companion(companion);
     Ok(())
 }

@@ -16,14 +16,16 @@ use ene_domain::types::{ClientRole, ErrorReason};
 use ene_host::{HostConfig, HostServer};
 use ene_plugin_abi::descriptor::{HookEvent, HookSubscription, PluginDescriptor};
 use ene_plugin_abi::hooks::OnCompanionDeletedInput;
-use ene_plugin_abi::host::{BoxFuture, Extension, HostPlugin};
+use ene_plugin_abi::host::{
+    Extension, HostContext, HostPlugin, PluginHandle, RpcError, SessionExports,
+};
 use ene_protocol::control::{ServerControlMessage, StateSettingsPayload};
 use ene_protocol::http::{
     PutCompanionRequest, PutConnectionRequest, PutHostSettingsRequest, RedeemPairingRequest,
 };
 use ene_store::CoreStore;
 use ene_store::credentials::SecretStore;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use support::{
@@ -1010,7 +1012,10 @@ async fn guarded(
 #[tokio::test]
 async fn a_deleted_companion_is_announced_even_when_a_plugin_does_not_confirm() -> anyhow::Result<()>
 {
-    let host = TestHost::start_with(vec![Arc::new(UnconfirmedDelete)]).await?;
+    let host = TestHost::start_with(vec![Arc::new(PluginHandle::local(Arc::new(
+        UnconfirmedDelete,
+    )))])
+    .await?;
     let mut desk = ControlSession::connect(&host.desk()).await?;
     settings_frame(&mut desk).await?;
 
@@ -1051,27 +1056,25 @@ impl HostPlugin for UnconfirmedDelete {
     fn descriptor(&self) -> PluginDescriptor {
         test_plugin(
             "test.unconfirmed",
-            vec![HookSubscription {
-                event: HookEvent::OnCompanionDeleted,
-                kinds: Vec::new(),
-                critical: false,
-                priority: 0,
-                timeout_ms: 1_000,
-            }],
+            vec![HookSubscription::advisory(
+                HookEvent::OnCompanionDeleted,
+                1_000,
+            )],
         )
     }
 
-    fn extension(&self) -> Option<&dyn Extension> {
-        Some(self)
+    fn start(
+        &self,
+        _context: HostContext,
+        _settings: Map<String, Value>,
+    ) -> impl std::future::Future<Output = Result<SessionExports, RpcError>> + Send {
+        std::future::ready(Ok(SessionExports::new().with_extension(Arc::new(Self))))
     }
 }
 
 impl Extension for UnconfirmedDelete {
-    fn on_companion_deleted(
-        &self,
-        _input: OnCompanionDeletedInput,
-    ) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async { Err(anyhow::anyhow!("this plugin never confirms")) })
+    async fn on_companion_deleted(&self, _input: OnCompanionDeletedInput) -> Result<(), RpcError> {
+        Err(RpcError::Remote("this plugin never confirms".to_owned()))
     }
 }
 

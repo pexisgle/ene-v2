@@ -5,7 +5,7 @@ use crate::adapters::Family;
 use anyhow::{Result, anyhow};
 use ene_domain::types::Modality;
 use ene_plugin_abi::model::{
-    ProviderError, ProviderErrorKind, SttRequest, SttResponse, TtsRequest, TtsResponse,
+    Bytes, ProviderError, ProviderErrorKind, SttMeta, SttResponse, TtsRequest, TtsResponse,
 };
 use rig_core::audio_generation::AudioGenerationRequestBuilder;
 use rig_core::providers::registry::ProviderConfig;
@@ -22,20 +22,25 @@ const RAW_PCM_RATE: u32 = 24_000;
 
 /// One speech-to-text call over 16 kHz mono PCM. `require` has already
 /// refused every adapter that does not serve it, and the ones that do all
-/// transcribe the same way.
+/// transcribe the same way. The PCM arrives read off its own binary channel.
 pub(crate) async fn stt(
     conn: &Connection,
-    request: SttRequest,
+    meta: &SttMeta,
+    pcm_s16le: &[u8],
 ) -> Result<SttResponse, ProviderError> {
     conn.require(Modality::Stt, "speech to text")?;
-    transcribe(conn, &request).await
+    transcribe(conn, meta, pcm_s16le).await
 }
 
 /// Posts one recording as a WAV multipart form and reads the transcript.
-async fn transcribe(conn: &Connection, request: &SttRequest) -> Result<SttResponse, ProviderError> {
-    let wav = encode_wav(request.sample_rate, &request.pcm_s16le)?;
+async fn transcribe(
+    conn: &Connection,
+    meta: &SttMeta,
+    pcm_s16le: &[u8],
+) -> Result<SttResponse, ProviderError> {
+    let wav = encode_wav(meta.sample_rate, pcm_s16le)?;
     let mut form = reqwest::multipart::Form::new()
-        .text("model", request.model.clone())
+        .text("model", meta.model.clone())
         .text("response_format", "json")
         .part(
             "file",
@@ -44,7 +49,7 @@ async fn transcribe(conn: &Connection, request: &SttRequest) -> Result<SttRespon
                 .mime_str("audio/wav")
                 .map_err(|_| anyhow!("the WAV media type could not be built"))?,
         );
-    if let Some(language) = &request.language {
+    if let Some(language) = &meta.language {
         form = form.text("language", language.clone());
     }
     let url = format!("{}{}", conn.base, conn.transcribe_path);
@@ -58,10 +63,10 @@ async fn transcribe(conn: &Connection, request: &SttRequest) -> Result<SttRespon
         .to_owned();
     Ok(SttResponse {
         text,
-        duration_seconds: if request.sample_rate == 0 {
+        duration_seconds: if meta.sample_rate == 0 {
             0.0
         } else {
-            (request.pcm_s16le.len() / 2) as f64 / f64::from(request.sample_rate)
+            (pcm_s16le.len() / 2) as f64 / f64::from(meta.sample_rate)
         },
     })
 }
@@ -80,7 +85,7 @@ pub(crate) async fn tts(
         _ => openai_speech(conn, &request).await?,
     };
     Ok(TtsResponse {
-        pcm_s16le: pcm,
+        pcm_s16le: Bytes::from(pcm),
         sample_rate,
         characters: request.text.chars().count() as u64,
     })

@@ -20,7 +20,7 @@ use ene_plugin_abi::{
         OnCompactInput, OnCompanionDeletedInput, OnHistoryErasedInput, OnStimulusInput,
         OnStimulusOutput, PromptContribution,
     },
-    host::{BoxFuture, Extension},
+    host::{BoxFuture, Extension, ExtensionClient, RpcError, WireCodec},
 };
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -59,7 +59,9 @@ impl PluginRegistry {
                 stimulus: stimulus.clone(),
             };
             let answer = self
-                .run_hook(&run, cancel, |extension| extension.on_stimulus(input))
+                .run_hook(&run, cancel, |extension| {
+                    Box::pin(extension.on_stimulus(input))
+                })
                 .await;
             if answer_stimulus(stimulus, &run, answer, drop_on_failure) == OnStimulusOutcome::Drop {
                 return OnStimulusOutcome::Drop;
@@ -83,7 +85,7 @@ impl PluginRegistry {
         for run in self.subscribers(HookEvent::BeforeTurn) {
             let contribution = self
                 .run_hook(&run, cancel, |extension| {
-                    extension.before_turn(input.clone())
+                    Box::pin(extension.before_turn(input.clone()))
                 })
                 .await;
             let prefix = match contribution {
@@ -172,7 +174,9 @@ impl PluginRegistry {
                 },
             };
             match self
-                .run_hook(&run, cancel, |extension| extension.before_tool(input))
+                .run_hook(&run, cancel, |extension| {
+                    Box::pin(extension.before_tool(input))
+                })
                 .await
             {
                 Ok(BeforeToolVerdict::Allow) => {}
@@ -240,7 +244,7 @@ impl PluginRegistry {
         for run in self.subscribers(HookEvent::AfterTool) {
             if let Err(error) = self
                 .run_hook(&run, cancel, |extension| {
-                    extension.after_tool(input.clone())
+                    Box::pin(extension.after_tool(input.clone()))
                 })
                 .await
             {
@@ -276,7 +280,7 @@ impl PluginRegistry {
         };
         match self
             .run_hook(&run, cancel, |extension| {
-                extension.on_compact(input.clone())
+                Box::pin(extension.on_compact(input.clone()))
             })
             .await
         {
@@ -304,7 +308,7 @@ impl PluginRegistry {
         cancel: &CancellationToken,
     ) -> Vec<PluginId> {
         self.notify(HookEvent::OnHistoryErased, only, cancel, |extension| {
-            extension.on_history_erased(input.clone())
+            Box::pin(extension.on_history_erased(input.clone()))
         })
         .await
     }
@@ -319,7 +323,7 @@ impl PluginRegistry {
             companion_id: companion_id.clone(),
         };
         self.notify(HookEvent::OnCompanionDeleted, None, cancel, |extension| {
-            extension.on_companion_deleted(input.clone())
+            Box::pin(extension.on_companion_deleted(input.clone()))
         })
         .await
     }
@@ -344,7 +348,7 @@ impl PluginRegistry {
         event: HookEvent,
         only: Option<&PluginId>,
         cancel: &CancellationToken,
-        hook: impl Fn(&dyn Extension) -> BoxFuture<'_, anyhow::Result<()>>,
+        hook: impl Fn(&ExtensionClient<WireCodec>) -> BoxFuture<'_, Result<(), RpcError>>,
     ) -> Vec<PluginId> {
         let mut failed = Vec::new();
         for run in self
@@ -383,12 +387,16 @@ impl PluginRegistry {
 
     /// Why an enabled critical hook of `event` cannot run, if it cannot.
     fn fail_closed(&self, event: HookEvent) -> Option<String> {
+        let failures = self.load_failures.read();
         self.slots().into_iter().find_map(|slot| {
             if !slot.saved.0.enabled || !slot.saved.0.critical_hooks.contains(&event) {
                 return None;
             }
             match &slot.loaded {
-                None => Some(format!("{} is not loaded this run", slot.id)),
+                None => Some(match failures.get(&slot.id) {
+                    Some(reason) => format!("{} failed to load: {reason}", slot.id),
+                    None => format!("{} is not loaded this run", slot.id),
+                }),
                 Some(plugin) => match &plugin.health {
                     PluginHealth::Tripped { reason } => {
                         Some(format!("{} is down: {reason}", slot.id))
@@ -402,29 +410,36 @@ impl PluginRegistry {
     /// Runs one hook of one plugin with its own timeout, and stops it with the
     /// turn. A plugin with no extension has nothing to answer with, which its
     /// `critical` subscription turns into a refusal.
+    ///
+    /// The hook travels over the plugin's own `Extension` client, so a hook of
+    /// a built-in plugin in this process and one of an external plugin over a
+    /// connection take exactly this path. A failure keeps the plugin's own
+    /// message, which a `critical` subscription turns into a refusal.
     async fn run_hook<T>(
         &self,
         run: &HookRun,
         cancel: &CancellationToken,
-        hook: impl FnOnce(&dyn Extension) -> BoxFuture<'_, anyhow::Result<T>>,
+        hook: impl FnOnce(&ExtensionClient<WireCodec>) -> BoxFuture<'_, Result<T, RpcError>>,
     ) -> anyhow::Result<T> {
         let Some(extension) = run.plugin.extension() else {
             return Err(anyhow::anyhow!("{} offers no extension", run.plugin_id));
         };
         let timeout = Duration::from_millis(u64::from(run.subscription.timeout_ms.max(1)));
         let outcome = tokio::select! {
-            result = tokio::time::timeout(timeout, hook(extension)) => result,
+            result = tokio::time::timeout(timeout, hook(&extension)) => result,
             () = cancel.cancelled() => {
                 return Err(anyhow::anyhow!("the turn was stopped before the hook answered"));
             }
         };
-        outcome.unwrap_or_else(|_| {
-            Err(anyhow::anyhow!(
+        match outcome {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(error)) => Err(anyhow::Error::new(error)),
+            Err(_) => Err(anyhow::anyhow!(
                 "the `{}` hook did not answer in {} ms",
                 run.plugin_id,
                 run.subscription.timeout_ms
-            ))
-        })
+            )),
+        }
     }
 }
 

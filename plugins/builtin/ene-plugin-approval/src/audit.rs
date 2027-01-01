@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use ene_domain::safety::CallTarget;
 use ene_plugin_abi::actions::{
     ActionError, AuditDecision, AuditEntry, AuditListRequest, AuditListResponse, audit_actions,
+    decode_params, encode_result,
 };
 use ene_plugin_abi::descriptor::DataClass;
 use ene_plugin_abi::hooks::{AfterToolInput, ToolOutcome};
@@ -18,7 +19,7 @@ use jiff::Timestamp;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::ApprovalPlugin;
+use crate::ApprovalSession;
 use crate::inspect::shape::Shape;
 
 pub(crate) const AUDIT_PREFIX: &str = "audit/";
@@ -38,22 +39,18 @@ const MAX_PAGE: usize = 200;
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
 pub(crate) async fn after_tool(
-    plugin: &ApprovalPlugin,
+    session: &ApprovalSession,
     input: AfterToolInput,
 ) -> anyhow::Result<()> {
-    let Ok(context) = plugin.host() else {
-        return Err(anyhow::anyhow!(
-            "the approval plugin has no host to record an audit entry in"
-        ));
-    };
+    let context = session.host();
     let now = Timestamp::now();
     let entry = entry_of(&input, now);
     let key = format!("{AUDIT_PREFIX}{:020}_{}", now.as_millisecond(), entry.id);
     context
         .storage_set(&key, serde_json::to_value(&entry)?, DataClass::Settings)
         .await?;
-    if plugin.note_write()
-        && let Err(error) = prune(context.as_ref(), now).await
+    if session.note_write()
+        && let Err(error) = prune(context, now).await
     {
         tracing::warn!(%error, "the audit log could not be pruned");
     }
@@ -97,7 +94,7 @@ fn target_name(target: &CallTarget) -> String {
 }
 
 /// Deletes the entries past the retention caps — the oldest go first.
-async fn prune(context: &dyn HostContext, now: Timestamp) -> anyhow::Result<()> {
+async fn prune(context: &HostContext, now: Timestamp) -> anyhow::Result<()> {
     let keys = audit_keys(context).await?;
     let cutoff = now.as_millisecond().saturating_sub(MAX_AGE_DAYS * DAY_MS);
     let over = keys.len().saturating_sub(KEEP_ENTRIES);
@@ -115,7 +112,7 @@ async fn prune(context: &dyn HostContext, now: Timestamp) -> anyhow::Result<()> 
     Ok(())
 }
 
-async fn audit_keys(context: &dyn HostContext) -> anyhow::Result<Vec<String>> {
+async fn audit_keys(context: &HostContext) -> anyhow::Result<Vec<String>> {
     let mut keys: Vec<String> = context
         .storage_list(Some(AUDIT_PREFIX))
         .await?
@@ -133,20 +130,20 @@ fn millis_of(key: &str) -> Option<i64> {
 }
 
 pub(crate) async fn invoke_action(
-    plugin: &ApprovalPlugin,
+    session: &ApprovalSession,
     action: &str,
     params: Value,
 ) -> anyhow::Result<Value> {
     match action {
-        audit_actions::LIST => list(plugin, params).await,
-        crate::policy::grants::LIST_ACTION => plugin.list_grants().await,
+        audit_actions::LIST => list(session, params).await,
+        crate::policy::grants::LIST_ACTION => session.list_grants().await,
         crate::policy::grants::DELETE_ACTION => {
             let id = params
                 .get("id")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            plugin.remove_grant(&id).await
+            session.remove_grant(&id).await
         }
         other => Err(anyhow::Error::new(ActionError::not_found(format!(
             "the approval plugin has no action `{other}`"
@@ -154,18 +151,10 @@ pub(crate) async fn invoke_action(
     }
 }
 
-async fn list(plugin: &ApprovalPlugin, params: Value) -> anyhow::Result<Value> {
-    let Ok(context) = plugin.host() else {
-        return Err(anyhow::Error::new(ActionError::not_found(
-            "the approval plugin has no host to read the audit log from",
-        )));
-    };
-    let request: AuditListRequest = serde_json::from_value(params).map_err(|error| {
-        anyhow::Error::new(ActionError::invalid_input(format!(
-            "the audit.list request is not usable: {error}"
-        )))
-    })?;
-    let mut keys = audit_keys(context.as_ref()).await?;
+async fn list(session: &ApprovalSession, params: Value) -> anyhow::Result<Value> {
+    let context = session.host();
+    let request: AuditListRequest = decode_params(params)?;
+    let mut keys = audit_keys(context).await?;
     // Newest first, so the first page is what just happened.
     keys.reverse();
     if let Some(cursor) = request.cursor.as_deref() {
@@ -184,14 +173,14 @@ async fn list(plugin: &ApprovalPlugin, params: Value) -> anyhow::Result<Value> {
     let take = page_size(request.limit).min(keys.len());
     let mut entries = Vec::with_capacity(take);
     for key in keys.iter().take(take) {
-        if let Some(entry) = read_entry(context.as_ref(), key).await {
+        if let Some(entry) = read_entry(context, key).await {
             entries.push(entry);
         }
     }
     let next_cursor = (keys.len() > take && take > 0)
         .then(|| keys.get(take - 1).cloned())
         .flatten();
-    Ok(serde_json::to_value(AuditListResponse {
+    Ok(encode_result(&AuditListResponse {
         entries,
         next_cursor,
     })?)
@@ -204,7 +193,7 @@ fn page_size(limit: Option<u32>) -> usize {
     }
 }
 
-async fn read_entry(context: &dyn HostContext, key: &str) -> Option<AuditEntry> {
+async fn read_entry(context: &HostContext, key: &str) -> Option<AuditEntry> {
     match context.storage_get(key).await {
         Ok(Some(value)) => match serde_json::from_value::<AuditEntry>(value) {
             Ok(entry) => Some(entry),

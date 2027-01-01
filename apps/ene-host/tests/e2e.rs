@@ -13,7 +13,9 @@ use ene_domain::types::{ClientRole, ErrorReason, SpeakerKind, Urgency};
 use ene_host::{HostConfig, HostServer};
 use ene_plugin_abi::descriptor::{HookEvent, HookSubscription, PluginDescriptor};
 use ene_plugin_abi::hooks::{OnStimulusInput, OnStimulusOutput};
-use ene_plugin_abi::host::{BoxFuture, Extension, HostPlugin};
+use ene_plugin_abi::host::{
+    Extension, HostContext, HostPlugin, PluginHandle, RpcError, SessionExports,
+};
 use ene_protocol::control::{
     ChatMessagePayload, ClientControlMessage, ClientUpdatePayload, NodeCaps, PresenceCaps,
     ReplyPayload, ServerControlMessage, StimulusInput, TurnPhase,
@@ -24,7 +26,7 @@ use ene_protocol::envelope::{
 };
 use ene_protocol::http::UsageQuery;
 use ene_protocol::http::{ChatSendRequest, HistoryQuery, PutCompanionRequest, StimulusRequest};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -199,7 +201,7 @@ async fn a_sentence_sent_again_under_the_same_utterance_id_is_stored_once() -> a
 async fn a_sentence_survives_a_client_that_drops_its_request() -> anyhow::Result<()> {
     let held = Arc::new(HeldStimulus::default());
     let model = Model::start(vec![Scripted::text(&format!("[[expr:happy]]{ANSWER}"))]).await?;
-    let host = TestHost::start_with(vec![held.clone()])
+    let host = TestHost::start_with(vec![Arc::new(PluginHandle::local(held.clone()))])
         .await?
         .with_model(&model)
         .await?;
@@ -952,32 +954,35 @@ impl HostPlugin for HeldStimulus {
     fn descriptor(&self) -> PluginDescriptor {
         test_plugin(
             "test.held",
-            vec![HookSubscription {
-                event: HookEvent::OnStimulus,
-                kinds: Vec::new(),
-                critical: false,
-                priority: 0,
-                timeout_ms: 30_000,
-            }],
+            vec![HookSubscription::advisory(HookEvent::OnStimulus, 30_000)],
         )
     }
 
-    fn extension(&self) -> Option<&dyn Extension> {
-        Some(self)
+    fn start(
+        &self,
+        _context: HostContext,
+        _settings: Map<String, Value>,
+    ) -> impl std::future::Future<Output = Result<SessionExports, RpcError>> + Send {
+        // The session shares the semaphores with the plugin the test holds, so
+        // the test still opens and releases the hook.
+        let session = Arc::new(Self {
+            entered: Arc::clone(&self.entered),
+            release: Arc::clone(&self.release),
+        });
+        std::future::ready(Ok(SessionExports::new().with_extension(session)))
     }
 }
 
 impl Extension for HeldStimulus {
-    fn on_stimulus(
-        &self,
-        _input: OnStimulusInput,
-    ) -> BoxFuture<'_, anyhow::Result<OnStimulusOutput>> {
-        Box::pin(async move {
-            self.entered.add_permits(1);
-            let permit = self.release.acquire().await?;
-            permit.forget();
-            Ok(OnStimulusOutput::Continue)
-        })
+    async fn on_stimulus(&self, _input: OnStimulusInput) -> Result<OnStimulusOutput, RpcError> {
+        self.entered.add_permits(1);
+        let permit = self
+            .release
+            .acquire()
+            .await
+            .map_err(|error| RpcError::Remote(error.to_string()))?;
+        permit.forget();
+        Ok(OnStimulusOutput::Continue)
     }
 }
 

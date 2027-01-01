@@ -23,10 +23,10 @@ use ene_domain::types::{
     LocalizedText, Risk, SpeakerKind, ToolAnnotations, ToolDef, ToolExposure, WorkOrigin,
 };
 use ene_plugin_abi::hooks::{AfterToolInput, BeforeToolInput, BeforeToolVerdict};
-use ene_plugin_abi::host::HostPlugin;
+use ene_plugin_abi::host::{ActionRpcError, Extension};
 use ene_plugin_abi::model::LanguageRequest;
 use ene_plugin_abi::testing::{FakeHost, Responded};
-use ene_plugin_approval::ApprovalPlugin;
+use ene_plugin_approval::{ApprovalPlugin, ApprovalSession};
 use serde_json::{Map, Value, json};
 
 const CLASSIFY_MARK: &str = "Classify one tool";
@@ -150,9 +150,8 @@ pub(crate) fn input_of(session: &WorkSessionId, tool: &str, arguments: Value) ->
     BeforeToolInput { call, context }
 }
 
-pub(crate) async fn before(plugin: &ApprovalPlugin, input: BeforeToolInput) -> BeforeToolVerdict {
-    let extension = plugin.extension().expect("the plugin offers its hooks");
-    extension
+pub(crate) async fn before(session: &ApprovalSession, input: BeforeToolInput) -> BeforeToolVerdict {
+    session
         .before_tool(input)
         .await
         .expect("the hook never fails")
@@ -165,12 +164,12 @@ pub(crate) fn answerer(verdict: &BeforeToolVerdict) -> Answerer {
     }
 }
 
-pub(crate) async fn asks(plugin: &ApprovalPlugin, call: BeforeToolInput) -> Answerer {
-    answerer(&before(plugin, call).await)
+pub(crate) async fn asks(session: &ApprovalSession, call: BeforeToolInput) -> Answerer {
+    answerer(&before(session, call).await)
 }
 
-pub(crate) async fn allowed(plugin: &ApprovalPlugin, call: BeforeToolInput) -> bool {
-    before(plugin, call).await == BeforeToolVerdict::Allow
+pub(crate) async fn allowed(session: &ApprovalSession, call: BeforeToolInput) -> bool {
+    before(session, call).await == BeforeToolVerdict::Allow
 }
 
 pub(crate) fn answered(
@@ -252,42 +251,39 @@ pub(crate) fn settings_of(value: &Value) -> Map<String, Value> {
     value.as_object().cloned().unwrap_or_default()
 }
 
-pub(crate) async fn start(host: Arc<FakeHost>, settings: Value) -> ApprovalPlugin {
+pub(crate) async fn start(host: Arc<FakeHost>, settings: Value) -> ApprovalSession {
     let plugin = ApprovalPlugin::new();
     let settings = settings_of(&settings);
-    plugin
-        .initialize(host, settings)
-        .await
-        .expect("the plugin starts");
-    plugin
+    plugin.start_session(host.context(), settings)
 }
 
-/// A host and a plugin started on it, with the settings a test gives.
-pub(crate) async fn started_with(host: Arc<FakeHost>) -> (Arc<FakeHost>, ApprovalPlugin) {
-    let plugin = start(host.clone(), json!({})).await;
-    (host, plugin)
+/// A host and a session started on it, with the settings a test gives.
+pub(crate) async fn started_with(host: Arc<FakeHost>) -> (Arc<FakeHost>, ApprovalSession) {
+    let session = start(host.clone(), json!({})).await;
+    (host, session)
 }
 
-/// A plugin started with nothing but its defaults.
-pub(crate) async fn started() -> (Arc<FakeHost>, ApprovalPlugin) {
+/// A session started with nothing but its defaults.
+pub(crate) async fn started() -> (Arc<FakeHost>, ApprovalSession) {
     started_with(host()).await
 }
 
-pub(crate) async fn recorded(plugin: &ApprovalPlugin, input: AfterToolInput) {
-    let extension = plugin.extension().expect("the plugin offers its hooks");
-    extension
+pub(crate) async fn recorded(session: &ApprovalSession, input: AfterToolInput) {
+    session
         .after_tool(input)
         .await
         .expect("the run is recorded");
 }
 
 pub(crate) async fn action(
-    plugin: &ApprovalPlugin,
+    session: &ApprovalSession,
     name: &str,
     params: Value,
 ) -> anyhow::Result<Value> {
-    let extension = plugin.extension().expect("actions");
-    extension.invoke_action(name, params).await
+    session
+        .invoke_action(name.to_owned(), params)
+        .await
+        .map_err(ActionRpcError::into_anyhow)
 }
 
 pub(crate) fn session() -> WorkSessionId {

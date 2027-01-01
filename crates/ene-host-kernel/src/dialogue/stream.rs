@@ -15,11 +15,11 @@ use ene_domain::{
 };
 use ene_plugin_abi::{
     hooks::ToolCallOutput,
-    host::LanguageDeltaSink,
     model::{
         FinishReason, Message, ToolCall, ToolChoice, ToolResult, ToolResultContent, UserContent,
         blob_reference,
     },
+    rpc::delta_channel,
 };
 use ene_protocol::control::TurnPhase;
 use ene_store::turns::TurnStepKind;
@@ -41,7 +41,8 @@ pub(super) struct TurnSink {
     pub(super) gesture_only: bool,
 }
 
-impl LanguageDeltaSink for TurnSink {
+impl TurnSink {
+    /// One piece of the answer, as the provider streamed it.
     fn on_text(&self, text: &str) {
         let chunk = {
             let mut state = self.state.lock();
@@ -50,9 +51,7 @@ impl LanguageDeltaSink for TurnSink {
         };
         self.publish(chunk);
     }
-}
 
-impl TurnSink {
     fn publish(&self, chunk: ParsedChunk) {
         // Something is about to be shown, so the turn is talking rather than
         // thinking: the phase frame goes first.
@@ -90,6 +89,37 @@ impl TurnSink {
     }
 }
 
+/// The task that publishes one round's streamed deltas as they arrive, aborted
+/// if it is dropped before it finishes.
+///
+/// A turn can be stopped or time out while the provider is still streaming, so
+/// the drain must not outlive the round it belongs to: dropping the guard
+/// aborts it, and [`DrainGuard::finish`] waits for the last delta instead.
+#[derive(Debug)]
+struct DrainGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl DrainGuard {
+    /// Starts publishing what `drain` reads into the turn's sink.
+    fn spawn(drain: impl std::future::Future<Output = ()> + Send + 'static) -> Self {
+        Self(Some(tokio::spawn(drain)))
+    }
+
+    /// Waits for the last buffered delta, so the round is flushed whole.
+    async fn finish(mut self) {
+        if let Some(task) = self.0.take() {
+            drop(task.await);
+        }
+    }
+}
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
 /// Streams the reply, running internal tools until the model answers in words.
 pub(super) async fn stream_reply(
     inner: &Arc<KernelInner>,
@@ -114,6 +144,15 @@ pub(super) async fn stream_reply(
         let final_round = round == MAX_TOOL_ROUNDS;
         round += 1;
         let cache_prefix_end = (messages.len() >= 2).then(|| messages.len() - 2);
+        // One channel per round: the deltas of the round reach the sink as the
+        // provider writes them, and the drain ends with them.
+        let (delta_tx, mut delta_rx) = delta_channel();
+        let drain_sink = Arc::clone(context.sink);
+        let drain = DrainGuard::spawn(async move {
+            while let Ok(Some(text)) = delta_rx.recv().await {
+                drain_sink.on_text(&text);
+            }
+        });
         let recalled = inner
             .router
             .language_with(
@@ -134,11 +173,15 @@ pub(super) async fn stream_reply(
                     priority: ModelPriority::Interactive,
                     local_only,
                     cache_prefix_end,
-                    sink: Some(Arc::clone(context.sink) as Arc<dyn LanguageDeltaSink>),
+                    delta_tx: Some(delta_tx),
                 },
                 cancel,
             )
             .await;
+        // Every delta the round produced is published before the answer is read
+        // or the turn ends, so nothing is left half-shown and no task is left
+        // behind.
+        drain.finish().await;
         let (model, response) = match recalled {
             Ok(answer) => answer,
             // An expired reasoning signature looks like this: the signatures go

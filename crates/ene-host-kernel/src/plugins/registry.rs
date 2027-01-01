@@ -24,7 +24,7 @@ use ene_plugin_abi::{
     actions::ActionError,
     descriptor::{ModelSlotDecl, PluginDescriptor},
     hooks::ToolCallOutput,
-    host::{HostPlugin, PluginToolCall},
+    host::{ActionRpcError, Extension, HostContextServerHandle, PluginHandle, PluginToolCall},
 };
 use ene_store::{CoreStore, SettingsStore, credentials::SecretStore, settings::PluginSettingsData};
 use parking_lot::RwLock;
@@ -41,13 +41,34 @@ pub struct PluginRegistry {
     store: CoreStore,
     settings: SettingsStore,
     secrets: SecretStore,
-    loaded: RwLock<BTreeMap<PluginId, LoadedPlugin>>,
+    /// Serializes the runtime lifecycle transitions — `register`, `configure`
+    /// and `shutdown_all` — so two of them never interleave their
+    /// `keep_context`/`drop_context`/start/stop steps and never leave the saved
+    /// switch disagreeing with the session that is actually running.
+    lifecycle: tokio::sync::Mutex<()>,
+    /// The instance each plugin loaded this run, shared with the disconnect
+    /// watcher of each one so a plugin that stops answering is marked `Tripped`
+    /// without waiting for the next call to it.
+    loaded: Arc<RwLock<BTreeMap<PluginId, LoadedPlugin>>>,
+    /// The serving task behind each running plugin's `HostContext`, revoked
+    /// before the plugin is stopped and when the registry goes away: a call it
+    /// starts afterwards fails at once, while one already inside a `#[no_cancel]`
+    /// method still finishes.
+    active_contexts: RwLock<BTreeMap<PluginId, HostContextServerHandle>>,
+    /// The watcher of each loaded plugin, waiting on `PluginHandle::closed`,
+    /// aborted before the registry stops the plugin so a clean shutdown is
+    /// never mistaken for a crash.
+    watchers: RwLock<BTreeMap<PluginId, tokio::task::JoinHandle<()>>>,
     /// Merged view of `SettingsStore` (human-facing settings) and
     /// `plugin_runtime_meta` (SQLite internal metadata), kept in memory so
     /// critical hooks still fail closed while a plugin is off or failed to load.
     persisted: RwLock<BTreeMap<PluginId, Arc<(StoredPluginState, u64)>>>,
     /// SQLite `plugin_runtime_meta` records with their own SQLite revisions.
     runtime_meta: RwLock<BTreeMap<PluginId, (PluginRuntimeMeta, u64)>>,
+    /// Reasons plugins failed to load this run (e.g. ABI mismatch, startup
+    /// crash, or descriptor id mismatch), surfaced in [`Self::views`] and
+    /// fail-closed diagnostics.
+    pub(super) load_failures: RwLock<BTreeMap<PluginId, String>>,
     /// The `static_prefix` each plugin last gave each companion, in memory only
     /// and what a failing `before_turn` hook is answered with, so one slow hook
     /// does not throw the provider's prefix cache away.
@@ -60,6 +81,7 @@ impl std::fmt::Debug for PluginRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PluginRegistry")
             .field("loaded", &self.loaded.read().len())
+            .field("active_contexts", &self.active_contexts.read().len())
             .field("persisted", &self.persisted.read().len())
             .finish_non_exhaustive()
     }
@@ -110,9 +132,13 @@ impl PluginRegistry {
             store,
             settings,
             secrets,
-            loaded: RwLock::new(BTreeMap::new()),
+            lifecycle: tokio::sync::Mutex::new(()),
+            loaded: Arc::new(RwLock::new(BTreeMap::new())),
+            active_contexts: RwLock::new(BTreeMap::new()),
+            watchers: RwLock::new(BTreeMap::new()),
             persisted: RwLock::new(persisted),
             runtime_meta: RwLock::new(saved_meta),
+            load_failures: RwLock::new(BTreeMap::new()),
             prefixes: RwLock::new(BTreeMap::new()),
             environment: RwLock::new(None),
         })
@@ -161,10 +187,13 @@ impl PluginRegistry {
     /// time the host meets them.
     pub async fn register(
         &self,
-        plugin: Arc<dyn HostPlugin>,
+        plugin: Arc<PluginHandle>,
         bundled: bool,
     ) -> KernelResult<PluginId> {
-        let descriptor = plugin.descriptor();
+        // One lifecycle transition at a time: a re-register never interleaves
+        // with a `configure` of the same plugin.
+        let _transition = self.lifecycle.lock().await;
+        let descriptor = plugin.descriptor().clone();
         let plugin_id = descriptor.id.clone();
         // The id is the name the plugin is stored, searched and filed under, and
         // the folder an erase reaches, so a malformed one is refused here rather
@@ -253,6 +282,10 @@ impl PluginRegistry {
             .write()
             .insert(plugin_id.clone(), Arc::new((state, settings_rev)));
         let descriptor_settings = descriptor.settings.clone();
+        self.load_failures.write().remove(&plugin_id);
+        // A plugin registered again replaces the instance this run held, so
+        // nothing of the old one keeps serving or watching.
+        self.stop_watching(&plugin_id);
         self.loaded.write().insert(
             plugin_id.clone(),
             LoadedPlugin {
@@ -261,6 +294,7 @@ impl PluginRegistry {
                 health: PluginHealth::Healthy,
             },
         );
+        self.watch_disconnect(&plugin);
         if enabled {
             let secrets = self.load_plugin_secrets(&plugin_id).await;
             let runtime_settings = merge_secrets(&descriptor_settings, &saved_settings, &secrets);
@@ -280,6 +314,10 @@ impl PluginRegistry {
         approved_tools: Vec<String>,
         expected_revision: Option<u64>,
     ) -> KernelResult<u64> {
+        // The whole transition — the saved state and the running session — is
+        // one step, so a concurrent `configure` cannot save a switch the
+        // running session then contradicts.
+        let _transition = self.lifecycle.lock().await;
         let (revision, runtime_settings) = self
             .save_config(
                 plugin_id,
@@ -300,6 +338,8 @@ impl PluginRegistry {
         if let Err(error) = loaded.plugin.shutdown().await {
             tracing::warn!(%error, plugin = %plugin_id, "the plugin did not stop cleanly");
         }
+        // The context the old instance held describes settings that are gone.
+        self.drop_context(plugin_id);
         if enabled {
             self.initialize(plugin_id, loaded.plugin.clone(), runtime_settings)
                 .await;
@@ -367,6 +407,13 @@ impl PluginRegistry {
         Ok((new_revision, runtime_settings))
     }
 
+    /// Records that a plugin could not be loaded this run (for example an ABI
+    /// mismatch or startup error) so settings screens show the exact reason
+    /// instead of silently dropping it.
+    pub fn record_load_failure(&self, plugin_id: PluginId, reason: impl Into<String>) {
+        self.load_failures.write().insert(plugin_id, reason.into());
+    }
+
     /// Records that a plugin is down, so its critical hooks fail closed.
     pub fn mark_tripped(&self, plugin_id: &PluginId, reason: impl Into<String>) {
         if let Some(loaded) = self.loaded.write().get_mut(plugin_id) {
@@ -378,13 +425,21 @@ impl PluginRegistry {
 
     /// Stops every plugin that loaded this run. A plugin that fails is logged
     /// and the next one still runs, so one broken plugin cannot hold the stop.
+    ///
+    /// The disconnect watchers go first: the plugin is about to stop on
+    /// purpose, which is no crash to report.
     pub async fn shutdown_all(&self) {
+        let _transition = self.lifecycle.lock().await;
+        for (_, watcher) in std::mem::take(&mut *self.watchers.write()) {
+            watcher.abort();
+        }
         let loaded = self.loaded.read().values().cloned().collect::<Vec<_>>();
         for plugin in loaded {
             if let Err(error) = plugin.plugin.shutdown().await {
                 tracing::warn!(%error, plugin = %plugin.descriptor.id, "the plugin did not stop cleanly");
             }
         }
+        self.active_contexts.write().clear();
     }
 
     /// Every plugin the host knows, with the instance this run loaded.
@@ -403,34 +458,61 @@ impl PluginRegistry {
 
     /// Every plugin the settings screen shows, in id order.
     pub fn views(&self) -> Vec<PluginView> {
-        self.slots()
+        let failures = self.load_failures.read().clone();
+        let mut by_id: BTreeMap<PluginId, PluginView> = self
+            .slots()
             .into_iter()
-            .map(|slot| PluginView {
-                descriptor: slot.loaded.as_ref().map_or_else(
-                    || {
-                        PluginDescriptor::new(
-                            slot.id.clone(),
-                            LocalizedText::Plain(String::new()),
-                            "",
-                            LocalizedText::Plain(String::new()),
-                        )
-                    },
-                    |plugin| plugin.descriptor.clone(),
-                ),
-                enabled: slot.saved.0.enabled,
-                settings: slot.saved.0.settings.clone(),
-                health: slot.loaded.as_ref().map_or_else(
-                    || PluginHealth::Tripped {
-                        reason: "not loaded this run".to_owned(),
-                    },
-                    |plugin| plugin.health.clone(),
-                ),
-                loaded: slot.loaded.is_some(),
-                approved_tools: slot.saved.0.approved_tools.clone(),
-                critical_hooks: slot.saved.0.critical_hooks.clone(),
-                revision: slot.saved.1,
+            .map(|slot| {
+                let id = slot.id.clone();
+                let view = PluginView {
+                    descriptor: slot.loaded.as_ref().map_or_else(
+                        || {
+                            PluginDescriptor::new(
+                                slot.id.clone(),
+                                LocalizedText::Plain(String::new()),
+                                "",
+                                LocalizedText::Plain(String::new()),
+                            )
+                        },
+                        |plugin| plugin.descriptor.clone(),
+                    ),
+                    enabled: slot.saved.0.enabled,
+                    settings: slot.saved.0.settings.clone(),
+                    health: slot.loaded.as_ref().map_or_else(
+                        || PluginHealth::Tripped {
+                            reason: failures
+                                .get(&slot.id)
+                                .cloned()
+                                .unwrap_or_else(|| "not loaded this run".to_owned()),
+                        },
+                        |plugin| plugin.health.clone(),
+                    ),
+                    loaded: slot.loaded.is_some(),
+                    approved_tools: slot.saved.0.approved_tools.clone(),
+                    critical_hooks: slot.saved.0.critical_hooks.clone(),
+                    revision: slot.saved.1,
+                };
+                (id, view)
             })
-            .collect()
+            .collect();
+        for (id, reason) in failures {
+            by_id.entry(id.clone()).or_insert_with(|| PluginView {
+                descriptor: PluginDescriptor::new(
+                    id,
+                    LocalizedText::Plain(String::new()),
+                    "",
+                    LocalizedText::Plain(String::new()),
+                ),
+                enabled: false,
+                settings: Map::new(),
+                health: PluginHealth::Tripped { reason },
+                loaded: false,
+                approved_tools: Vec::new(),
+                critical_hooks: Vec::new(),
+                revision: 0,
+            });
+        }
+        by_id.into_values().collect()
     }
 
     /// Every slot the enabled plugins declare.
@@ -444,11 +526,7 @@ impl PluginRegistry {
 
     /// The first running plugin (by id) offering `adapter`, for `modality` when
     /// one is named.
-    pub fn provider(
-        &self,
-        adapter: &str,
-        modality: Option<Modality>,
-    ) -> Option<Arc<dyn HostPlugin>> {
+    pub fn provider(&self, adapter: &str, modality: Option<Modality>) -> Option<Arc<PluginHandle>> {
         self.slots().iter().find_map(|slot| {
             let plugin = slot.running()?;
             let offers = plugin.descriptor.providers.iter().any(|provider| {
@@ -602,8 +680,11 @@ impl PluginRegistry {
             .ok_or_else(|| KernelError::unavailable(format!("{plugin_id} offers no actions")))?;
         // A page a person is waiting on may not hang on a plugin that never
         // answers: the wait is bounded and the timeout says so.
-        match tokio::time::timeout(ACTION_TIMEOUT, extension.invoke_action(action, params)).await {
-            Ok(answer) => answer.map_err(|error| action_failure(plugin_id, action, &error)),
+        let invoked = extension.invoke_action(action.to_owned(), params);
+        match tokio::time::timeout(ACTION_TIMEOUT, invoked).await {
+            Ok(answer) => answer.map_err(|error| {
+                action_failure(plugin_id, action, &ActionRpcError::into_anyhow(error))
+            }),
             Err(_) => Err(KernelError::timeout(format!(
                 "{plugin_id} did not answer `{action}` within {} seconds",
                 ACTION_TIMEOUT.as_secs()
@@ -663,17 +744,23 @@ impl PluginRegistry {
         Ok(())
     }
 
+    /// Hands a plugin its host callback surface, and keeps the serving task
+    /// behind it for exactly as long as the plugin runs.
     async fn initialize(
         &self,
         plugin_id: &PluginId,
-        plugin: Arc<dyn HostPlugin>,
+        plugin: Arc<PluginHandle>,
         settings: Map<String, Value>,
     ) {
         let environment = self.environment.read().clone();
         let Some(environment) = environment else {
             return;
         };
-        let context = Arc::new(KernelHostContext::new(environment, plugin_id.clone()));
+        let (context, server) =
+            KernelHostContext::new(environment, plugin_id.clone()).into_host_context();
+        // Kept before the call, so the callbacks of `initialize` itself reach a
+        // serving host, and dropped again when it never ran.
+        self.keep_context(plugin_id, server);
         match plugin.initialize(context, settings).await {
             Ok(()) => {
                 // A plugin that starts is no longer down, so its critical hooks
@@ -681,12 +768,74 @@ impl PluginRegistry {
                 if let Some(loaded) = self.loaded.write().get_mut(plugin_id) {
                     loaded.health = PluginHealth::Healthy;
                 }
+                // The watcher that reported the last crash has finished, so a
+                // recovered plugin is watched again: a second crash after the
+                // recovery is still noticed without waiting for the next call.
+                self.watch_disconnect(&plugin);
             }
             Err(error) => {
                 tracing::warn!(%error, plugin = %plugin_id, "the plugin did not start");
+                // The plugin never took its context, so nothing is left serving
+                // a host it does not hold.
+                self.drop_context(plugin_id);
                 self.mark_tripped(plugin_id, error.to_string());
             }
         }
+    }
+
+    /// Keeps the serving task of one plugin's context, ending the one it
+    /// replaces.
+    fn keep_context(&self, plugin_id: &PluginId, server: HostContextServerHandle) {
+        if let Some(previous) = self
+            .active_contexts
+            .write()
+            .insert(plugin_id.clone(), server)
+        {
+            drop(previous);
+        }
+    }
+
+    /// Ends the serving task of one plugin's context, if it still has one.
+    fn drop_context(&self, plugin_id: &PluginId) {
+        drop(self.active_contexts.write().remove(plugin_id));
+    }
+
+    /// Watches one plugin for a crash: the moment it stops answering, its
+    /// `critical` hooks fail closed instead of the host finding out on the next
+    /// call to it.
+    fn watch_disconnect(&self, plugin: &Arc<PluginHandle>) {
+        let plugin_id = plugin.descriptor().id.clone();
+        let closed = plugin.closed();
+        let loaded = Arc::clone(&self.loaded);
+        let watched = Arc::clone(plugin);
+        let watched_id = plugin_id.clone();
+        let watcher = tokio::spawn(async move {
+            closed.await;
+            let mut loaded = loaded.write();
+            let Some(entry) = loaded.get_mut(&watched_id) else {
+                return;
+            };
+            // A plugin registered again is a new instance, and its own watcher
+            // reports on it.
+            if !Arc::ptr_eq(&entry.plugin, &watched) || entry.health != PluginHealth::Healthy {
+                return;
+            }
+            tracing::warn!(plugin = %watched_id, "the plugin stopped answering");
+            entry.health = PluginHealth::Tripped {
+                reason: "plugin disconnected".to_owned(),
+            };
+        });
+        if let Some(previous) = self.watchers.write().insert(plugin_id, watcher) {
+            previous.abort();
+        }
+    }
+
+    /// Stops watching one plugin, as re-registering it does.
+    fn stop_watching(&self, plugin_id: &PluginId) {
+        if let Some(watcher) = self.watchers.write().remove(plugin_id) {
+            watcher.abort();
+        }
+        self.drop_context(plugin_id);
     }
 
     async fn save_settings(
@@ -724,6 +873,18 @@ impl PluginRegistry {
             )
             .await?;
         Ok(revision)
+    }
+}
+
+impl Drop for PluginRegistry {
+    fn drop(&mut self) {
+        // Nothing outlives the registry: a watcher waiting on a plugin it no
+        // longer serves, or a serving task it no longer needs, would keep the
+        // process awake for nothing.
+        for (_, watcher) in std::mem::take(self.watchers.get_mut()) {
+            watcher.abort();
+        }
+        self.active_contexts.get_mut().clear();
     }
 }
 

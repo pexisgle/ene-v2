@@ -2,8 +2,6 @@
 //! `Growth`: paging, editing and deleting, each with its optimistic revision
 //! check.
 
-use std::sync::Arc;
-
 use ene_domain::id::CompanionId;
 use ene_domain::types::EmbeddingPurpose;
 use ene_plugin_abi::actions::{
@@ -12,7 +10,7 @@ use ene_plugin_abi::actions::{
 };
 use ene_plugin_abi::host::{HostContext, IndexDocument, IndexHit};
 
-use crate::plugin::MemoryPlugin;
+use crate::plugin::MemorySession;
 use crate::storage::{self, GrowthRecord, MemoryMetadata, Premise, PremiseRecord};
 
 use super::{changed_elsewhere, check_revision, internal, within};
@@ -24,7 +22,7 @@ const MAX_PAGE: u32 = 200;
 
 /// Pages, searches and filters memories, premise memos and `Growth`.
 pub(super) async fn memory_list(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     request: MemoryListRequest,
 ) -> std::result::Result<MemoryListResponse, ActionError> {
     let limit = request.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE) as usize;
@@ -164,7 +162,7 @@ fn growth_item(
 
 /// The companions one key prefix holds, or just the one named.
 async fn companions_with(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     prefix: &str,
     companion: Option<&CompanionId>,
 ) -> std::result::Result<Vec<CompanionId>, ActionError> {
@@ -204,8 +202,8 @@ fn page(items: Vec<MemoryItem>, limit: usize, cursor: Option<&str>) -> MemoryLis
 
 /// Edits one memory, premise memo or `Growth` tendency.
 pub(super) async fn memory_update(
-    plugin: &MemoryPlugin,
-    context: &Arc<dyn HostContext>,
+    session: &MemorySession,
+    context: &HostContext,
     request: MemoryUpdateRequest,
 ) -> std::result::Result<MemoryItem, ActionError> {
     if let Some(importance) = request.importance
@@ -220,7 +218,7 @@ pub(super) async fn memory_update(
         ));
     }
     if let Some(premise) = Premise::of(&request.id) {
-        return update_premise(plugin, context, &request, premise).await;
+        return update_premise(session, context, &request, premise).await;
     }
     if let Some(rest) = request.id.strip_prefix(storage::GROWTH_PREFIX) {
         return update_growth_item(context, &request, rest).await;
@@ -230,8 +228,8 @@ pub(super) async fn memory_update(
 
 /// Edits one premise memo, leaving the cached head alone.
 pub(super) async fn update_premise(
-    plugin: &MemoryPlugin,
-    context: &Arc<dyn HostContext>,
+    session: &MemorySession,
+    context: &HostContext,
     request: &MemoryUpdateRequest,
     premise: Premise,
 ) -> std::result::Result<MemoryItem, ActionError> {
@@ -266,13 +264,13 @@ pub(super) async fn update_premise(
     };
     // The cached head is left exactly as it was: the corrected memo rides in the
     // tail until the next compaction rebuilds the head from this record.
-    plugin.carry_premise(&premise, &text);
+    session.carry_premise(&premise, &text);
     Ok(premise_item(&premise, &record))
 }
 
 /// Edits one `Growth` tendency, named `{companion}/{item}`.
 async fn update_growth_item(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     request: &MemoryUpdateRequest,
     rest: &str,
 ) -> std::result::Result<MemoryItem, ActionError> {
@@ -327,7 +325,7 @@ async fn update_growth_item(
 /// Edits one episodic memory, keeping its source messages and, while its text is
 /// unchanged, its embedding.
 async fn update_episodic_item(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     request: &MemoryUpdateRequest,
 ) -> std::result::Result<MemoryItem, ActionError> {
     let Some(mut document) = context.index_get(&request.id).await.map_err(internal)? else {
@@ -377,8 +375,8 @@ async fn update_episodic_item(
 
 /// Deletes one memory, premise memo or `Growth` tendency, idempotently.
 pub(super) async fn memory_delete(
-    plugin: &MemoryPlugin,
-    context: &Arc<dyn HostContext>,
+    session: &MemorySession,
+    context: &HostContext,
     request: MemoryDeleteRequest,
 ) -> std::result::Result<(), ActionError> {
     if let Some(premise) = Premise::of(&request.id) {
@@ -388,7 +386,7 @@ pub(super) async fn memory_delete(
             .map_err(internal)?;
         // The head may not change before the next compaction, so the tail says
         // the memo is gone until then.
-        plugin.carry_premise(&premise, "");
+        session.carry_premise(&premise, "");
         return Ok(());
     }
     if let Some(rest) = request.id.strip_prefix(storage::GROWTH_PREFIX) {
@@ -399,7 +397,7 @@ pub(super) async fn memory_delete(
 
 /// Removes one `Growth` tendency, named `{companion}/{item}`.
 async fn remove_growth_item(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     id: &str,
     rest: &str,
 ) -> std::result::Result<(), ActionError> {

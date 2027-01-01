@@ -24,7 +24,6 @@ pub(crate) use storage::delete_for_companion;
 pub use storage::save_schedule;
 
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -137,7 +136,7 @@ pub(crate) fn next_occurrence(
 }
 
 /// The host's IANA timezone.
-pub(crate) async fn host_timezone(context: &Arc<dyn HostContext>) -> anyhow::Result<TimeZone> {
+pub(crate) async fn host_timezone(context: &HostContext) -> anyhow::Result<TimeZone> {
     let name = context.host_timezone().await?;
     TimeZone::get(&name)
         .map_err(|error| anyhow!("the host timezone {name} is not a known IANA zone: {error}"))

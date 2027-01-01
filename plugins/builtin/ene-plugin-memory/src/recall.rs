@@ -16,7 +16,6 @@
 //! memos of the scopes the session acts on and the summaries of the skills that
 //! belong to it, never the companion's `Growth`, premise, `Mind` or memories.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -28,7 +27,7 @@ use ene_plugin_abi::host::{HostContext, IndexHit};
 use ene_plugin_abi::model::{EmbeddingRequest, EmbeddingResponse};
 
 use crate::EMBEDDING_SLOT;
-use crate::plugin::MemoryPlugin;
+use crate::plugin::MemorySession;
 use crate::storage::{self, GrowthRecord};
 
 /// How long the query embedding may take before recall falls back to the text
@@ -41,29 +40,29 @@ const CANDIDATE_SLACK: usize = 4;
 
 /// Builds one turn's contribution: the cached head and the per-turn tail.
 pub(crate) async fn before_turn(
-    plugin: &MemoryPlugin,
+    session: &MemorySession,
     input: BeforeTurnInput,
 ) -> Result<PromptContribution> {
     if input.is_work_session {
-        return hands(plugin, &input).await;
+        return hands(session, &input).await;
     }
-    head(plugin, &input).await
+    head(session, &input).await
 }
 
 /// The dialogue head: `Growth` and the premise memos in front, this turn's
 /// context behind.
-async fn head(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptContribution> {
-    let context = plugin.context()?;
+async fn head(session: &MemorySession, input: &BeforeTurnInput) -> Result<PromptContribution> {
+    let context = session.host();
     let companion = input.companion_id.clone();
-    let static_prefix = cached_prefix(plugin, &context, &companion).await?;
+    let static_prefix = cached_prefix(session, context, &companion).await?;
     let mut tail = String::new();
-    let pending = plugin.companion_state(&companion).pending_lines();
+    let pending = session.companion_state(&companion).pending_lines();
     if !pending.is_empty() {
         tail.push_str("## 前提メモの訂正（いまから反映）\n");
         tail.push_str(&pending.join(""));
     }
     tail.push_str(&render_mind(
-        &storage::mind_view(&context, &companion).await?,
+        &storage::mind_view(context, &companion).await?,
     ));
     // A turn woken by a schedule, an observation or a work run has no person's
     // words to go by, so what woke it is the handiest cue.
@@ -73,7 +72,7 @@ async fn head(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptCo
         .find(|text| !text.trim().is_empty());
     if let Some(cue) = cue {
         let recalled =
-            recall_memories(&context, &companion, cue, plugin.settings().recall_limit).await;
+            recall_memories(context, &companion, cue, session.settings().recall_limit).await;
         if !recalled.is_empty() {
             tail.push_str("## 思い出したこと\n");
             for memory in &recalled {
@@ -83,7 +82,7 @@ async fn head(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptCo
             }
             // The ids accumulate across turns: a compaction settles everything a
             // range was shown, not only what its last turn happened to recall.
-            plugin.update_companion(&companion, |state| {
+            session.update_companion(&companion, |state| {
                 state.add_injected(recalled.into_iter().map(|memory| memory.id));
             });
         }
@@ -96,10 +95,10 @@ async fn head(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptCo
 
 /// The hands: the environment memos of this session's scopes and the skill
 /// summaries, and nothing of the companion's own mind.
-async fn hands(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptContribution> {
-    let context = plugin.context()?;
+async fn hands(session: &MemorySession, input: &BeforeTurnInput) -> Result<PromptContribution> {
+    let context = session.host();
     let mut tail = String::new();
-    for (scope, memo) in storage::context_memories(&context, &input.context_scopes).await? {
+    for (scope, memo) in storage::context_memories(context, &input.context_scopes).await? {
         tail.push_str(&format!("## 作業先の環境メモ（{scope}）\n"));
         tail.push_str(memo.trim_end());
         tail.push('\n');
@@ -120,23 +119,20 @@ async fn hands(plugin: &MemoryPlugin, input: &BeforeTurnInput) -> Result<PromptC
 /// The cached head, read from the store only the first time after a compaction,
 /// an erase or a restart.
 async fn cached_prefix(
-    plugin: &MemoryPlugin,
-    context: &Arc<dyn HostContext>,
+    session: &MemorySession,
+    context: &HostContext,
     companion: &CompanionId,
 ) -> Result<Option<String>> {
-    if let Some(cached) = plugin.companion_state(companion).prefix() {
+    if let Some(cached) = session.companion_state(companion).prefix() {
         return Ok(cached);
     }
     let head = read_head(context, companion).await?;
-    plugin.update_companion(companion, |state| state.store_prefix(head.clone()));
+    session.update_companion(companion, |state| state.store_prefix(head.clone()));
     Ok(head)
 }
 
 /// Reads `Growth` and the two premise memos as the head the prompt shows.
-async fn read_head(
-    context: &Arc<dyn HostContext>,
-    companion: &CompanionId,
-) -> Result<Option<String>> {
+async fn read_head(context: &HostContext, companion: &CompanionId) -> Result<Option<String>> {
     let growth = storage::load_growth(context, companion).await?;
     let shared = storage::Premise::Shared.load(context).await?;
     let own = storage::Premise::Companion(companion.clone())
@@ -155,14 +151,14 @@ async fn read_head(
 /// Rebuilds the cached head after a compaction and drops the carried premise
 /// edits, which the rebuilt head now holds.
 pub(crate) async fn refresh_after_compaction(
-    plugin: &MemoryPlugin,
-    context: &Arc<dyn HostContext>,
+    session: &MemorySession,
+    context: &HostContext,
     companion: &CompanionId,
 ) -> Result<()> {
     // Held so an erase cannot land between the read and the cache.
-    let _erasures = plugin.erasures.lock().await;
+    let _erasures = session.erasures.lock().await;
     let head = read_head(context, companion).await?;
-    plugin.update_companion(companion, |state| {
+    session.update_companion(companion, |state| {
         state.store_prefix(head);
         state.clear_pending();
     });
@@ -206,7 +202,7 @@ pub(crate) fn render_mind(state: &MindState) -> String {
 
 /// The memories this turn's words bring back, most human-weighted first.
 async fn recall_memories(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     cue: &str,
     limit: usize,
@@ -261,7 +257,7 @@ fn decay(importance: f64, age_hours: f64) -> f64 {
 
 /// The query embedding, or `None` when the model answers nothing within
 /// [`EMBEDDING_TIMEOUT`]: recall then falls back to the full-text side.
-async fn query_embedding(context: &Arc<dyn HostContext>, text: &str) -> Option<(Vec<f32>, String)> {
+async fn query_embedding(context: &HostContext, text: &str) -> Option<(Vec<f32>, String)> {
     tokio::time::timeout(
         EMBEDDING_TIMEOUT,
         embed(context, text, EmbeddingPurpose::Query),
@@ -274,7 +270,7 @@ async fn query_embedding(context: &Arc<dyn HostContext>, text: &str) -> Option<(
 /// One text's embedding through the declared slot, or `None` when no embedding
 /// model answers: every caller falls back to the full-text side, never failing.
 pub(crate) async fn embed(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     text: &str,
     purpose: EmbeddingPurpose,
 ) -> Option<(Vec<f32>, String)> {

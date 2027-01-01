@@ -6,6 +6,7 @@
 //! converts the flags into the typed [`CliOverrides`] the config loader
 //! merges, so omitted flags never shadow `config.json` or `ENE_*`.
 
+use anyhow::Context as _;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ene_domain::id::ClientId;
 use ene_domain::types::ClientRole;
@@ -15,7 +16,7 @@ use ene_host::paths::HostDirs;
 use ene_store::CoreStore;
 use ene_store::settings::CredentialsMode;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The host binary's arguments.
 #[derive(Clone, Debug, Parser)]
@@ -104,9 +105,35 @@ pub(crate) enum Command {
     /// Conversation history.
     #[command(subcommand)]
     History(HistoryAction),
+    /// Print the OpenAPI 3.1 document of the `/v1/*` surface.
+    Openapi {
+        /// Write it here instead of standard output; parent folders are made.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Print the AsyncAPI 3.0 document of the Control WS.
+    Asyncapi {
+        /// Write it here instead of standard output; parent folders are made.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
 }
 
 impl Command {
+    /// Prints or writes the document this command names.
+    ///
+    /// `None` when this is not one of the two document commands, so the caller
+    /// goes on to open the state folder; the documents are a property of the
+    /// build, so they are answered with no state folder, database or host.
+    pub(crate) fn write_document(&self) -> Option<anyhow::Result<()>> {
+        let (document, output) = match self {
+            Self::Openapi { output } => (ene_host::server::openapi::openapi_json(), output),
+            Self::Asyncapi { output } => (ene_host::server::openapi::asyncapi_json(), output),
+            Self::Clients(_) | Self::History(_) => return None,
+        };
+        Some(document.and_then(|document| write_document(&document, output.as_deref())))
+    }
+
     /// Runs one headless management command.
     pub(crate) async fn run(&self, dirs: &HostDirs) -> anyhow::Result<()> {
         std::fs::create_dir_all(&dirs.state)?;
@@ -115,8 +142,26 @@ impl Command {
         match self {
             Self::Clients(action) => action.run(&auth).await,
             Self::History(action) => action.run(&store).await,
+            // Neither reaches a store: [`Self::write_document`] answered them.
+            Self::Openapi { .. } | Self::Asyncapi { .. } => Ok(()),
         }
     }
+}
+
+/// Writes one document to `output`, making its parent folders, or prints it.
+fn write_document(document: &str, output: Option<&Path>) -> anyhow::Result<()> {
+    let Some(path) = output else {
+        print!("{document}");
+        return Ok(());
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    std::fs::write(path, document).with_context(|| format!("writing {}", path.display()))
 }
 
 /// A device role as the CLI names it (CLI `ValueEnum` matching `ClientRole`).

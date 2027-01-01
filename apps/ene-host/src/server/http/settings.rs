@@ -16,6 +16,18 @@ use std::sync::Arc;
 
 /// `GET /v1/settings/host`: the host-wide settings, with the revision a save
 /// must base on.
+#[utoipa::path(
+    get,
+    path = "/v1/settings/host",
+    tag = "settings",
+    operation_id = "host_settings",
+    security(("bearer_auth" = [])),
+    responses((
+        status = 200,
+        description = "The host-wide settings and the revision a save must base on",
+        body = HostSettingsView
+    ))
+)]
 pub async fn get_host_settings(
     State(state): State<Arc<HostState>>,
 ) -> ApiResult<Json<HostSettingsView>> {
@@ -27,6 +39,15 @@ pub async fn get_host_settings(
 /// An unknown IANA timezone is `400 invalid_input` naming `timezone`, and a
 /// stale `revision` is `409 changed_elsewhere`; the kernel decides both and the
 /// types carry them here unchanged.
+#[utoipa::path(
+    put,
+    path = "/v1/settings/host",
+    tag = "settings",
+    operation_id = "put_host_settings",
+    security(("bearer_auth" = [])),
+    request_body = PutHostSettingsRequest,
+    responses((status = 204, description = "The settings took the new value"))
+)]
 pub async fn put_host_settings(
     State(state): State<Arc<HostState>>,
     Json(request): Json<PutHostSettingsRequest>,
@@ -42,6 +63,19 @@ pub async fn put_host_settings(
 /// This route touches the person's file system, so it is the one call a paired
 /// device may not make: a `presence` token on a phone is enough to talk to the
 /// companion, not to read this machine's disk.
+#[utoipa::path(
+    post,
+    path = "/v1/backup",
+    tag = "settings",
+    operation_id = "backup",
+    security(("bearer_auth" = [])),
+    request_body = BackupRequest,
+    responses((
+        status = 200,
+        description = "Where the snapshot was written and how many bytes it holds",
+        body = BackupResponse
+    ))
+)]
 pub async fn backup(
     State(state): State<Arc<HostState>>,
     Extension(principal): Extension<AuthPrincipal>,

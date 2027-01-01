@@ -1,5 +1,7 @@
-//! The plugin itself: the `HostPlugin` and `Extension` impls, the descriptor the
-//! host registers, and the one screening path every stimulus walks.
+//! The plugin itself: `PerceptionPlugin`, the factory that starts one
+//! `PerceptionSession` per set of settings, the [`HostPlugin`] and [`Extension`]
+//! implementations, the descriptor the host registers, and the one screening
+//! path every stimulus walks.
 
 use std::sync::Arc;
 
@@ -8,10 +10,10 @@ use ene_domain::safety::{Stimulus, StimulusKind, StimulusPatch};
 use ene_domain::types::{LocalizedText, Modality};
 use ene_plugin_abi::descriptor::{HookEvent, HookSubscription, ModelSlotDecl, PluginDescriptor};
 use ene_plugin_abi::hooks::{OnCompanionDeletedInput, OnStimulusInput, OnStimulusOutput};
-use ene_plugin_abi::host::{BoxFuture, Extension, HostContext, HostPlugin, HostSlot};
+use ene_plugin_abi::host::{Extension, HostContext, HostPlugin, RpcError, SessionExports};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use serde_json::{Map, Value};
 
 use crate::config::{Config, Settings, finish, settings_fields};
@@ -35,10 +37,10 @@ const KINDS: [StimulusKind; 5] = [
 
 /// The built-in perception plugin: privacy masking, frequency control and
 /// lightweight triage for proactive stimuli.
+///
+/// The factory holds only the clock, so a test holds the watch at one instant
+/// and moves it on; everything else lives in the session it starts.
 pub struct PerceptionPlugin {
-    config: RwLock<Arc<Config>>,
-    budgets: Mutex<Budgets>,
-    context: HostSlot,
     /// The clock the frequency rules read.
     clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
@@ -46,9 +48,6 @@ pub struct PerceptionPlugin {
 impl Default for PerceptionPlugin {
     fn default() -> Self {
         Self {
-            config: RwLock::new(Arc::new(Config::default())),
-            budgets: Mutex::new(Budgets::default()),
-            context: HostSlot::new(),
             clock: Arc::new(Timestamp::now),
         }
     }
@@ -71,7 +70,63 @@ impl PerceptionPlugin {
     pub fn with_clock(clock: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
         Self {
             clock: Arc::new(clock),
-            ..Self::default()
+        }
+    }
+
+    /// Starts one session directly, the same way [`HostPlugin::start`] does, so
+    /// a test drives the session itself instead of the wire.
+    pub async fn start_session(
+        &self,
+        host: HostContext,
+        settings: Map<String, Value>,
+    ) -> PerceptionSession {
+        PerceptionSession::start(host, settings, Arc::clone(&self.clock)).await
+    }
+}
+
+impl HostPlugin for PerceptionPlugin {
+    fn descriptor(&self) -> PluginDescriptor {
+        descriptor()
+    }
+
+    fn start(
+        &self,
+        context: HostContext,
+        settings: Map<String, Value>,
+    ) -> impl std::future::Future<Output = Result<SessionExports, RpcError>> + Send {
+        let clock = Arc::clone(&self.clock);
+        async move {
+            let session = PerceptionSession::start(context, settings, clock).await;
+            Ok(SessionExports::new().extension(Arc::new(session)))
+        }
+    }
+}
+
+/// One started session: the host surface it reaches, the settings and mask it
+/// was started with, the frequency budgets it loaded, and the clock it reads.
+pub struct PerceptionSession {
+    host: HostContext,
+    config: Config,
+    budgets: Mutex<Budgets>,
+    clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+}
+
+impl PerceptionSession {
+    /// Starts a session: decodes the settings, compiles the mask they name and
+    /// loads the budgets an earlier run saved.
+    async fn start(
+        host: HostContext,
+        settings: Map<String, Value>,
+        clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    ) -> Self {
+        let settings = Settings::decode(&settings);
+        let mask = Mask::new(&settings.masked_patterns, &settings.blocked_apps);
+        let budgets = Budgets::restored(budget::load_all(&host).await);
+        Self {
+            host,
+            config: Config { settings, mask },
+            budgets: Mutex::new(budgets),
+            clock,
         }
     }
 
@@ -81,13 +136,11 @@ impl PerceptionPlugin {
 
     /// The host's IANA timezone, falling back to UTC when it is unknown.
     async fn host_timezone(&self) -> TimeZone {
-        let name = match self.context.get() {
-            Ok(context) => context
-                .host_timezone()
-                .await
-                .unwrap_or_else(|_| "UTC".to_owned()),
-            Err(_) => "UTC".to_owned(),
-        };
+        let name = self
+            .host
+            .host_timezone()
+            .await
+            .unwrap_or_else(|_| "UTC".to_owned());
         match TimeZone::get(&name) {
             Ok(zone) => zone,
             Err(error) => {
@@ -113,7 +166,7 @@ impl PerceptionPlugin {
             _ if !KINDS.contains(&kind) => return OnStimulusOutput::Continue,
             _ => {}
         }
-        let config = self.config.read().clone();
+        let config = &self.config;
         let original = stimulus.text.as_deref().unwrap_or_default();
         let app = stimulus.metadata.get("app").and_then(Value::as_str);
         if config.mask.is_blocked(app, original) {
@@ -149,12 +202,10 @@ impl PerceptionPlugin {
             if self.budgets.lock().repeat(companion, text_hash(text), &now) {
                 return OnStimulusOutput::Drop;
             }
-            if let Ok(context) = self.context.get() {
-                match triage::ask(&context, stimulus, text).await {
-                    Verdict::Drop => return OnStimulusOutput::Drop,
-                    Verdict::Summarize(gist) => summary = Some(gist),
-                    Verdict::Pass => {}
-                }
+            match triage::ask(&self.host, stimulus, text).await {
+                Verdict::Drop => return OnStimulusOutput::Drop,
+                Verdict::Summarize(gist) => summary = Some(gist),
+                Verdict::Pass => {}
             }
         }
         if stimulus.local_only {
@@ -186,68 +237,33 @@ impl PerceptionPlugin {
     /// swallowed: it must never block or fail the hook.
     async fn persist(&self, companion: Option<&CompanionId>) {
         let record = self.budgets.lock().record(companion).cloned();
-        let (Some(record), Ok(context)) = (record, self.context.get()) else {
+        let Some(record) = record else {
             return;
         };
-        if let Err(error) = budget::save(&context, companion, &record).await {
+        if let Err(error) = budget::save(&self.host, companion, &record).await {
             tracing::warn!(%error, "ene.perception could not save a pass budget");
         }
     }
 }
 
-impl HostPlugin for PerceptionPlugin {
-    fn descriptor(&self) -> PluginDescriptor {
-        descriptor()
-    }
-
-    fn extension(&self) -> Option<&dyn Extension> {
-        Some(self)
-    }
-
-    fn initialize(
-        &self,
-        context: Arc<dyn HostContext>,
-        settings: Map<String, Value>,
-    ) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move {
-            let settings = Settings::decode(&settings);
-            let mask = Mask::new(&settings.masked_patterns, &settings.blocked_apps);
-            *self.config.write() = Arc::new(Config { settings, mask });
-            *self.budgets.lock() = Budgets::restored(budget::load_all(&context).await);
-            self.context.set(context);
-            Ok(())
-        })
-    }
-
-    fn shutdown(&self) -> BoxFuture<'_, anyhow::Result<()>> {
-        self.context.clear();
-        Box::pin(async { Ok(()) })
+impl std::fmt::Debug for PerceptionSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PerceptionSession")
     }
 }
 
-impl Extension for PerceptionPlugin {
-    fn on_stimulus(
-        &self,
-        input: OnStimulusInput,
-    ) -> BoxFuture<'_, anyhow::Result<OnStimulusOutput>> {
-        Box::pin(async move { Ok(self.screen(&input.stimulus).await) })
+impl Extension for PerceptionSession {
+    async fn on_stimulus(&self, input: OnStimulusInput) -> Result<OnStimulusOutput, RpcError> {
+        Ok(self.screen(&input.stimulus).await)
     }
 
-    fn on_companion_deleted(
-        &self,
-        input: OnCompanionDeletedInput,
-    ) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move {
-            let companion = input.companion_id;
-            self.budgets.lock().forget(&companion);
-            let Ok(context) = self.context.get() else {
-                return Ok(());
-            };
-            if let Err(error) = budget::delete(&context, &companion).await {
-                tracing::warn!(%error, "ene.perception could not delete a saved budget");
-            }
-            Ok(())
-        })
+    async fn on_companion_deleted(&self, input: OnCompanionDeletedInput) -> Result<(), RpcError> {
+        let companion = input.companion_id;
+        self.budgets.lock().forget(&companion);
+        if let Err(error) = budget::delete(&self.host, &companion).await {
+            tracing::warn!(%error, "ene.perception could not delete a saved budget");
+        }
+        Ok(())
     }
 }
 
@@ -271,20 +287,9 @@ fn descriptor() -> PluginDescriptor {
         companion_overridable: false,
     }];
     descriptor.hooks = vec![
-        hook(HookEvent::OnStimulus, KINDS.to_vec()),
-        hook(HookEvent::OnCompanionDeleted, Vec::new()),
+        HookSubscription::advisory(HookEvent::OnStimulus, 10_000).with_kinds(KINDS.to_vec()),
+        HookSubscription::advisory(HookEvent::OnCompanionDeleted, 10_000),
     ];
     descriptor.settings = settings_fields();
     descriptor
-}
-
-/// One hook subscription: advisory, at this plugin's own priority.
-fn hook(event: HookEvent, kinds: Vec<StimulusKind>) -> HookSubscription {
-    HookSubscription {
-        event,
-        kinds,
-        critical: false,
-        priority: 100,
-        timeout_ms: 10_000,
-    }
 }

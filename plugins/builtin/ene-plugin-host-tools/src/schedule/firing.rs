@@ -3,7 +3,6 @@
 //! on — a cron to its next occurrence, a spent one-shot away.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use ene_domain::safety::{Stimulus, StimulusKind};
@@ -74,7 +73,7 @@ fn delivered_occurrence(
 /// Emits the `schedule.due` stimulus of one firing. Its id names the occurrence,
 /// so the host drops the second copy of a retried firing.
 async fn emit(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     schedule: &StoredSchedule,
     occurrence: Timestamp,
 ) -> anyhow::Result<()> {
@@ -116,7 +115,7 @@ async fn emit(
 /// emitted. Anything that fails leaves the record alone, so the ticker retries
 /// it at its next re-check instead of spinning.
 async fn fire_one(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     key: &str,
     now: Timestamp,
     timezone: &TimeZone,
@@ -157,7 +156,7 @@ async fn fire_one(
 
 /// Fires every schedule due by `now`, one at a time: a schedule that fails never
 /// stops the others. Returns how many stimuli were emitted.
-pub async fn check_due_at(context: &Arc<dyn HostContext>, now: Timestamp) -> anyhow::Result<usize> {
+pub async fn check_due_at(context: &HostContext, now: Timestamp) -> anyhow::Result<usize> {
     let timezone = host_timezone(context).await?;
     let mut fired = 0;
     for key in context.storage_list(Some(STORAGE_PREFIX)).await? {
@@ -173,7 +172,7 @@ pub async fn check_due_at(context: &Arc<dyn HostContext>, now: Timestamp) -> any
 /// that is overdue could not be delivered just now, so it waits [`RETRY`] and
 /// holds up no other schedule.
 pub async fn next_wake_in(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     now: Timestamp,
 ) -> anyhow::Result<Option<Duration>> {
     let mut earliest: Option<Duration> = None;

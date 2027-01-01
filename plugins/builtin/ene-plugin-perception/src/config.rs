@@ -1,4 +1,4 @@
-//! The plugin's settings: the saved values one `initialize` decodes, the
+//! The plugin's settings: the saved values one session start decodes, the
 //! descriptor fields that declare them, and the snapshot every stimulus reads.
 
 use std::time::Duration;
@@ -14,8 +14,8 @@ use serde_json::{Map, Value};
 use crate::pipeline::mask::Mask;
 use crate::pipeline::throttle::{Frequency, Limits};
 
-/// What one `initialize` resolved: the settings and the mask they compile to, so
-/// every stimulus reads one snapshot.
+/// What one session start resolved: the settings and the mask they compile to,
+/// so every stimulus reads one snapshot.
 #[derive(Default)]
 pub(crate) struct Config {
     pub(crate) settings: Settings,

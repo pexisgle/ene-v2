@@ -20,9 +20,10 @@
 use crate::types::BodyCatalog;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use utoipa::ToSchema;
 
 /// The four kinds of inline body expression, written `[[<kind>:<name>]]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExpressionKind {
     Expr,
@@ -44,7 +45,7 @@ impl ExpressionKind {
 }
 
 /// One body expression embedded in a reply.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct Expression {
     pub kind: ExpressionKind,
     pub name: String,

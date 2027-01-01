@@ -2,8 +2,6 @@
 //! tool's list, create and delete, the proactive self-schedule guardrails, and
 //! the typed action requests the settings screen sends.
 
-use std::sync::Arc;
-
 use anyhow::anyhow;
 use ene_domain::id::CompanionId;
 use ene_plugin_abi::actions::{
@@ -82,7 +80,7 @@ fn tool_written(result: anyhow::Result<StoredSchedule>) -> anyhow::Result<ToolCa
 /// refused, because this tool manages one companion's own schedules and nothing
 /// host-wide.
 pub async fn handle_tool_call(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     call: &PluginToolCall,
     gate: &Mutex<()>,
 ) -> anyhow::Result<ToolCallOutput> {
@@ -139,7 +137,7 @@ fn refusal(
 /// active, with `gate` held across the count check and the save so two
 /// concurrent creates cannot both find room for a third.
 async fn tool_create(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     args: ScheduleToolArgs,
     asked_by_person: bool,
@@ -185,7 +183,7 @@ async fn tool_create(
 /// one-shot only, firing within 24 hours, and at most
 /// [`MAX_PROACTIVE_SCHEDULES`] active per companion.
 async fn check_self_schedule(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     new: &NewSchedule,
     now: Timestamp,
 ) -> anyhow::Result<()> {
@@ -247,7 +245,7 @@ async fn check_self_schedule(
 /// schedules; the companion's own turn only the ones it made itself, so it never
 /// quietly removes a schedule the person set.
 async fn tool_delete(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     args: ScheduleToolArgs,
     asked_by_person: bool,
@@ -274,7 +272,7 @@ struct ScheduleListParams {
 
 /// Runs one `schedule.v1` action against the plugin's storage.
 pub async fn invoke_action(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     action: &str,
     params: Value,
 ) -> anyhow::Result<Value> {

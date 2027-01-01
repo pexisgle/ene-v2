@@ -1,8 +1,6 @@
 //! The `memory.v1` `Mind` actions: reading a companion's `Mind` as it is right
 //! now, and writing it with the caller's revision check.
 
-use std::sync::Arc;
-
 use ene_domain::id::CompanionId;
 use ene_plugin_abi::actions::{ActionError, MindState, MindUpdateRequest};
 use ene_plugin_abi::host::HostContext;
@@ -21,7 +19,7 @@ pub(super) struct MindGetRequest {
 /// Reads a companion's `Mind` as it reads right now: only what is stored, with an
 /// emotion that has faded left out and never one made up.
 pub(super) async fn mind_get(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     request: MindGetRequest,
 ) -> std::result::Result<MindState, ActionError> {
     storage::mind_view(context, &request.companion_id)
@@ -35,7 +33,7 @@ pub(super) async fn mind_get(
 /// emotion keeps its own stamp: saving the page without touching the emotion
 /// neither revives one that has faded nor restarts its clock.
 pub(super) async fn mind_update(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     request: MindUpdateRequest,
 ) -> std::result::Result<MindState, ActionError> {
     let companion = request.companion_id.clone();

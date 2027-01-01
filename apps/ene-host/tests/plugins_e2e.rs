@@ -17,6 +17,7 @@ use ene_protocol::control::StimulusInput;
 use ene_protocol::http::{ChatSendRequest, StimulusRequest};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use support::{
     COMPANION, LOCAL_CLIENT, Model, RawHttp, Scripted, TestHost, Turn, await_turn, companion,
     refusal, set_plugin,
@@ -357,6 +358,157 @@ async fn erasing_history_respects_data_classes() -> anyhow::Result<()> {
             .as_array()
             .is_some_and(Vec::is_empty),
         "the audit log survives the erase"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_broken_external_plugin_does_not_block_boot_and_reports_its_reason() -> anyhow::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let broken_dir = temp.path().join("plugins/ext.broken");
+    std::fs::create_dir_all(&broken_dir)?;
+    // Leave the directory with no executable so startup discovery records a
+    // load failure instead of aborting `HostServer::start`.
+    let config = ene_host::HostConfig::new(temp.path())
+        .with_secrets(ene_store::credentials::SecretStore::memory());
+    let host = ene_host::HostServer::start(config).await?;
+    let client = reqwest::Client::new();
+    let plugins: Value = client
+        .get(host.base_url.join("/v1/plugins")?)
+        .bearer_auth(&host.local_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let broken = item_of(&plugins, "plugins", "ext.broken")?;
+    ensure!(
+        broken["plugin_id"] == "ext.broken" && broken["enabled"] == false,
+        "a broken external plugin is surfaced in /v1/plugins: {broken}"
+    );
+    let views = host.kernel.list_plugins();
+    let broken_view = views
+        .iter()
+        .find(|view| view.descriptor.id.as_str() == "ext.broken")
+        .context("ext.broken should be present in kernel plugin views")?;
+    ensure!(
+        !broken_view.loaded
+            && matches!(
+                &broken_view.health,
+                ene_host_kernel::plugins::PluginHealth::Tripped { reason }
+                    if reason.contains("no executable")
+            ),
+        "the exact load failure reason is recorded on PluginView: {broken_view:?}"
+    );
+    // Built-in plugins wired in process through `PluginHandle::local` are
+    // loaded and healthy.
+    let memory_view = views
+        .iter()
+        .find(|view| view.descriptor.id.as_str() == "ene.memory")
+        .context("ene.memory should be present in kernel plugin views")?;
+    ensure!(
+        memory_view.loaded && memory_view.health == ene_host_kernel::plugins::PluginHealth::Healthy,
+        "built-in local plugin is healthy: {memory_view:?}"
+    );
+    host.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_external_plugin_executable_is_discovered_and_served_over_dedicated_ipc()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    // The host discovers external plugins under `<state>/plugins/<id>/`: one
+    // executable in a folder named by the id the plugin must declare.
+    let plugin_dir = temp.path().join("plugins").join("ext.prototype");
+    std::fs::create_dir_all(&plugin_dir)?;
+    let exe = prototype_plugin_exe()?;
+    let file_name = exe
+        .file_name()
+        .context("the prototype binary has a file name")?;
+    std::fs::copy(&exe, plugin_dir.join(file_name))?;
+
+    let config = ene_host::HostConfig::new(temp.path())
+        .with_secrets(ene_store::credentials::SecretStore::memory());
+    let host = ene_host::HostServer::start(config).await?;
+
+    // The spawned process declared the id its folder names, and the kernel
+    // registered it healthy over the dedicated IPC channel.
+    let views = host.kernel.list_plugins();
+    let view = views
+        .iter()
+        .find(|view| view.descriptor.id.as_str() == "ext.prototype")
+        .context("ext.prototype should be present in kernel plugin views")?;
+    ensure!(
+        view.loaded && view.health == ene_host_kernel::plugins::PluginHealth::Healthy,
+        "the external plugin is loaded and healthy over dedicated IPC: {view:?}"
+    );
+
+    // An action crosses the CBOR IPC channel, and the plugin's host callbacks
+    // land in the host's real store and answer back over the same channel.
+    let client = reqwest::Client::new();
+    let answer: Value = client
+        .post(host.base_url.join("/v1/plugins/ext.prototype/action")?)
+        .bearer_auth(&host.local_token)
+        .json(&json!({ "action": "kv.cas", "params": { "key": "note", "value": "v" } }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    ensure!(
+        answer["result"]["applied"] == json!(true) && answer["result"]["stored"] == json!("v"),
+        "the external plugin answered over IPC through the host's own store: {answer}"
+    );
+    host.stop().await;
+    Ok(())
+}
+
+/// The `ene-prototype-plugin` executable cargo built for this workspace.
+///
+/// Integration tests of `ene-host` cannot name another package's binary with
+/// `CARGO_BIN_EXE_`, so the path is derived from this test binary's own
+/// location by walking up towards the target directory: depending on the
+/// cargo layout the test binary sits in `<target>/<profile>/deps/` or in
+/// `<target>/<profile>/build/<pkg>/<metadata>/`, and the profile directory
+/// that holds every workspace binary is one of the ancestors either way.
+fn prototype_plugin_exe() -> anyhow::Result<PathBuf> {
+    let test_exe = std::env::current_exe().context("the test binary path")?;
+    let name = if cfg!(windows) {
+        "ene-prototype-plugin.exe"
+    } else {
+        "ene-prototype-plugin"
+    };
+    for ancestor in test_exe.ancestors().skip(1).take(8) {
+        let candidate = ancestor.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!(
+        "the ene-prototype-plugin binary was not built near the test binary {}",
+        test_exe.display()
+    )
+}
+
+#[tokio::test]
+async fn a_builtin_plugin_disables_and_reenables_cleanly() -> anyhow::Result<()> {
+    let host = TestHost::start().await?;
+    let raw = RawHttp::local(&host);
+
+    // Disable `ene.memory` over HTTP: its resource route must answer 409 plugin_disabled.
+    set_plugin(&host, "ene.memory", false, BTreeMap::new()).await?;
+    refusal(raw.send("GET", "/v1/memories?q=").await?)
+        .await?
+        .expect(409, ErrorReason::PluginDisabled, "disabled memory plugin")?;
+
+    // Re-enable `ene.memory`: the in-process handle stays alive and re-initializes.
+    set_plugin(&host, "ene.memory", true, BTreeMap::new()).await?;
+    let memories = raw.get_json("/v1/memories?q=").await?;
+    ensure!(
+        memories["items"].is_array(),
+        "re-enabled remoc plugin answers standard routes again: {memories}"
     );
     Ok(())
 }

@@ -14,6 +14,10 @@
 //! - `on_history_erased` drops the session grants and the audit count when this
 //!   plugin's own data is reset; what lasts is only in the plugin's KV.
 //!
+//! `ApprovalPlugin` is the factory the host wires: it keeps the work-session
+//! grants across settings reloads and starts one `ApprovalSession` per set of
+//! settings, and the session answers the hooks and actions.
+//!
 //! `inspect::shape` reads one call into the facts every stage judges it by,
 //! `inspect::shell` reads a command line and `inspect::actions` says what a
 //! program does.
@@ -24,7 +28,7 @@ mod plugin;
 mod policy;
 mod settings;
 
-pub use plugin::ApprovalPlugin;
+pub use plugin::{ApprovalPlugin, ApprovalSession};
 
 pub const PLUGIN_ID: &str = "ene.approval";
 

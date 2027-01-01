@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::rules::{self, Judged};
-use crate::ApprovalPlugin;
+use crate::ApprovalSession;
 use crate::DECISION_SLOT;
 use crate::audit::{REDACTED, names_a_secret, scrub};
 use crate::inspect::shape::{Shape, annotated, bare_tool};
@@ -148,21 +148,18 @@ pub(crate) fn fallback(judged: &Judged, ask_user: bool) -> BeforeToolVerdict {
 }
 
 pub(crate) async fn decide(
-    plugin: &ApprovalPlugin,
+    session: &ApprovalSession,
     input: &BeforeToolInput,
     settings: &Settings,
     judged: &Judged,
     ask_user: bool,
     budget: &Budget,
 ) -> BeforeToolVerdict {
-    let Ok(context) = plugin.host() else {
-        tracing::warn!("the approval plugin has no host; confirming instead of refusing");
-        return fallback(judged, ask_user);
-    };
+    let context = session.host();
     let (prompt, incomplete) = prompt_for(input, judged, settings);
     let mut schema = schema_of("verdict", &["allow", "ask_companion", "ask_user", "deny"]);
     schema["properties"]["reason"] = serde_json::json!({ "type": "string" });
-    let Some(answer) = ask(context.as_ref(), budget, &prompt, schema).await else {
+    let Some(answer) = ask(context, budget, &prompt, schema).await else {
         return fallback(judged, ask_user);
     };
     match answer.json::<ModelVerdict>() {
@@ -180,7 +177,7 @@ pub(crate) async fn decide(
 }
 
 async fn ask(
-    context: &dyn HostContext,
+    context: &HostContext,
     budget: &Budget,
     prompt: &str,
     schema: Value,
@@ -236,7 +233,7 @@ struct ModelClass {
     class: ToolClass,
 }
 
-impl ApprovalPlugin {
+impl ApprovalSession {
     pub(crate) async fn base_risk(
         &self,
         settings: &Settings,
@@ -274,12 +271,12 @@ impl ApprovalPlugin {
         shape: &Shape,
         budget: &Budget,
     ) -> Option<ToolClass> {
-        let context = self.host().ok()?;
+        let context = self.host();
         let key = format!("{CLASS_PREFIX}{}", cache_key(shape, declared));
-        if let Some(class) = read_class(context.as_ref(), &key).await {
+        if let Some(class) = read_class(context, &key).await {
             return Some(class);
         }
-        let class = classify(context.as_ref(), declared, shape, budget).await?;
+        let class = classify(context, declared, shape, budget).await?;
         let stored = serde_json::json!({ "class": class });
         if let Err(error) = context.storage_set(&key, stored, DataClass::Settings).await {
             tracing::warn!(%error, "an MCP tool class could not be cached");
@@ -288,7 +285,7 @@ impl ApprovalPlugin {
     }
 }
 
-async fn read_class(context: &dyn HostContext, key: &str) -> Option<ToolClass> {
+async fn read_class(context: &HostContext, key: &str) -> Option<ToolClass> {
     let stored = context.storage_get(key).await.ok().flatten()?;
     serde_json::from_value::<ModelClass>(stored)
         .ok()
@@ -321,7 +318,7 @@ fn digest(text: &str) -> String {
 }
 
 async fn classify(
-    context: &dyn HostContext,
+    context: &HostContext,
     declared: Option<&ToolDef>,
     shape: &Shape,
     budget: &Budget,

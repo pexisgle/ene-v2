@@ -218,7 +218,7 @@ async fn an_erase_takes_a_plugins_conversation_files_and_rows_but_keeps_its_sett
     let (store, kernel) = on_disk(&folder).await;
     let skills = Arc::new(FakePlugin::hook("a.skills"));
     kernel
-        .register_plugin(skills.clone(), true)
+        .register_plugin(handle(&skills), true)
         .await
         .expect("registered");
     let data = store.plugin_data_dir(&skills.id()).expect("a data folder");
@@ -265,7 +265,22 @@ async fn an_erase_takes_a_plugins_conversation_files_and_rows_but_keeps_its_sett
         person_wrote.exists(),
         "the person's own skill stays: `settings/` is not conversation data"
     );
-    let rows = host
+    // The context the plugin held while it ran is gone with it, so the rows are
+    // read back through the instance the person just turned on again.
+    kernel
+        .configure_plugin(
+            &skills.id(),
+            PluginConfig {
+                settings: Map::new(),
+                enabled: true,
+                approved_tools: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .expect("turned back on");
+    let rows = skills
+        .host()
         .index_search(IndexQuery {
             text: Some("会議".to_owned()),
             limit: 5,
@@ -393,7 +408,7 @@ async fn a_stopped_plugins_data_can_be_erased_and_an_unknown_one_is_refused() {
     let (store, kernel) = on_disk(&folder).await;
     let plugin = Arc::new(FakePlugin::hook("a.notes"));
     kernel
-        .register_plugin(plugin.clone(), true)
+        .register_plugin(handle(&plugin), true)
         .await
         .expect("registered");
     plugin
@@ -440,10 +455,10 @@ async fn every_erase_moves_the_generation_on() {
     ])
     .await;
     let host = notes.host();
-    let started = host.erase_generation();
+    let started = host.erase_generation().expect("the host pushes it");
 
     harness.kernel.erase_history(None).await.expect("erased");
-    let erased = host.erase_generation();
+    let erased = host.erase_generation().expect("the host pushes it");
     assert!(
         erased > started,
         "an erase of the history moves the generation on: {started} -> {erased}"
@@ -460,7 +475,7 @@ async fn every_erase_moves_the_generation_on() {
         .await
         .expect("the companion is deleted");
     assert!(
-        host.erase_generation() > erased,
+        host.erase_generation().expect("the host pushes it") > erased,
         "deleting a companion moves it too, so a stale write is discarded"
     );
 }

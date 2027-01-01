@@ -22,15 +22,18 @@ use ene_domain::{
 };
 use ene_host_kernel::{
     BeforeToolDecision,
-    plugins::{OnStimulusOutcome, PluginRegistry},
+    models::ModelRouter,
+    plugins::{
+        EraseGeneration, KernelEnvironment, OnStimulusOutcome, PluginRegistry, StimulusHandle,
+    },
 };
 use ene_plugin_abi::{
     descriptor::{HookEvent, HookSubscription, PluginDescriptor},
     hooks::{AskRequest, BeforeToolVerdict, OnStimulusOutput, ToolOutcome},
-    host::{Extension, HostPlugin},
+    host::{Extension, HostContext, HostPlugin, PluginHandle, RpcError, SessionExports},
 };
 use ene_protocol::control::TurnPhase;
-use ene_store::CoreStore;
+use ene_store::{CoreStore, SettingsStore, credentials::SecretStore};
 use serde_json::{Map, json};
 use std::{collections::BTreeMap, sync::Arc};
 use support::*;
@@ -42,12 +45,33 @@ async fn registry(plugins: Vec<Arc<FakePlugin>>) -> Arc<PluginRegistry> {
     registry_with(plugins.into_iter().map(|plugin| (plugin, true)).collect()).await
 }
 
+/// A registry over a fresh in-memory store with the host surface a plugin session
+/// is started around. These tests watch what the hooks answer, so they need the
+/// sessions running, not a full kernel.
 async fn registry_with(plugins: Vec<(Arc<FakePlugin>, bool)>) -> Arc<PluginRegistry> {
     let store = CoreStore::open_in_memory().await.expect("memory store");
-    let registry = registry_of(&store).await;
+    let settings = SettingsStore::memory();
+    let registry = Arc::new(
+        PluginRegistry::load(store.clone(), settings.clone(), SecretStore::memory())
+            .await
+            .expect("plugin registry"),
+    );
+    registry.attach_host(KernelEnvironment {
+        store: store.clone(),
+        settings: settings.clone(),
+        router: Arc::new(ModelRouter::new(
+            store,
+            settings,
+            SecretStore::memory(),
+            Arc::clone(&registry),
+            None,
+        )),
+        stimuli: StimulusHandle::default(),
+        erasures: EraseGeneration::default(),
+    });
     for (plugin, bundled) in plugins {
         registry
-            .register(plugin, bundled)
+            .register(handle(&plugin), bundled)
             .await
             .expect("registered");
     }
@@ -104,26 +128,35 @@ fn observation(urgency: Urgency) -> Stimulus {
 /// A plugin that declares a critical `before_tool` hook and never implements it.
 struct DeclaresOnly;
 
-impl HostPlugin for DeclaresOnly {
-    fn descriptor(&self) -> PluginDescriptor {
+impl DeclaresOnly {
+    /// What this plugin declares: one critical `before_tool` hook it never
+    /// answers.
+    fn descriptor() -> PluginDescriptor {
         let mut descriptor = PluginDescriptor::new(
             PluginId::from("a.declares"),
             LocalizedText::Plain("declares".to_owned()),
             "1.0.0",
             LocalizedText::Plain("a test plugin".to_owned()),
         );
-        descriptor.hooks = vec![HookSubscription {
-            event: HookEvent::BeforeTool,
-            kinds: Vec::new(),
-            critical: true,
-            priority: 100,
-            timeout_ms: 1_000,
-        }];
+        descriptor.hooks = vec![HookSubscription::critical(HookEvent::BeforeTool, 1_000)];
         descriptor
     }
+}
 
-    fn extension(&self) -> Option<&dyn Extension> {
-        Some(self)
+impl HostPlugin for DeclaresOnly {
+    fn descriptor(&self) -> PluginDescriptor {
+        Self::descriptor()
+    }
+
+    /// A session offering the extension that never answers the hook it declared.
+    fn start(
+        &self,
+        _context: HostContext,
+        _settings: Map<String, serde_json::Value>,
+    ) -> impl std::future::Future<Output = Result<SessionExports, RpcError>> + Send {
+        std::future::ready(Ok(
+            SessionExports::new().with_extension(Arc::new(DeclaresOnly))
+        ))
     }
 }
 
@@ -233,7 +266,7 @@ async fn a_failing_critical_hook_refuses_and_an_advisory_one_does_not() {
 async fn a_critical_hook_that_never_answers_refuses_the_call() {
     let registry = registry_of(&CoreStore::open_in_memory().await.expect("store")).await;
     registry
-        .register(Arc::new(DeclaresOnly), true)
+        .register(Arc::new(PluginHandle::local(Arc::new(DeclaresOnly))), true)
         .await
         .expect("registered");
 
@@ -258,7 +291,10 @@ async fn a_critical_plugin_that_is_tripped_or_never_loaded_refuses_the_call() {
     // A later run where the plugin failed to load: the saved declaration rules.
     {
         let registry = registry_of(&store).await;
-        registry.register(guard(), true).await.expect("registered");
+        registry
+            .register(handle(&guard()), true)
+            .await
+            .expect("registered");
     }
     let unloaded = registry_of(&store).await;
     let never_loaded = run(&unloaded, &approval_context()).await;
@@ -877,7 +913,7 @@ async fn a_critical_watcher_that_is_down_or_never_loaded_withholds_an_observatio
     {
         let registry = registry_of(&store).await;
         registry
-            .register(watcher(), true)
+            .register(handle(&watcher()), true)
             .await
             .expect("registered");
     }

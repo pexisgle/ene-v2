@@ -13,6 +13,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use utoipa::ToSchema;
 
 /// The protocol version this crate emits in every frame it builds.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -54,12 +55,166 @@ pub const CLOSE_TIMEOUT: u16 = 4008;
 /// Reconnect and take the current state again.
 pub const CLOSE_LAGGED: u16 = 4009;
 
+/// One documented Control WS close code (`docs/api.md` section 3-1, 上限と切断),
+/// as a typed value instead of a bare `u16`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+pub enum ControlCloseCode {
+    /// The frame was binary or otherwise unsupported data.
+    UnsupportedData,
+    /// The frame exceeded [`MAX_CONTROL_FRAME_BYTES`].
+    MessageTooBig,
+    /// The host could not read the state this connection starts from.
+    StateUnavailable,
+    /// The host is restarting.
+    ServiceRestart,
+    /// Authentication failed.
+    Unauthorized,
+    /// The token grants no permission for this.
+    Forbidden,
+    /// A newer connection of the same device replaced this one.
+    Replaced,
+    /// The protocol version does not match.
+    UnsupportedVersion,
+    /// The first `hello` never arrived.
+    Timeout,
+    /// The receiver fell behind and the resend buffer overflowed.
+    Lagged,
+}
+
+impl ControlCloseCode {
+    /// The numeric close code sent on the wire.
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::UnsupportedData => CLOSE_UNSUPPORTED_DATA,
+            Self::MessageTooBig => CLOSE_MESSAGE_TOO_BIG,
+            Self::StateUnavailable => CLOSE_STATE_UNAVAILABLE,
+            Self::ServiceRestart => CLOSE_SERVICE_RESTART,
+            Self::Unauthorized => CLOSE_UNAUTHORIZED,
+            Self::Forbidden => CLOSE_FORBIDDEN,
+            Self::Replaced => CLOSE_REPLACED,
+            Self::UnsupportedVersion => CLOSE_UNSUPPORTED_VERSION,
+            Self::Timeout => CLOSE_TIMEOUT,
+            Self::Lagged => CLOSE_LAGGED,
+        }
+    }
+
+    /// The close code a numeric code names, when it is one of the documented
+    /// ones.
+    pub const fn from_code(code: u16) -> Option<Self> {
+        match code {
+            CLOSE_UNSUPPORTED_DATA => Some(Self::UnsupportedData),
+            CLOSE_MESSAGE_TOO_BIG => Some(Self::MessageTooBig),
+            CLOSE_STATE_UNAVAILABLE => Some(Self::StateUnavailable),
+            CLOSE_SERVICE_RESTART => Some(Self::ServiceRestart),
+            CLOSE_UNAUTHORIZED => Some(Self::Unauthorized),
+            CLOSE_FORBIDDEN => Some(Self::Forbidden),
+            CLOSE_REPLACED => Some(Self::Replaced),
+            CLOSE_UNSUPPORTED_VERSION => Some(Self::UnsupportedVersion),
+            CLOSE_TIMEOUT => Some(Self::Timeout),
+            CLOSE_LAGGED => Some(Self::Lagged),
+            _ => None,
+        }
+    }
+
+    /// Whether a client should reconnect automatically after this close
+    /// (`docs/api.md` section 3-1).
+    pub const fn should_reconnect(self) -> bool {
+        match self {
+            Self::MessageTooBig
+            | Self::StateUnavailable
+            | Self::ServiceRestart
+            | Self::Timeout
+            | Self::Lagged => true,
+            Self::UnsupportedData
+            | Self::Unauthorized
+            | Self::Forbidden
+            | Self::Replaced
+            | Self::UnsupportedVersion => false,
+        }
+    }
+}
+
+/// One row of [`ALL_CLOSE_CODES`]: a documented close code with its name,
+/// whether a client reconnects, and what it means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloseCodeSpec {
+    pub code: ControlCloseCode,
+    pub name: &'static str,
+    pub reconnect: bool,
+    pub description: &'static str,
+}
+
+/// Every documented Control WS close code, for generating client documentation
+/// and AsyncAPI bindings from one table.
+pub const ALL_CLOSE_CODES: &[CloseCodeSpec] = &[
+    CloseCodeSpec {
+        code: ControlCloseCode::UnsupportedData,
+        name: "UnsupportedData",
+        reconnect: false,
+        description: "The frame was binary or otherwise unsupported data. Do not reconnect.",
+    },
+    CloseCodeSpec {
+        code: ControlCloseCode::MessageTooBig,
+        name: "MessageTooBig",
+        reconnect: true,
+        description: "The frame exceeded the size limit. Reconnect, but do not resend the same frame.",
+    },
+    CloseCodeSpec {
+        code: ControlCloseCode::StateUnavailable,
+        name: "StateUnavailable",
+        reconnect: true,
+        description: "The host could not read the state this connection starts from. Reconnect.",
+    },
+    CloseCodeSpec {
+        code: ControlCloseCode::ServiceRestart,
+        name: "ServiceRestart",
+        reconnect: true,
+        description: "The host is restarting. Reconnect.",
+    },
+    CloseCodeSpec {
+        code: ControlCloseCode::Unauthorized,
+        name: "Unauthorized",
+        reconnect: false,
+        description: "Authentication failed. Do not reconnect; guide the person through pairing.",
+    },
+    CloseCodeSpec {
+        code: ControlCloseCode::Forbidden,
+        name: "Forbidden",
+        reconnect: false,
+        description: "The token grants no permission for this. Do not reconnect; guide the person through pairing.",
+    },
+    CloseCodeSpec {
+        code: ControlCloseCode::Replaced,
+        name: "Replaced",
+        reconnect: false,
+        description: "A newer connection of the same device replaced this one. Do not reconnect.",
+    },
+    CloseCodeSpec {
+        code: ControlCloseCode::UnsupportedVersion,
+        name: "UnsupportedVersion",
+        reconnect: false,
+        description: "The protocol version does not match. Do not reconnect; guide the person to update.",
+    },
+    CloseCodeSpec {
+        code: ControlCloseCode::Timeout,
+        name: "Timeout",
+        reconnect: true,
+        description: "The first `hello` never arrived. Reconnect.",
+    },
+    CloseCodeSpec {
+        code: ControlCloseCode::Lagged,
+        name: "Lagged",
+        reconnect: true,
+        description: "The receiver fell behind and the resend buffer overflowed. Reconnect and take the current state again.",
+    },
+];
+
 /// One wire frame as it travels: the version, the dot-separated message type,
 /// an optional correlation id and the type-specific payload.
 ///
 /// There is no host sequence number: a connection starts from the snapshot it
 /// is sent, and nothing before it is replayed.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct RawEnvelope {
     pub v: u32,
     #[serde(rename = "type")]
@@ -251,5 +406,49 @@ mod tests {
                 supported: &[1],
             })
         );
+    }
+
+    #[test]
+    fn close_codes_cover_the_documented_table() -> anyhow::Result<()> {
+        assert_eq!(ALL_CLOSE_CODES.len(), 10);
+        for spec in ALL_CLOSE_CODES {
+            assert_eq!(
+                ControlCloseCode::from_code(spec.code.code()),
+                Some(spec.code),
+                "{} round-trips through its numeric code",
+                spec.name
+            );
+            assert_eq!(
+                spec.code.should_reconnect(),
+                spec.reconnect,
+                "{} reconnect column",
+                spec.name
+            );
+            // The serde form is the variant name, and it round-trips.
+            let value = serde_json::to_value(spec.code)?;
+            assert_eq!(value, serde_json::json!(spec.name));
+            assert_eq!(
+                serde_json::from_value::<ControlCloseCode>(value)?,
+                spec.code
+            );
+        }
+        assert_eq!(ControlCloseCode::from_code(4000), None);
+
+        // The reconnect column of `docs/api.md` section 3-1.
+        for (code, reconnect) in [
+            (ControlCloseCode::MessageTooBig, true),
+            (ControlCloseCode::StateUnavailable, true),
+            (ControlCloseCode::ServiceRestart, true),
+            (ControlCloseCode::Timeout, true),
+            (ControlCloseCode::Lagged, true),
+            (ControlCloseCode::UnsupportedData, false),
+            (ControlCloseCode::Unauthorized, false),
+            (ControlCloseCode::Forbidden, false),
+            (ControlCloseCode::Replaced, false),
+            (ControlCloseCode::UnsupportedVersion, false),
+        ] {
+            assert_eq!(code.should_reconnect(), reconnect, "{code:?}");
+        }
+        Ok(())
     }
 }

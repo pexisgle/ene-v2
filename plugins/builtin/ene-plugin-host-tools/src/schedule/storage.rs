@@ -2,8 +2,6 @@
 //! `schedule/{id}`, loaded whole or listed, and moved only by a compare-and-set
 //! so a concurrent edit by the person is never overwritten.
 
-use std::sync::Arc;
-
 use ene_domain::id::CompanionId;
 use ene_plugin_abi::actions::{ActionError, ScheduleEntry};
 use ene_plugin_abi::descriptor::DataClass;
@@ -25,7 +23,7 @@ fn storage_key(id: &str) -> String {
 /// One stored record together with the exact value the host holds, so a move can
 /// be written only when the person has not changed it meanwhile.
 pub(crate) async fn load(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     key: &str,
 ) -> anyhow::Result<Option<(Value, StoredSchedule)>> {
     let Some(raw) = context.storage_get(key).await? else {
@@ -42,7 +40,7 @@ pub(crate) async fn load(
 
 /// One schedule by id.
 pub(crate) async fn load_schedule(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     id: &str,
 ) -> anyhow::Result<Option<StoredSchedule>> {
     let key = storage_key(id);
@@ -50,9 +48,7 @@ pub(crate) async fn load_schedule(
 }
 
 /// Every stored schedule, skipping a record that no longer decodes.
-pub(crate) async fn load_schedules(
-    context: &Arc<dyn HostContext>,
-) -> anyhow::Result<Vec<StoredSchedule>> {
+pub(crate) async fn load_schedules(context: &HostContext) -> anyhow::Result<Vec<StoredSchedule>> {
     let mut schedules = Vec::new();
     for key in context.storage_list(Some(STORAGE_PREFIX)).await? {
         if let Some((_, schedule)) = load(context, &key).await? {
@@ -65,7 +61,7 @@ pub(crate) async fn load_schedules(
 /// The listed entries, sorted by the instant `created_at` names — so `…:00.5Z`
 /// sorts after `…:00Z` — then by id, and filtered to `companion` when given.
 pub(crate) async fn entries(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: Option<&CompanionId>,
 ) -> anyhow::Result<Vec<ScheduleEntry>> {
     let mut schedules: Vec<StoredSchedule> = load_schedules(context)
@@ -89,17 +85,14 @@ pub(crate) async fn entries(
 }
 
 /// Deletes one schedule; deleting a missing id succeeds.
-pub(crate) async fn delete_schedule(
-    context: &Arc<dyn HostContext>,
-    id: &str,
-) -> anyhow::Result<()> {
+pub(crate) async fn delete_schedule(context: &HostContext, id: &str) -> anyhow::Result<()> {
     context.storage_delete(&storage_key(id)).await
 }
 
 /// Deletes every schedule bound to one companion, so a companion the person
 /// deleted is never asked again.
 pub(crate) async fn delete_for_companion(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion_id: &CompanionId,
 ) -> anyhow::Result<usize> {
     let mut deleted = 0;
@@ -116,7 +109,7 @@ pub(crate) async fn delete_for_companion(
 /// when `new` is `None`, and answers whether it applied. A record the person
 /// changed meanwhile keeps their change.
 pub(crate) async fn replace(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     key: &str,
     expected: &Value,
     new: Option<&StoredSchedule>,
@@ -134,7 +127,7 @@ pub(crate) async fn replace(
 /// timezone. The proactive guardrails are the `schedule` tool's job: a save over
 /// the settings screen is the person's direct control.
 pub async fn save_schedule(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     new: NewSchedule,
     now: Timestamp,
 ) -> anyhow::Result<StoredSchedule> {

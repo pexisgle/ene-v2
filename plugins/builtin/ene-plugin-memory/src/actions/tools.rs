@@ -2,8 +2,6 @@
 //! calling companion only, and the hands' `skill_manage` and `context_memory`
 //! tools, which never write the person's own skills.
 
-use std::sync::Arc;
-
 use anyhow::Result;
 use ene_domain::id::CompanionId;
 use ene_domain::types::EmbeddingPurpose;
@@ -12,7 +10,7 @@ use ene_plugin_abi::hooks::ToolCallOutput;
 use ene_plugin_abi::host::{HostContext, IndexDocument, PluginToolCall};
 use serde::Deserialize;
 
-use crate::plugin::MemoryPlugin;
+use crate::plugin::MemorySession;
 use crate::skills::{self, Root};
 use crate::storage::{self, ContextMemoryRecord, MemoryMetadata, Premise};
 
@@ -67,10 +65,10 @@ impl MemoryCall {
 
 /// The head's memory tool: it acts for the calling companion only.
 pub(super) async fn memory_tool(
-    plugin: &MemoryPlugin,
+    session: &MemorySession,
     call: PluginToolCall,
 ) -> Result<ToolCallOutput> {
-    let context = plugin.context()?;
+    let context = session.host();
     let Some(companion) = call.companion_id.clone() else {
         return Ok(error_output(
             "どのコンパニオンの記憶か分からないため、この操作はできません。",
@@ -79,26 +77,26 @@ pub(super) async fn memory_tool(
     let Ok(action) = serde_json::from_value::<MemoryCall>(call.arguments) else {
         return Ok(error_output("この操作は、その形の引数では行えません。"));
     };
-    let shared = action.wants_shared() && plugin.settings().shared_policy.shares();
+    let shared = action.wants_shared() && session.settings().shared_policy.shares();
     let wants_shared = action.wants_shared();
     Ok(match action {
         MemoryCall::Remember {
             text, importance, ..
-        } => remember(&context, &companion, &text, importance, shared).await?,
-        MemoryCall::Search { query, limit } => search(&context, &companion, &query, limit).await?,
+        } => remember(context, &companion, &text, importance, shared).await?,
+        MemoryCall::Search { query, limit } => search(context, &companion, &query, limit).await?,
         MemoryCall::UpdatePremise { text, .. } => {
-            update_premise_tool(plugin, &context, &companion, &text, wants_shared).await?
+            update_premise_tool(session, context, &companion, &text, wants_shared).await?
         }
         MemoryCall::SetImportance {
             memory_id,
             importance,
-        } => set_importance(&context, &companion, &memory_id, importance).await?,
+        } => set_importance(context, &companion, &memory_id, importance).await?,
     })
 }
 
 /// Stores one memory the companion was asked to keep.
 async fn remember(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     text: &str,
     importance: Option<f64>,
@@ -128,7 +126,7 @@ async fn remember(
 
 /// Searches the companion's memories for one topic.
 async fn search(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     query: &str,
     limit: Option<f64>,
@@ -155,15 +153,15 @@ async fn search(
 
 /// Rewrites a premise memo on the spot, leaving the cached head alone.
 async fn update_premise_tool(
-    plugin: &MemoryPlugin,
-    context: &Arc<dyn HostContext>,
+    session: &MemorySession,
+    context: &HostContext,
     companion: &CompanionId,
     text: &str,
     wants_shared: bool,
 ) -> Result<ToolCallOutput> {
     // The shared memo is what the companions of this host live by, so the
     // person's `shared_policy` decides whether a companion may write it at all.
-    if wants_shared && !plugin.settings().shared_policy.shares() {
+    if wants_shared && !session.settings().shared_policy.shares() {
         return Ok(error_output(
             "いまは仲間と共有しない設定なので、共通の前提メモは書き換えられません。",
         ));
@@ -190,7 +188,7 @@ async fn update_premise_tool(
         importance: None,
         base_revision: None,
     };
-    match update_premise(plugin, context, &request, premise).await {
+    match update_premise(session, context, &request, premise).await {
         Ok(_) => Ok(text_output(
             "前提メモを書き換えました。先頭のメモは次の会話圧縮で入れ替え、いまは今回の末尾で補います。",
         )),
@@ -204,7 +202,7 @@ async fn update_premise_tool(
 /// owns, or a shared one, since another companion's private memory is not its
 /// to weigh.
 async fn set_importance(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     id: &str,
     importance: f64,
@@ -268,11 +266,11 @@ enum SkillCall {
 
 /// The hands' `SKILL.md` tool: the companion's own learned procedures.
 pub(super) async fn skill_tool(
-    plugin: &MemoryPlugin,
+    session: &MemorySession,
     call: PluginToolCall,
 ) -> Result<ToolCallOutput> {
-    let context = plugin.context()?;
-    let Ok(dir) = data_dir(&context) else {
+    let context = session.host();
+    let Ok(dir) = data_dir(context) else {
         return Ok(error_output(
             "このホストは作業用のデータ領域を渡していないため、スキルを残せません。",
         ));
@@ -406,17 +404,17 @@ impl ContextCall {
 /// The hands' environment memo tool: about 2,000 characters per work context,
 /// never cut short.
 pub(super) async fn context_tool(
-    plugin: &MemoryPlugin,
+    session: &MemorySession,
     call: PluginToolCall,
 ) -> Result<ToolCallOutput> {
-    let context = plugin.context()?;
+    let context = session.host();
     let Ok(call) = serde_json::from_value::<ContextCall>(call.arguments) else {
         return Ok(error_output("この操作は、その形の引数では行えません。"));
     };
     // One normal form for the scope, so the memo a session is shown is the memo
     // the hands wrote, whatever separators the two wrote it with.
     let scope = storage::normalize_scope(call.scope().unwrap_or_default());
-    let record = storage::load_context_memory(&context, &scope).await?;
+    let record = storage::load_context_memory(context, &scope).await?;
     let overflow = || {
         overflow_output(
             CONTEXT_LABEL,
@@ -440,7 +438,7 @@ pub(super) async fn context_tool(
             if !storage::fits(&combined, storage::CONTEXT_BUDGET) {
                 return Ok(overflow());
             }
-            save_context(&context, &scope, &record.text, &combined).await
+            save_context(context, &scope, &record.text, &combined).await
         }
         ContextCall::Replace {
             old_text, new_text, ..
@@ -452,14 +450,14 @@ pub(super) async fn context_tool(
             if !storage::fits(&updated, storage::CONTEXT_BUDGET) {
                 return Ok(overflow());
             }
-            save_context(&context, &scope, &record.text, &updated).await
+            save_context(context, &scope, &record.text, &updated).await
         }
         ContextCall::Remove { old_text, .. } => {
             if !record.text.contains(&old_text) {
                 return Ok(error_output("その文は環境メモに見つかりませんでした。"));
             }
             let updated = record.text.replace(&old_text, "");
-            save_context(&context, &scope, &record.text, &updated).await
+            save_context(context, &scope, &record.text, &updated).await
         }
     }
 }
@@ -467,7 +465,7 @@ pub(super) async fn context_tool(
 /// Writes one work context's environment memo, losing to a write that landed
 /// between the read and this call instead of overwriting it.
 async fn save_context(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     scope: &str,
     read: &str,
     text: &str,

@@ -7,7 +7,6 @@
 //! swallowed: a store that cannot answer must never block the attention layer.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use ene_domain::id::CompanionId;
 use ene_plugin_abi::descriptor::DataClass;
@@ -37,7 +36,7 @@ fn companion_of(key: &str) -> Option<Key> {
 /// Loads every saved budget, skipping a record that no longer decodes: one
 /// unreadable record must not keep the plugin from starting or reset the
 /// budgets that still read.
-pub(crate) async fn load_all(context: &Arc<dyn HostContext>) -> BTreeMap<Key, Budget> {
+pub(crate) async fn load_all(context: &HostContext) -> BTreeMap<Key, Budget> {
     let Ok(keys) = context.storage_list(Some(PREFIX)).await else {
         tracing::warn!("ene.perception could not list its saved budgets");
         return BTreeMap::new();
@@ -64,7 +63,7 @@ pub(crate) async fn load_all(context: &Arc<dyn HostContext>) -> BTreeMap<Key, Bu
 
 /// Saves one companion's budget.
 pub(crate) async fn save(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: Option<&CompanionId>,
     budget: &Budget,
 ) -> anyhow::Result<()> {
@@ -75,9 +74,6 @@ pub(crate) async fn save(
 }
 
 /// Deletes one companion's budget; deleting a missing record succeeds.
-pub(crate) async fn delete(
-    context: &Arc<dyn HostContext>,
-    companion: &CompanionId,
-) -> anyhow::Result<()> {
+pub(crate) async fn delete(context: &HostContext, companion: &CompanionId) -> anyhow::Result<()> {
     context.storage_delete(&storage_key(Some(companion))).await
 }

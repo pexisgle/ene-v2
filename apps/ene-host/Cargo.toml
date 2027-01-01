@@ -36,6 +36,8 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 url.workspace = true
+utoipa = { workspace = true, features = ["axum_extras", "openapi_extensions"] }
+utoipa-axum.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

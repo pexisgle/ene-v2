@@ -6,14 +6,24 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ene_domain::id::CompanionId;
+use ene_domain::safety::Stimulus;
 use ene_plugin_abi::descriptor::DataClass;
 use ene_plugin_abi::hooks::{EraseScope, OnCompanionDeletedInput, OnHistoryErasedInput};
-use ene_plugin_abi::host::Extension;
-use ene_plugin_abi::testing::Responded;
-use serde_json::json;
+use ene_plugin_abi::host::{
+    DeltaSender, Extension, HostContext, HostService, IndexDocument, IndexHit, IndexQuery,
+};
+use ene_plugin_abi::model::{
+    EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse,
+};
+use ene_plugin_abi::rpc::{GenerationSender, RpcError, generation_channel};
+use ene_plugin_abi::testing::{FakeHost, Responded};
+use ene_plugin_memory::MemoryPlugin;
+use serde_json::{Map, Value, json};
 use support::{
     Case, array, chunk, memory_id, message_text, metadata, only_memory, record, shown, tail,
 };
@@ -345,7 +355,7 @@ async fn a_premise_the_person_edits_while_the_model_thinks_wins() -> anyhow::Res
         Box::pin(async move {
             plugin
                 .invoke_action(
-                    "memory.update",
+                    "memory.update".to_owned(),
                     json!({ "id": "premise/shared", "text": "呼び方は「ぺき」" }),
                 )
                 .await
@@ -389,7 +399,7 @@ async fn an_importance_the_person_changes_during_a_compaction_survives() -> anyh
         Box::pin(async move {
             plugin
                 .invoke_action(
-                    "memory.update",
+                    "memory.update".to_owned(),
                     json!({ "id": weighed, "importance": 9.0, "base_revision": 0 }),
                 )
                 .await
@@ -865,5 +875,180 @@ async fn a_chunk_with_nothing_to_remember_asks_no_embedding_model() -> anyhow::R
     case.host.queue_reply("{}");
     case.compact("ene").await?;
     assert_eq!(case.host.embedding_requests().len(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erase_generation_bump_mid_reflection_interrupts_the_hung_call_without_writing()
+-> anyhow::Result<()> {
+    let case = Case::new().await?;
+    // The reflection model never answers, as a hung model does.
+    case.host.queue_silence();
+    let session = case.plugin.clone();
+    let compacting = tokio::spawn(async move {
+        session
+            .on_compact(chunk("ene", &[("user", "犬の散歩が日課になった")]))
+            .await
+    });
+
+    // Wait until the reflection call is actually in flight.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while case.host.model_calls() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reflection call never started"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // The person erases the history while the model is still thinking.
+    case.host.bump_erase_generation();
+
+    // The stale call is cancelled at once, not when the model would answer.
+    let result = tokio::time::timeout(Duration::from_secs(5), compacting)
+        .await
+        .map_err(|_| anyhow::anyhow!("the compaction did not stop when the generation moved"))??;
+    result?;
+    assert_eq!(
+        case.host.model_calls(),
+        1,
+        "only the interrupted call was made"
+    );
+    assert!(
+        case.host.documents().is_empty(),
+        "nothing of the stale reflection is written"
+    );
+    assert_eq!(
+        case.host.keys(),
+        Vec::<String>::new(),
+        "and the chunk is not settled either"
+    );
+    Ok(())
+}
+
+/// A host that moves the erase generation on the first storage read after the
+/// test arms it: the erase lands while the compaction is reading its snapshot,
+/// between the generation it read at the start and the erase watch it arms
+/// afterwards.
+struct ErasingHost {
+    inner: Arc<FakeHost>,
+    erasures: GenerationSender,
+    erase_on_next_read: AtomicBool,
+}
+
+impl HostService for ErasingHost {
+    async fn storage_get(&self, key: String) -> Result<Option<Value>, RpcError> {
+        if self.erase_on_next_read.swap(false, Ordering::SeqCst) {
+            self.erasures
+                .send_modify(|generation| *generation = generation.saturating_add(1));
+        }
+        self.inner.storage_get(key).await
+    }
+
+    async fn storage_set(
+        &self,
+        key: String,
+        value: Value,
+        data_class: DataClass,
+    ) -> Result<(), RpcError> {
+        self.inner.storage_set(key, value, data_class).await
+    }
+
+    async fn storage_delete(&self, key: String) -> Result<(), RpcError> {
+        self.inner.storage_delete(key).await
+    }
+
+    async fn storage_compare_and_set(
+        &self,
+        key: String,
+        expected: Option<Value>,
+        new: Option<Value>,
+        data_class: DataClass,
+    ) -> Result<bool, RpcError> {
+        self.inner
+            .storage_compare_and_set(key, expected, new, data_class)
+            .await
+    }
+
+    async fn storage_list(&self, prefix: Option<String>) -> Result<Vec<String>, RpcError> {
+        self.inner.storage_list(prefix).await
+    }
+
+    async fn model_language(
+        &self,
+        request: LanguageRequest,
+        delta_tx: Option<DeltaSender>,
+    ) -> Result<LanguageResponse, RpcError> {
+        self.inner.model_language(request, delta_tx).await
+    }
+
+    async fn model_embedding(
+        &self,
+        request: EmbeddingRequest,
+    ) -> Result<EmbeddingResponse, RpcError> {
+        self.inner.model_embedding(request).await
+    }
+
+    async fn emit_stimulus(&self, stimulus: Stimulus) -> Result<(), RpcError> {
+        self.inner.emit_stimulus(stimulus).await
+    }
+
+    async fn index_put(&self, document: IndexDocument) -> Result<(), RpcError> {
+        self.inner.index_put(document).await
+    }
+
+    async fn index_get(&self, id: String) -> Result<Option<IndexDocument>, RpcError> {
+        self.inner.index_get(id).await
+    }
+
+    async fn index_delete(&self, id: String) -> Result<(), RpcError> {
+        self.inner.index_delete(id).await
+    }
+
+    async fn index_search(&self, query: IndexQuery) -> Result<Vec<IndexHit>, RpcError> {
+        self.inner.index_search(query).await
+    }
+
+    async fn host_timezone(&self) -> Result<String, RpcError> {
+        self.inner.host_timezone().await
+    }
+}
+
+/// An erase that lands while the snapshot is read — after the generation was
+/// read at the start, before the erase watch is armed — discards the chunk
+/// before the model is ever called. Marking the moved generation seen instead
+/// would miss it and let the stale reflection run on.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erase_that_lands_while_the_snapshot_is_read_discards_the_chunk_before_the_model()
+-> anyhow::Result<()> {
+    let inner = Arc::new(FakeHost::new());
+    let (erasures, receiver) = generation_channel(0);
+    let host = Arc::new(ErasingHost {
+        inner: Arc::clone(&inner),
+        erasures,
+        erase_on_next_read: AtomicBool::new(false),
+    });
+    let (context, _server) = HostContext::serve(host.clone(), None, receiver);
+    let session = MemoryPlugin::new().start_session(context, Map::new());
+
+    // The person erases the history with the very first read of the snapshot.
+    host.erase_on_next_read.store(true, Ordering::SeqCst);
+    session
+        .on_compact(chunk("ene", &[("user", "犬の散歩が日課になった")]))
+        .await?;
+
+    assert!(
+        inner.requests().is_empty(),
+        "the stale chunk never reaches the model"
+    );
+    assert!(
+        inner.documents().is_empty(),
+        "nothing of the erased history is written back"
+    );
+    assert_eq!(
+        inner.keys(),
+        Vec::<String>::new(),
+        "and no record is settled either"
+    );
     Ok(())
 }

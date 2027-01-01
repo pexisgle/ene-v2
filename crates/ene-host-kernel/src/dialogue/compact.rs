@@ -498,7 +498,7 @@ async fn summarise(inner: &Arc<KernelInner>, range: &Compaction) -> KernelResult
                 priority: ModelPriority::Background,
                 local_only: false,
                 cache_prefix_end: None,
-                sink: None,
+                delta_tx: None,
             },
             &CancellationToken::new(),
         )

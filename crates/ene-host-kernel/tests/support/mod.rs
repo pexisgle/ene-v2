@@ -40,8 +40,9 @@ use ene_plugin_abi::{
         PromptContribution, ToolCallOutput,
     },
     host::{
-        BlobData, BlobReader, BoxFuture, Extension, HostContext, HostPlugin, IndexDocument,
-        LanguageDeltaSink, ModelProvider, PluginToolCall, ProviderProbeResult,
+        ActionRpcError, BlobData, BlobReader, BoxFuture, DeltaSender, Extension, HostContext,
+        HostPlugin, IndexDocument, ModelProvider, PluginHandle, PluginToolCall,
+        ProviderProbeResult, ProviderRpcError, RpcError, SessionControl, SessionExports,
     },
     model::{
         AssistantContent, AssistantMessage, DocumentSourceKind, EmbeddingRequest,
@@ -235,7 +236,10 @@ pub struct FakePlugin {
     started_with: Mutex<serde_json::Map<String, Value>>,
     pub refuse_start: AtomicBool,
     pub stops: AtomicUsize,
-    host: Mutex<Option<Arc<dyn HostContext>>>,
+    /// The host callback surface the kernel handed the running session, so a test
+    /// can reach the same host the plugin does. A session owns its own handle;
+    /// this is the test's, kept only while one runs.
+    host: Mutex<Option<HostContext>>,
 }
 
 impl FakePlugin {
@@ -321,13 +325,7 @@ impl FakePlugin {
     fn hooks_for(&self, events: &[HookEvent], kinds: &[StimulusKind]) -> Vec<HookSubscription> {
         events
             .iter()
-            .map(|event| HookSubscription {
-                event: *event,
-                kinds: kinds.to_vec(),
-                critical: false,
-                priority: 100,
-                timeout_ms: 1_000,
-            })
+            .map(|event| HookSubscription::advisory(*event, 1_000).with_kinds(kinds.to_vec()))
             .collect()
     }
 
@@ -478,7 +476,7 @@ impl FakePlugin {
         lock(&self.started_with).clone()
     }
 
-    pub fn host(&self) -> Arc<dyn HostContext> {
+    pub fn host(&self) -> HostContext {
         lock(&self.host).clone().expect("the plugin is running")
     }
 
@@ -530,7 +528,9 @@ impl FakePlugin {
     }
 }
 
-impl HostPlugin for FakePlugin {
+impl FakePlugin {
+    /// The declaration this plugin exports: its hooks, tools, settings and the
+    /// provider adapter it serves.
     fn descriptor(&self) -> PluginDescriptor {
         let mut descriptor = PluginDescriptor::new(
             self.id.clone(),
@@ -556,180 +556,238 @@ impl HostPlugin for FakePlugin {
         }
         descriptor
     }
+}
 
-    fn initialize(
-        &self,
-        context: Arc<dyn HostContext>,
-        settings: serde_json::Map<String, Value>,
-    ) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move {
-            if self.refuse_start.load(Ordering::SeqCst) {
-                return Err(anyhow::anyhow!("the plugin cannot start"));
-            }
-            *lock(&self.host) = Some(context);
-            *lock(&self.started_with) = settings;
-            Ok(())
-        })
-    }
+/// The handle's view of one fake plugin: the factory a session is started from,
+/// and the declaration the kernel reads.
+pub struct FakeFactory {
+    plugin: Arc<FakePlugin>,
+}
 
-    fn shutdown(&self) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move {
-            self.stops.fetch_add(1, Ordering::SeqCst);
-            *lock(&self.host) = None;
-            Ok(())
-        })
-    }
-
-    fn extension(&self) -> Option<&dyn Extension> {
-        Some(self)
-    }
-
-    fn model_provider(&self) -> Option<&dyn ModelProvider> {
-        Some(self)
+impl FakeFactory {
+    fn new(plugin: Arc<FakePlugin>) -> Self {
+        Self { plugin }
     }
 }
 
-impl ModelProvider for FakePlugin {
-    fn embedding(
-        &self,
-        _connection: &ProviderConnectionConfig,
-        request: EmbeddingRequest,
-    ) -> BoxFuture<'_, Result<EmbeddingResponse, ProviderError>> {
-        Box::pin(async move {
-            lock(&self.embedding_models_seen).push(request.model.clone());
-            Ok(EmbeddingResponse {
-                vectors: vec![vec![0.0]],
-                space_id: request.model,
-                usage: None,
-            })
-        })
+impl std::fmt::Debug for FakeFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeFactory")
+            .field("plugin_id", &self.plugin.id)
+            .finish()
+    }
+}
+
+impl HostPlugin for FakeFactory {
+    fn descriptor(&self) -> PluginDescriptor {
+        self.plugin.descriptor()
     }
 
-    fn list_models(
+    /// Starts one session around the host callback surface, sharing the state the
+    /// test reads: exactly what a built-in plugin's session does, with the
+    /// settings recorded and a refusal answered as the plugin's own failure.
+    fn start(
         &self,
-        _connection: &ProviderConnectionConfig,
-    ) -> BoxFuture<'_, Result<Vec<ProviderModelInfo>, ProviderError>> {
-        Box::pin(async {
-            Ok(vec![ProviderModelInfo {
-                id: "test-model".to_owned(),
-                label: "test model".to_owned(),
-                modalities: vec![Modality::Language],
-                context_length: Some(8_192),
-                max_output_tokens: Some(1_024),
-                supports_images: false,
-                supports_tools: true,
-            }])
-        })
-    }
-
-    fn probe(
-        &self,
-        _connection: &ProviderConnectionConfig,
-    ) -> BoxFuture<'_, Result<ProviderProbeResult, ProviderError>> {
-        Box::pin(async {
-            Ok(ProviderProbeResult {
-                reachable: true,
-                detail: Some("in memory".to_owned()),
-                models: Vec::new(),
-            })
-        })
-    }
-
-    fn language(
-        &self,
-        _connection: &ProviderConnectionConfig,
-        request: LanguageRequest,
-        sink: Option<Arc<dyn LanguageDeltaSink>>,
-    ) -> BoxFuture<'_, Result<LanguageResponse, ProviderError>> {
-        Box::pin(async move {
-            lock(&self.requests_seen).push(request.clone());
-            self.hold_summary(&request).await?;
-            let usage = Some(TokenUsage {
-                input_tokens: 21,
-                cached_input_tokens: 5,
-                output_tokens: 8,
-                cost_usd: self.cost.map(|(cost, _)| cost),
-                cost_is_estimate: self.cost.is_some_and(|(_, estimate)| estimate),
-            });
-            let answer = |message: AssistantMessage, finish_reason| {
-                Ok(LanguageResponse {
-                    message,
-                    usage,
-                    finish_reason: Some(finish_reason),
-                })
-            };
-            let say = |text: &str| {
-                if let Some(sink) = &sink {
-                    sink.on_text(text);
-                }
-            };
-            match self.next_step() {
-                Step::Text(pieces) => {
-                    say(&pieces.concat());
-                    let text = pieces.concat();
-                    answer(
-                        AssistantMessage::new(vec![AssistantContent::text(text)]),
-                        FinishReason::Stop,
-                    )
-                }
-                Step::Reasoned {
-                    reasoning,
-                    signature,
-                    text,
-                } => {
-                    say(text);
-                    answer(
-                        AssistantMessage::new(vec![
-                            AssistantContent::reasoning(reasoning.to_owned()).with_native(json!({
-                                "type": "reasoning",
-                                "signature": signature,
-                            })),
-                            AssistantContent::text(text.to_owned()),
-                        ]),
-                        FinishReason::Stop,
-                    )
-                }
-                Step::Tool { name, arguments } => answer(
-                    AssistantMessage::new(vec![tool_call(name, arguments)?]),
-                    FinishReason::ToolCalls,
-                ),
-                Step::SayAndTool {
-                    text,
-                    name,
-                    arguments,
-                } => {
-                    say(text);
-                    answer(
-                        AssistantMessage::new(vec![
-                            AssistantContent::text(text.to_owned()),
-                            tool_call(name, arguments)?,
-                        ]),
-                        FinishReason::ToolCalls,
-                    )
-                }
-                Step::BreakOff(text) => {
-                    say(text);
-                    Err(ProviderError::new(
-                        ProviderErrorKind::Unreachable,
-                        "the stream broke off",
-                    ))
-                }
-                // The stream stays open for ever: only the kernel ends the turn.
-                Step::Hang(pieces) => {
-                    say(&pieces.concat());
-                    std::future::pending().await
-                }
-                Step::Answer(message) => {
-                    say(&message.text());
-                    answer(message, FinishReason::Stop)
-                }
-                Step::OutOfTokens => {
-                    answer(AssistantMessage::new(Vec::new()), FinishReason::Length)
-                }
-                Step::Fail(reason) => Err(ProviderError::new(ProviderErrorKind::Other, reason)),
-                Step::FailWith(kind) => Err(ProviderError::new(kind, "the fixture refused")),
+        context: HostContext,
+        settings: serde_json::Map<String, Value>,
+    ) -> impl std::future::Future<Output = Result<SessionExports, RpcError>> + Send {
+        let plugin = Arc::clone(&self.plugin);
+        async move {
+            if plugin.refuse_start.load(Ordering::SeqCst) {
+                return Err(RpcError::Remote("the plugin cannot start".to_owned()));
             }
+            *lock(&plugin.started_with) = settings;
+            *lock(&plugin.host) = Some(context.clone());
+            let session = Arc::new(FakeSession {
+                plugin,
+                host: context,
+            });
+            Ok(SessionExports::new()
+                .with_extension(Arc::clone(&session))
+                .with_model_provider(Arc::clone(&session))
+                .with_shutdown(session))
+        }
+    }
+}
+
+/// One started session of a fake plugin: the host it was handed, and the state it
+/// reports into. Everything else is the plugin's, reached through [`Deref`].
+///
+/// [`Deref`]: std::ops::Deref
+pub struct FakeSession {
+    plugin: Arc<FakePlugin>,
+    host: HostContext,
+}
+
+impl FakeSession {
+    /// The host this session was handed, which is the only way it reaches the
+    /// store, the index and the models.
+    fn host(&self) -> &HostContext {
+        &self.host
+    }
+}
+
+impl std::fmt::Debug for FakeSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeSession")
+            .field("plugin_id", &self.plugin.id)
+            .finish()
+    }
+}
+
+impl std::ops::Deref for FakeSession {
+    type Target = FakePlugin;
+
+    fn deref(&self) -> &FakePlugin {
+        &self.plugin
+    }
+}
+
+impl SessionControl for FakeSession {
+    async fn shutdown(&self) -> Result<(), RpcError> {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.plugin.host) = None;
+        Ok(())
+    }
+}
+
+impl ModelProvider for FakeSession {
+    async fn embedding(
+        &self,
+        _connection: ProviderConnectionConfig,
+        request: EmbeddingRequest,
+    ) -> Result<EmbeddingResponse, ProviderRpcError> {
+        lock(&self.embedding_models_seen).push(request.model.clone());
+        Ok(EmbeddingResponse {
+            vectors: vec![vec![0.0]],
+            space_id: request.model,
+            usage: None,
         })
+    }
+
+    async fn list_models(
+        &self,
+        _connection: ProviderConnectionConfig,
+    ) -> Result<Vec<ProviderModelInfo>, ProviderRpcError> {
+        Ok(vec![ProviderModelInfo {
+            id: "test-model".to_owned(),
+            label: "test model".to_owned(),
+            modalities: vec![Modality::Language],
+            context_length: Some(8_192),
+            max_output_tokens: Some(1_024),
+            supports_images: false,
+            supports_tools: true,
+        }])
+    }
+
+    async fn probe(
+        &self,
+        _connection: ProviderConnectionConfig,
+    ) -> Result<ProviderProbeResult, ProviderRpcError> {
+        Ok(ProviderProbeResult {
+            reachable: true,
+            detail: Some("in memory".to_owned()),
+            models: Vec::new(),
+        })
+    }
+
+    async fn language(
+        &self,
+        _connection: ProviderConnectionConfig,
+        request: LanguageRequest,
+        delta_tx: Option<DeltaSender>,
+    ) -> Result<LanguageResponse, ProviderRpcError> {
+        lock(&self.requests_seen).push(request.clone());
+        self.hold_summary(&request)
+            .await
+            .map_err(ProviderRpcError::from)?;
+        let usage = Some(TokenUsage {
+            input_tokens: 21,
+            cached_input_tokens: 5,
+            output_tokens: 8,
+            cost_usd: self.cost.map(|(cost, _)| cost),
+            cost_is_estimate: self.cost.is_some_and(|(_, estimate)| estimate),
+        });
+        let answer = |message: AssistantMessage, finish_reason| {
+            Ok(LanguageResponse {
+                message,
+                usage,
+                finish_reason: Some(finish_reason),
+            })
+        };
+        match self.next_step() {
+            Step::Text(pieces) => {
+                streamed(delta_tx.as_ref(), &pieces.concat()).await;
+                let text = pieces.concat();
+                answer(
+                    AssistantMessage::new(vec![AssistantContent::text(text)]),
+                    FinishReason::Stop,
+                )
+            }
+            Step::Reasoned {
+                reasoning,
+                signature,
+                text,
+            } => {
+                streamed(delta_tx.as_ref(), text).await;
+                answer(
+                    AssistantMessage::new(vec![
+                        AssistantContent::reasoning(reasoning.to_owned()).with_native(json!({
+                            "type": "reasoning",
+                            "signature": signature,
+                        })),
+                        AssistantContent::text(text.to_owned()),
+                    ]),
+                    FinishReason::Stop,
+                )
+            }
+            Step::Tool { name, arguments } => answer(
+                AssistantMessage::new(vec![tool_call(name, arguments)?]),
+                FinishReason::ToolCalls,
+            ),
+            Step::SayAndTool {
+                text,
+                name,
+                arguments,
+            } => {
+                streamed(delta_tx.as_ref(), text).await;
+                answer(
+                    AssistantMessage::new(vec![
+                        AssistantContent::text(text.to_owned()),
+                        tool_call(name, arguments)?,
+                    ]),
+                    FinishReason::ToolCalls,
+                )
+            }
+            Step::BreakOff(text) => {
+                streamed(delta_tx.as_ref(), text).await;
+                Err(
+                    ProviderError::new(ProviderErrorKind::Unreachable, "the stream broke off")
+                        .into(),
+                )
+            }
+            // The stream stays open for ever: only the kernel ends the turn.
+            Step::Hang(pieces) => {
+                streamed(delta_tx.as_ref(), &pieces.concat()).await;
+                std::future::pending().await
+            }
+            Step::Answer(message) => {
+                streamed(delta_tx.as_ref(), &message.text()).await;
+                answer(message, FinishReason::Stop)
+            }
+            Step::OutOfTokens => answer(AssistantMessage::new(Vec::new()), FinishReason::Length),
+            Step::Fail(reason) => Err(ProviderError::new(ProviderErrorKind::Other, reason).into()),
+            Step::FailWith(kind) => Err(ProviderError::new(kind, "the fixture refused").into()),
+        }
+    }
+}
+
+/// Streams one piece of the answer into the round's delta channel, when the
+/// caller shows the answer as it arrives.
+async fn streamed(delta_tx: Option<&DeltaSender>, text: &str) {
+    if let Some(delta_tx) = delta_tx {
+        // A closed round is one nobody reads any more, which is no failure.
+        drop(delta_tx.send(text.to_owned()).await);
     }
 }
 
@@ -743,130 +801,101 @@ fn tool_call(name: &str, arguments: Value) -> Result<AssistantContent, ProviderE
     ))
 }
 
-impl Extension for FakePlugin {
-    fn on_stimulus(
-        &self,
-        input: OnStimulusInput,
-    ) -> BoxFuture<'_, anyhow::Result<OnStimulusOutput>> {
-        Box::pin(async move {
-            self.seen(HookEvent::OnStimulus)?;
-            self.at(Held::Stimulus).await;
-            lock(&self.stimuli_seen).push(input.stimulus);
-            Ok(lock(&self.answers)
-                .stimuli
-                .pop_front()
-                .unwrap_or(OnStimulusOutput::Continue))
+impl Extension for FakeSession {
+    async fn on_stimulus(&self, input: OnStimulusInput) -> Result<OnStimulusOutput, RpcError> {
+        self.seen(HookEvent::OnStimulus).map_err(RpcError::from)?;
+        self.at(Held::Stimulus).await;
+        lock(&self.stimuli_seen).push(input.stimulus);
+        Ok(lock(&self.answers)
+            .stimuli
+            .pop_front()
+            .unwrap_or(OnStimulusOutput::Continue))
+    }
+
+    async fn before_turn(&self, _input: BeforeTurnInput) -> Result<PromptContribution, RpcError> {
+        self.seen(HookEvent::BeforeTurn).map_err(RpcError::from)?;
+        Ok(lock(&self.answers)
+            .contributions
+            .pop_front()
+            .unwrap_or_default())
+    }
+
+    async fn before_tool(&self, input: BeforeToolInput) -> Result<BeforeToolVerdict, RpcError> {
+        self.seen(HookEvent::BeforeTool).map_err(RpcError::from)?;
+        lock(&self.calls_seen).push(input.call);
+        lock(&self.approvals_seen).push(input.context);
+        Ok(lock(&self.answers)
+            .before_tool
+            .pop_front()
+            .unwrap_or(BeforeToolVerdict::Allow))
+    }
+
+    async fn after_tool(&self, input: AfterToolInput) -> Result<(), RpcError> {
+        self.seen(HookEvent::AfterTool).map_err(RpcError::from)?;
+        lock(&self.audited).push(input);
+        Ok(())
+    }
+
+    async fn on_compact(&self, input: OnCompactInput) -> Result<(), RpcError> {
+        lock(&self.compacts_seen).push(input);
+        self.seen(HookEvent::OnCompact).map_err(RpcError::from)?;
+        self.at(Held::Compact).await;
+        match lock(&self.answers).compacts.pop_front().unwrap_or(true) {
+            true => Ok(()),
+            false => Err(RpcError::Remote("the chunk could not be folded".to_owned())),
+        }
+    }
+
+    async fn on_history_erased(&self, input: OnHistoryErasedInput) -> Result<(), RpcError> {
+        self.seen(HookEvent::OnHistoryErased)
+            .map_err(RpcError::from)?;
+        lock(&self.erasures_seen).push(input);
+        if self.emits_on_erase {
+            // The hook runs while the erasure holds the kernel's erasure slot,
+            // so this must fail fast rather than wait for a paused loop.
+            let host = self.host();
+            let recorded = match host.emit_stimulus(stimulus_of("sched:after-erase")).await {
+                Ok(()) => "accepted".to_owned(),
+                Err(error) => error.to_string(),
+            };
+            lock(&self.emit_results).push(recorded);
+        }
+        Ok(())
+    }
+
+    async fn on_companion_deleted(&self, _input: OnCompanionDeletedInput) -> Result<(), RpcError> {
+        self.seen(HookEvent::OnCompanionDeleted)
+            .map_err(RpcError::from)?;
+        Ok(())
+    }
+
+    async fn call_tool(&self, call: PluginToolCall) -> Result<ToolCallOutput, RpcError> {
+        lock(&self.tools_called).push(call.clone());
+        self.at(Held::Tool).await;
+        Ok(ToolCallOutput {
+            text: format!("{} の結果", call.name),
+            is_error: false,
+            blob_ids: Vec::new(),
         })
     }
 
-    fn before_turn(
-        &self,
-        _input: BeforeTurnInput,
-    ) -> BoxFuture<'_, anyhow::Result<PromptContribution>> {
-        Box::pin(async move {
-            self.seen(HookEvent::BeforeTurn)?;
-            Ok(lock(&self.answers)
-                .contributions
-                .pop_front()
-                .unwrap_or_default())
-        })
-    }
-
-    fn before_tool(
-        &self,
-        input: BeforeToolInput,
-    ) -> BoxFuture<'_, anyhow::Result<BeforeToolVerdict>> {
-        Box::pin(async move {
-            self.seen(HookEvent::BeforeTool)?;
-            lock(&self.calls_seen).push(input.call);
-            lock(&self.approvals_seen).push(input.context);
-            Ok(lock(&self.answers)
-                .before_tool
-                .pop_front()
-                .unwrap_or(BeforeToolVerdict::Allow))
-        })
-    }
-
-    fn after_tool(&self, input: AfterToolInput) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move {
-            self.seen(HookEvent::AfterTool)?;
-            lock(&self.audited).push(input);
-            Ok(())
-        })
-    }
-
-    fn on_compact(&self, input: OnCompactInput) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move {
-            lock(&self.compacts_seen).push(input);
-            self.seen(HookEvent::OnCompact)?;
-            self.at(Held::Compact).await;
-            match lock(&self.answers).compacts.pop_front().unwrap_or(true) {
-                true => Ok(()),
-                false => Err(anyhow::anyhow!("the chunk could not be folded")),
-            }
-        })
-    }
-
-    fn on_history_erased(&self, input: OnHistoryErasedInput) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move {
-            self.seen(HookEvent::OnHistoryErased)?;
-            lock(&self.erasures_seen).push(input);
-            if self.emits_on_erase {
-                // The hook runs while the erasure holds the kernel's erasure
-                // slot, so this must fail fast rather than wait for a paused
-                // loop.
-                let host = lock(&self.host)
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("the plugin was never started"))?;
-                let recorded = match host.emit_stimulus(stimulus_of("sched:after-erase")).await {
-                    Ok(()) => "accepted".to_owned(),
-                    Err(error) => error.to_string(),
-                };
-                lock(&self.emit_results).push(recorded);
-            }
-            Ok(())
-        })
-    }
-
-    fn on_companion_deleted(
-        &self,
-        _input: OnCompanionDeletedInput,
-    ) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move {
-            self.seen(HookEvent::OnCompanionDeleted)?;
-            Ok(())
-        })
-    }
-
-    fn call_tool(&self, call: PluginToolCall) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
-        Box::pin(async move {
-            lock(&self.tools_called).push(call.clone());
-            self.at(Held::Tool).await;
-            Ok(ToolCallOutput {
-                text: format!("{} の結果", call.name),
-                is_error: false,
-                blob_ids: Vec::new(),
-            })
-        })
-    }
-
-    fn invoke_action(&self, action: &str, _params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
-        let typed = lock(&self.action_failures).get(action).cloned();
-        let broken = lock(&self.broken_actions).get(action).cloned();
+    async fn invoke_action(&self, action: String, _params: Value) -> Result<Value, ActionRpcError> {
+        let typed = lock(&self.action_failures).get(&action).cloned();
+        let broken = lock(&self.broken_actions).get(&action).cloned();
         let contextual = self.contextual;
-        Box::pin(async move {
-            if let Some(typed) = typed {
-                return Err(if contextual {
-                    anyhow::Error::new(typed).context("the page could not answer")
-                } else {
-                    typed.into()
-                });
-            }
-            match broken {
-                Some(broken) => Err(anyhow::anyhow!("{broken}")),
-                None => Ok(json!({ "ok": true })),
-            }
-        })
+        if let Some(typed) = typed {
+            return Err(if contextual {
+                ActionRpcError::from_anyhow(
+                    &anyhow::Error::new(typed).context("the page could not answer"),
+                )
+            } else {
+                ActionRpcError::from(typed)
+            });
+        }
+        match broken {
+            Some(broken) => Err(ActionRpcError::Remote(broken)),
+            None => Ok(json!({ "ok": true })),
+        }
     }
 }
 
@@ -886,7 +915,7 @@ impl TestBlobs {
         lock(&self.bytes).insert(
             blob_id.clone(),
             BlobData {
-                bytes,
+                bytes: bytes.into(),
                 media_type: media_type.to_owned(),
             },
         );
@@ -1158,11 +1187,19 @@ async fn open(
     .expect("kernel");
     for plugin in plugins {
         kernel
-            .register_plugin(plugin, true)
+            .register_plugin(handle(&plugin), true)
             .await
             .expect("registers the plugin");
     }
     (kernel, registry)
+}
+
+/// The handle the kernel holds on one fake plugin: its factory served in this
+/// process, exactly as a built-in plugin's is.
+pub fn handle(plugin: &Arc<FakePlugin>) -> Arc<PluginHandle> {
+    Arc::new(PluginHandle::local(Arc::new(FakeFactory::new(Arc::clone(
+        plugin,
+    )))))
 }
 
 pub async fn registry_of(store: &CoreStore) -> Arc<PluginRegistry> {

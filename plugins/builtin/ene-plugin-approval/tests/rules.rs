@@ -7,9 +7,9 @@ use ene_domain::safety::Answerer;
 use ene_domain::types::{Risk, WorkOrigin};
 use ene_plugin_abi::descriptor::{DataClass, HookEvent};
 use ene_plugin_abi::hooks::{BeforeToolVerdict, EraseScope, OnHistoryErasedInput};
-use ene_plugin_abi::host::HostPlugin;
+use ene_plugin_abi::host::{Extension, HostPlugin};
 use ene_plugin_approval::ApprovalPlugin;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use support::*;
 
 fn rule(effect: &str, pattern: &str) -> Value {
@@ -179,7 +179,9 @@ async fn a_server_argument_never_borrows_the_servers_trust_or_class() {
 
 #[tokio::test]
 async fn only_a_button_the_card_offered_settles_anything() {
-    let (host, plugin) = started().await;
+    let host = host();
+    let factory = ApprovalPlugin::new();
+    let plugin = factory.start_session(host.context(), Map::new());
     let path = write("/home/u/ene/a.txt");
     for choice in [None, Some("allow_forever"), Some("ALLOW_ONCE"), Some("")] {
         let call = answered(path.clone(), Answerer::User, choice);
@@ -206,18 +208,16 @@ async fn only_a_button_the_card_offered_settles_anything() {
     let by_person = answered(shell("make install"), Answerer::User, Some("allow_once"));
     assert!(allowed(&asking, by_person).await);
 
-    // A rule added after the card was shown still asks the person.
+    // A rule added after the card was shown still asks the person: a settings
+    // reload starts a new session from the same factory, grants included.
     let late = answered(
         shell("make install"),
         Answerer::Companion,
         Some("allow_scope"),
     );
     let settings = settings_of(&json!({ "rules": [rule("ask", "*")] }));
-    plugin
-        .initialize(host.clone(), settings)
-        .await
-        .expect("replaced");
-    assert_eq!(asks(&plugin, late).await, Answerer::User); // the rule now speaks
+    let reloaded = factory.start_session(host.context(), settings);
+    assert_eq!(asks(&reloaded, late).await, Answerer::User); // the rule now speaks
 }
 
 #[tokio::test]
@@ -376,7 +376,6 @@ async fn a_companion_never_settles_an_escalated_call() {
 async fn a_data_reset_drops_the_scopes_held_in_memory() {
     let session = session();
     let (_, plugin) = started_with(answering([says("ask_companion")])).await;
-    let hooks = plugin.extension().expect("the plugin offers its hooks");
     let later = || {
         input_of(
             &session,
@@ -399,12 +398,12 @@ async fn a_data_reset_drops_the_scopes_held_in_memory() {
         scope,
         companion_id: None,
     };
-    hooks
+    plugin
         .on_history_erased(erase(EraseScope::Conversation))
         .await
         .expect("erased");
     assert!(allowed(&plugin, later()).await); // a conversation erase keeps them
-    hooks
+    plugin
         .on_history_erased(erase(EraseScope::All))
         .await
         .expect("reset");

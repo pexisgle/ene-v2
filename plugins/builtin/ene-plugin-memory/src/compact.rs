@@ -8,9 +8,10 @@
 //!
 //! Every model call — the reflection, the embeddings, the premise merge, Slow
 //! Reflection — runs before anything is written, and one check of both erase
-//! counters afterwards decides whether any of it may be written. A record is
-//! written only where the revision read at the start is still the stored one, so
-//! an edit the person made while the model was thinking wins.
+//! counters afterwards decides whether any of it may be written. An erase that
+//! lands while a model call is in flight also cancels that call at once, over
+//! the host's erase watch, so a hung reflection never holds the chunk hostage
+//! and never writes back what the person erased.
 //!
 //! The reflection call and its prompt live in [`prompt`], the planning and
 //! writes in [`apply`], and Slow Reflection in [`growth`].
@@ -20,15 +21,16 @@ mod growth;
 mod prompt;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use anyhow::Result;
 use ene_domain::id::CompanionId;
 use ene_plugin_abi::hooks::OnCompactInput;
 use ene_plugin_abi::host::{HostContext, IndexHit};
 
-use crate::plugin::MemoryPlugin;
+use self::prompt::{Planned, Reflection};
+use crate::plugin::MemorySession;
 use crate::recall;
+use crate::settings::Settings;
 use crate::storage::{self, GrowthRecord, MindRecord, Premise, PremiseRecord};
 
 /// How many memories the chunk's own words bring back for the reflection.
@@ -39,80 +41,117 @@ const RECENT_INJECTED: usize = 20;
 const CHUNK_QUERY_CHARS: usize = 1_000;
 
 /// Runs the compaction of one chunk of one message range.
-pub(crate) async fn on_compact(plugin: &MemoryPlugin, input: OnCompactInput) -> Result<()> {
-    let context = plugin.context()?;
+pub(crate) async fn on_compact(session: &MemorySession, input: OnCompactInput) -> Result<()> {
+    let context = session.host();
     let companion = input.companion_id.clone();
-    let settings = plugin.settings();
-    let read_at = erase_counts(&context, &*plugin.erasures.lock().await);
-    let before = Snapshot::read(plugin, &context, &companion).await?;
-    let shown = shown_memories(&context, &companion, &input, &before.injected).await;
+    let settings = session.settings();
+    let read_at = erase_counts(context, &*session.erasures.lock().await)?;
+    let before = Snapshot::read(session, context, &companion).await?;
+    let shown = shown_memories(context, &companion, &input, &before.injected).await;
 
     // Think, without writing anything: a model that cannot be reached answers
-    // `Err`, so the host offers the range again instead of losing it.
-    let reflection =
-        prompt::reflect(&context, &companion, &input, settings, &before, &shown).await?;
-    let (memories, premises) = match &reflection {
-        Some(reflection) => (
-            apply::prepared(&context, &companion, reflection).await,
-            apply::fitted_premises(&context, &companion, settings, reflection).await,
-        ),
-        None => (Vec::new(), Vec::new()),
+    // `Err`, so the host offers the range again instead of losing it. An erase
+    // that lands while a model call is in flight cancels the stale call at once
+    // and answers `Ok` without writing any of it.
+    let mut watch = context.erase_watch();
+    // The generation `read_at` already holds is accounted for: only a bump from
+    // here on interrupts the thinking. An erase that landed while the snapshot
+    // was read is caught here — marked seen it would be missed, and the stale
+    // call would run on — instead of being waved through.
+    let current = {
+        let current = watch.borrow_and_update().map_err(|error| {
+            anyhow::anyhow!("the host closed the erase generation it was pushing: {error}")
+        })?;
+        *current
+    };
+    if current != read_at.0 {
+        return Ok(());
+    }
+    let (reflection, memories, premises) = tokio::select! {
+        thought = think(context, &companion, &input, settings, &before, &shown) => thought?,
+        changed = watch.changed() => {
+            return match changed {
+                Ok(()) => Ok(()),
+                Err(error) => Err(anyhow::anyhow!(
+                    "the host closed the erase generation it was pushing: {error}"
+                )),
+            };
+        }
     };
 
     // An erase since the start throws all of it away, and one that comes now waits
     // until these writes are done, then takes them too.
-    let erasures = plugin.erasures.lock().await;
-    if erase_counts(&context, &erasures) != read_at {
+    let erasures = session.erasures.lock().await;
+    if erase_counts(context, &erasures)? != read_at {
         return Ok(());
     }
 
     // Write, each record only where the person did not edit it meanwhile.
     let now = storage::now_iso8601();
     if let Some(reflection) = &reflection {
-        apply::store_memories(&context, &companion, &memories, &now).await?;
-        apply::confirm_usage(
-            &context,
-            &before.injected,
-            &reflection.used_memory_ids,
-            &now,
-        )
-        .await?;
+        apply::store_memories(context, &companion, &memories, &now).await?;
+        apply::confirm_usage(context, &before.injected, &reflection.used_memory_ids, &now).await?;
         apply::update_mind(
-            &context,
+            context,
             &companion,
             before.mind.as_ref(),
             reflection.mind.as_ref(),
             &now,
         )
         .await?;
-        apply::write_premises(plugin, &context, &premises, &before, &now).await?;
+        apply::write_premises(session, context, &premises, &before, &now).await?;
         // Everything this chunk's reflection was shown has now been settled, so
         // those ids are no longer eligible for `used_memory_ids`.
-        plugin.update_companion(&companion, |state| state.clear_injected(&before.injected));
+        session.update_companion(&companion, |state| state.clear_injected(&before.injected));
     }
-    settle(&context, &companion, &now).await?;
+    settle(context, &companion, &now).await?;
     drop(erasures);
 
     // Only now, with the chunk settled: a slow model may cost the growth of this
     // round, never the chunk.
     let settled = before.reflection.compaction_count.saturating_add(1);
     if growth::slow_reflection_due(&before.reflection, settled, settings) {
-        growth::reflect_slowly(plugin, &context, &companion, &before.growth, read_at).await?;
+        growth::reflect_slowly(session, context, &companion, &before.growth, read_at).await?;
     }
     if reflection.is_none() {
         return Ok(());
     }
-    recall::refresh_after_compaction(plugin, &context, &companion).await
+    recall::refresh_after_compaction(session, context, &companion).await
 }
 
-/// The host's erase count and this plugin's own; either moves on an erase.
-fn erase_counts(context: &Arc<dyn HostContext>, erasures: &u64) -> (u64, u64) {
-    (context.erase_generation(), *erasures)
+/// Thinks one chunk through, writing nothing: the reflection, the memories it
+/// prepared and the premise memos it fitted. Every model call of the chunk runs
+/// in here, so an erase that lands mid-thought cancels all of them at once.
+async fn think(
+    context: &HostContext,
+    companion: &CompanionId,
+    input: &OnCompactInput,
+    settings: Settings,
+    before: &Snapshot,
+    shown: &[ShownMemory],
+) -> Result<(Option<Reflection>, Vec<Planned>, Vec<(Premise, String)>)> {
+    let reflection = prompt::reflect(context, companion, input, settings, before, shown).await?;
+    let (memories, premises) = match &reflection {
+        Some(reflection) => (
+            apply::prepared(context, companion, reflection).await,
+            apply::fitted_premises(context, companion, settings, reflection).await,
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    Ok((reflection, memories, premises))
+}
+
+/// The host's erase generation and this session's own erase count; either moves
+/// on an erase. A generation the host can no longer push is an error, never a
+/// made-up `0`: a plugin that read one would file its work as current and write
+/// back what the person erased.
+fn erase_counts(context: &HostContext, erasures: &u64) -> Result<(u64, u64)> {
+    Ok((context.erase_generation()?, *erasures))
 }
 
 /// Counts one settled chunk, even when the answer was unreadable, so the host
 /// does not offer it again and the same range is not learned twice.
-async fn settle(context: &Arc<dyn HostContext>, companion: &CompanionId, now: &str) -> Result<()> {
+async fn settle(context: &HostContext, companion: &CompanionId, now: &str) -> Result<()> {
     storage::change::<storage::ReflectionState>(
         context,
         &storage::reflection_key(companion),
@@ -143,8 +182,8 @@ struct Snapshot {
 
 impl Snapshot {
     async fn read(
-        plugin: &MemoryPlugin,
-        context: &Arc<dyn HostContext>,
+        session: &MemorySession,
+        context: &HostContext,
         companion: &CompanionId,
     ) -> Result<Self> {
         Ok(Self {
@@ -153,7 +192,7 @@ impl Snapshot {
             growth: storage::load_growth(context, companion).await?,
             mind: storage::load_mind(context, companion).await?,
             reflection: storage::load_reflection_state(context, companion).await?,
-            injected: plugin.companion_state(companion).injected(),
+            injected: session.companion_state(companion).injected(),
         })
     }
 
@@ -178,7 +217,7 @@ struct ShownMemory {
 /// chunk's own words bring back, and the ones the last turns showed. A memory a
 /// later one replaced is history and is left out.
 async fn shown_memories(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     input: &OnCompactInput,
     injected: &BTreeSet<String>,

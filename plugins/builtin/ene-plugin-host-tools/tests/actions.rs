@@ -6,22 +6,15 @@ mod common;
 use ene_domain::id::CompanionId;
 use ene_plugin_abi::actions::ActionError;
 use ene_plugin_abi::descriptor::DataClass;
-use ene_plugin_abi::host::{Extension, HostPlugin};
-use ene_plugin_host_tools::HostToolsPlugin;
+use ene_plugin_abi::host::{ActionRpcError, Extension};
 use ene_plugin_host_tools::schedule::{self, NewSchedule};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
-use common::{dyn_context, initialized_plugin, one_shot, with_timezone};
+use common::{initialized_plugin, one_shot, with_timezone};
 
 fn ts(text: &str) -> anyhow::Result<Timestamp> {
     Ok(text.parse::<Timestamp>()?)
-}
-
-fn extension_of(plugin: &HostToolsPlugin) -> anyhow::Result<&dyn Extension> {
-    plugin
-        .extension()
-        .ok_or_else(|| anyhow::anyhow!("the plugin offers no extension"))
 }
 
 /// The typed error a failed action answers with.
@@ -45,19 +38,22 @@ fn ids(listed: &Value) -> Vec<String> {
 async fn a_saved_schedule_is_settings_data_and_lists_and_deletes() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
     let plugin = initialized_plugin(&host).await?;
-    let extension = extension_of(&plugin)?;
     assert_eq!(
-        extension.invoke_action("schedule.list", json!({})).await?,
+        plugin
+            .invoke_action("schedule.list".to_owned(), json!({}))
+            .await
+            .map_err(ActionRpcError::into_anyhow)?,
         json!({ "entries": [] })
     );
 
-    let saved = extension
+    let saved = plugin
         .invoke_action(
-            "schedule.save",
+            "schedule.save".to_owned(),
             json!({ "title": "standup", "run_at": "2026-01-16T09:00:00Z",
                     "text": "It is standup time.", "ttl_seconds": 300, "enabled": true }),
         )
-        .await?;
+        .await
+        .map_err(ActionRpcError::into_anyhow)?;
     assert_eq!(saved["title"], json!("standup"));
     assert_eq!(saved["run_at"], json!("2026-01-16T09:00:00Z"));
     let id = saved["id"].as_str().unwrap_or_default().to_owned();
@@ -69,18 +65,25 @@ async fn a_saved_schedule_is_settings_data_and_lists_and_deletes() -> anyhow::Re
     let stored = host.get(&key).unwrap_or_default();
     assert_eq!(stored["next_run_at"], json!("2026-01-16T09:00:00Z"));
 
-    let listed = extension.invoke_action("schedule.list", json!({})).await?;
+    let listed = plugin
+        .invoke_action("schedule.list".to_owned(), json!({}))
+        .await
+        .map_err(ActionRpcError::into_anyhow)?;
     assert_eq!(listed["entries"][0]["id"], json!(id));
 
     // Delete answers null, and deleting a missing schedule still succeeds.
     for _ in 0..2 {
-        let deleted = extension
-            .invoke_action("schedule.delete", json!({ "id": id }))
-            .await?;
+        let deleted = plugin
+            .invoke_action("schedule.delete".to_owned(), json!({ "id": id }))
+            .await
+            .map_err(ActionRpcError::into_anyhow)?;
         assert_eq!(deleted, Value::Null);
     }
     assert_eq!(
-        extension.invoke_action("schedule.list", json!({})).await?,
+        plugin
+            .invoke_action("schedule.list".to_owned(), json!({}))
+            .await
+            .map_err(ActionRpcError::into_anyhow)?,
         json!({ "entries": [] })
     );
     Ok(())
@@ -90,7 +93,6 @@ async fn a_saved_schedule_is_settings_data_and_lists_and_deletes() -> anyhow::Re
 async fn unusable_input_is_a_typed_error() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
     let plugin = initialized_plugin(&host).await?;
-    let extension = extension_of(&plugin)?;
 
     for (params, field) in [
         (
@@ -107,10 +109,11 @@ async fn unusable_input_is_a_typed_error() -> anyhow::Result<()> {
         ),
     ] {
         let described = params.to_string();
-        let error = extension
-            .invoke_action("schedule.save", params)
+        let error = plugin
+            .invoke_action("schedule.save".to_owned(), params)
             .await
-            .expect_err("an unusable save must fail");
+            .expect_err("an unusable save must fail")
+            .into_anyhow();
         match action_error(&error)? {
             ActionError::InvalidInput { field: blamed, .. } => {
                 assert_eq!(blamed.as_deref(), Some(field), "{described}")
@@ -119,10 +122,11 @@ async fn unusable_input_is_a_typed_error() -> anyhow::Result<()> {
         }
     }
 
-    let error = extension
-        .invoke_action("schedule.unknown", json!({}))
+    let error = plugin
+        .invoke_action("schedule.unknown".to_owned(), json!({}))
         .await
-        .expect_err("an unknown action must fail");
+        .expect_err("an unknown action must fail")
+        .into_anyhow();
     assert!(
         matches!(action_error(&error)?, ActionError::NotFound(_)),
         "{error}"
@@ -169,7 +173,7 @@ async fn run_at_is_read_in_the_host_timezone() -> anyhow::Result<()> {
     ] {
         let host = with_timezone(timezone);
         let schedule = one_shot("s1", run_at);
-        let saved = schedule::save_schedule(&dyn_context(&host), schedule, ts(now)?).await?;
+        let saved = schedule::save_schedule(&host.context(), schedule, ts(now)?).await?;
         assert_eq!(
             saved.next_run_at,
             Some(ts(expected)?),
@@ -184,7 +188,7 @@ async fn a_cron_that_never_fires_is_refused_and_never_stored() -> anyhow::Result
     let host = with_timezone("UTC");
     for run_at in ["0 0 30 2 *", "0 0 31 2 *"] {
         let error = schedule::save_schedule(
-            &dyn_context(&host),
+            &host.context(),
             one_shot("impossible", run_at),
             ts("2026-01-15T12:00:00Z")?,
         )
@@ -224,16 +228,19 @@ async fn list_orders_by_the_instant_then_id_and_filters_by_companion() -> anyhow
     }
 
     let plugin = initialized_plugin(&host).await?;
-    let extension = extension_of(&plugin)?;
-    let all = extension.invoke_action("schedule.list", json!({})).await?;
+    let all = plugin
+        .invoke_action("schedule.list".to_owned(), json!({}))
+        .await
+        .map_err(ActionRpcError::into_anyhow)?;
     assert_eq!(
         ids(&all),
         ["a", "c", "half", "late", "b"],
         "a sub-second instant sorts after the plain one it is later than"
     );
-    let mine = extension
-        .invoke_action("schedule.list", json!({ "companion_id": "ene" }))
-        .await?;
+    let mine = plugin
+        .invoke_action("schedule.list".to_owned(), json!({ "companion_id": "ene" }))
+        .await
+        .map_err(ActionRpcError::into_anyhow)?;
     assert_eq!(ids(&mine), ["a", "half", "late", "b"]);
     Ok(())
 }
@@ -242,7 +249,7 @@ async fn list_orders_by_the_instant_then_id_and_filters_by_companion() -> anyhow
 async fn saving_over_an_id_keeps_created_at_the_binding_and_the_flag() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
     let first = schedule::save_schedule(
-        &dyn_context(&host),
+        &host.context(),
         NewSchedule {
             companion_id: Some(CompanionId::from("ene")),
             proactive: true,
@@ -254,13 +261,14 @@ async fn saving_over_an_id_keeps_created_at_the_binding_and_the_flag() -> anyhow
 
     // The settings screen overwrites the same id, naming no companion.
     let plugin = initialized_plugin(&host).await?;
-    let saved = extension_of(&plugin)?
+    let saved = plugin
         .invoke_action(
-            "schedule.save",
+            "schedule.save".to_owned(),
             json!({ "id": "siesta", "title": "昼寝", "run_at": "0 14 * * *",
                     "text": "そろそろ休もう", "enabled": true }),
         )
-        .await?;
+        .await
+        .map_err(ActionRpcError::into_anyhow)?;
     assert_eq!(saved["run_at"], json!("0 14 * * *"), "{saved}");
     assert_eq!(saved["created_at"], json!(first.entry.created_at));
     assert_eq!(

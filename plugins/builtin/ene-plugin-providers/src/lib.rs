@@ -8,4 +8,4 @@ mod adapters;
 mod client;
 mod plugin;
 
-pub use plugin::CloudProvidersPlugin;
+pub use plugin::{CloudProvidersPlugin, CloudProvidersSession};

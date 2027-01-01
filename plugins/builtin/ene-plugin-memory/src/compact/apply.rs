@@ -4,7 +4,6 @@
 //! each written only where the person did not edit the record meanwhile.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use ene_domain::id::{CompanionId, MessageId};
@@ -19,7 +18,7 @@ use super::prompt::{
 };
 use super::{ShownMemory, Snapshot};
 use crate::EMBEDDING_SLOT;
-use crate::plugin::MemoryPlugin;
+use crate::plugin::MemorySession;
 use crate::settings::{Settings, SharedPolicy};
 use crate::storage::{self, MemoryMetadata, MindRecord, Premise, PremiseRecord};
 
@@ -120,7 +119,7 @@ fn may_replace(
 
 /// The memories of one reflection, deduplicated against the store and embedded.
 pub(super) async fn prepared(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     reflection: &Reflection,
 ) -> Vec<Planned> {
@@ -146,11 +145,7 @@ pub(super) async fn prepared(
 
 /// Whether the store already holds this memory: the same normalized text built
 /// from the same messages, so a chunk the host offers twice adds nothing.
-async fn stored_already(
-    context: &Arc<dyn HostContext>,
-    companion: &CompanionId,
-    memory: &Planned,
-) -> bool {
+async fn stored_already(context: &HostContext, companion: &CompanionId, memory: &Planned) -> bool {
     let Ok(hits) = storage::search_memories(
         context,
         companion,
@@ -186,7 +181,7 @@ fn identifiers(ids: &[MessageId]) -> BTreeSet<String> {
 
 /// The embeddings of the extracted memories, when an embedding model answers.
 async fn document_embeddings(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     texts: &[String],
 ) -> Vec<Option<(Vec<f32>, String)>> {
     let request = EmbeddingRequest {
@@ -215,7 +210,7 @@ async fn document_embeddings(
 /// Stores the memories the reflection extracted, marking the ones they replace:
 /// a replaced memory stays as history and the correction is what is recalled.
 pub(super) async fn store_memories(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     memories: &[Planned],
     now: &str,
@@ -245,7 +240,7 @@ pub(super) async fn store_memories(
 
 /// Moves `last_accessed_at` only for memories both injected and confirmed used.
 pub(super) async fn confirm_usage(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     injected: &BTreeSet<String>,
     used: &[String],
     now: &str,
@@ -266,7 +261,7 @@ pub(super) async fn confirm_usage(
 /// Writes the `Mind` the reflection refined, unless the person wrote the record
 /// while the model thought: their revision, their `Mind`.
 pub(super) async fn update_mind(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     before: Option<&MindRecord>,
     patch: Option<&MindPatch>,
@@ -348,7 +343,7 @@ fn patched_mind(current: &MindRecord, patch: &MindPatch, now: &str) -> Option<Mi
 /// The premise texts the reflection rewrote, each within its budget and each
 /// allowed by the person's sharing policy.
 pub(super) async fn fitted_premises(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     settings: Settings,
     reflection: &Reflection,
@@ -381,8 +376,8 @@ pub(super) async fn fitted_premises(
 /// Writes the premise memos the reflection rewrote, each only while the person
 /// has not edited it meanwhile.
 pub(super) async fn write_premises(
-    plugin: &MemoryPlugin,
-    context: &Arc<dyn HostContext>,
+    session: &MemorySession,
+    context: &HostContext,
     premises: &[(Premise, String)],
     before: &Snapshot,
     now: &str,
@@ -401,7 +396,7 @@ pub(super) async fn write_premises(
             // The shared memo is in every companion's cached head: the new text
             // rides in each tail until that companion's own compaction rebuilds
             // it. A memo the person edited meanwhile keeps theirs.
-            storage::Change::Written => plugin.carry_premise(premise, text),
+            storage::Change::Written => session.carry_premise(premise, text),
             storage::Change::Unchanged => {}
             storage::Change::Contended => {
                 bail!("ene.memory could not record a premise memo another writer kept changing")
@@ -414,11 +409,7 @@ pub(super) async fn write_premises(
 /// `text` as a premise memo, brought within its budget by one model merge when it
 /// does not fit, or `None` when even that fails: the old memo then stays as it
 /// was, since half a memo reads as a wrong fact.
-async fn fit_premise(
-    context: &Arc<dyn HostContext>,
-    companion: &CompanionId,
-    text: &str,
-) -> Option<String> {
+async fn fit_premise(context: &HostContext, companion: &CompanionId, text: &str) -> Option<String> {
     let text = text.trim();
     if storage::fits(text, storage::PREMISE_BUDGET) {
         return Some(text.to_owned());

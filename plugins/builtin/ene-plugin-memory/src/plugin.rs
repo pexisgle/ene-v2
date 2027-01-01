@@ -1,8 +1,10 @@
-//! The memory Host plugin itself: the state it keeps between calls, the
-//! [`HostPlugin`] and [`Extension`] surface the host drives, and the descriptor
-//! that declares its settings, model slots, action sets, hooks and tools.
+//! The memory Host plugin itself: the [`HostPlugin`] factory, the
+//! [`MemorySession`] it starts, the [`Extension`] surface the host drives, and
+//! the descriptor that declares its settings, model slots, action sets, hooks
+//! and tools.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use ene_domain::id::{CompanionId, PluginId};
 use ene_domain::types::{LocalizedText, Modality, Risk, ToolDef, ToolExposure};
@@ -13,7 +15,7 @@ use ene_plugin_abi::hooks::{
     PromptContribution, ToolCallOutput,
 };
 use ene_plugin_abi::host::{
-    BoxFuture, Extension, HostContext, HostPlugin, HostSlot, PluginToolCall,
+    ActionRpcError, Extension, HostContext, HostPlugin, PluginToolCall, RpcError, SessionExports,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -94,69 +96,115 @@ impl CompanionState {
     }
 }
 
-/// Everything the plugin holds between calls: the host surface, the saved
-/// settings and the per-companion prompt snapshots.
-#[derive(Debug, Default)]
-struct PluginState {
-    host: HostSlot,
-    settings: Settings,
-    companions: BTreeMap<CompanionId, CompanionState>,
-}
-
 /// The standard built-in memory and mind Host plugin.
 ///
-/// It owns no database and no transport: everything it keeps goes through the
-/// [`HostContext`] the host hands [`HostPlugin::initialize`], so turning the
-/// plugin off takes all of it out of the prompt at once.
+/// A thin factory: it declares itself once and starts a fresh [`MemorySession`]
+/// every time the host enables it or changes its settings. It owns no database
+/// and no transport — everything a session keeps goes through the [`HostContext`]
+/// the host hands it, so turning the plugin off takes all of it out of the
+/// prompt at once.
 #[derive(Debug, Default)]
-pub struct MemoryPlugin {
-    state: Mutex<PluginState>,
-    /// How many times this plugin's own records were erased. An erase and a
+pub struct MemoryPlugin;
+
+impl MemoryPlugin {
+    /// A plugin that starts sessions with the settings the host saves.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// The declaration the host registers at startup: the settings, model
+    /// slots, action sets, hooks and tools this plugin offers.
+    pub fn descriptor(&self) -> PluginDescriptor {
+        descriptor()
+    }
+
+    /// Starts one session around `host` with `settings`, the same way
+    /// [`HostPlugin::start`] does, so a test drives the session itself instead
+    /// of the wire.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the host hands the settings map by value and the session keeps what it decodes from it"
+    )]
+    #[must_use]
+    pub fn start_session(&self, host: HostContext, settings: Map<String, Value>) -> MemorySession {
+        MemorySession::new(host, Settings::from_map(&settings))
+    }
+}
+
+impl HostPlugin for MemoryPlugin {
+    fn descriptor(&self) -> PluginDescriptor {
+        descriptor()
+    }
+
+    fn start(
+        &self,
+        context: HostContext,
+        settings: Map<String, Value>,
+    ) -> impl std::future::Future<Output = Result<SessionExports, RpcError>> + Send {
+        let session = self.start_session(context, settings);
+        std::future::ready(Ok(SessionExports::new().extension(Arc::new(session))))
+    }
+}
+
+/// One started session: the host surface it reaches, the settings it was
+/// started with, and the per-companion prompt snapshots it remembers between
+/// calls. Nothing else holds the [`HostContext`], so a session that ends takes
+/// its reach into the host with it.
+#[derive(Debug)]
+pub struct MemorySession {
+    host: HostContext,
+    settings: Settings,
+    companions: Mutex<BTreeMap<CompanionId, CompanionState>>,
+    /// How many times this session's own records were erased. An erase and a
     /// compaction's writes each hold it to the end, so a compaction that read
     /// the records before an erase never writes any of them back.
     pub(crate) erasures: tokio::sync::Mutex<u64>,
 }
 
-impl MemoryPlugin {
-    /// A plugin with no host context yet and the default settings.
-    pub fn new() -> Self {
-        Self::default()
+impl MemorySession {
+    /// A session around `host` with `settings`.
+    fn new(host: HostContext, settings: Settings) -> Self {
+        Self {
+            host,
+            settings,
+            companions: Mutex::new(BTreeMap::new()),
+            erasures: tokio::sync::Mutex::new(0),
+        }
     }
 
-    /// The host callback surface this plugin was started with.
-    pub(crate) fn context(&self) -> anyhow::Result<std::sync::Arc<dyn HostContext>> {
-        self.state.lock().host.get()
+    /// The host callback surface this session was started with.
+    pub(crate) fn host(&self) -> &HostContext {
+        &self.host
     }
 
     /// The settings the host saved for this plugin.
     pub(crate) fn settings(&self) -> Settings {
-        self.state.lock().settings
+        self.settings
     }
 
-    /// What the plugin remembers about one companion between turns.
+    /// What the session remembers about one companion between turns.
     pub(crate) fn companion_state(&self, companion: &CompanionId) -> CompanionState {
-        self.state
+        self.companions
             .lock()
-            .companions
             .get(companion)
             .cloned()
             .unwrap_or_default()
     }
 
-    /// Changes what the plugin remembers about one companion.
+    /// Changes what the session remembers about one companion.
     pub(crate) fn update_companion(
         &self,
         companion: &CompanionId,
         change: impl FnOnce(&mut CompanionState),
     ) {
-        let mut state = self.state.lock();
-        change(state.companions.entry(companion.clone()).or_default());
+        let mut companions = self.companions.lock();
+        change(companions.entry(companion.clone()).or_default());
     }
 
-    /// Changes what the plugin remembers about every companion it has seen.
+    /// Changes what the session remembers about every companion it has seen.
     pub(crate) fn update_every_companion(&self, change: impl Fn(&mut CompanionState)) {
-        let mut state = self.state.lock();
-        for companion in state.companions.values_mut() {
+        let mut companions = self.companions.lock();
+        for companion in companions.values_mut() {
             change(companion);
         }
     }
@@ -176,91 +224,60 @@ impl MemoryPlugin {
 
     /// Forgets everything about one companion.
     pub(crate) fn forget_companion(&self, companion: &CompanionId) {
-        self.state.lock().companions.remove(companion);
+        self.companions.lock().remove(companion);
     }
 
     /// Forgets every companion's prompt snapshot.
     pub(crate) fn forget_every_companion(&self) {
-        self.state.lock().companions.clear();
+        self.companions.lock().clear();
     }
 }
 
-impl HostPlugin for MemoryPlugin {
-    fn descriptor(&self) -> PluginDescriptor {
-        let mut descriptor = PluginDescriptor::new(
-            PluginId::from(PLUGIN_ID),
-            LocalizedText::ja_en("記憶と心", "Memory and mind"),
-            env!("CARGO_PKG_VERSION"),
-            LocalizedText::ja_en(
-                "成長・前提メモ・心・思い出・スキル手順書を、コンパニオンごとに覚えておきます。",
-                "Keeps growth, premise memos, mind, memories and skill notes for each companion.",
-            ),
-        );
-        descriptor.settings = setting_fields();
-        descriptor.model_slots = model_slots();
-        descriptor.action_sets = action_sets();
-        descriptor.hooks = hook_subscriptions();
-        descriptor.tools = tools();
-        descriptor.stores_conversation_data = true;
-        descriptor.stimulus_sources = false;
-        descriptor
+impl Extension for MemorySession {
+    async fn before_turn(&self, input: BeforeTurnInput) -> Result<PromptContribution, RpcError> {
+        Ok(recall::before_turn(self, input).await?)
     }
 
-    fn extension(&self) -> Option<&dyn Extension> {
-        Some(self)
+    async fn on_compact(&self, input: OnCompactInput) -> Result<(), RpcError> {
+        Ok(compact::on_compact(self, input).await?)
     }
 
-    fn initialize(
-        &self,
-        context: std::sync::Arc<dyn HostContext>,
-        settings: Map<String, Value>,
-    ) -> BoxFuture<'_, anyhow::Result<()>> {
-        let mut state = self.state.lock();
-        state.host.set(context);
-        state.settings = Settings::from_map(&settings);
-        state.companions.clear();
-        Box::pin(async { Ok(()) })
+    async fn on_history_erased(&self, input: OnHistoryErasedInput) -> Result<(), RpcError> {
+        Ok(storage::on_history_erased(self, input).await?)
     }
 
-    fn shutdown(&self) -> BoxFuture<'_, anyhow::Result<()>> {
-        let mut state = self.state.lock();
-        state.host.clear();
-        state.companions.clear();
-        Box::pin(async { Ok(()) })
+    async fn on_companion_deleted(&self, input: OnCompanionDeletedInput) -> Result<(), RpcError> {
+        Ok(storage::on_companion_deleted(self, input).await?)
+    }
+
+    async fn call_tool(&self, call: PluginToolCall) -> Result<ToolCallOutput, RpcError> {
+        Ok(actions::call_tool(self, call).await?)
+    }
+
+    async fn invoke_action(&self, action: String, params: Value) -> Result<Value, ActionRpcError> {
+        Ok(actions::invoke_action(self, &action, params).await?)
     }
 }
 
-impl Extension for MemoryPlugin {
-    fn before_turn(
-        &self,
-        input: BeforeTurnInput,
-    ) -> BoxFuture<'_, anyhow::Result<PromptContribution>> {
-        Box::pin(recall::before_turn(self, input))
-    }
-
-    fn on_compact(&self, input: OnCompactInput) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(compact::on_compact(self, input))
-    }
-
-    fn on_history_erased(&self, input: OnHistoryErasedInput) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(storage::on_history_erased(self, input))
-    }
-
-    fn on_companion_deleted(
-        &self,
-        input: OnCompanionDeletedInput,
-    ) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(storage::on_companion_deleted(self, input))
-    }
-
-    fn call_tool(&self, call: PluginToolCall) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
-        Box::pin(actions::call_tool(self, call))
-    }
-
-    fn invoke_action(&self, action: &str, params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
-        let action = action.to_owned();
-        Box::pin(async move { actions::invoke_action(self, &action, params).await })
-    }
+/// The single declaration the host registers at startup.
+fn descriptor() -> PluginDescriptor {
+    let mut descriptor = PluginDescriptor::new(
+        PluginId::from(PLUGIN_ID),
+        LocalizedText::ja_en("記憶と心", "Memory and mind"),
+        env!("CARGO_PKG_VERSION"),
+        LocalizedText::ja_en(
+            "成長・前提メモ・心・思い出・スキル手順書を、コンパニオンごとに覚えておきます。",
+            "Keeps growth, premise memos, mind, memories and skill notes for each companion.",
+        ),
+    );
+    descriptor.settings = setting_fields();
+    descriptor.model_slots = model_slots();
+    descriptor.action_sets = action_sets();
+    descriptor.hooks = hook_subscriptions();
+    descriptor.tools = tools();
+    descriptor.stores_conversation_data = true;
+    descriptor.stimulus_sources = false;
+    descriptor
 }
 
 /// The line the tail carries for a premise memo the cached head has not picked
@@ -324,18 +341,11 @@ fn action_sets() -> BTreeMap<String, Vec<String>> {
 /// character chunk on a local model take far longer than a dialogue turn, and a
 /// hook cancelled at its limit leaves the host offering the same chunk for ever.
 fn hook_subscriptions() -> Vec<HookSubscription> {
-    let subscription = |event: HookEvent, timeout_ms: u32| HookSubscription {
-        event,
-        kinds: Vec::new(),
-        critical: false,
-        priority: 100,
-        timeout_ms,
-    };
     vec![
-        subscription(HookEvent::BeforeTurn, 5_000),
-        subscription(HookEvent::OnCompact, 180_000),
-        subscription(HookEvent::OnHistoryErased, 10_000),
-        subscription(HookEvent::OnCompanionDeleted, 10_000),
+        HookSubscription::advisory(HookEvent::BeforeTurn, 5_000),
+        HookSubscription::advisory(HookEvent::OnCompact, 180_000),
+        HookSubscription::advisory(HookEvent::OnHistoryErased, 10_000),
+        HookSubscription::advisory(HookEvent::OnCompanionDeleted, 10_000),
     ]
 }
 

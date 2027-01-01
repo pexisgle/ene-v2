@@ -4,9 +4,10 @@
 use crate::expression::ExpressionKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use utoipa::ToSchema;
 
 /// Who a companion is, as its model is told. Immutable once created.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct Profile {
     pub name: String,
     pub persona: String,
@@ -22,7 +23,7 @@ pub struct Profile {
 }
 
 /// The four basic ways a model is called.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Modality {
     Language,
@@ -32,7 +33,7 @@ pub enum Modality {
 }
 
 /// How much a model call may yield to more urgent ones.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelPriority {
     Interactive,
@@ -41,7 +42,7 @@ pub enum ModelPriority {
 }
 
 /// Which side of a vector space an embedding belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EmbeddingPurpose {
     Query,
@@ -49,7 +50,7 @@ pub enum EmbeddingPurpose {
 }
 
 /// How much a tool call can change or reach out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Risk {
     ReadOnly,
@@ -81,7 +82,7 @@ impl Risk {
 }
 
 /// The MCP-standard hints about what a tool does, carried next to its schema.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ToolAnnotations {
     #[serde(
         rename = "readOnlyHint",
@@ -118,7 +119,7 @@ impl ToolAnnotations {
 }
 
 /// How insistently a stimulus asks for a turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Urgency {
     Background,
@@ -140,7 +141,7 @@ impl Urgency {
 }
 
 /// What started a work session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkOrigin {
     User,
@@ -149,7 +150,7 @@ pub enum WorkOrigin {
 }
 
 /// Who spoke a stored message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeakerKind {
     User,
@@ -158,7 +159,7 @@ pub enum SpeakerKind {
 }
 
 /// The two roles a paired device can hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientRole {
     Presence,
@@ -166,7 +167,7 @@ pub enum ClientRole {
 }
 
 /// One text that may be written per locale.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(untagged)]
 pub enum LocalizedText {
     Plain(String),
@@ -206,7 +207,7 @@ impl LocalizedText {
 }
 
 /// One motion a body can play.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct MotionInfo {
     pub name: String,
     #[serde(rename = "loop", default)]
@@ -216,7 +217,7 @@ pub struct MotionInfo {
 }
 
 /// The expressions a device's body can show, declared in `hello.presence.body`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct BodyCatalog {
     #[serde(default)]
     pub expressions: Vec<String>,
@@ -249,7 +250,7 @@ impl BodyCatalog {
 }
 
 /// Where a tool is shown to the model.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolExposure {
     /// Only the work sessions see it, and `before_tool` guards it.
@@ -260,14 +261,14 @@ pub enum ToolExposure {
 }
 
 /// One argument of a tool and what kind of thing it points at.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ToolSubject {
     pub argument: String,
     pub kind: String,
 }
 
 /// A tool as a node or a plugin declares it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ToolDef {
     pub name: String,
     pub title: LocalizedText,
@@ -308,7 +309,7 @@ impl ToolDef {
 }
 
 /// Why a request was refused, as a stable machine-readable reason.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorReason {
     Unauthorized,
@@ -337,6 +338,18 @@ pub enum ErrorReason {
     /// The model, adapter or request names something the provider does not
     /// serve.
     UnsupportedInput,
+}
+
+/// One model a provider connection offers, as the settings screen lists it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ProviderModelInfo {
+    pub id: String,
+    pub label: String,
+    pub modalities: Vec<Modality>,
+    pub context_length: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    pub supports_images: bool,
+    pub supports_tools: bool,
 }
 
 #[cfg(test)]
@@ -448,5 +461,17 @@ mod tests {
         assert!(!catalog.contains(ExpressionKind::Expr, "sad"));
         assert!(!catalog.contains(ExpressionKind::Look, "user"));
         assert!(BodyCatalog::default().is_empty());
+    }
+
+    #[test]
+    fn an_untagged_text_schema_is_a_one_of() -> anyhow::Result<()> {
+        use utoipa::PartialSchema;
+
+        // `LocalizedText` is `#[serde(untagged)]`: a plain string or a locale
+        // map, which OpenAPI can only express as a `oneOf`.
+        let schema = serde_json::to_value(LocalizedText::schema())?;
+        let text = schema.to_string();
+        assert!(text.contains("oneOf"), "untagged schema: {text}");
+        Ok(())
     }
 }

@@ -2,8 +2,6 @@
 //! answer is read in, and the prompt that hands it the chunk, the records it
 //! may rewrite and the memories it may name.
 
-use std::sync::Arc;
-
 use anyhow::Result;
 use ene_domain::id::{CompanionId, MessageId};
 use ene_domain::types::ModelPriority;
@@ -130,7 +128,7 @@ pub(super) struct GrowthAnswer {
 /// not block all later learning. The answer text never reaches an error or a
 /// log: what the model was shown is the person's own conversation.
 pub(super) async fn reflect(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     companion: &CompanionId,
     input: &OnCompactInput,
     settings: Settings,

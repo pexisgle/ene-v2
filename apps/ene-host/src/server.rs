@@ -13,14 +13,17 @@
 //! [`auth`] holds the device tokens, the one-time pairing invites and the
 //! `Host` / `Origin` / CORS guard, [`blobs`] the short-lived blob store and
 //! the content-addressed avatars, [`http`] serves every `/v1/*` route,
-//! [`ws`] the WebSocket endpoints, [`state`] what the transport remembers
-//! besides the kernel, and [`error`] the one typed refusal both transports
-//! share.
+//! [`openapi`] the OpenAPI 3.1 and AsyncAPI 3.0 documents those routes and
+//! frames publish, [`ws`] the WebSocket endpoints, [`state`] what the transport
+//! remembers besides the kernel, and [`error`] the one typed refusal both
+//! transports share.
 
 pub mod auth;
 pub mod blobs;
 pub mod error;
 pub mod http;
+pub mod openapi;
+mod plugins;
 pub mod state;
 pub mod ws;
 
@@ -31,12 +34,7 @@ use ene_domain::character::{BundledCharacter, MANIFEST};
 use ene_domain::id::ClientId;
 use ene_host_kernel::Kernel;
 use ene_host_kernel::plugins::PluginRegistry;
-use ene_plugin_abi::host::HostPlugin;
-use ene_plugin_approval::ApprovalPlugin;
-use ene_plugin_host_tools::HostToolsPlugin;
-use ene_plugin_memory::MemoryPlugin;
-use ene_plugin_perception::PerceptionPlugin;
-use ene_plugin_providers::CloudProvidersPlugin;
+use ene_plugin_abi::host::PluginHandle;
 use ene_store::credentials::SecretStore;
 use ene_store::{CoreStore, SettingsStore};
 use std::net::SocketAddr;
@@ -84,8 +82,9 @@ pub struct HostConfig {
     pub allowed_hosts: Vec<String>,
     /// Browser origins trusted besides loopback.
     pub allowed_origins: Vec<String>,
-    /// Extra Host plugins to register beside the built-in providers.
-    pub extra_plugins: Vec<Arc<dyn HostPlugin>>,
+    /// Extra Host plugins to register beside the built-in ones, each already
+    /// wired as a [`PluginHandle`] (in process or over IPC).
+    pub extra_plugins: Vec<Arc<PluginHandle>>,
     /// How long a disconnected client's residency and node entry are held
     /// before being vacated (`docs/api.md` 3-3: 30s in production, 0 in tests).
     pub disconnect_grace: std::time::Duration,
@@ -147,8 +146,8 @@ impl HostConfig {
     }
 
     /// The same host with extra Host plugins registered beside the built-in
-    /// providers.
-    pub fn with_plugins(mut self, plugins: Vec<Arc<dyn HostPlugin>>) -> Self {
+    /// ones, each already wired as a [`PluginHandle`].
+    pub fn with_plugins(mut self, plugins: Vec<Arc<PluginHandle>>) -> Self {
         self.extra_plugins = plugins;
         self
     }
@@ -308,19 +307,7 @@ async fn open_kernel(
         Some(blobs),
     )
     .await?;
-    let built_in: [Arc<dyn HostPlugin>; 5] = [
-        Arc::new(CloudProvidersPlugin::new()),
-        Arc::new(MemoryPlugin::new()),
-        Arc::new(ApprovalPlugin::new()),
-        Arc::new(PerceptionPlugin::new()),
-        Arc::new(HostToolsPlugin::new()),
-    ];
-    for plugin in built_in {
-        kernel.register_plugin(plugin, true).await?;
-    }
-    for plugin in &config.extra_plugins {
-        kernel.register_plugin(plugin.clone(), false).await?;
-    }
+    plugins::register_all(&kernel, &config.dirs, &config.extra_plugins).await?;
     if let Some(assets) = config.assets.as_ref() {
         seed_characters(&kernel, assets).await?;
     }

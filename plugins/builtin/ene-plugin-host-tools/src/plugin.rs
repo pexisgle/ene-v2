@@ -1,5 +1,6 @@
-//! The plugin itself: the `HostPlugin` and `Extension` impls, the descriptor the
-//! host registers, the head-pinned `schedule` tool, and the ticker's lifecycle.
+//! The plugin itself: the [`HostPlugin`] factory, the [`HostToolsSession`] it
+//! starts, the [`Extension`] and [`SessionControl`] impls, the descriptor the
+//! host registers, and the head-pinned `schedule` tool.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,8 @@ use ene_plugin_abi::actions::{SCHEDULE_V1, schedule_actions};
 use ene_plugin_abi::descriptor::{HookEvent, HookSubscription, PluginDescriptor};
 use ene_plugin_abi::hooks::{OnCompanionDeletedInput, ToolCallOutput};
 use ene_plugin_abi::host::{
-    BoxFuture, Extension, HostContext, HostPlugin, HostSlot, PluginToolCall,
+    ActionRpcError, Extension, HostContext, HostPlugin, PluginToolCall, RpcError, SessionControl,
+    SessionExports,
 };
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
@@ -55,28 +57,20 @@ impl std::fmt::Debug for Clock {
 
 /// The built-in host tools plugin: schedules and their ticker.
 ///
-/// The ticker mutex makes `initialize` and `shutdown` serialize, so two
-/// concurrent initializes never leave two tickers. The create gate holds the
-/// `schedule` tool's count check with the save it guards.
+/// A thin factory: it holds only what a session is started with — the clock the
+/// ticker reads and whether the ticker runs at all — and starts a fresh
+/// [`HostToolsSession`] every time the host enables it, so a session that ends
+/// takes its ticker with it.
 #[derive(Debug)]
 pub struct HostToolsPlugin {
-    context: HostSlot,
-    ticker: Mutex<Option<TickerTask>>,
-    /// Wakes the ticker after a save or delete, without waiting for the re-check.
-    wake: Arc<Notify>,
-    create_gate: Mutex<()>,
     clock: Clock,
-    /// Whether `initialize` starts the ticker.
+    /// Whether a started session runs its ticker.
     ticker_enabled: bool,
 }
 
 impl Default for HostToolsPlugin {
     fn default() -> Self {
         Self {
-            context: HostSlot::new(),
-            ticker: Mutex::new(None),
-            wake: Arc::new(Notify::new()),
-            create_gate: Mutex::new(()),
             clock: Clock::default(),
             ticker_enabled: true,
         }
@@ -90,7 +84,7 @@ impl HostToolsPlugin {
     }
 
     /// The same plugin without its ticker, for a caller that drives
-    /// [`Self::check_due_at`] itself.
+    /// [`HostToolsSession::check_due_at`] itself.
     pub fn detached() -> Self {
         Self {
             ticker_enabled: false,
@@ -106,36 +100,154 @@ impl HostToolsPlugin {
         }
     }
 
-    /// Fires every schedule due by `now`: the ticker's own entry.
-    pub async fn check_due_at(&self, now: Timestamp) -> anyhow::Result<usize> {
-        let context = self.context.get()?;
-        schedule::check_due_at(&context, now).await
+    /// The declaration the host registers.
+    pub fn descriptor(&self) -> PluginDescriptor {
+        descriptor()
     }
 
-    /// Stores the context and replaces the ticker, so a second caller waits and
-    /// then replaces it instead of leaving two running.
-    async fn start_ticker(&self, context: Arc<dyn HostContext>) -> anyhow::Result<()> {
-        let mut ticker = self.ticker.lock().await;
-        stop_locked(&mut ticker, &self.context).await;
-        self.context.set(context.clone());
-        if !self.ticker_enabled {
-            return Ok(());
+    /// Starts one session around `host`, the same way [`HostPlugin::start`]
+    /// does, so a test drives the session itself instead of the wire.
+    #[must_use]
+    pub fn start_session(&self, host: HostContext) -> Arc<HostToolsSession> {
+        HostToolsSession::new(host, self.clock.clone(), self.ticker_enabled)
+    }
+}
+
+impl HostPlugin for HostToolsPlugin {
+    fn descriptor(&self) -> PluginDescriptor {
+        descriptor()
+    }
+
+    fn start(
+        &self,
+        context: HostContext,
+        _settings: Map<String, Value>,
+    ) -> impl std::future::Future<Output = Result<SessionExports, RpcError>> + Send {
+        let session = self.start_session(context);
+        std::future::ready(Ok(SessionExports::new()
+            .extension(Arc::clone(&session))
+            .shutdown(session)))
+    }
+}
+
+/// One started session: the host surface it reaches, the ticker that turns due
+/// schedules into stimuli, and the gate that keeps two concurrent self-schedule
+/// creates from both finding room for a third.
+#[derive(Debug)]
+pub struct HostToolsSession {
+    host: HostContext,
+    ticker: std::sync::Mutex<Option<TickerTask>>,
+    /// Wakes the ticker after a save or delete, without waiting for the re-check.
+    wake: Arc<Notify>,
+    create_gate: Mutex<()>,
+    clock: Clock,
+}
+
+impl HostToolsSession {
+    /// A session around `host`, with the ticker running when `ticker_enabled`.
+    fn new(host: HostContext, clock: Clock, ticker_enabled: bool) -> Arc<Self> {
+        let session = Arc::new(Self {
+            host,
+            ticker: std::sync::Mutex::new(None),
+            wake: Arc::new(Notify::new()),
+            create_gate: Mutex::new(()),
+            clock,
+        });
+        if ticker_enabled {
+            session.start_ticker();
+        }
+        session
+    }
+
+    /// Fires every schedule due by `now`: the ticker's own entry.
+    pub async fn check_due_at(&self, now: Timestamp) -> anyhow::Result<usize> {
+        schedule::check_due_at(&self.host, now).await
+    }
+
+    /// Starts the ticker, unless one is already running. Called once, while the
+    /// session is still being built, so the slot is never contended.
+    fn start_ticker(&self) {
+        let mut ticker = self
+            .ticker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ticker.is_some() {
+            return;
         }
         let cancel = CancellationToken::new();
         let join = spawn_ticker(
-            context,
-            self.wake.clone(),
+            self.host.clone(),
+            Arc::clone(&self.wake),
             self.clock.clone(),
             cancel.clone(),
         );
         *ticker = Some(TickerTask { cancel, join });
+    }
+
+    /// Takes the ticker out of its slot, so `stop_locked` can cancel it and
+    /// await its exit without holding the lock across the await.
+    fn take_ticker(&self) -> Option<TickerTask> {
+        self.ticker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl Drop for HostToolsSession {
+    /// Safety net for a session dropped without [`SessionControl::shutdown`]:
+    /// cancel the ticker's token without blocking — the task exits at its next
+    /// select point — so no orphan ticker outlives the session.
+    fn drop(&mut self) {
+        let ticker = self
+            .ticker
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(task) = ticker.take() {
+            task.cancel.cancel();
+        }
+    }
+}
+
+impl SessionControl for HostToolsSession {
+    /// Cancels the ticker and awaits its exit, so no orphan task remains.
+    async fn shutdown(&self) -> Result<(), RpcError> {
+        let mut ticker = self.take_ticker();
+        stop_locked(&mut ticker).await;
+        Ok(())
+    }
+}
+
+impl Extension for HostToolsSession {
+    /// Deletes every schedule bound to the deleted companion.
+    async fn on_companion_deleted(&self, input: OnCompanionDeletedInput) -> Result<(), RpcError> {
+        // A deleted companion is not a reason to fail the deletion itself.
+        if schedule::delete_for_companion(&self.host, &input.companion_id).await? > 0 {
+            self.wake.notify_one();
+        }
         Ok(())
     }
 
-    /// Cancels the ticker and awaits its exit, so no orphan task remains.
-    async fn stop_ticker(&self) {
-        let mut ticker = self.ticker.lock().await;
-        stop_locked(&mut ticker, &self.context).await;
+    async fn call_tool(&self, call: PluginToolCall) -> Result<ToolCallOutput, RpcError> {
+        // A create or a cancel moves the records the ticker waits on.
+        let changes = matches!(
+            call.arguments.get("action").and_then(Value::as_str),
+            Some("create" | "delete")
+        );
+        let output = schedule::handle_tool_call(&self.host, &call, &self.create_gate).await?;
+        if changes {
+            self.wake.notify_one();
+        }
+        Ok(output)
+    }
+
+    async fn invoke_action(&self, action: String, params: Value) -> Result<Value, ActionRpcError> {
+        let changes = action == schedule_actions::SAVE || action == schedule_actions::DELETE;
+        let value = schedule::invoke_action(&self.host, &action, params).await?;
+        if changes {
+            self.wake.notify_one();
+        }
+        Ok(value)
     }
 }
 
@@ -158,15 +270,12 @@ fn descriptor() -> PluginDescriptor {
             schedule_actions::DELETE.to_owned(),
         ],
     );
-    descriptor.hooks.push(HookSubscription {
-        event: HookEvent::OnCompanionDeleted,
-        kinds: Vec::new(),
-        // A schedule that outlived its companion only fires into nothing, so
-        // this hook never needs to block a turn.
-        critical: false,
-        priority: 100,
-        timeout_ms: 10_000,
-    });
+    // A schedule that outlived its companion only fires into nothing, so this
+    // hook never needs to block a turn.
+    descriptor.hooks.push(HookSubscription::advisory(
+        HookEvent::OnCompanionDeleted,
+        10_000,
+    ));
     descriptor.tools.push(schedule_tool());
     descriptor
 }
@@ -221,78 +330,5 @@ fn schedule_tool() -> ToolDef {
         timeout_ms: Some(3_000),
         subjects: Vec::new(),
         immediate: true,
-    }
-}
-
-impl HostPlugin for HostToolsPlugin {
-    fn descriptor(&self) -> PluginDescriptor {
-        descriptor()
-    }
-
-    fn extension(&self) -> Option<&dyn Extension> {
-        Some(self)
-    }
-
-    fn initialize(
-        &self,
-        context: Arc<dyn HostContext>,
-        _settings: Map<String, Value>,
-    ) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move { self.start_ticker(context).await })
-    }
-
-    fn shutdown(&self) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move {
-            self.stop_ticker().await;
-            Ok(())
-        })
-    }
-}
-
-impl Extension for HostToolsPlugin {
-    /// Deletes every schedule bound to the deleted companion.
-    fn on_companion_deleted(
-        &self,
-        input: OnCompanionDeletedInput,
-    ) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move {
-            // A deleted companion is not a reason to fail the deletion itself.
-            let Ok(context) = self.context.get() else {
-                return Ok(());
-            };
-            if schedule::delete_for_companion(&context, &input.companion_id).await? > 0 {
-                self.wake.notify_one();
-            }
-            Ok(())
-        })
-    }
-
-    fn call_tool(&self, call: PluginToolCall) -> BoxFuture<'_, anyhow::Result<ToolCallOutput>> {
-        Box::pin(async move {
-            let context = self.context.get()?;
-            // A create or a cancel moves the records the ticker waits on.
-            let changes = matches!(
-                call.arguments.get("action").and_then(Value::as_str),
-                Some("create" | "delete")
-            );
-            let output = schedule::handle_tool_call(&context, &call, &self.create_gate).await?;
-            if changes {
-                self.wake.notify_one();
-            }
-            Ok(output)
-        })
-    }
-
-    fn invoke_action(&self, action: &str, params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
-        let context = self.context.get();
-        let action = action.to_owned();
-        let changes = action == schedule_actions::SAVE || action == schedule_actions::DELETE;
-        Box::pin(async move {
-            let value = schedule::invoke_action(&context?, &action, params).await?;
-            if changes {
-                self.wake.notify_one();
-            }
-            Ok(value)
-        })
     }
 }

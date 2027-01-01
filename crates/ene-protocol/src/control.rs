@@ -24,17 +24,18 @@ use ene_domain::safety::{Attachment, StimulusKind};
 use ene_domain::types::{BodyCatalog, ClientRole, ErrorReason, SpeakerKind, Urgency};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use utoipa::ToSchema;
 
 /// The bearer token a `hello` carries when the HTTP upgrade did not
 /// authenticate the connection already.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct HelloAuth {
     pub token: String,
 }
 
 /// What a presence declares in `hello.presence`: the body expression catalog
 /// it can play.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
 pub struct PresenceCaps {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,12 +44,12 @@ pub struct PresenceCaps {
 
 /// What a node declares in `hello.node`. The role alone, until a node offers
 /// tools.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
 pub struct NodeCaps {}
 
 /// The first frame a client sends on a Control WS connection.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct HelloPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<HelloAuth>,
@@ -65,7 +66,7 @@ pub struct HelloPayload {
 /// client sends each whole value, not just the changed parts, and the host
 /// replaces the stored declaration wholesale. An absent or `null` field
 /// leaves the current declaration unchanged.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
 pub struct ClientUpdatePayload {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,7 +79,7 @@ pub struct ClientUpdatePayload {
 
 /// What a touch, an observation or a node event carries. The host sets the
 /// kind from the entrance.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct StimulusInput {
     pub urgency: Urgency,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,7 +97,7 @@ pub struct StimulusInput {
 }
 
 /// Every frame a client can send on the Control WS.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", content = "payload")]
 pub enum ClientControlMessage {
     #[serde(rename = "hello")]
@@ -126,7 +127,7 @@ impl ClientControlMessage {
 
 /// The host's answer to `hello`: a fresh session id of its own, and the
 /// protocol versions this host speaks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct WelcomePayload {
     pub session_id: String,
     pub supported_versions: Vec<u32>,
@@ -135,7 +136,7 @@ pub struct WelcomePayload {
 /// The typed error both transports return: a stable machine-readable
 /// `reason`, a developer-facing `message` (never credentials or private
 /// memory), and optional extra context.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ErrorPayload {
     pub reason: ErrorReason,
     pub message: String,
@@ -151,7 +152,7 @@ pub struct ErrorPayload {
 /// format. The outcome of the turn or work itself arrives as its own
 /// events, never here. A frame sent without an `id` gets no reply, and
 /// `hello` is answered with `welcome` instead.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ReplyPayload {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,7 +178,7 @@ impl ReplyPayload {
 }
 
 /// One companion as the host knows it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct CompanionState {
     pub companion_id: CompanionId,
     pub name: String,
@@ -185,7 +186,7 @@ pub struct CompanionState {
 }
 
 /// One connected presence and the companions currently placed on it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PresenceState {
     pub client_id: ClientId,
     pub label: String,
@@ -197,7 +198,7 @@ pub struct PresenceState {
 }
 
 /// One paired node and whether it may take calls.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct NodeState {
     pub client_id: ClientId,
     pub label: String,
@@ -207,7 +208,7 @@ pub struct NodeState {
 }
 
 /// The phase a dialogue turn is in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnPhase {
     Thinking,
@@ -218,7 +219,7 @@ pub enum TurnPhase {
 }
 
 /// Why a turn failed, and the text that was retracted with it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TurnFailure {
     pub reason: ErrorReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,7 +227,7 @@ pub struct TurnFailure {
 }
 
 /// One turn still in flight, with the output confirmed so far.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ActiveTurnState {
     pub companion_id: CompanionId,
     pub turn_id: TurnId,
@@ -238,7 +239,7 @@ pub struct ActiveTurnState {
 }
 
 /// The full host state a freshly connected client receives.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct StateSnapshotPayload {
     pub host_version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,7 +259,7 @@ pub struct StateSnapshotPayload {
 
 /// A saved provider connection. Values of `secret` setting fields are
 /// redacted to `null`; the keychain keeps the real ones.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ConnectionRecordView {
     pub connection_id: ConnectionId,
     pub display_name: String,
@@ -271,7 +272,7 @@ pub struct ConnectionRecordView {
 /// One model assignment: which connection and model fill a slot (the
 /// defaults, the decision model, or a plugin-declared slot), with the usage
 /// settings such as `context_length`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ModelAssignmentEntry {
     pub slot: String,
     pub connection_id: ConnectionId,
@@ -282,7 +283,7 @@ pub struct ModelAssignmentEntry {
 }
 
 /// One host plugin's saved state.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct PluginSettingsView {
     pub plugin_id: PluginId,
     pub enabled: bool,
@@ -292,7 +293,7 @@ pub struct PluginSettingsView {
 }
 
 /// The last probe result of a connection.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ConnectionCheckView {
     pub connection_id: ConnectionId,
     pub ok: bool,
@@ -302,7 +303,7 @@ pub struct ConnectionCheckView {
 }
 
 /// The settings a presence receives after a snapshot.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct StateSettingsPayload {
     #[serde(default)]
     pub connections: Vec<ConnectionRecordView>,
@@ -315,7 +316,7 @@ pub struct StateSettingsPayload {
 }
 
 /// A turn's phase change.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TurnStatePayload {
     pub companion_id: CompanionId,
     pub turn_id: TurnId,
@@ -329,7 +330,7 @@ pub struct TurnStatePayload {
 }
 
 /// One piece of streamed display text, or a `cleared` mark that resets it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TurnDeltaPayload {
     pub companion_id: CompanionId,
     pub turn_id: TurnId,
@@ -342,7 +343,7 @@ pub struct TurnDeltaPayload {
 }
 
 /// Body expressions the presence plays.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct TurnExpressionPayload {
     pub companion_id: CompanionId,
     pub turn_id: TurnId,
@@ -357,14 +358,14 @@ pub struct TurnExpressionPayload {
 /// message (`docs/api.md` section 3-5). The full cause stays in the turn
 /// record; this normalized label serves both the per-character continuous
 /// view and the parallel cross-device UI.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct MessageCause {
     pub kind: StimulusKind,
     pub label: String,
 }
 
 /// How the person's message reached the host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageInput {
     Typed,
@@ -373,7 +374,7 @@ pub enum MessageInput {
 
 /// One confirmed message, the normalized payload both the live stream and
 /// `GET /v1/history` use.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ChatMessagePayload {
     pub id: MessageId,
     pub seq: u64,
@@ -410,7 +411,7 @@ pub struct ChatMessagePayload {
 }
 
 /// Every frame the host can send on the Control WS.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", content = "payload")]
 pub enum ServerControlMessage {
     #[serde(rename = "welcome")]
@@ -462,6 +463,30 @@ impl ServerControlMessage {
     pub fn from_envelope(env: RawEnvelope) -> anyhow::Result<Self> {
         message_from_envelope(env)
     }
+}
+
+/// One full Control WS frame a client sends: the envelope version, an
+/// optional correlation id, and the message flattened beside them, so the
+/// JSON is exactly `{ "v", "id"?, "type", "payload"? }`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ClientControlFrame {
+    pub v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub message: ClientControlMessage,
+}
+
+/// One full Control WS frame the host sends: the envelope version, an
+/// optional correlation id, and the message flattened beside them, so the
+/// JSON is exactly `{ "v", "id"?, "type", "payload"? }`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ServerControlFrame {
+    pub v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub message: ServerControlMessage,
 }
 
 #[cfg(test)]
@@ -808,5 +833,229 @@ mod tests {
             })
         );
         assert!(ServerControlMessage::from_envelope(frame(1, "nope")).is_err());
+    }
+
+    /// The frame JSON and the envelope JSON of the same message, with the one
+    /// allowed difference normalized: [`RawEnvelope`] writes an explicit
+    /// `"payload": null` for unit variants, the flattened frame omits the key.
+    fn normalized_envelope_json(envelope: &RawEnvelope) -> anyhow::Result<serde_json::Value> {
+        let mut value = serde_json::to_value(envelope)?;
+        if let Some(object) = value.as_object_mut()
+            && object.get("payload") == Some(&serde_json::Value::Null)
+        {
+            object.remove("payload");
+        }
+        Ok(value)
+    }
+
+    #[test]
+    fn client_frames_are_exactly_the_envelope_wire_json() -> anyhow::Result<()> {
+        let frames = [
+            (
+                ClientControlFrame {
+                    v: 1,
+                    id: Some("m1".to_owned()),
+                    message: ClientControlMessage::Hello(hello_payload()),
+                },
+                "hello",
+            ),
+            (
+                ClientControlFrame {
+                    v: 1,
+                    id: None,
+                    message: ClientControlMessage::ClientUpdate(ClientUpdatePayload {
+                        label: Some("Renamed".to_owned()),
+                        ..ClientUpdatePayload::default()
+                    }),
+                },
+                "client.update",
+            ),
+            (
+                ClientControlFrame {
+                    v: 1,
+                    id: Some("m2".to_owned()),
+                    message: ClientControlMessage::NodeEvent(StimulusInput {
+                        urgency: Urgency::DropIfBusy,
+                        target_companion_id: Some(CompanionId::from("ene")),
+                        text: Some("hello".to_owned()),
+                        blob_ids: Vec::new(),
+                        local_only: true,
+                        app: None,
+                    }),
+                },
+                "node.event",
+            ),
+            (
+                ClientControlFrame {
+                    v: 1,
+                    id: None,
+                    message: ClientControlMessage::Ping,
+                },
+                "ping",
+            ),
+            (
+                ClientControlFrame {
+                    v: 1,
+                    id: None,
+                    message: ClientControlMessage::Pong,
+                },
+                "pong",
+            ),
+        ];
+        for (frame, kind) in frames {
+            // The exact wire shape: { "v", "id"?, "type", "payload"? }.
+            let value = serde_json::to_value(&frame)?;
+            assert_eq!(value["v"], json!(1), "{kind}");
+            assert_eq!(value["type"], json!(kind), "{kind}");
+            assert_eq!(value.get("id").is_some(), frame.id.is_some(), "{kind}");
+            // Round-trip through the frame type itself.
+            assert_eq!(
+                serde_json::from_value::<ClientControlFrame>(value.clone())?,
+                frame,
+                "{kind} frame round-trip"
+            );
+
+            // Wire equivalence with the envelope helpers, both directions.
+            let envelope = frame.message.to_envelope(frame.id.clone())?;
+            assert_eq!(
+                value,
+                normalized_envelope_json(&envelope)?,
+                "{kind} frame JSON vs envelope JSON"
+            );
+            assert_eq!(
+                ClientControlMessage::from_envelope(envelope)?,
+                frame.message,
+                "{kind} envelope round-trip"
+            );
+            let decoded_envelope: RawEnvelope = serde_json::from_value(value)?;
+            assert_eq!(
+                ClientControlMessage::from_envelope(decoded_envelope)?,
+                frame.message,
+                "{kind} frame JSON read as an envelope"
+            );
+            // An envelope JSON (explicit null payload included) also reads as
+            // a frame.
+            let envelope_value =
+                serde_json::to_value(frame.message.to_envelope(frame.id.clone())?)?;
+            assert_eq!(
+                serde_json::from_value::<ClientControlFrame>(envelope_value)?.message,
+                frame.message,
+                "{kind} envelope JSON read as a frame"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn server_frames_are_exactly_the_envelope_wire_json() -> anyhow::Result<()> {
+        let snapshot = snapshot_payload();
+        let frames = [
+            (
+                ServerControlFrame {
+                    v: 1,
+                    id: None,
+                    message: ServerControlMessage::Welcome(WelcomePayload {
+                        session_id: "sess_1".to_owned(),
+                        supported_versions: vec![1],
+                    }),
+                },
+                "welcome",
+            ),
+            (
+                ServerControlFrame {
+                    v: 1,
+                    id: Some("m1".to_owned()),
+                    message: ServerControlMessage::Reply(ReplyPayload::ok()),
+                },
+                "reply",
+            ),
+            (
+                ServerControlFrame {
+                    v: 1,
+                    id: None,
+                    message: ServerControlMessage::StateSnapshot(Box::new(snapshot_payload())),
+                },
+                "state.snapshot",
+            ),
+            (
+                ServerControlFrame {
+                    v: 1,
+                    id: None,
+                    message: ServerControlMessage::StateCompanions {
+                        companions: snapshot.companions.clone(),
+                    },
+                },
+                "state.companions",
+            ),
+            (
+                ServerControlFrame {
+                    v: 1,
+                    id: None,
+                    message: ServerControlMessage::ChatMessage(chat_message(None)),
+                },
+                "chat.message",
+            ),
+            (
+                ServerControlFrame {
+                    v: 1,
+                    id: None,
+                    message: ServerControlMessage::HistoryErased { companion_id: None },
+                },
+                "history.erased",
+            ),
+            (
+                ServerControlFrame {
+                    v: 1,
+                    id: None,
+                    message: ServerControlMessage::Ping,
+                },
+                "ping",
+            ),
+            (
+                ServerControlFrame {
+                    v: 1,
+                    id: None,
+                    message: ServerControlMessage::Pong,
+                },
+                "pong",
+            ),
+        ];
+        for (frame, kind) in frames {
+            let value = serde_json::to_value(&frame)?;
+            assert_eq!(value["v"], json!(1), "{kind}");
+            assert_eq!(value["type"], json!(kind), "{kind}");
+            assert_eq!(value.get("id").is_some(), frame.id.is_some(), "{kind}");
+            assert_eq!(
+                serde_json::from_value::<ServerControlFrame>(value.clone())?,
+                frame,
+                "{kind} frame round-trip"
+            );
+
+            let envelope = frame.message.to_envelope(frame.id.clone())?;
+            assert_eq!(
+                value,
+                normalized_envelope_json(&envelope)?,
+                "{kind} frame JSON vs envelope JSON"
+            );
+            assert_eq!(
+                ServerControlMessage::from_envelope(envelope)?,
+                frame.message,
+                "{kind} envelope round-trip"
+            );
+            let decoded_envelope: RawEnvelope = serde_json::from_value(value)?;
+            assert_eq!(
+                ServerControlMessage::from_envelope(decoded_envelope)?,
+                frame.message,
+                "{kind} frame JSON read as an envelope"
+            );
+            let envelope_value =
+                serde_json::to_value(frame.message.to_envelope(frame.id.clone())?)?;
+            assert_eq!(
+                serde_json::from_value::<ServerControlFrame>(envelope_value)?.message,
+                frame.message,
+                "{kind} envelope JSON read as a frame"
+            );
+        }
+        Ok(())
     }
 }

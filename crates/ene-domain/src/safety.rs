@@ -8,16 +8,17 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use utoipa::ToSchema;
 
 /// A UTF-8 text attachment that came with a stimulus.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct Attachment {
     pub name: String,
     pub content: String,
 }
 
 /// Where a stimulus came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub enum StimulusKind {
     #[serde(rename = "user.text")]
     UserText,
@@ -66,7 +67,7 @@ impl StimulusKind {
 }
 
 /// One event from the world or the host, delivered to the attention layer.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct Stimulus {
     pub id: String,
     pub kind: StimulusKind,
@@ -96,7 +97,7 @@ pub struct Stimulus {
 /// What an `on_stimulus` hook may change about a stimulus. The kind, the
 /// source, the target, `local_only` and `expires_at` are deliberately absent: a
 /// hook cannot forge the person's words or raise urgency.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct StimulusPatch {
     #[serde(default)]
     pub text: Option<String>,
@@ -128,7 +129,7 @@ impl Stimulus {
 }
 
 /// Who or what a tool call targets.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CallTarget {
     Plugin { plugin_id: PluginId },
@@ -137,7 +138,7 @@ pub enum CallTarget {
 }
 
 /// The run or turn a tool call belongs to.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CallScope {
     WorkRun {
@@ -151,7 +152,7 @@ pub enum CallScope {
 
 /// A tool call fixed before the hook chain starts. The target, tool, arguments
 /// and scope cannot change afterwards, so what the hooks approved is what runs.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct FrozenCall {
     target: CallTarget,
     tool_name: String,
@@ -194,7 +195,7 @@ impl FrozenCall {
 
 /// One turn of the recent conversation, given to the hooks so the Auto
 /// screening can judge the call against what was just said.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ConversationTurn {
     pub speaker_kind: SpeakerKind,
     pub speaker_name: String,
@@ -206,7 +207,7 @@ pub struct ConversationTurn {
 ///
 /// Everything here is a read-only fact the kernel fixed before the hooks ran,
 /// so a hook can judge the call but never steer it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ToolApprovalContext {
     pub work_session_id: WorkSessionId,
     pub goal: String,
@@ -232,7 +233,7 @@ pub struct ToolApprovalContext {
 
 /// Who answered a confirmation, and which offered choice they took. It lets a
 /// hook save the permission the person gave before the call is let through.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ApprovalAnswer {
     pub answerer: Answerer,
     #[serde(default)]
@@ -240,7 +241,7 @@ pub struct ApprovalAnswer {
 }
 
 /// Who may answer a confirmation request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Answerer {
     /// The head may absorb it when the conversation already authorizes it.
@@ -250,7 +251,7 @@ pub enum Answerer {
 }
 
 /// How a choice button is drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum InteractionChoiceStyle {
     Primary,
@@ -260,7 +261,7 @@ pub enum InteractionChoiceStyle {
 }
 
 /// One way to answer a confirmation.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct InteractionChoice {
     pub id: String,
     pub label: LocalizedText,
@@ -398,6 +399,23 @@ mod tests {
             serde_json::to_value(&scope)?,
             json!({"type": "work_run", "session_id": "s", "run_id": "r"})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn internally_tagged_call_schemas_keep_their_discriminator() -> anyhow::Result<()> {
+        use utoipa::PartialSchema;
+
+        // `CallTarget` / `CallScope` are `#[serde(tag = "type")]`: each variant
+        // is one branch of a `oneOf` carrying the `type` discriminator.
+        let target = serde_json::to_value(CallTarget::schema())?.to_string();
+        assert!(target.contains("oneOf"), "target schema: {target}");
+        assert!(target.contains("plugin"), "target schema: {target}");
+        assert!(target.contains("core"), "target schema: {target}");
+        let scope = serde_json::to_value(CallScope::schema())?.to_string();
+        assert!(scope.contains("oneOf"), "scope schema: {scope}");
+        assert!(scope.contains("work_run"), "scope schema: {scope}");
+        assert!(scope.contains("dialogue_turn"), "scope schema: {scope}");
         Ok(())
     }
 }

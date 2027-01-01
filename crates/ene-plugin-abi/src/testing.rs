@@ -1,22 +1,32 @@
-//! A [`FakeHost`]: the in-memory [`HostContext`] the plugin crates' tests drive
+//! A [`FakeHost`]: the in-process [`HostService`] the plugin crates' tests drive
 //! a plugin through, compiled only with the `testing` feature.
 //!
 //! It keeps the plugin's own KV area with each value's data class, its hybrid
 //! index, the language and embedding slots and the stimuli it emits, and lets a
 //! test set the host settings a plugin reads (timezone, erase generation, data
 //! directory). What a test does not arrange is empty.
+//!
+//! [`FakeHost::context`] hands a plugin the same [`HostContext`] the real host
+//! does, served over remoc's local use: the calls a plugin makes reach these
+//! methods with no connection and no encoding in between, so a test observes
+//! exactly what the plugin asked for.
 
 use crate::descriptor::DataClass;
-use crate::host::{BoxFuture, HostContext, IndexDocument, IndexHit, IndexQuery, LanguageDeltaSink};
+use crate::host::{
+    BoxFuture, HostContext, HostService, HostServiceServerShared, IndexDocument, IndexHit,
+    IndexQuery,
+};
 use crate::model::{
     AssistantContent, AssistantMessage, EmbeddingRequest, EmbeddingResponse, LanguageRequest,
     LanguageResponse,
 };
+use crate::rpc::{DeltaSender, GenerationSender, RpcError, WireCodec, generation_channel};
 use ene_domain::safety::Stimulus;
+use remoc::rtc::ServerShared;
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::Poll;
 
@@ -59,8 +69,7 @@ enum Answer {
     Silence,
 }
 
-/// An in-memory [`HostContext`] one test drives a plugin through.
-#[derive(Default)]
+/// An in-memory [`HostService`] one test drives a plugin through.
 pub struct FakeHost {
     key_values: Mutex<BTreeMap<String, (Value, DataClass)>>,
     documents: Mutex<BTreeMap<String, IndexDocument>>,
@@ -76,8 +85,31 @@ pub struct FakeHost {
     stimuli: Mutex<Vec<Stimulus>>,
     emit_outcome: Mutex<Option<Arc<EmitOutcome>>>,
     timezone: Mutex<String>,
-    erasures: AtomicU64,
+    erasures: GenerationSender,
     data_dir: OnceLock<PathBuf>,
+}
+
+impl Default for FakeHost {
+    fn default() -> Self {
+        Self {
+            key_values: Mutex::default(),
+            documents: Mutex::default(),
+            answers: Mutex::default(),
+            responder: Mutex::default(),
+            language_requests: Mutex::default(),
+            language_down: AtomicBool::default(),
+            embedding_requests: Mutex::default(),
+            embeddings_down: AtomicBool::default(),
+            embeddings_silent: AtomicBool::default(),
+            storage_down: AtomicBool::default(),
+            before_compare_and_set: Mutex::default(),
+            stimuli: Mutex::default(),
+            emit_outcome: Mutex::default(),
+            timezone: Mutex::default(),
+            erasures: generation_channel(0).0,
+            data_dir: OnceLock::default(),
+        }
+    }
 }
 
 impl std::fmt::Debug for FakeHost {
@@ -86,6 +118,7 @@ impl std::fmt::Debug for FakeHost {
             .field("keys", &self.keys())
             .field("documents", &self.documents().len())
             .field("stimuli", &self.emitted().len())
+            .field("erase_generation", &self.erase_generation())
             .finish_non_exhaustive()
     }
 }
@@ -94,6 +127,25 @@ impl FakeHost {
     /// A host with an empty store and nothing arranged yet.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The [`HostContext`] a plugin gets from this host, served in this process.
+    ///
+    /// This is remoc's local use: the client a plugin receives and these methods
+    /// meet with no connection between them, and the server ends by itself once
+    /// every context clone is dropped.
+    pub fn context(self: &Arc<Self>) -> HostContext {
+        let (server, service) = HostServiceServerShared::<Self, WireCodec>::new(Arc::clone(self));
+        drop(tokio::spawn(async move {
+            if let Err(error) = server.serve().await {
+                tracing::debug!(%error, "the fake host rpc server stopped");
+            }
+        }));
+        HostContext::new(
+            service,
+            self.data_dir.get().cloned(),
+            self.erasures.subscribe(),
+        )
     }
 
     /// Seeds one value as settings-class data, as an earlier run left it.
@@ -248,8 +300,18 @@ impl FakeHost {
     }
 
     /// Moves the erase generation on, as the kernel does on an erase.
+    ///
+    /// The push is immediate: the watch channel carries no rate limit, so a
+    /// plugin's next read of [`HostContext::erase_generation`] sees it, however
+    /// deep in its own work it is.
     pub fn bump_erase_generation(&self) {
-        self.erasures.fetch_add(1, Ordering::SeqCst);
+        self.erasures
+            .send_modify(|generation| *generation = generation.saturating_add(1));
+    }
+
+    /// The erase generation this host is on.
+    pub fn erase_generation(&self) -> u64 {
+        *self.erasures.borrow()
     }
 
     /// Gives the plugin the data directory `data_dir` answers.
@@ -258,78 +320,86 @@ impl FakeHost {
     }
 
     /// The failure every storage call answers while the store is down.
-    fn storage_error(&self) -> Option<anyhow::Error> {
+    fn storage_error(&self) -> Option<RpcError> {
         self.storage_down
             .load(Ordering::SeqCst)
-            .then(|| anyhow::anyhow!("the fake host's store is down"))
+            .then(|| RpcError::Remote("the fake host's store is down".to_owned()))
+    }
+
+    /// The answer of one language call, streamed as one delta when the caller
+    /// asked for deltas.
+    async fn answered(&self, text: String, delta_tx: Option<DeltaSender>) -> LanguageResponse {
+        if let Some(delta_tx) = delta_tx {
+            drop(delta_tx.send(text.clone()).await);
+        }
+        answered(text)
     }
 }
 
-impl HostContext for FakeHost {
-    fn storage_get(&self, key: &str) -> BoxFuture<'_, anyhow::Result<Option<Value>>> {
-        let error = self.storage_error();
-        let value = self.get(key);
-        Box::pin(async move { stored(error, value) })
+impl HostService for FakeHost {
+    async fn storage_get(&self, key: String) -> Result<Option<Value>, RpcError> {
+        match self.storage_error() {
+            Some(error) => Err(error),
+            None => Ok(self.get(&key)),
+        }
     }
 
-    fn storage_set(
+    async fn storage_set(
         &self,
-        key: &str,
+        key: String,
         value: Value,
         data_class: DataClass,
-    ) -> BoxFuture<'_, anyhow::Result<()>> {
-        let error = self.storage_error();
-        if error.is_none() {
-            lock(&self.key_values).insert(key.to_owned(), (value, data_class));
+    ) -> Result<(), RpcError> {
+        if let Some(error) = self.storage_error() {
+            return Err(error);
         }
-        Box::pin(async move { stored(error, ()) })
+        lock(&self.key_values).insert(key, (value, data_class));
+        Ok(())
     }
 
-    fn storage_delete(&self, key: &str) -> BoxFuture<'_, anyhow::Result<()>> {
-        let error = self.storage_error();
-        if error.is_none() {
-            lock(&self.key_values).remove(key);
+    async fn storage_delete(&self, key: String) -> Result<(), RpcError> {
+        if let Some(error) = self.storage_error() {
+            return Err(error);
         }
-        Box::pin(async move { stored(error, ()) })
+        lock(&self.key_values).remove(&key);
+        Ok(())
     }
 
     /// Writes only when the stored value is still `expected`, under one lock,
     /// so a test sees the same atomic compare and set the host offers.
-    fn storage_compare_and_set(
+    async fn storage_compare_and_set(
         &self,
-        key: &str,
+        key: String,
         expected: Option<Value>,
         new: Option<Value>,
         data_class: DataClass,
-    ) -> BoxFuture<'_, anyhow::Result<bool>> {
+    ) -> Result<bool, RpcError> {
         let error = self.storage_error();
         let edit = lock(&self.before_compare_and_set).take();
-        let key = key.to_owned();
-        Box::pin(async move {
-            // The test's own write lands here, between the plugin's read and the
-            // compare and set that follows it.
-            if let Some(edit) = edit {
-                edit().await;
-            }
-            if let Some(error) = error {
-                return Err(error);
-            }
-            let mut key_values = lock(&self.key_values);
-            if key_values.get(&key).map(|(value, _)| value.clone()) != expected {
-                return Ok(false);
-            }
-            match new {
-                Some(value) => drop(key_values.insert(key, (value, data_class))),
-                None => drop(key_values.remove(&key)),
-            }
-            Ok(true)
-        })
+        // The test's own write lands here, between the plugin's read and the
+        // compare and set that follows it.
+        if let Some(edit) = edit {
+            edit().await;
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        let mut key_values = lock(&self.key_values);
+        if key_values.get(&key).map(|(value, _)| value.clone()) != expected {
+            return Ok(false);
+        }
+        match new {
+            Some(value) => drop(key_values.insert(key, (value, data_class))),
+            None => drop(key_values.remove(&key)),
+        }
+        Ok(true)
     }
 
-    fn storage_list(&self, prefix: Option<&str>) -> BoxFuture<'_, anyhow::Result<Vec<String>>> {
-        let error = self.storage_error();
-        let prefix = prefix.map(str::to_owned);
-        let keys: Vec<String> = self
+    async fn storage_list(&self, prefix: Option<String>) -> Result<Vec<String>, RpcError> {
+        if let Some(error) = self.storage_error() {
+            return Err(error);
+        }
+        Ok(self
             .keys()
             .into_iter()
             .filter(|key| {
@@ -337,101 +407,100 @@ impl HostContext for FakeHost {
                     .as_deref()
                     .is_none_or(|prefix| key.starts_with(prefix))
             })
-            .collect();
-        Box::pin(async move { stored(error, keys) })
+            .collect())
     }
 
-    fn model_language(
+    async fn model_language(
         &self,
         request: LanguageRequest,
-        _sink: Option<Arc<dyn LanguageDeltaSink>>,
-    ) -> BoxFuture<'_, anyhow::Result<LanguageResponse>> {
+        delta_tx: Option<DeltaSender>,
+    ) -> Result<LanguageResponse, RpcError> {
         lock(&self.language_requests).push(request.clone());
         let respond = lock(&self.responder)
             .as_mut()
             .map(|respond| respond(&request));
         let down = self.language_down.load(Ordering::SeqCst);
-        Box::pin(async move {
-            // An awaited call: let the test's other tasks run while this "model"
-            // is in flight.
-            yield_once().await;
-            if let Some(respond) = respond {
-                match respond.await {
-                    Responded::Text(text) => return Ok(answered(text)),
-                    Responded::Failure(message) => return Err(anyhow::anyhow!(message)),
-                    Responded::Silence => return std::future::pending().await,
-                    Responded::Queued => {}
-                }
+        // An awaited call: let the test's other tasks run while this "model" is
+        // in flight.
+        yield_once().await;
+        if let Some(respond) = respond {
+            let text = match respond.await {
+                Responded::Text(text) => Some(text),
+                Responded::Failure(message) => return Err(RpcError::Remote(message)),
+                Responded::Silence => std::future::pending().await,
+                Responded::Queued => None,
+            };
+            if let Some(text) = text {
+                return Ok(self.answered(text, delta_tx).await);
             }
-            if down {
-                return Err(anyhow::anyhow!("the mock model is down"));
+        }
+        if down {
+            return Err(RpcError::Remote("the mock model is down".to_owned()));
+        }
+        // Read under the lock, then let it go: the answer may wait forever.
+        let queued = lock(&self.answers).pop_front();
+        let text = match queued {
+            Some(Answer::Text(text)) => text,
+            Some(Answer::Failure(message)) => return Err(RpcError::Remote(message)),
+            Some(Answer::Silence) => std::future::pending().await,
+            None => {
+                return Err(RpcError::Remote(
+                    "the fake language model has no answer queued".to_owned(),
+                ));
             }
-            let queued = lock(&self.answers).pop_front();
-            match queued {
-                Some(Answer::Text(text)) => Ok(answered(text)),
-                Some(Answer::Failure(message)) => Err(anyhow::anyhow!(message)),
-                Some(Answer::Silence) => std::future::pending().await,
-                None => Err(anyhow::anyhow!(
-                    "the fake language model has no answer queued"
-                )),
-            }
-        })
+        };
+        Ok(self.answered(text, delta_tx).await)
     }
 
-    fn model_embedding(
+    async fn model_embedding(
         &self,
         request: EmbeddingRequest,
-    ) -> BoxFuture<'_, anyhow::Result<EmbeddingResponse>> {
+    ) -> Result<EmbeddingResponse, RpcError> {
         lock(&self.embedding_requests).push(request.clone());
         if self.embeddings_silent.load(Ordering::SeqCst) {
-            return Box::pin(std::future::pending());
+            return std::future::pending().await;
         }
-        let answer = if self.embeddings_down.load(Ordering::SeqCst) {
-            Err(anyhow::anyhow!("the fake embedding model is down"))
-        } else {
-            Ok(EmbeddingResponse {
-                // A deterministic vector, so two embeddings of one text match.
-                vectors: request
-                    .input
-                    .iter()
-                    .map(|text| vec![text.chars().count() as f32, 1.0])
-                    .collect(),
-                space_id: EMBEDDING_SPACE.to_owned(),
-                usage: None,
-            })
-        };
-        Box::pin(async move { answer })
-    }
-
-    fn emit_stimulus(&self, stimulus: Stimulus) -> BoxFuture<'_, anyhow::Result<()>> {
-        let outcome = lock(&self.emit_outcome).clone();
-        let accepted = match &outcome {
-            Some(outcome) => outcome(&stimulus),
-            None => Ok(()),
-        };
-        Box::pin(async move {
-            accepted?;
-            lock(&self.stimuli).push(stimulus);
-            Ok(())
+        if self.embeddings_down.load(Ordering::SeqCst) {
+            return Err(RpcError::Remote(
+                "the fake embedding model is down".to_owned(),
+            ));
+        }
+        Ok(EmbeddingResponse {
+            // A deterministic vector, so two embeddings of one text match.
+            vectors: request
+                .input
+                .iter()
+                .map(|text| vec![text.chars().count() as f32, 1.0])
+                .collect(),
+            space_id: EMBEDDING_SPACE.to_owned(),
+            usage: None,
         })
     }
 
-    fn index_put(&self, document: IndexDocument) -> BoxFuture<'_, anyhow::Result<()>> {
+    async fn emit_stimulus(&self, stimulus: Stimulus) -> Result<(), RpcError> {
+        let outcome = lock(&self.emit_outcome).clone();
+        if let Some(outcome) = &outcome {
+            outcome(&stimulus).map_err(RpcError::from)?;
+        }
+        lock(&self.stimuli).push(stimulus);
+        Ok(())
+    }
+
+    async fn index_put(&self, document: IndexDocument) -> Result<(), RpcError> {
         self.seed_document(document);
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 
-    fn index_get(&self, id: &str) -> BoxFuture<'_, anyhow::Result<Option<IndexDocument>>> {
-        let document = self.document(id);
-        Box::pin(async move { Ok(document) })
+    async fn index_get(&self, id: String) -> Result<Option<IndexDocument>, RpcError> {
+        Ok(self.document(&id))
     }
 
-    fn index_delete(&self, id: &str) -> BoxFuture<'_, anyhow::Result<()>> {
-        lock(&self.documents).remove(id);
-        Box::pin(async { Ok(()) })
+    async fn index_delete(&self, id: String) -> Result<(), RpcError> {
+        lock(&self.documents).remove(&id);
+        Ok(())
     }
 
-    fn index_search(&self, query: IndexQuery) -> BoxFuture<'_, anyhow::Result<Vec<IndexHit>>> {
+    async fn index_search(&self, query: IndexQuery) -> Result<Vec<IndexHit>, RpcError> {
         let text = query
             .text
             .as_deref()
@@ -466,30 +535,20 @@ impl HostContext for FakeHost {
         } else {
             0
         };
-        let hits: Vec<IndexHit> = hits
+        Ok(hits
             .into_iter()
             .skip(start)
             .take(query.limit.max(1))
-            .collect();
-        Box::pin(async move { Ok(hits) })
+            .collect())
     }
 
-    fn host_timezone(&self) -> BoxFuture<'_, anyhow::Result<String>> {
+    async fn host_timezone(&self) -> Result<String, RpcError> {
         let timezone = lock(&self.timezone).clone();
-        let timezone = if timezone.is_empty() {
+        Ok(if timezone.is_empty() {
             "UTC".to_owned()
         } else {
             timezone
-        };
-        Box::pin(async move { Ok(timezone) })
-    }
-
-    fn erase_generation(&self) -> u64 {
-        self.erasures.load(Ordering::SeqCst)
-    }
-
-    fn data_dir(&self) -> Option<&Path> {
-        self.data_dir.get().map(PathBuf::as_path)
+        })
     }
 }
 
@@ -498,14 +557,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// The answer of one storage call, once the store has answered or failed.
-fn stored<T>(error: Option<anyhow::Error>, value: T) -> anyhow::Result<T> {
-    match error {
-        Some(error) => Err(error),
-        None => Ok(value),
-    }
 }
 
 /// One language answer carrying `text`.

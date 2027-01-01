@@ -33,7 +33,7 @@ pub enum HookEvent {
 }
 
 /// One hook subscription inside a [`PluginDescriptor`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookSubscription {
     pub event: HookEvent,
     /// For `on_stimulus`: only the stimulus kinds to invoke the hook for.
@@ -47,8 +47,49 @@ pub struct HookSubscription {
     pub timeout_ms: u32,
 }
 
+impl HookSubscription {
+    /// A subscription that may only log a warning when it fails or the plugin is
+    /// down, hearing every stimulus kind, at the neutral priority.
+    #[must_use]
+    pub fn advisory(event: HookEvent, timeout_ms: u32) -> Self {
+        Self::hearing(event, timeout_ms, false)
+    }
+
+    /// A subscription whose failure blocks the call while the plugin is enabled:
+    /// the host fails closed rather than running what the hook never saw.
+    #[must_use]
+    pub fn critical(event: HookEvent, timeout_ms: u32) -> Self {
+        Self::hearing(event, timeout_ms, true)
+    }
+
+    /// Subscribes to `kinds` of stimulus only; empty keeps every kind.
+    #[must_use]
+    pub fn with_kinds(mut self, kinds: Vec<StimulusKind>) -> Self {
+        self.kinds = kinds;
+        self
+    }
+
+    /// Sets where this hook runs in the chain: ascending, before the plugin id
+    /// decides a tie.
+    #[must_use]
+    pub fn with_priority(mut self, priority: i32) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    fn hearing(event: HookEvent, timeout_ms: u32, critical: bool) -> Self {
+        Self {
+            event,
+            kinds: Vec::new(),
+            critical,
+            priority: 100,
+            timeout_ms,
+        }
+    }
+}
+
 /// One model use slot a plugin declares (`model_slots`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelSlotDecl {
     /// The slot id, e.g. `approval.decision`.
     pub id: String,
@@ -60,7 +101,7 @@ pub struct ModelSlotDecl {
 }
 
 /// One provider type a plugin offers (`providers`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderDecl {
     pub id: String,
     pub label: LocalizedText,
@@ -70,7 +111,8 @@ pub struct ProviderDecl {
 }
 
 /// Which side of a history erase a stored value belongs to.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DataClass {
     /// Derived from conversation: removed by a history erase.
     #[default]
@@ -81,7 +123,7 @@ pub enum DataClass {
 
 /// The single declaration every Host plugin makes at startup. The host owns
 /// the registry in memory and never rescans disk per call.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PluginDescriptor {
     pub id: PluginId,
     pub name: LocalizedText,

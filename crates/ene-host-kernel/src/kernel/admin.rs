@@ -20,7 +20,7 @@ use ene_domain::{
     id::{CompanionId, ConnectionId, PluginId},
     safety::{FrozenCall, ToolApprovalContext},
 };
-use ene_plugin_abi::host::{HostPlugin, ProviderProbeResult};
+use ene_plugin_abi::host::{PluginHandle, ProviderProbeResult};
 use ene_plugin_abi::model::ProviderModelInfo;
 use ene_protocol::http::{HostSettingsView, PutHostSettingsRequest};
 use ene_store::{records::VersionedRecord, usage::UsageRow};
@@ -133,10 +133,16 @@ impl Kernel {
     /// tools approved; an external one waits for the person.
     pub async fn register_plugin(
         &self,
-        plugin: Arc<dyn HostPlugin>,
+        plugin: Arc<PluginHandle>,
         bundled: bool,
     ) -> KernelResult<PluginId> {
         self.inner.plugins.register(plugin, bundled).await
+    }
+
+    /// Records that a plugin failed to load this run so settings views and
+    /// fail-closed diagnostics surface the exact reason.
+    pub fn record_plugin_load_failure(&self, plugin_id: PluginId, reason: impl Into<String>) {
+        self.inner.plugins.record_load_failure(plugin_id, reason);
     }
 
     /// Runs one typed standard resource route (`/v1/memories`, `/v1/mind`,

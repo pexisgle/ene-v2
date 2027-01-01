@@ -46,9 +46,24 @@ pub fn validate_plugin_id(id: &str) -> anyhow::Result<()> {
 /// A transparent string newtype for one kind of identifier.
 macro_rules! id_type {
     ($(#[$meta:meta])* $name:ident) => {
+        id_type!($(#[$meta])* ; [] $name);
+    };
+    ($(#[$meta:meta])* ; [$($schema:meta)*] $name:ident) => {
         $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[derive(
+            Clone,
+            Debug,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Hash,
+            Serialize,
+            Deserialize,
+            utoipa::ToSchema
+        )]
         #[serde(transparent)]
+        $(#[$schema])*
         pub struct $name(String);
 
         impl $name {
@@ -87,7 +102,7 @@ macro_rules! id_type {
 /// An identifier backed by a random UUID, so it needs no validation to be unique.
 macro_rules! uuid_id {
     ($(#[$meta:meta])* $name:ident) => {
-        id_type!($(#[$meta])* $name);
+        id_type!($(#[$meta])* ; [schema(format = "uuid")] $name);
 
         impl $name {
             /// A new time-ordered identifier.
@@ -175,5 +190,24 @@ mod tests {
         let (a, b) = (MessageId::new_uuid(), MessageId::new_uuid());
         assert_ne!(a, b);
         validate_slug(a.as_str())
+    }
+
+    #[test]
+    fn id_schemas_are_plain_strings() -> anyhow::Result<()> {
+        use utoipa::PartialSchema;
+
+        let schema_of = |schema: utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>| {
+            serde_json::to_value(schema).map_err(anyhow::Error::from)
+        };
+        // A transparent string newtype is a plain `string` in OpenAPI, not an
+        // object wrapper around a value (a doc comment may add a description).
+        let companion = schema_of(CompanionId::schema())?;
+        assert_eq!(companion["type"], serde_json::json!("string"));
+        assert!(companion.get("properties").is_none());
+        let message = schema_of(MessageId::schema())?;
+        assert_eq!(message["type"], serde_json::json!("string"));
+        assert_eq!(message["format"], serde_json::json!("uuid"));
+        assert!(message.get("properties").is_none());
+        Ok(())
     }
 }

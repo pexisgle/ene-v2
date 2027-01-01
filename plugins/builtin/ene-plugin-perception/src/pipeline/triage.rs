@@ -9,7 +9,6 @@
 //! `local_only` flag is forwarded to every request unchanged: a local-only
 //! observation must never reach a cloud model.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use ene_domain::id::BlobId;
@@ -60,11 +59,7 @@ struct Answer {
 }
 
 /// Runs one bounded triage call for `text`, the stimulus text after masking.
-pub(crate) async fn ask(
-    context: &Arc<dyn HostContext>,
-    stimulus: &Stimulus,
-    text: &str,
-) -> Verdict {
+pub(crate) async fn ask(context: &HostContext, stimulus: &Stimulus, text: &str) -> Verdict {
     let response = match tokio::time::timeout(TIMEOUT, answer(context, stimulus, text)).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
@@ -94,7 +89,7 @@ pub(crate) async fn ask(
 /// call that carried them failed: a model that cannot read images is still worth
 /// asking about the text it does read. Both attempts share the one bound.
 async fn answer(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     stimulus: &Stimulus,
     text: &str,
 ) -> anyhow::Result<LanguageResponse> {

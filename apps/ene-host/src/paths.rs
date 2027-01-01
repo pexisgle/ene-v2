@@ -79,6 +79,11 @@ impl HostDirs {
         self.state.join("avatars")
     }
 
+    /// The external Rust plugin executables directory (`<state>/plugins/<id>/`).
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.state.join("plugins")
+    }
+
     /// The private discovery file path under `runtime`.
     pub fn discovery_file(&self) -> PathBuf {
         self.runtime.join(DISCOVERY_FILE_NAME)
@@ -147,6 +152,7 @@ mod tests {
         );
         assert_eq!(dirs.blobs_dir(), state.join("blobs"));
         assert_eq!(dirs.avatars_dir(), state.join("avatars"));
+        assert_eq!(dirs.plugins_dir(), state.join("plugins"));
         assert_eq!(dirs.discovery_file(), state.join("runtime/connection.json"));
 
         let custom_runtime = Path::new("/run/ene-host");

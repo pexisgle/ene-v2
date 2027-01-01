@@ -14,10 +14,10 @@ use ene_domain::id::{BlobId, CompanionId};
 use ene_domain::safety::{Stimulus, StimulusKind, StimulusPatch};
 use ene_domain::types::Urgency;
 use ene_plugin_abi::hooks::{OnStimulusInput, OnStimulusOutput};
-use ene_plugin_abi::host::{Extension, HostPlugin};
+use ene_plugin_abi::host::Extension;
 use ene_plugin_abi::model::{LanguageRequest, Message, UserContent, blob_reference_id};
 pub(crate) use ene_plugin_abi::testing::FakeHost;
-use ene_plugin_perception::PerceptionPlugin;
+use ene_plugin_perception::{PerceptionPlugin, PerceptionSession};
 use jiff::Timestamp;
 use serde_json::Value;
 
@@ -70,24 +70,21 @@ pub(crate) fn advance(now: &Arc<Mutex<Timestamp>>, seconds: i64) {
     }
 }
 
-/// A plugin initialized against `host` with `settings`, reading `clock`.
+/// A session started against `host` with `settings`, reading `clock`.
 pub(crate) async fn initialized(
     host: &Arc<FakeHost>,
     settings: Value,
     clock: impl Fn() -> Timestamp + Send + Sync + 'static,
-) -> PerceptionPlugin {
+) -> PerceptionSession {
     let plugin = PerceptionPlugin::with_clock(clock);
     let settings = settings.as_object().cloned().unwrap_or_default();
-    if let Err(error) = plugin.initialize(host.clone(), settings).await {
-        panic!("initialize failed: {error}");
-    }
-    plugin
+    plugin.start_session(host.context(), settings).await
 }
 
-/// A plugin under test, with the host it answers through and the clock it reads.
+/// A session under test, with the host it answers through and the clock it reads.
 pub(crate) struct Screen {
     pub(crate) host: Arc<FakeHost>,
-    pub(crate) plugin: PerceptionPlugin,
+    pub(crate) plugin: PerceptionSession,
     now: Arc<Mutex<Timestamp>>,
 }
 
@@ -105,7 +102,7 @@ impl Screen {
         Self { host, plugin, now }
     }
 
-    /// A second plugin over the same host and saved state, as a restart is.
+    /// A second session over the same host and saved state, as a restart is.
     pub(crate) async fn restarted(&self, settings: Value) -> Self {
         let plugin = initialized(&self.host, settings, reading(self.now.clone())).await;
         Self {

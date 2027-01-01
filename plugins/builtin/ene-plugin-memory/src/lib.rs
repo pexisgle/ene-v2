@@ -19,7 +19,7 @@ mod settings;
 mod skills;
 mod storage;
 
-pub use plugin::MemoryPlugin;
+pub use plugin::{MemoryPlugin, MemorySession};
 
 /// The plugin id every host, route and `plugin.json` names this plugin by.
 pub const PLUGIN_ID: &str = "ene.memory";

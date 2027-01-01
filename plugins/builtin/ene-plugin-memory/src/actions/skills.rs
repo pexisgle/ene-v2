@@ -2,7 +2,6 @@
 //! saving to `settings/skills/` and deleting.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use ene_plugin_abi::actions::{ActionError, SkillDeleteRequest, SkillDocument, SkillSaveRequest};
 use ene_plugin_abi::host::HostContext;
@@ -19,7 +18,7 @@ pub(super) struct SkillGetRequest {
 }
 
 /// The plugin's own data directory, when the host gave it one.
-pub(super) fn data_dir(context: &Arc<dyn HostContext>) -> std::result::Result<&Path, ActionError> {
+pub(super) fn data_dir(context: &HostContext) -> std::result::Result<&Path, ActionError> {
     context.data_dir().ok_or_else(|| {
         ActionError::invalid_input("this host gave ene.memory no data directory to keep skills in")
     })
@@ -27,7 +26,7 @@ pub(super) fn data_dir(context: &Arc<dyn HostContext>) -> std::result::Result<&P
 
 /// Reads one `SKILL.md`, the person's own copy first.
 pub(super) fn skill_get(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     request: &SkillGetRequest,
 ) -> std::result::Result<SkillDocument, ActionError> {
     let dir = data_dir(context)?;
@@ -38,7 +37,7 @@ pub(super) fn skill_get(
 
 /// Saves one `SKILL.md` into the person's own skills.
 pub(super) fn skill_save(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     request: &SkillSaveRequest,
 ) -> std::result::Result<SkillDocument, ActionError> {
     let dir = data_dir(context)?;
@@ -52,7 +51,7 @@ pub(super) fn skill_save(
 
 /// Deletes one `SKILL.md` from both directories.
 pub(super) fn skill_delete(
-    context: &Arc<dyn HostContext>,
+    context: &HostContext,
     request: &SkillDeleteRequest,
 ) -> std::result::Result<(), ActionError> {
     let dir = data_dir(context)?;

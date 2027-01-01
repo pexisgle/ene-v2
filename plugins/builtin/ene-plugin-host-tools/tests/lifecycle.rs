@@ -5,16 +5,16 @@ mod common;
 
 use ene_domain::id::CompanionId;
 use ene_plugin_abi::hooks::OnCompanionDeletedInput;
-use ene_plugin_abi::host::HostPlugin;
+use ene_plugin_abi::host::Extension;
 use ene_plugin_host_tools::schedule::{self, NewSchedule};
 use jiff::Timestamp;
 
-use common::{dyn_context, initialized_plugin, one_shot, with_timezone};
+use common::{initialized_plugin, one_shot, with_timezone};
 
 #[tokio::test]
 async fn a_deleted_companion_leaves_no_schedules_behind() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
-    let context = dyn_context(&host);
+    let context = host.context();
     let now: Timestamp = "2026-01-15T12:00:00Z".parse()?;
     for (id, companion) in [
         ("gone-1", Some("ene")),
@@ -29,10 +29,8 @@ async fn a_deleted_companion_leaves_no_schedules_behind() -> anyhow::Result<()> 
         schedule::save_schedule(&context, bound, now).await?;
     }
 
-    initialized_plugin(&host)
-        .await?
-        .extension()
-        .ok_or_else(|| anyhow::anyhow!("the plugin offers no extension"))?
+    let plugin = initialized_plugin(&host).await?;
+    plugin
         .on_companion_deleted(OnCompanionDeletedInput {
             companion_id: CompanionId::from("ene"),
         })

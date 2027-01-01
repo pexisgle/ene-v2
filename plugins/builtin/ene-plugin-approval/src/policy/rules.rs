@@ -8,7 +8,7 @@ use ene_plugin_abi::hooks::{AskRequest, BeforeToolInput, BeforeToolVerdict};
 
 use super::decision::{self, Budget};
 use super::grants::{GrantKind, NewGrant};
-use crate::ApprovalPlugin;
+use crate::ApprovalSession;
 use crate::inspect::shape::{Escalation, Shape};
 use crate::settings::{Matched, Mode, Preset, Rule, Settings};
 
@@ -94,10 +94,10 @@ enum Outcome {
 }
 
 pub(crate) async fn before_tool(
-    plugin: &ApprovalPlugin,
+    session: &ApprovalSession,
     input: BeforeToolInput,
 ) -> anyhow::Result<BeforeToolVerdict> {
-    let settings = plugin.settings();
+    let settings = session.settings();
     let shape = Shape::of(
         &input.call,
         input.context.tool.as_ref(),
@@ -110,21 +110,21 @@ pub(crate) async fn before_tool(
         return Ok(deny_by_rule(rule));
     }
     let budget = Budget::new(settings.decision_timeout_ms);
-    let base = plugin.base_risk(&settings, &input, &shape, &budget).await;
-    let judged = Judged::of(&settings, &matched, shape, base, input.context.origin);
+    let base = session.base_risk(settings, &input, &shape, &budget).await;
+    let judged = Judged::of(settings, &matched, shape, base, input.context.origin);
     if let Some(answer) = input.context.answer.clone() {
-        return Ok(answered(plugin, &judged, &answer, &input).await);
+        return Ok(answered(session, &judged, &answer, &input).await);
     }
-    match plan(plugin, &settings, &judged, &matched, &input).await {
+    match plan(session, settings, &judged, &matched, &input).await {
         Outcome::Final(verdict) => Ok(verdict),
         Outcome::Decide { ask_user } => {
-            Ok(decision::decide(plugin, &input, &settings, &judged, ask_user, &budget).await)
+            Ok(decision::decide(session, &input, settings, &judged, ask_user, &budget).await)
         }
     }
 }
 
 async fn plan(
-    plugin: &ApprovalPlugin,
+    session: &ApprovalSession,
     settings: &Settings,
     judged: &Judged,
     matched: &Matched<'_>,
@@ -133,7 +133,7 @@ async fn plan(
     match settings.mode {
         Mode::AllowAll => Outcome::Final(relaxed(judged, matched)),
         Mode::Cautious => Outcome::Final(cautious(judged)),
-        Mode::Auto => auto(plugin, settings, judged, matched, input).await,
+        Mode::Auto => auto(session, settings, judged, matched, input).await,
     }
 }
 
@@ -156,7 +156,7 @@ fn cautious(judged: &Judged) -> BeforeToolVerdict {
 }
 
 async fn auto(
-    plugin: &ApprovalPlugin,
+    session: &ApprovalSession,
     settings: &Settings,
     judged: &Judged,
     matched: &Matched<'_>,
@@ -178,7 +178,7 @@ async fn auto(
     }
     if judged.escalation.any() {
         let named = matched.allow.iter().any(|rule| names(rule, &judged.shape))
-            || plugin.granted_operation(&judged.shape).await;
+            || session.granted_operation(&judged.shape).await;
         if named || preset == Some(Preset::AllowAll) {
             return Outcome::Final(BeforeToolVerdict::Allow);
         }
@@ -208,7 +208,7 @@ async fn auto(
         || judged.shape.reads_status()
         || judged.shape.runs_inside(folders)
         || (judged.shape.file_operation() && judged.shape.paths_inside(folders))
-        || plugin
+        || session
             .covers_grant(input.context.work_session_id.as_str(), &judged.shape)
             .await;
     if allowed {
@@ -239,7 +239,7 @@ fn names(rule: &Rule, shape: &Shape) -> bool {
 }
 
 async fn answered(
-    plugin: &ApprovalPlugin,
+    session: &ApprovalSession,
     judged: &Judged,
     answer: &ApprovalAnswer,
     input: &BeforeToolInput,
@@ -277,7 +277,7 @@ async fn answered(
         _ => None,
     };
     if let Some((kind, value)) = scope {
-        plugin
+        session
             .record_grant(&NewGrant {
                 session: input.context.work_session_id.as_str().to_owned(),
                 kind,

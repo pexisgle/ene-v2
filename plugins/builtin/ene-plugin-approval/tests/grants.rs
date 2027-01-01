@@ -10,13 +10,13 @@ mod support;
 
 use ene_domain::safety::Answerer;
 use ene_plugin_abi::hooks::BeforeToolVerdict;
-use ene_plugin_approval::ApprovalPlugin;
+use ene_plugin_approval::ApprovalSession;
 use serde_json::{Value, json};
 use support::*;
 
 /// What `grants.list` answers, as entries.
-async fn listed(plugin: &ApprovalPlugin) -> Vec<Value> {
-    let response = action(plugin, "grants.list", json!({}))
+async fn listed(session: &ApprovalSession) -> Vec<Value> {
+    let response = action(session, "grants.list", json!({}))
         .await
         .expect("readable");
     let grants = response.get("grants").and_then(Value::as_array).cloned();
@@ -24,10 +24,10 @@ async fn listed(plugin: &ApprovalPlugin) -> Vec<Value> {
 }
 
 /// A `git push` the person allowed for good.
-async fn lasting_grant(plugin: &ApprovalPlugin) {
+async fn lasting_grant(session: &ApprovalSession) {
     let call = input("shell", json!({ "command": "git push origin main" }));
     let answer = answered(call, Answerer::User, Some("always_allow"));
-    before(plugin, answer).await;
+    before(session, answer).await;
 }
 
 #[tokio::test]

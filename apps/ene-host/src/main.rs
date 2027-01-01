@@ -14,6 +14,12 @@ async fn main() -> anyhow::Result<()> {
     init_tracing();
     match &args.command {
         Some(command) => {
+            // The two document commands answer before anything else: the
+            // OpenAPI and AsyncAPI documents are a property of this build, so
+            // they reach no state folder, database or host.
+            if let Some(document) = command.write_document() {
+                return document;
+            }
             let dirs = load_dirs_for_command(args.config.clone(), &args.to_overrides())?;
             command.run(&dirs).await
         }

@@ -3,8 +3,8 @@
 
 use ene_domain::settings::SettingType;
 use ene_domain::types::ToolExposure;
-use ene_plugin_abi::host::HostPlugin;
-use ene_plugin_memory::{MemoryPlugin, PLUGIN_ID};
+use ene_plugin_abi::host::Extension;
+use ene_plugin_memory::{MemoryPlugin, MemorySession, PLUGIN_ID};
 use serde_json::{Value, json};
 
 #[test]
@@ -96,5 +96,13 @@ fn the_descriptor_declares_the_whole_memory_contract() {
         descriptor.hooks.iter().all(|hook| !hook.critical),
         "no hook may stop a turn"
     );
-    assert!(MemoryPlugin::new().extension().is_some());
+    assert!(
+        offers_extension::<MemorySession>(None),
+        "the session serves its hooks, tools and actions as an Extension"
+    );
+}
+
+/// Whether `T` implements the [`Extension`] contract the export wires up.
+fn offers_extension<T: Extension>(_: Option<&T>) -> bool {
+    true
 }

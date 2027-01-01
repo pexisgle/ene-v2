@@ -23,7 +23,7 @@ use ene_domain::id::{ClientId, CompanionId, PluginId, UtteranceId};
 use ene_domain::types::{BodyCatalog, ClientRole, ErrorReason, LocalizedText, Profile};
 use ene_host::{HostConfig, HostServer, RunningHost};
 use ene_plugin_abi::descriptor::PluginDescriptor;
-use ene_plugin_abi::host::HostPlugin;
+use ene_plugin_abi::host::PluginHandle;
 use ene_protocol::control::{
     ChatMessagePayload, ErrorPayload, PresenceCaps, ServerControlMessage, StateSettingsPayload,
     StateSnapshotPayload, TurnFailure, TurnPhase,
@@ -67,8 +67,9 @@ impl TestHost {
         Self::start_with(Vec::new()).await
     }
 
-    /// The same host with these extra plugins beside the bundled ones.
-    pub async fn start_with(plugins: Vec<Arc<dyn HostPlugin>>) -> anyhow::Result<Self> {
+    /// The same host with these extra plugins beside the bundled ones, each
+    /// already wired as a [`PluginHandle`].
+    pub async fn start_with(plugins: Vec<Arc<PluginHandle>>) -> anyhow::Result<Self> {
         let temp = tempfile::tempdir().context("a temporary state folder")?;
         let config = HostConfig::new(temp.path())
             .with_secrets(SecretStore::memory())

@@ -4,7 +4,7 @@
     reason = "shared integration test helpers are used unevenly across test binaries"
 )]
 
-//! One started plugin on the fake host, and the helpers these tests drive it
+//! One started session on the fake host, and the helpers these tests drive it
 //! with.
 
 use std::path::Path;
@@ -19,26 +19,26 @@ use ene_plugin_abi::hooks::{
     BeforeTurnInput, CompactMessage, EraseScope, OnCompactInput, OnCompanionDeletedInput,
     OnHistoryErasedInput, PromptContribution, ToolCallOutput,
 };
-use ene_plugin_abi::host::{BoxFuture, Extension, HostPlugin, IndexDocument, PluginToolCall};
+use ene_plugin_abi::host::{ActionRpcError, BoxFuture, Extension, IndexDocument, PluginToolCall};
 use ene_plugin_abi::model::Message;
 use ene_plugin_abi::testing::{FakeHost, Responded};
-use ene_plugin_memory::MemoryPlugin;
+use ene_plugin_memory::{MemoryPlugin, MemorySession};
 use serde_json::{Map, Value, json};
 
-/// One started plugin and the host it runs on.
+/// One started session and the host it runs on.
 pub(crate) struct Case {
     pub(crate) host: Arc<FakeHost>,
-    pub(crate) plugin: Arc<MemoryPlugin>,
+    pub(crate) plugin: Arc<MemorySession>,
     dir: tempfile::TempDir,
 }
 
 impl Case {
-    /// A plugin started with the default settings.
+    /// A session started with the default settings.
     pub(crate) async fn new() -> Result<Self> {
         Self::with(json!({})).await
     }
 
-    /// A plugin started with the saved settings `settings` holds.
+    /// A session started with the saved settings `settings` holds.
     pub(crate) async fn with(settings: Value) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let host = FakeHost::new();
@@ -46,10 +46,10 @@ impl Case {
         let host = Arc::new(host);
         let plugin = MemoryPlugin::new();
         let settings: Map<String, Value> = settings.as_object().cloned().unwrap_or_default();
-        plugin.initialize(host.clone(), settings).await?;
+        let session = plugin.start_session(host.context(), settings);
         Ok(Self {
             host,
-            plugin: Arc::new(plugin),
+            plugin: Arc::new(session),
             dir,
         })
     }
@@ -222,7 +222,10 @@ impl Case {
 
     /// One standard action.
     pub(crate) async fn action(&self, name: &str, params: Value) -> Result<Value> {
-        self.plugin.invoke_action(name, params).await
+        self.plugin
+            .invoke_action(name.to_owned(), params)
+            .await
+            .map_err(ActionRpcError::into_anyhow)
     }
 
     /// The typed failure one standard action answered with.
@@ -245,7 +248,7 @@ impl Case {
 
     /// One chunk of a range, message by message.
     pub(crate) async fn compact_chunk(&self, input: OnCompactInput) -> Result<()> {
-        self.plugin.on_compact(input).await
+        Ok(self.plugin.on_compact(input).await?)
     }
 
     /// One history erase the test assumes succeeded.
@@ -270,7 +273,7 @@ impl Case {
 }
 
 /// The answer of a call a test may assume succeeded.
-fn worked<T>(result: Result<T>, what: &str) -> T {
+fn worked<T, E: std::fmt::Display>(result: std::result::Result<T, E>, what: &str) -> T {
     match result {
         Ok(value) => value,
         Err(error) => panic!("{what} failed: {error}"),

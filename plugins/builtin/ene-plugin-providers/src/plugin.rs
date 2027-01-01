@@ -1,5 +1,6 @@
-//! The plugin itself: the connection pool and the `HostPlugin` /
-//! `ModelProvider` impls that delegate each call to [`client`].
+//! The plugin itself: `CloudProvidersPlugin`, the factory that starts one
+//! `CloudProvidersSession` per enable, and the session's connection pool and
+//! [`ModelProvider`] impl that delegate each call to [`client`].
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -8,13 +9,15 @@ use ene_domain::id::PluginId;
 use ene_domain::types::LocalizedText;
 use ene_plugin_abi::descriptor::PluginDescriptor;
 use ene_plugin_abi::host::{
-    BoxFuture, HostPlugin, LanguageDeltaSink, ModelProvider, ProviderProbeResult,
+    BinaryReceiver, DeltaSender, HostContext, HostPlugin, MAX_AUDIO_BYTES, ModelProvider,
+    ProviderProbeResult, ProviderRpcError, RpcError, SessionExports, recv_bytes, send_bytes,
 };
 use ene_plugin_abi::model::{
     EmbeddingRequest, EmbeddingResponse, LanguageRequest, LanguageResponse,
-    ProviderConnectionConfig, ProviderError, ProviderModelInfo, SttRequest, SttResponse,
-    TtsRequest, TtsResponse,
+    ProviderConnectionConfig, ProviderError, ProviderModelInfo, SttMeta, SttResponse, TtsAudio,
+    TtsRequest,
 };
+use serde_json::{Map, Value};
 
 use crate::{adapters, client};
 
@@ -68,52 +71,15 @@ impl ConnectionKey {
 
 /// The standard built-in cloud & compatible API model provider plugin.
 ///
-/// Pools `reqwest::Client` instances keyed by connection identity so TLS
-/// sessions are reused across turns. Credentials stay in memory only for the
-/// lifetime of the cached client and are dropped on shutdown.
+/// The factory declares the provider types and starts one session per enable;
+/// the pooled HTTP clients and their credentials live in the session, so
+/// dropping the session drops them cleanly.
 #[derive(Debug, Default)]
-pub struct CloudProvidersPlugin {
-    cache: Mutex<BTreeMap<ConnectionKey, Arc<client::Connection>>>,
-}
+pub struct CloudProvidersPlugin;
 
 impl CloudProvidersPlugin {
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn lock_cache(&self) -> MutexGuard<'_, BTreeMap<ConnectionKey, Arc<client::Connection>>> {
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn connection(
-        &self,
-        config: &ProviderConnectionConfig,
-    ) -> anyhow::Result<Arc<client::Connection>> {
-        let key = ConnectionKey::of(config);
-        if let Some(existing) = self.lock_cache().get(&key).cloned() {
-            return Ok(existing);
-        }
-        let created = Arc::new(client::Connection::new(config)?);
-        let mut cache = self.lock_cache();
-        if cache.len() >= MAX_CACHED_CONNECTIONS {
-            cache.pop_first();
-        }
-        cache.insert(key, created.clone());
-        Ok(created)
-    }
-
-    /// Runs one provider call on the connection `config` resolves to.
-    fn with_conn<T: Send + 'static>(
-        &self,
-        config: &ProviderConnectionConfig,
-        call: impl FnOnce(Arc<client::Connection>) -> BoxFuture<'static, Result<T, ProviderError>>
-        + Send
-        + 'static,
-    ) -> BoxFuture<'_, Result<T, ProviderError>> {
-        let conn = self.connection(config);
-        Box::pin(async move { call(conn?).await })
+        Self
     }
 }
 
@@ -130,73 +96,125 @@ impl HostPlugin for CloudProvidersPlugin {
         descriptor
     }
 
-    fn model_provider(&self) -> Option<&dyn ModelProvider> {
-        Some(self)
-    }
-
-    fn shutdown(&self) -> BoxFuture<'_, anyhow::Result<()>> {
-        self.lock_cache().clear();
-        Box::pin(async { Ok(()) })
+    fn start(
+        &self,
+        _context: HostContext,
+        _settings: Map<String, Value>,
+    ) -> impl std::future::Future<Output = Result<SessionExports, RpcError>> + Send {
+        std::future::ready(Ok(
+            SessionExports::new().model_provider(Arc::new(CloudProvidersSession::new()))
+        ))
     }
 }
 
-impl ModelProvider for CloudProvidersPlugin {
-    fn list_models(
-        &self,
-        connection: &ProviderConnectionConfig,
-    ) -> BoxFuture<'_, Result<Vec<ProviderModelInfo>, ProviderError>> {
-        self.with_conn(connection, |c| {
-            Box::pin(async move { client::list_models(&c).await })
-        })
+/// One started session: the pool of provider connections this enable keeps
+/// alive. Every call carries its own connection, so the session holds no host
+/// context, and dropping it drops the pooled clients and their credentials.
+#[derive(Debug, Default)]
+pub struct CloudProvidersSession {
+    cache: Mutex<BTreeMap<ConnectionKey, Arc<client::Connection>>>,
+}
+
+impl CloudProvidersSession {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    fn language(
+    fn lock_cache(&self) -> MutexGuard<'_, BTreeMap<ConnectionKey, Arc<client::Connection>>> {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn connection(
         &self,
-        connection: &ProviderConnectionConfig,
+        config: &ProviderConnectionConfig,
+    ) -> Result<Arc<client::Connection>, ProviderError> {
+        let key = ConnectionKey::of(config);
+        if let Some(existing) = self.lock_cache().get(&key).cloned() {
+            return Ok(existing);
+        }
+        let created = Arc::new(client::Connection::new(config)?);
+        let mut cache = self.lock_cache();
+        if cache.len() >= MAX_CACHED_CONNECTIONS {
+            cache.pop_first();
+        }
+        cache.insert(key, created.clone());
+        Ok(created)
+    }
+}
+
+impl ModelProvider for CloudProvidersSession {
+    async fn list_models(
+        &self,
+        connection: ProviderConnectionConfig,
+    ) -> Result<Vec<ProviderModelInfo>, ProviderRpcError> {
+        let conn = self.connection(&connection)?;
+        client::list_models(&conn)
+            .await
+            .map_err(ProviderRpcError::from)
+    }
+
+    async fn language(
+        &self,
+        connection: ProviderConnectionConfig,
         request: LanguageRequest,
-        sink: Option<Arc<dyn LanguageDeltaSink>>,
-    ) -> BoxFuture<'_, Result<LanguageResponse, ProviderError>> {
-        self.with_conn(connection, move |conn| {
-            Box::pin(async move { client::language(&conn, request, sink).await })
-        })
+        delta_tx: Option<DeltaSender>,
+    ) -> Result<LanguageResponse, ProviderRpcError> {
+        let conn = self.connection(&connection)?;
+        client::language(&conn, request, delta_tx)
+            .await
+            .map_err(ProviderRpcError::from)
     }
 
-    fn embedding(
+    async fn embedding(
         &self,
-        connection: &ProviderConnectionConfig,
+        connection: ProviderConnectionConfig,
         request: EmbeddingRequest,
-    ) -> BoxFuture<'_, Result<EmbeddingResponse, ProviderError>> {
-        self.with_conn(connection, move |conn| {
-            Box::pin(async move { client::embedding(&conn, request).await })
-        })
+    ) -> Result<EmbeddingResponse, ProviderRpcError> {
+        let conn = self.connection(&connection)?;
+        client::embedding(&conn, request)
+            .await
+            .map_err(ProviderRpcError::from)
     }
 
-    fn stt(
+    async fn stt(
         &self,
-        connection: &ProviderConnectionConfig,
-        request: SttRequest,
-    ) -> BoxFuture<'_, Result<SttResponse, ProviderError>> {
-        self.with_conn(connection, move |c| {
-            Box::pin(async move { client::stt(&c, request).await })
-        })
+        connection: ProviderConnectionConfig,
+        meta: SttMeta,
+        pcm_s16le: BinaryReceiver,
+    ) -> Result<SttResponse, ProviderRpcError> {
+        let conn = self.connection(&connection)?;
+        // The recording streams in on its own channel, under the audio ceiling.
+        let pcm = recv_bytes(pcm_s16le, MAX_AUDIO_BYTES).await?;
+        client::stt(&conn, &meta, &pcm)
+            .await
+            .map_err(ProviderRpcError::from)
     }
 
-    fn tts(
+    async fn tts(
         &self,
-        connection: &ProviderConnectionConfig,
+        connection: ProviderConnectionConfig,
         request: TtsRequest,
-    ) -> BoxFuture<'_, Result<TtsResponse, ProviderError>> {
-        self.with_conn(connection, move |c| {
-            Box::pin(async move { client::tts(&c, request).await })
+    ) -> Result<TtsAudio, ProviderRpcError> {
+        let conn = self.connection(&connection)?;
+        let response = client::tts(&conn, request)
+            .await
+            .map_err(ProviderRpcError::from)?;
+        // The answer streams back out on its own channel, so a long utterance
+        // never crosses as one wire item.
+        Ok(TtsAudio {
+            pcm_s16le: send_bytes(response.pcm_s16le),
+            sample_rate: response.sample_rate,
+            characters: response.characters,
         })
     }
 
-    fn probe(
+    async fn probe(
         &self,
-        connection: &ProviderConnectionConfig,
-    ) -> BoxFuture<'_, Result<ProviderProbeResult, ProviderError>> {
-        self.with_conn(connection, |c| {
-            Box::pin(async move { Ok(client::probe(&c).await) })
-        })
+        connection: ProviderConnectionConfig,
+    ) -> Result<ProviderProbeResult, ProviderRpcError> {
+        let conn = self.connection(&connection)?;
+        Ok(client::probe(&conn).await)
     }
 }

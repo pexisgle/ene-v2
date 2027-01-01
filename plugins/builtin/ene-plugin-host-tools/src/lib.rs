@@ -10,4 +10,4 @@ mod plugin;
 pub mod schedule;
 mod ticker;
 
-pub use plugin::{HostToolsPlugin, PLUGIN_ID, SAFETY_RECHECK, SCHEDULE_TOOL};
+pub use plugin::{HostToolsPlugin, HostToolsSession, PLUGIN_ID, SAFETY_RECHECK, SCHEDULE_TOOL};

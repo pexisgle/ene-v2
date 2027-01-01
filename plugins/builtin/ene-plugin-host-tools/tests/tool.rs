@@ -9,13 +9,13 @@ use ene_domain::id::CompanionId;
 use ene_domain::types::ToolExposure;
 use ene_plugin_abi::descriptor::HookEvent;
 use ene_plugin_abi::hooks::ToolCallOutput;
-use ene_plugin_abi::host::{Extension, HostPlugin, PluginToolCall};
-use ene_plugin_host_tools::HostToolsPlugin;
+use ene_plugin_abi::host::{Extension, PluginToolCall};
 use ene_plugin_host_tools::schedule::{self, NewSchedule};
+use ene_plugin_host_tools::{HostToolsPlugin, HostToolsSession};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
-use common::{dyn_context, initialized_plugin, one_shot, with_timezone};
+use common::{initialized_plugin, one_shot, with_timezone};
 
 /// One tool call as the kernel sends it: `asked_by_person` says whether the turn
 /// answers the person's own words.
@@ -29,12 +29,6 @@ fn call(arguments: Value, companion: Option<&str>, asked_by_person: bool) -> Plu
     }
 }
 
-fn extension_of(plugin: &HostToolsPlugin) -> anyhow::Result<&dyn Extension> {
-    plugin
-        .extension()
-        .ok_or_else(|| anyhow::anyhow!("the plugin offers no extension"))
-}
-
 /// An ISO instant `seconds` from now.
 fn in_seconds(seconds: i64) -> anyhow::Result<String> {
     Ok(Timestamp::now()
@@ -44,18 +38,18 @@ fn in_seconds(seconds: i64) -> anyhow::Result<String> {
 
 /// One `create` through the tool, as the model would send it.
 async fn create(
-    extension: &dyn Extension,
+    session: &HostToolsSession,
     run_at: &str,
     companion: &str,
     asked_by_person: bool,
 ) -> anyhow::Result<ToolCallOutput> {
-    extension
+    Ok(session
         .call_tool(call(
             json!({ "action": "create", "title": "a reminder", "run_at": run_at, "text": "remember this" }),
             Some(companion),
             asked_by_person,
         ))
-        .await
+        .await?)
 }
 
 /// The id of a created entry.
@@ -74,7 +68,7 @@ async fn seed(
     companion: Option<&str>,
 ) -> anyhow::Result<()> {
     schedule::save_schedule(
-        &dyn_context(host),
+        &host.context(),
         NewSchedule {
             companion_id: companion.map(CompanionId::from),
             ..one_shot(id, "2026-01-16T09:00:00Z")
@@ -89,9 +83,8 @@ async fn seed(
 async fn the_tool_binds_lists_and_cancels_the_calling_companions_schedules() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
     let plugin = initialized_plugin(&host).await?;
-    let extension = extension_of(&plugin)?;
 
-    let output = create(extension, &in_seconds(3600)?, "ene", true).await?;
+    let output = create(&plugin, &in_seconds(3600)?, "ene", true).await?;
     assert!(!output.is_error, "{}", output.text);
     let id = id_of(&output)?;
     let stored = host
@@ -105,19 +98,19 @@ async fn the_tool_binds_lists_and_cancels_the_calling_companions_schedules() -> 
     );
 
     // list sees only the calling companion's schedules.
-    let own = extension
+    let own = plugin
         .call_tool(call(json!({ "action": "list" }), Some("ene"), true))
         .await?;
     let listed: Value = serde_json::from_str(&own.text)?;
     assert_eq!(listed["entries"].as_array().map(Vec::len), Some(1));
-    let other = extension
+    let other = plugin
         .call_tool(call(json!({ "action": "list" }), Some("other"), true))
         .await?;
     let listed: Value = serde_json::from_str(&other.text)?;
     assert_eq!(listed["entries"], json!([]));
 
     // delete refuses another companion's schedule, then works for the owner.
-    let refused = extension
+    let refused = plugin
         .call_tool(call(
             json!({ "action": "delete", "id": id }),
             Some("other"),
@@ -125,7 +118,7 @@ async fn the_tool_binds_lists_and_cancels_the_calling_companions_schedules() -> 
         ))
         .await?;
     assert!(refused.is_error, "another companion must not delete it");
-    let deleted = extension
+    let deleted = plugin
         .call_tool(call(
             json!({ "action": "delete", "id": id }),
             Some("ene"),
@@ -135,7 +128,7 @@ async fn the_tool_binds_lists_and_cancels_the_calling_companions_schedules() -> 
     assert!(!deleted.is_error, "{}", deleted.text);
     assert!(host.get(&format!("schedule/{id}")).is_none());
 
-    let missing = extension
+    let missing = plugin
         .call_tool(call(
             json!({ "action": "delete", "id": id }),
             Some("ene"),
@@ -150,7 +143,6 @@ async fn the_tool_binds_lists_and_cancels_the_calling_companions_schedules() -> 
 async fn a_call_without_a_companion_manages_nothing() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
     let plugin = initialized_plugin(&host).await?;
-    let extension = extension_of(&plugin)?;
 
     for asked_by_person in [true, false] {
         for arguments in [
@@ -158,7 +150,7 @@ async fn a_call_without_a_companion_manages_nothing() -> anyhow::Result<()> {
             json!({ "action": "delete", "id": "anything" }),
         ] {
             let described = arguments.to_string();
-            let output = extension
+            let output = plugin
                 .call_tool(call(arguments, None, asked_by_person))
                 .await?;
             assert!(
@@ -178,7 +170,6 @@ async fn a_call_without_a_companion_manages_nothing() -> anyhow::Result<()> {
 async fn unusable_arguments_are_a_tool_error() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
     let plugin = initialized_plugin(&host).await?;
-    let extension = extension_of(&plugin)?;
 
     for arguments in [
         json!({ "action": "create", "title": "t", "run_at": "garbage", "text": "x" }),
@@ -189,9 +180,7 @@ async fn unusable_arguments_are_a_tool_error() -> anyhow::Result<()> {
         json!({ "no_action": true }),
     ] {
         let described = arguments.to_string();
-        let output = extension
-            .call_tool(call(arguments, Some("ene"), true))
-            .await?;
+        let output = plugin.call_tool(call(arguments, Some("ene"), true)).await?;
         assert!(output.is_error, "expected a tool error for {described}");
     }
     Ok(())
@@ -201,7 +190,6 @@ async fn unusable_arguments_are_a_tool_error() -> anyhow::Result<()> {
 async fn a_self_schedule_is_guardrailed() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
     let plugin = initialized_plugin(&host).await?;
-    let extension = extension_of(&plugin)?;
 
     // One-shot only, within 24 hours, with a window no longer than that horizon.
     // An older model's `proactive` flag changes nothing.
@@ -211,7 +199,7 @@ async fn a_self_schedule_is_guardrailed() -> anyhow::Result<()> {
         (in_seconds(-60)?, None, "future"),
         (in_seconds(3600)?, Some(31_536_000), "24 hours"),
     ] {
-        let output = extension
+        let output = plugin
             .call_tool(call(
                 json!({ "action": "create", "title": "mine", "run_at": run_at,
                         "text": "remember this", "ttl_seconds": ttl, "proactive": false }),
@@ -234,7 +222,7 @@ async fn a_self_schedule_is_guardrailed() -> anyhow::Result<()> {
     // Three within 24 hours pass and are the companion's own; the fourth is
     // refused, while another companion still has its own three.
     for hours in [1_i64, 2, 3] {
-        let output = create(extension, &in_seconds(hours * 3600)?, "ene", false).await?;
+        let output = create(&plugin, &in_seconds(hours * 3600)?, "ene", false).await?;
         assert!(!output.is_error, "{hours}h ahead: {}", output.text);
         assert_eq!(
             host.get(&format!("schedule/{}", id_of(&output)?))
@@ -242,10 +230,10 @@ async fn a_self_schedule_is_guardrailed() -> anyhow::Result<()> {
             Some(json!(true))
         );
     }
-    let output = create(extension, &in_seconds(4 * 3600)?, "ene", false).await?;
+    let output = create(&plugin, &in_seconds(4 * 3600)?, "ene", false).await?;
     assert!(output.is_error, "a fourth one: {}", output.text);
     assert!(output.text.contains('3'), "{}", output.text);
-    let output = create(extension, &in_seconds(5 * 3600)?, "other", false).await?;
+    let output = create(&plugin, &in_seconds(5 * 3600)?, "other", false).await?;
     assert!(!output.is_error, "another companion: {}", output.text);
     Ok(())
 }
@@ -254,7 +242,6 @@ async fn a_self_schedule_is_guardrailed() -> anyhow::Result<()> {
 async fn the_person_may_schedule_anything() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
     let plugin = initialized_plugin(&host).await?;
-    let extension = extension_of(&plugin)?;
 
     // A repeating schedule, two days out, and as many as the person likes.
     for run_at in [
@@ -263,7 +250,7 @@ async fn the_person_may_schedule_anything() -> anyhow::Result<()> {
         in_seconds(72 * 3600)?,
         in_seconds(120 * 3600)?,
     ] {
-        let output = create(extension, &run_at, "ene", true).await?;
+        let output = create(&plugin, &run_at, "ene", true).await?;
         assert!(
             !output.is_error,
             "the person's schedule of `{run_at}` must be accepted: {}",
@@ -283,7 +270,6 @@ async fn a_self_made_turn_touches_only_its_own_self_schedules() -> anyhow::Resul
     let host = with_timezone("UTC");
     seed(&host, "persons-own", Some("ene")).await?;
     let plugin = initialized_plugin(&host).await?;
-    let extension = extension_of(&plugin)?;
     let kept = host.get("schedule/persons-own");
 
     // The companion's own turn may neither cancel what the person set nor write
@@ -294,7 +280,7 @@ async fn a_self_made_turn_touches_only_its_own_self_schedules() -> anyhow::Resul
                 "run_at": in_seconds(3600)?, "text": "replaced" }),
     ] {
         let described = arguments.to_string();
-        let output = extension
+        let output = plugin
             .call_tool(call(arguments, Some("ene"), false))
             .await?;
         assert!(
@@ -307,7 +293,7 @@ async fn a_self_made_turn_touches_only_its_own_self_schedules() -> anyhow::Resul
 
     // Its own self-schedule it may cancel, and the person's turn may cancel
     // theirs.
-    let own = create(extension, &in_seconds(3600)?, "ene", false).await?;
+    let own = create(&plugin, &in_seconds(3600)?, "ene", false).await?;
     let id = id_of(&own)?;
     for (arguments, companion, asked_by_person) in [
         (json!({ "action": "delete", "id": id }), "ene", false),
@@ -317,7 +303,7 @@ async fn a_self_made_turn_touches_only_its_own_self_schedules() -> anyhow::Resul
             true,
         ),
     ] {
-        let output = extension
+        let output = plugin
             .call_tool(call(arguments, Some(companion), asked_by_person))
             .await?;
         assert!(!output.is_error, "{}", output.text);
@@ -332,10 +318,9 @@ async fn a_schedule_that_is_not_the_callers_is_never_overwritten() -> anyhow::Re
     seed(&host, "person-own", None).await?;
     seed(&host, "other-own", Some("other")).await?;
     let plugin = initialized_plugin(&host).await?;
-    let extension = extension_of(&plugin)?;
 
     for id in ["person-own", "other-own"] {
-        let output = extension
+        let output = plugin
             .call_tool(call(
                 json!({ "action": "create", "id": id, "title": "hijacked",
                         "run_at": in_seconds(3600)?, "text": "taken over" }),
@@ -358,7 +343,7 @@ async fn a_schedule_that_is_not_the_callers_is_never_overwritten() -> anyhow::Re
 
     // The companion may still replace its own.
     for title in ["mine", "mine again"] {
-        let output = extension
+        let output = plugin
             .call_tool(call(
                 json!({ "action": "create", "id": "mine", "title": title,
                         "run_at": in_seconds(3600)?, "text": "kept" }),
@@ -380,10 +365,9 @@ async fn a_schedule_that_is_not_the_callers_is_never_overwritten() -> anyhow::Re
 async fn concurrent_self_schedules_stop_at_three() -> anyhow::Result<()> {
     let host = with_timezone("UTC");
     let plugin = initialized_plugin(&host).await?;
-    let extension = extension_of(&plugin)?;
 
     for hours in [1_i64, 2] {
-        let output = create(extension, &in_seconds(hours * 3600)?, "ene", false).await?;
+        let output = create(&plugin, &in_seconds(hours * 3600)?, "ene", false).await?;
         assert!(!output.is_error, "{}", output.text);
     }
 
@@ -391,8 +375,8 @@ async fn concurrent_self_schedules_stop_at_three() -> anyhow::Result<()> {
     // and the save cannot interleave, so only one of them finds room.
     let (third, fourth) = (in_seconds(3 * 3600)?, in_seconds(4 * 3600)?);
     let (first, second) = tokio::join!(
-        create(extension, &third, "ene", false),
-        create(extension, &fourth, "ene", false),
+        create(&plugin, &third, "ene", false),
+        create(&plugin, &fourth, "ene", false),
     );
     let (first, second) = (first?, second?);
     assert!(
@@ -411,8 +395,7 @@ async fn concurrent_self_schedules_stop_at_three() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn the_descriptor_pins_the_tool_and_declares_the_deletion_hook() -> anyhow::Result<()> {
-    let host = with_timezone("UTC");
-    let descriptor = initialized_plugin(&host).await?.descriptor();
+    let descriptor = HostToolsPlugin::detached().descriptor();
 
     let tool = descriptor
         .tools

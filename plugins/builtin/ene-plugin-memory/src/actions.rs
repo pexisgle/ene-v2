@@ -28,7 +28,7 @@ use ene_plugin_abi::host::PluginToolCall;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::plugin::MemoryPlugin;
+use crate::plugin::MemorySession;
 use crate::storage;
 
 /// The name of the head's memory tool.
@@ -40,11 +40,11 @@ const CONTEXT_TOOL: &str = "context_memory";
 
 /// Runs one standard action, keeping a typed `ActionError` its meaning.
 pub(crate) async fn invoke_action(
-    plugin: &MemoryPlugin,
+    session: &MemorySession,
     action: &str,
     params: Value,
 ) -> Result<Value> {
-    run_action(plugin, action, params)
+    run_action(session, action, params)
         .await
         .map_err(anyhow::Error::new)
 }
@@ -53,27 +53,27 @@ pub(crate) async fn invoke_action(
 type Answered = std::result::Result<Value, ActionError>;
 
 /// Runs one standard action.
-async fn run_action(plugin: &MemoryPlugin, action: &str, params: Value) -> Answered {
-    let context = plugin.context().map_err(internal)?;
+async fn run_action(session: &MemorySession, action: &str, params: Value) -> Answered {
+    let context = session.host();
     match action {
-        memory_actions::LIST => answer(memory::memory_list(&context, from(params)?).await?),
+        memory_actions::LIST => answer(memory::memory_list(context, from(params)?).await?),
         memory_actions::UPDATE => {
-            answer(memory::memory_update(plugin, &context, from(params)?).await?)
+            answer(memory::memory_update(session, context, from(params)?).await?)
         }
         memory_actions::DELETE => {
-            memory::memory_delete(plugin, &context, from(params)?).await?;
+            memory::memory_delete(session, context, from(params)?).await?;
             Ok(Value::Null)
         }
-        memory_actions::MIND_GET => answer(mind::mind_get(&context, from(params)?).await?),
-        memory_actions::MIND_UPDATE => answer(mind::mind_update(&context, from(params)?).await?),
+        memory_actions::MIND_GET => answer(mind::mind_get(context, from(params)?).await?),
+        memory_actions::MIND_UPDATE => answer(mind::mind_update(context, from(params)?).await?),
         skill_actions::LIST => {
             let skills = crate::skills::listed(context.data_dir()).map_err(internal)?;
             answer(SkillListResponse { skills })
         }
-        skill_actions::GET => answer(skills::skill_get(&context, &from(params)?)?),
-        skill_actions::SAVE => answer(skills::skill_save(&context, &from(params)?)?),
+        skill_actions::GET => answer(skills::skill_get(context, &from(params)?)?),
+        skill_actions::SAVE => answer(skills::skill_save(context, &from(params)?)?),
         skill_actions::DELETE => {
-            skills::skill_delete(&context, &from(params)?)?;
+            skills::skill_delete(context, &from(params)?)?;
             Ok(Value::Null)
         }
         other => Err(ActionError::not_found(format!(
@@ -135,13 +135,13 @@ fn within(text: &str, what: &str) -> std::result::Result<String, ActionError> {
 
 /// Runs one of the plugin's own tools.
 pub(crate) async fn call_tool(
-    plugin: &MemoryPlugin,
+    session: &MemorySession,
     call: PluginToolCall,
 ) -> Result<ToolCallOutput> {
     match call.name.as_str() {
-        MEMORY_TOOL => tools::memory_tool(plugin, call).await,
-        SKILL_TOOL => tools::skill_tool(plugin, call).await,
-        CONTEXT_TOOL => tools::context_tool(plugin, call).await,
+        MEMORY_TOOL => tools::memory_tool(session, call).await,
+        SKILL_TOOL => tools::skill_tool(session, call).await,
+        CONTEXT_TOOL => tools::context_tool(session, call).await,
         other => Ok(error_output(format!("ene.memory has no tool `{other}`"))),
     }
 }
