@@ -1,6 +1,6 @@
 # モデルとプロバイダーの設計
 
-> **ステータス: 未実装（目標とする設計）**　ここに書くのは ene の理想の姿で、クレート名・API・画面は現行のコードにまだ存在しないものを含みます。現在の動作はソースコードとテストを確かめてください。
+> **ステータス: 目標とする設計（一部だけ実装済み）**　ここに書くのは ene の理想の姿で、クレート名・API・画面は現行のコードにまだ存在しないものを含みます。現在の動作はソースコードとテストを確かめてください。
 
 この文書では、ene が使うモデルの能力抽象、9 役割固定の廃止とプラグイン宣言による用途割り当て、設定の 3 層構造、プロバイダーのプラグイン化、および言語モデルとやり取りする共通の型を定めます。
 ローカル推論ランタイムの詳細は [ローカル推論ランタイムの設計](local-models.md)、プラグイン契約は [プラグイン拡張の設計](plugins.md) を参照してください。
@@ -24,9 +24,8 @@
 
 | 宣言元 | 用途枠 ID | モダリティ | 未設定時のフォールバックと主な用途 |
 | --- | --- | --- | --- |
-| コア（共通判定枠・任意） | `decision` | `Language` | ホスト既定 `Language`。安全確認・MCP 分類・見守りや各種 `Stimulus` 選別など、裏側の軽量判定が共通参照する Decision Model 枠（既定で最小 reasoning・短出力） |
-| コア（任意機能） | `dialogue.quick_reply`（オフ可） | `Language` | オフ、または有効時に未設定ならコンパニオン対話 → ホスト既定 `Language` |
-| `ene-plugin-approval` | `approval.decision` | `Language` | `decision` → ホスト既定 `Language`。静的ルール通過後の Auto判断LLM（ポリシー＋直前観測参照）と MCP ツールの 3 段階リスク自動分類に使う |
+| コア（共通判定枠・任意） | `decision` | `Language` | ホスト既定 `Language`。安全確認・MCP 分類・見守りや各種 `Stimulus` 選別・同席発話ルーティングなど、裏側の軽量判定が共通参照する Decision Model 枠（既定で最小 reasoning・短出力） |
+| `ene-plugin-approval` | `approval.decision` | `Language` | `decision` → ホスト既定 `Language`。静的ルール通過後の Auto判断LLM（ポリシー＋会話文脈＋直前観測参照）と MCP ツールの 3 段階リスク自動分類に使う |
 | `ene-plugin-perception` | `attention.triage` | `Language` | `decision` → ホスト既定 `Language`（画像添付時に非対応モデルなら上位へフォールバック。`local_only` の観測ではローカルの接続だけを使う）。画面見守り（`presence.observation`）・`Node` イベント（`node.event`）・時間経過等の `Stimulus` 選別に使う |
 | `ene-plugin-work` | `work.standard`（コンパニオン上書き可） | `Language` | コンパニオン対話 → ホスト既定 `Language` |
 | `ene-plugin-work` | `work.light` / `work.deep` | `Language` | `work.standard` → ホスト既定 `Language` |
@@ -45,11 +44,29 @@
 
 ## 2. プロバイダーのプラグイン化（クラウドもローカルも同じ契約）
 
-モデルの通信プロトコル実装はコアに持たず、`ene-plugin-abi` のプロバイダー提供仕様を実装するプラグインとして分離します。
+モデルの通信プロトコル実装はコアに持たず、`ene-plugin-abi` の `HostPlugin` プロバイダー契約（`remoc` 統一契約）を実装する独立クレートとして分離します。
 
-- `ene-plugin-providers`（標準組み込み・クラウド／互換 API プラグイン）は OpenAI（Responses / Chat Completions）、OpenAI 互換（Ollama・vLLM 等）、OpenRouter、Anthropic、Gemini、さくらの AI Engine、VOICEVOX 互換、Raw STT などの標準アダプターをテーブル駆動で提供します。読み上げ（OpenAI 互換）は `sentence`（文単位 `POST /audio/speech`）と `stream`（WebSocket `/audio/speech/stream`）を設定で切替可能です。
-- `apps/ene-plugin-local-runtime`（同梱 sidecar プラグイン・ローカル推論ランタイム）は `ene-host` 本体に静的結合せず、同梱の外部常駐 RPC（sidecar）プラグイン（ID: `ene.local-runtime`）として独立実行します。llama.cpp・whisper.cpp・speech.cpp・VOICEVOX の検証付きダウンロード（および任意カスタム GGUF の登録）、GPU 検出、資源予算管理、子プロセス起動を sidecar 側へ隔離し、`stdio` JSON-RPC 制御と `127.0.0.1` ローカル HTTP ストリーミングの分離によって詰まりなく Host と接続します（[ローカル推論ランタイムの設計](local-models.md)）。クラウド API のみの VPS 環境では有効化・配置しないことでホストを最小構成に保て、カーネルからは他の接続とまったく同じ 1 つのプロバイダー接続（`ene-local`）として見えます。
-- サードパーティ独自プロバイダーでは、外部常駐 RPC プラグインが `providers` 能力（必要なら `model_lifecycle` 能力）を宣言することで任意の独自 API や推論バックエンドを追加できます。
+- `ene-plugin-providers`（標準組み込み・クラウド／互換 API プラグイン）は `rig-core` をネイティブ活用し、OpenAI（Responses / Chat Completions）、OpenAI 互換（Ollama・vLLM・独自の推論サーバー等）、OpenRouter、Anthropic、Gemini、さくらの AI Engine、VOICEVOX 互換、Raw STT などの標準アダプターをテーブル駆動で提供します。読み上げ（OpenAI 互換）は `sentence`（文単位 `POST /audio/speech`）と `stream`（WebSocket `/audio/speech/stream`）を設定で切替可能です。
+- `plugins/builtin/ene-plugin-local-runtime`（標準プラグイン・ローカル推論ランタイム）は中間 sidecar プロセスを挟まず、他の標準プラグインと同じ独立 Rust クレートの `HostPlugin`（ID: `ene.local-runtime`）として動作します。llama.cpp・whisper.cpp・speech.cpp・VOICEVOX の検証付きダウンロード（および任意カスタム GGUF の登録）、`wgpu` による GPU 検出、資源予算管理、子プロセス（`127.0.0.1` ローカル HTTP サーバー）の直接起動・監視を担い、同じ設定画面から On/Off できます（[ローカル推論ランタイムの設計](local-models.md)）。クラウド API のみの軽量 VPS 向けビルドでは Cargo feature `local-runtime` を外すことでバイナリからも除外でき、カーネルからは他の接続とまったく同じ 1 つのプロバイダー接続（`ene-local`）として見えます。
+- 独自の外部推論エンジンを追加したい利用者は、OpenAI 互換・Anthropic 互換・VOICEVOX 互換・Raw STT のいずれかのローカル／リモート HTTP エンドポイントとして再コンパイルなしで接続できます。
+
+### `ModelProvider` の契約
+
+モデルを提供するプラグインは、[3 つの契約](plugins.md#役割ごとの-3-つの契約)のうち `ModelProvider` を実装します。用途枠の解決はコアが済ませ、プロバイダーには接続と実際のモデル名を渡します。枠の名前は渡しません。
+
+- 画像：本文と一緒に画像の中身を渡します。`blob_id` だけを渡すことはしません。モデルが画像に対応していなければ、黙って捨てずに `unsupported_input` を返します。
+- キャッシュの位置：コアは「ここまでは次の呼び出しでも変わらない」という位置を添えます。明示の指定が要る提供元（Anthropic など）では API の印に変え、要らない提供元では無視します。
+- 接続の再利用：同じ接続への通信路は呼び出しをまたいで使い回します。
+- 失敗：文字列だけでなく、次の種別を返します。コアはこれを見て扱いを決め、`turn.state` の `failure.reason` でもクライアントへ伝えます。
+
+| 種別 | 当たるもの | `failure.reason` | コアの扱い |
+| --- | --- | --- | --- |
+| `auth` | キーの誤り・失効・権限不足 | `provider_auth` | 再試行せず、設定の確認を促す |
+| `rate_limited` | 混雑・利用上限（待ち時間が分かれば添える） | `rate_limited` | 裏側の処理は待ってから再試行し、対話では待たせずに伝える |
+| `context_overflow` | 文脈長の超過 | `context_overflow` | 裏側の会話圧縮を始める |
+| `unsupported_input` | 画像やツール、頼まれた用途に非対応 | `unsupported_input` | フォールバック先の候補へ移る |
+| `unreachable` | 接続できない・時間切れ | `unavailable` | 接続の確認を促す |
+| `other` | 上のどれでもないもの | `unavailable` | 内容をログに残す（資格情報と会話の中身は除く） |
 
 ---
 
@@ -96,7 +113,7 @@
 
 | 対話エンジン | つなぎ方 | 段階 |
 | --- | --- | --- |
-| `cascade` | `Stt` → `Language` → `Tts`。ターン制と任意の `QuickReply` | 標準。最初に作る |
+| `cascade` | `Stt` → `Language` → `Tts`。ターン制の低遅延ストリーミング応答 | 標準。最初に作る |
 | `duplex` | [Shizuku-Duplex](../references.md#shizuku-duplex) のように音声を直接やり取りする全二重モデル。相槌・割り込み・間はモデルが決め、ツール実行や深い思考は裏の `Language` に任せる | 将来。枠だけを空けておく |
 
 - 受け取るもの：マイク音声または確定した文字、組み立て済みのプロンプト、使えるツール。
@@ -108,7 +125,7 @@
 
 ## 6. 使用量の記録と表示
 
-一斉推論・掛け合い・判定・見守り・記憶の整理は裏側で動くので、何にどれだけ使ったかを後から確かめられるようにします。
+掛け合い・安全確認・イベント選別・見守り・記憶の整理は裏側で動くので、何にどれだけ使ったかを後から確かめられるようにします。
 
 - 記録：コアのモデル呼び出し窓口が、呼び出しごとの使用量を日ごとに合計してコア DB の `model_usage` に残します。分け方は、日・用途（対話と[用途枠](#ホスト共通の判定枠decisionとプラグイン宣言用途枠model_slots)の ID）・コンパニオン・接続とモデルです。途中で止めた呼び出しと失敗した呼び出しも、提供元が使用量を返した分は数えます。
 - 単位：`Language` と `Embedding` は入力・キャッシュ・出力のトークン数、`Stt` は秒数、`Tts` は文字数です。提供元が使用量を返さないときは、数を推測せず「不明」の回数として残します。
@@ -119,34 +136,33 @@
 
 ---
 
-## 7. 言語モデルの共通の型と推論の持ち回り
+## 7. `rig-core` ネイティブ型による言語モデル連携と推論の持ち回り
 
 ### 7-1. 呼び出しと応答
 
-`Language` の呼び出しは、`ene-plugin-abi` に置く ene 自身の小さな型でやり取りします。提供元の API の形も、実装に使うライブラリ（Rig など）の型も、この契約には出しません。
+`Language` の呼び出しは、`rig-core` と重複する独自シリアライズ DTO 層を二重に作らず、`ene-plugin-abi`（`remoc` ＋ `serde`）上で **`rig-core`（`0.47+`）のメッセージ・ツール・ストリーミング型をそのまま連携**します。これにより自作の変換ボイラープレートを最小化し、画像添付やプロバイダー固有の推論署名メタデータが境界で欠落する問題を根絶します。画像バイト列の解決はコア側で済ませてから渡すため、`ModelProvider::language` へ `BlobReader` ハンドルは渡しません。
 
 | もの | 中身 |
 | --- | --- |
-| 部品 | `text`・`image`（`blob_id`）・`tool_call`・`tool_result`・`reasoning`。どれにも、提供元のデータをそのまま入れる `provider_data` を付けられる |
-| 呼び出し | 先頭の指示、部品の並び、ツールの一覧、ツールの使い方 `tool_choice`（`auto`・`none`・`required`）、出力の JSON Schema、推論の深さ（既定・最小・段階）、出力の上限、優先度、`local_only` |
-| 応答のストリーム | 文字の断片、考えている印、書き終わったツール呼び出し、使用量、終わり方 |
-| 終わり方 | `stop`・`length`・`tool_calls`・`refused`・`error`・`cancelled`。提供元の元の値も添える |
+| メッセージ・部品 | `rig-core` の `Message`（`UserContent`・`AssistantMessage`・`ToolResult`）。各 `AssistantContent`（テキスト・`Reasoning`・`ToolCall`）は `rig-core` 標準の `native_item` と生成元情報（ワイヤ・プロバイダー・モデル）をそのまま保持し、画像はコアが `BlobStore` から解決した中身を直接渡す |
+| 呼び出し | 先頭の指示、`Message` の並び、`ToolDefinition` の一覧、`ToolChoice`（`Auto`・`None`・`Required`）、出力の JSON Schema（`output_schema`）、推論の深さ（`Effort`）、出力上限、優先度、`local_only`、安定先頭部の終端位置（`cache_prefix_end`：明示的なキャッシュ指定が要る提供元では `rig-core` の `CachePoint` へ変換） |
+| 応答のストリーム | `StreamEvent`（文字の断片、推論断片、確定したツール呼び出し）、使用量（キャッシュ入力・提供元費用を含む `Usage`）、終了理由（`FinishReason`） |
 
-- `provider_data` を読むのはプロバイダーだけです。ホストは中を見ずに保存し、作った接続とモデルを一緒に記録します。
-- ツールを使わせたくないときは、一覧を残したまま `tool_choice: none` にします。途中で増えたツールは、一覧を書き換えずに会話の末尾へ「ツールの追加」として足します。この形に対応しない提供元では、プロバイダーが一覧の末尾へ足します。
+- ツールを使わせたくないとき（ツール往復上限到達時など）は、一覧を残したまま `ToolChoice::None` にします。
+- 「手（`WorkSession`）」の段階的開示モードでは、途中でトップレベルの `tools` 配列を書き換えてプロンプト先頭のキャッシュを壊すことはせず、`tools` を固定メタツール（`tool_search`・`tool_load`・`tool_call`）に保ったまま `tool_load` のスキーマ結果を会話末尾の `ToolResult` として渡します。
 
 ### 7-2. 推論の持ち回り
 
-[一般的なエージェントアプリ](../references.md#alpha-reasoning)と同じく、推論を会話と一緒に保存し、ターンをまたいで次の呼び出しへ返します。長い相談でも、前に考えたことが続きます。
+[一般的なエージェントアプリ](../references.md#alpha-reasoning)と同じく、推論と提供元の署名を会話と一緒に保存し、ターンをまたいで次の呼び出しへ返します。長い相談でも、前に考えたことが続きます。
 
-- 保存するもの：モデルへ送った入力と、モデルが返した部品を、ターンごとに `turn_steps` へ残します。入力には[動的末尾](mind.md#5-4-層プロンプト配置とキャッシュ保護)も含め、応答は表現タグを取り除く前の文で残します。
-- 次の呼び出し：自分のターンは保存したとおりに並べ、末尾に新しい入力だけを足します。前に送った部分は書き換えません。先頭を作り直すのは、会話の圧縮が済んだとき、利用者が `Profile` を編集したとき、「頭」のツールが減るか定義が変わったときだけです。
+- 保存するもの：モデルへ送った安定入力と、モデルが返した `rig-core` `AssistantMessage`（表現タグ除去前の原文・`Reasoning`・`ToolCall`・生成元付きの `native_item` を含む）を、ターンごとに `turn_steps` へ残します（そのターン限りの一時的な `dynamic_tail` は焼き込みません）。また未圧縮ターンが参照している画像 `Blob` は次の会話圧縮（`on_compact`）まで保持します。
+- 次の呼び出し：過去ターンは保存したとおりに不変のまま並べ、末尾に今回の `dynamic_tail` と最新入力だけを足します。先頭を作り直すのは、会話の圧縮が済んだとき、利用者が `Profile` を編集したとき、「頭」のツールが減るか定義が変わったときだけです。
 - いつまで返すか：その範囲が会話の圧縮で要約に置き換わるまでです。
-- モデルや接続を替えたとき：前の `provider_data` は送りません。読める推論の文があれば渡し、使うかどうかはプロバイダーが決めます。
-- 途中で止まった応答：書き終わった部品だけを返します。最後の書きかけの部品の `provider_data` と、本文やツール呼び出しが続かなかった推論は返しません。
-- 前の内容が変わったとき：Claude のように、推論のあとで前の内容が変わると呼び出しを断る提供元があります。プロバイダーは、推論を作ったときに送った内容の照合値を `provider_data` に入れておき、次に送る内容と合わない推論を外します。それでも推論を理由に断られたら、その推論を外して 1 回だけ送り直し、以後も送りません。
-- 「手」も同じです：`WorkSession` の中で、`WorkRun` をまたいで返します。履歴を持つ作業戦略のプラグインが、`host/model.call` で受け取った部品をそのまま次の呼び出しへ渡します。
+- モデルや接続を替えたとき：`rig-core` の生成元照合と `foreign_reasoning = true` により、異なるワイヤ・プロバイダー・モデルへは署名（`native_item`）を送らず、読める推論テキストのみを安全に渡します。
+- 途中で止まった応答：書き終わった部品と、すでに画面へ出した本文を返します。推論やツール呼び出しの書きかけは返しません。
+- 並べる順序：会話の並びは `messages.seq` だけで決めます。要約が含む `seq` より後の発言を並べ、自分のターンが答えた発言は、そのターンの `turn_steps` に差し替えます。答えのなかった発言や、ほかのコンパニオンの発言は、タイムラインの文のまま渡します。
+- `local_only` のターン：モデルがローカルの接続のときだけ `turn_steps` を並べます。それ以外では、そのコンパニオンが口に出した返事だけを渡します。`local_only` のターンを並べた呼び出しは、途中で割り当てが変わってもローカルの接続だけを使います。
+- 提供元が署名を断ったとき：まれに提供元側の制約で署名エラーが返った場合は、該当推論の `native_item` を外して 1 回だけ送り直し、以後も外します。
+- 「手」も同じです：`WorkSession` の中で、`WorkRun` をまたいで `rig-core` の `Message` 履歴をそのまま引き継ぎます。
 
 推論は、画面・履歴 API・過去会話検索・記憶の材料には出さず、ほかのコンパニオンにも渡しません。返した推論は提供元で入力として数えられることがあるため、使用量と文脈の使用率にも含めます。
-
-DeepSeek は、ツールを使う会話で前のターンの推論も返すよう求めます。ふだんはこの持ち回りで満たせます。別のモデルから切り替えた直後のように、推論のないターンが混じるときの送り方は、つなぐときに試して決めます。

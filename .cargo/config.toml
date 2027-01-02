@@ -1,9 +1,8 @@
 [env]
-ENE_DEV_HOST_DIR = { value = "target/run/host", relative = true }
+# `cargo run` keeps its state here, away from an installed host's.
+ENE_HOST_STATE_DIR = { value = "target/run/ene-host", relative = true }
 
-[target.x86_64-unknown-linux-gnu]
-linker = "clang"
-rustflags = ["-C", "link-arg=-fuse-ld=lld"]
-
-[target.x86_64-pc-windows-msvc]
-linker = "rust-lld.exe"
+[registry]
+# `cargo update` leaves a release alone until others have had time to catch a
+# malicious one.
+global-min-publish-age = "7 days"

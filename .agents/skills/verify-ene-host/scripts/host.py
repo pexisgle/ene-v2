@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["websockets>=13"]
+# ///
 """Build a disposable ene-host, and drive it or keep it open to be driven."""
 
 import argparse
 from contextlib import contextmanager
-from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import time
 
 from connect import Host, Refused
-from journeys import JOURNEYS, snapshot
+from journeys import JOURNEYS
 from model_fixture import serve
 
 
@@ -37,42 +41,58 @@ def running(binary, scratch, log):
     # Nothing of the person's own host may reach this one.
     env = {name: value for name, value in os.environ.items() if not name.startswith("ENE_")}
     command = [
-        *(binary, "--state-dir", scratch / "state", "--runtime-dir", scratch / "runtime"),
-        *("--credentials", "memory", "--exit-on-stdin-eof"),
+        binary,
+        "--state-dir", scratch / "state",
+        "--runtime-dir", scratch / "runtime",
+        "--credentials", "memory",
+        "--assets-dir", REPO / "assets",
     ]
-    streams = {"stdin": subprocess.PIPE, "stdout": log, "stderr": subprocess.STDOUT}
+    # A stale discovery file would point at a host that is no longer running.
+    (scratch / "runtime" / "connection.json").unlink(missing_ok=True)
+    streams = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT}
     with subprocess.Popen(command, cwd=REPO, env=env, **streams) as process:
         try:
-            ready(process, scratch)
+            ready(process, scratch / "runtime" / "connection.json")
             yield
         finally:
-            process.stdin.close()
-            try:
-                process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                raise
-    if process.returncode:
-        raise RuntimeError(f"the host exited with status {process.returncode}")
+            stop(process)
 
 
-def ready(process, scratch):
-    """Waits until the host answers its owner."""
-    deadline = time.monotonic() + 30
-    while True:
+def stop(process):
+    """Stops the host as Ctrl+C does. Windows cannot send that to one child, so
+    there it is ended outright."""
+    if os.name == "nt":
+        process.terminate()
+    else:
+        process.send_signal(signal.SIGINT)
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+
+
+def ready(process, discovery):
+    """Waits until the host answers its health route on the new discovery file."""
+    deadline = time.monotonic() + 60
+    error = None
+    while time.monotonic() < deadline:
         try:
-            snapshot(Host(scratch / "runtime/connection.json", timeout=2))
-            return
-        except (OSError, ValueError, HTTPException, Refused) as error:
-            if process.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError(f"the host did not become ready: {error}") from error
-            time.sleep(0.1)
+            answer = Host(discovery, timeout=2).call("GET", "/v1/health", owner=False)
+            if answer.get("status") == "ok":
+                return
+            error = f"unexpected health answer: {answer}"
+        except (OSError, ValueError, Refused, json.JSONDecodeError) as caught:
+            error = caught
+        if process.poll() is not None:
+            raise RuntimeError(f"the host exited with status {process.returncode}: {error}")
+        time.sleep(0.1)
+    raise RuntimeError(f"the host did not become ready: {error}")
 
 
 def check(binary, scratch, evidence):
     """Takes every journey, across one restart."""
     with serve() as endpoint, (evidence / "calls.jsonl").open("w", encoding="utf-8") as calls:
-        host = Host(scratch / "runtime/connection.json", timeout=60, log=calls)
+        host = Host(scratch / "runtime" / "connection.json", timeout=60, log=calls)
         journeys = [(journey.__name__, journey(host, endpoint)) for journey in JOURNEYS]
         with (evidence / "host.log").open("ab") as log:
             for half in ("driven", "kept over a restart"):
@@ -80,18 +100,18 @@ def check(binary, scratch, evidence):
                     for name, journey in journeys:
                         try:
                             next(journey, None)
-                        except (AssertionError, Refused, KeyError) as error:
+                        except Exception as error:
                             raise RuntimeError(f"{name}: {error}") from error
                         print(f"{name}: {half}", flush=True)
 
 
 def keep(binary, scratch, evidence):
-    """Keeps the host open for a desktop or for `connect.py`."""
+    """Keeps the host open for `connect.py`."""
     with (evidence / "host.log").open("ab") as log:
         command = "restart"
         while command == "restart":
             with running(binary, scratch, log):
-                print(f"READY {scratch / 'runtime/connection.json'}", flush=True)
+                print(f"READY {scratch / 'runtime' / 'connection.json'}", flush=True)
                 command = input("restart or quit: ").strip()
 
 

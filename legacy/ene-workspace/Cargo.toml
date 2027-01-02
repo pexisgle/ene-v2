@@ -1,0 +1,30 @@
+[package]
+name = "ene-workspace"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+cap-fs-ext.workspace = true
+cap-std.workspace = true
+cap-tempfile.workspace = true
+ene-sidecar.workspace = true
+globset.workspace = true
+hex.workspace = true
+ignore.workspace = true
+image = { workspace = true, features = ["jpeg", "png", "gif", "webp"] }
+regex.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["rt", "process", "io-util"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

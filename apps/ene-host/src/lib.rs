@@ -1,56 +1,29 @@
-//! The host: one process that owns the companions and everything they remember.
+//! Official `ene-host` binary: thin HTTP + WebSocket transport wiring around
+//! `ene-host-kernel` and the built-in Host plugins.
 //!
-//! A request comes in through [`server`], runs as a job on the one [`actor`], and
-//! is kept by [`store`]. Work that waits on something else, a model, a plugin or the
-//! network, runs beside the actor and hands its result back as another job.
+//! - [`config`]: unified `AppConfig` loader via `figment`
+//!   (`Default < config.json < ENE_* env < CLI flags`).
+//! - [`paths`]: default directory layout, discovery file and bundled asset lookup.
+//! - [`server`]: the whole transport surface. [`HostServer::start`](server::HostServer::start)
+//!   is the one call that opens the store, wires the kernel and starts
+//!   listening; beside it [`server::auth`] holds the device tokens, the one-time
+//!   pairing invites and the `Host` / `Origin` / CORS guard of `docs/api.md` 2,
+//!   [`server::blobs`] the short-lived blob store and the content-addressed
+//!   avatars, [`server::http`] serves every `/v1/*` route of `docs/api.md` 5,
+//!   [`server::ws`] the WebSocket endpoints (the Control WS of `docs/api.md` 3
+//!   today), [`server::state`] what the transport remembers besides the kernel,
+//!   and [`server::error`] the typed refusal both transports share.
 //!
-//! - What a companion does: [`chat`] answers, [`voice`] speaks and listens,
-//!   [`work`] carries out what takes longer, [`schedule`] does it later, and
-//!   [`memory`] and [`skills`] keep what it learned.
-//! - What it does it with: [`agent`] runs a model over the [`tools`], every call of
-//!   which passes [`approval`]. The tools come from the [`workspace`], from MCP
-//!   servers ([`mcp`]) and from a [`device`].
-//! - What it reaches: a [`connection`] names a provider, [`model`] speaks to it,
-//!   [`local`] runs models here, and [`plugins`] add providers and hooks. What stays
-//!   open for the next caller is kept, and ended, by [`running`].
+//! The crate holds no dialogue logic of its own: it translates between the
+//! wire types of `ene-protocol` and the typed kernel commands, and keeps the
+//! role table of `docs/api.md` 2-1 in exactly one place.
 
-#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+pub mod config;
+pub mod paths;
+pub mod server;
 
-mod actor;
-mod agent;
-mod approval;
-mod chat;
-mod cli;
-mod companion;
-mod configuration;
-mod connection;
-mod credentials;
-mod device;
-mod error;
-mod inbox;
-mod journal;
-mod keyring;
-mod local;
-mod mcp;
-mod memory;
-mod model;
-mod net;
-mod plugins;
-mod running;
-mod schedule;
-mod server;
-mod settings;
-mod skills;
-mod store;
-mod tools;
-mod voice;
-mod work;
-mod workspace;
-
-pub use cli::HostArgs;
-pub use server::run;
-
-#[cfg(test)]
-mod scenarios;
-#[cfg(test)]
-mod testing;
+pub use server::auth::{AuthPrincipal, AuthStore, HostGuard, IssuedToken};
+pub use server::blobs::{AvatarStore, BlobStore};
+pub use server::error::{ApiError, ApiResult};
+pub use server::state::HostState;
+pub use server::{HostConfig, HostServer, RunningHost};

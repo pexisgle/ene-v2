@@ -1,393 +1,585 @@
-//! Owner Bearer authentication and strict loopback Host/Origin checks.
+//! Device tokens and the one-time invite-code pairing flow, per `docs/api.md`
+//! sections 2-1 and 2-2.
+//!
+//! A bearer token is minted from 32 random bytes and never stored: the
+//! `clients` table keeps only its SHA-256, so a copied database cannot be
+//! replayed as a credential. Pairing is an invite code minted in memory by an
+//! existing `presence` device: only its SHA-256 is kept, it is shown once, and
+//! the first device to redeem it consumes it — a code never waits on disk and
+//! never survives a restart.
+//!
+//! The transport layers around this store live in the submodules: [`guard`]
+//! holds the `Host` / `Origin` rules of `docs/api.md` 2-2, and [`middleware`]
+//! the Axum middlewares that enforce them, answer CORS preflights and
+//! authenticate the bearer token.
 
-use axum::{
-    extract::{Request, State},
-    middleware::Next,
-    response::Response as HttpResponse,
+pub mod guard;
+pub mod middleware;
+
+pub use guard::HostGuard;
+
+use super::error::{ApiError, ApiResult};
+use crate::paths::{DISCOVERY_FILE_NAME, HostDirs};
+use ene_domain::id::ClientId;
+use ene_domain::types::ClientRole;
+use ene_protocol::http::{
+    ClientSummary, CreatePairingRequest, CreatePairingResponse, PairingSummary,
+    RedeemPairingRequest, RedeemPairingResponse,
 };
-use connectrpc::ConnectError;
-use http::uri::Authority;
+use ene_store::CoreStore;
+use ene_store::clients::NewClient;
+use jiff::Timestamp;
+use parking_lot::RwLock;
+use private_fs::PrivateDir;
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
-/// What the middleware compares a request against.
-#[derive(Clone)]
-pub(crate) struct Guard {
-    token: String,
-    /// Authorities trusted besides loopback, from `ENE_HOST_ALLOWED_HOSTS`.
-    /// A tunnel forwards the public name in `Host`, so the operator names it.
-    allowed: Vec<ValidatedAuthority>,
+/// How long a pairing invite stays redeemable: ten minutes.
+const PAIRING_TTL_SECONDS: i64 = 600;
+/// How many invites may wait at once.
+const MAX_PENDING_PAIRINGS: usize = 16;
+/// The longest display name a device may declare (`docs/api.md` 3-2).
+const MAX_LABEL_CHARS: usize = 256;
+
+/// One invite waiting to be redeemed. Only the SHA-256 of its code is kept:
+/// the code itself is shown once, when the invite is created, and is never
+/// listed or logged.
+#[derive(Clone, Debug)]
+struct PendingInvite {
+    /// The SHA-256 of the one-time code, never the code itself.
+    code_sha256: String,
+    /// The name the redeeming device will be shown as, when the invite named
+    /// one.
+    label: Option<String>,
+    /// The roles the redeeming device receives.
+    roles: Vec<ClientRole>,
+    /// When the invite was created.
+    created_at: Timestamp,
+    /// When it stops being redeemable.
+    expires_at: Timestamp,
 }
 
-impl Guard {
-    /// Builds the guard from the already-parsed `ENE_HOST_ALLOWED_HOSTS` value.
-    pub(crate) fn with_allowed_hosts(token: String, allowed_hosts: &str) -> Self {
+/// A device that authenticated with its bearer token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthPrincipal {
+    /// The device the token is bound to.
+    pub client_id: ClientId,
+    /// The roles the token grants.
+    pub roles: Vec<ClientRole>,
+    /// The display name the device paired with.
+    pub label: String,
+}
+
+impl AuthPrincipal {
+    /// Whether this device may reach the `presence` routes.
+    pub fn is_presence(&self) -> bool {
+        self.roles.contains(&ClientRole::Presence)
+    }
+}
+
+/// A freshly minted device token. It is shown once and never stored.
+#[derive(Clone, Debug)]
+pub struct IssuedToken {
+    /// The bearer token itself.
+    pub token: String,
+    /// The device it belongs to.
+    pub client_id: ClientId,
+    /// What it grants.
+    pub roles: Vec<ClientRole>,
+}
+
+/// The connection details the local desktop reads to find its host.
+#[derive(Debug, Serialize)]
+struct ConnectionFile<'a> {
+    /// The base URL the host answers on.
+    endpoint: &'a str,
+    /// The owner-only bearer token every local call uses.
+    token: &'a str,
+    /// The device id that token is bound to.
+    client_id: &'a ClientId,
+}
+
+/// The host's authentication store over one core database.
+#[derive(Clone, Debug)]
+pub struct AuthStore {
+    store: CoreStore,
+    /// The host's resolved directories: the private `connection.json`.
+    dirs: Arc<HostDirs>,
+    /// The invite codes waiting to be redeemed, in memory only.
+    invites: Arc<RwLock<BTreeMap<String, PendingInvite>>>,
+}
+
+impl AuthStore {
+    /// The store keeping its discovery file under `dirs` and its invites in
+    /// memory.
+    pub fn new(store: CoreStore, dirs: &HostDirs) -> Self {
         Self {
+            store,
+            dirs: Arc::new(dirs.clone()),
+            invites: Arc::new(RwLock::new(BTreeMap::new())),
+        }
+    }
+
+    /// Mints an owner-only device token, stores its hash and writes the
+    /// private `connection.json` the local desktop reads.
+    ///
+    /// `endpoint` is the base URL of the running host.
+    pub async fn issue_local_client(
+        &self,
+        client_id: &ClientId,
+        label: &str,
+        endpoint: &str,
+    ) -> ApiResult<IssuedToken> {
+        let issued = self
+            .store_client(client_id, label, &[ClientRole::Presence, ClientRole::Node])
+            .await?;
+        self.publish_connection(endpoint, &issued);
+        Ok(issued)
+    }
+
+    /// Mints a device token directly, for the headless CLI: no invite code is
+    /// involved, so the operator running the command is the authorization.
+    ///
+    /// The host's own client id is refused, so a issued token can never take
+    /// this device's local authority.
+    pub async fn issue_client(
+        &self,
+        client_id: &ClientId,
+        label: &str,
+        roles: &[ClientRole],
+    ) -> ApiResult<IssuedToken> {
+        ene_domain::id::validate_slug(client_id.as_str())
+            .map_err(|error| ApiError::invalid("client_id", error.to_string()))?;
+        if client_id.as_str() == super::LOCAL_CLIENT_ID {
+            return Err(ApiError::forbidden(
+                "the local client id is reserved for this host",
+            ));
+        }
+        let label = label.trim();
+        if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
+            return Err(ApiError::invalid(
+                "label",
+                format!("a label of 1 to {MAX_LABEL_CHARS} characters is required"),
+            ));
+        }
+        if roles.is_empty() {
+            return Err(ApiError::invalid("roles", "at least one role is required"));
+        }
+        let issued = self.store_client(client_id, label, roles).await?;
+        tracing::info!(client = %client_id, "a device token was issued directly");
+        Ok(issued)
+    }
+
+    /// Writes the private discovery file. A folder that cannot be made private
+    /// is reported and skipped: the token is still usable, and the person is
+    /// told why discovery is missing.
+    fn publish_connection(&self, endpoint: &str, issued: &IssuedToken) {
+        let file = ConnectionFile {
+            endpoint,
+            token: &issued.token,
+            client_id: &issued.client_id,
+        };
+        let written = serde_json::to_vec(&file)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                PrivateDir::ensure(&self.dirs.runtime)
+                    .map_err(|error| error.to_string())?
+                    .write_atomic_durable(DISCOVERY_FILE_NAME, &bytes)
+                    .map_err(|error| error.to_string())
+            });
+        if let Err(error) = written {
+            tracing::warn!(
+                path = %self.dirs.runtime.display(),
+                %error,
+                "the discovery file was not written, so local clients cannot find this host"
+            );
+        }
+    }
+
+    /// Creates (or re-creates) one device row and its token hash atomically.
+    async fn store_client(
+        &self,
+        client_id: &ClientId,
+        label: &str,
+        roles: &[ClientRole],
+    ) -> ApiResult<IssuedToken> {
+        let token = random_hex(32)?;
+        let new = NewClient {
+            client_id: client_id.clone(),
+            token_sha256: token_hash(&token),
+            label: label.to_owned(),
+            roles: roles.to_vec(),
+            paired_at: now(),
+        };
+        self.store.upsert_client(&new).await?;
+        Ok(IssuedToken {
             token,
-            allowed: authority_list(allowed_hosts),
+            client_id: client_id.clone(),
+            roles: roles.to_vec(),
+        })
+    }
+
+    /// The device a bearer token belongs to, or `None` when it is unknown or
+    /// revoked. Only the hash is compared, in constant time.
+    pub async fn authenticate_bearer(&self, token: &str) -> Option<AuthPrincipal> {
+        if token.is_empty() {
+            return None;
         }
-    }
-}
-
-pub(super) async fn authenticate(
-    State(guard): State<Guard>,
-    request: Request,
-    next: Next,
-) -> HttpResponse {
-    let allowed = request
-        .headers()
-        .get(http::header::AUTHORIZATION)
-        .and_then(|header| header.to_str().ok())
-        .and_then(|header| header.strip_prefix("Bearer "))
-        .is_some_and(|value| bool::from(value.as_bytes().ct_eq(guard.token.as_bytes())));
-    // A browser Origin must be the host itself or a configured authority; Host
-    // and the HTTP/2 authority are required where the protocol carries them,
-    // and anything present must be loopback or explicitly trusted.
-    let host_ok = host_allowed(request.headers(), request.uri().authority(), &guard.allowed);
-    let origin_ok = single_origin(request.headers(), &guard.allowed);
-    if !allowed || !host_ok || !origin_ok {
-        return ConnectError::unauthenticated("owner credential required")
-            .into_http_response(request.headers())
-            .map(axum::body::Body::new);
-    }
-    next.run(request).await
-}
-
-/// Whether the destination a request names is this host's own.
-fn host_allowed(
-    headers: &http::HeaderMap,
-    uri: Option<&Authority>,
-    allowed: &[ValidatedAuthority],
-) -> bool {
-    destination(headers, uri).is_some_and(|host| own(&host, allowed))
-}
-
-/// Whether an authority is this host's own: this machine, or one the operator
-/// named.
-fn own(host: &ValidatedAuthority, allowed: &[ValidatedAuthority]) -> bool {
-    host.is_loopback() || configured(host, allowed)
-}
-
-/// The destination a request names. HTTP/1.1 carries it in `Host`, HTTP/2 and
-/// HTTP/3 in the protocol's authority. A request that carries both must agree, and
-/// one that repeats `Host` names none.
-fn destination(headers: &http::HeaderMap, uri: Option<&Authority>) -> Option<ValidatedAuthority> {
-    let mut hosts = headers.get_all(http::header::HOST).iter();
-    let host = hosts.next();
-    if hosts.next().is_some() {
-        return None;
-    }
-    let host = host.map(|host| host.to_str().ok().and_then(authority));
-    let uri = uri.map(|uri| authority(uri.as_str()));
-    if host.is_some() && uri.is_some() && host != uri {
-        return None;
-    }
-    host.or(uri).flatten()
-}
-
-/// One `Origin`, when the request has one: a repeated or conflicting value is
-/// never trusted.
-fn single_origin(headers: &http::HeaderMap, allowed: &[ValidatedAuthority]) -> bool {
-    let mut values = headers.get_all(http::header::ORIGIN).iter();
-    match values.next() {
-        Some(header) => {
-            values.next().is_none()
-                && header
-                    .to_str()
-                    .is_ok_and(|value| origin_allowed(value, allowed))
+        let hash = token_hash(token);
+        let client = self.store.find_client_by_token_hash(&hash).await.ok()??;
+        if !bool::from(client.token_sha256.as_bytes().ct_eq(hash.as_bytes())) {
+            return None;
         }
-        None => true,
+        Some(AuthPrincipal {
+            client_id: client.client_id,
+            roles: client.roles,
+            label: client.label,
+        })
     }
-}
 
-/// The comma-separated authorities of `ENE_HOST_ALLOWED_HOSTS`, lowercased.
-fn authority_list(value: &str) -> Vec<ValidatedAuthority> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .filter_map(|entry| authority(&entry.to_ascii_lowercase()))
-        .collect()
-}
+    /// Issues a one-time invite code a new device will redeem for a token.
+    ///
+    /// The code is returned exactly once, here: only its SHA-256 is kept, so
+    /// neither `GET /v1/pairings` nor a copied database can replay it. The
+    /// host's own client id plays no part: the redeeming device names itself.
+    pub fn create_pairing(
+        &self,
+        request: &CreatePairingRequest,
+    ) -> ApiResult<CreatePairingResponse> {
+        if request.roles.is_empty() {
+            return Err(ApiError::invalid("roles", "at least one role is required"));
+        }
+        let label = match &request.label {
+            Some(label) => {
+                let label = label.trim();
+                if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
+                    return Err(ApiError::invalid(
+                        "label",
+                        format!("a label of 1 to {MAX_LABEL_CHARS} characters is required"),
+                    ));
+                }
+                Some(label.to_owned())
+            }
+            None => None,
+        };
+        let created = Timestamp::now();
+        let mut invites = self.invites.write();
+        invites.retain(|_, invite| invite.expires_at > created);
+        if invites.len() >= MAX_PENDING_PAIRINGS {
+            return Err(ApiError::rate_limited(format!(
+                "{MAX_PENDING_PAIRINGS} pairing invites already wait; cancel one or let it expire first"
+            )));
+        }
+        let pairing_id = format!("pair_{}", random_hex(8)?);
+        let code = random_hex(16)?;
+        let expires_at = plus_seconds(created, PAIRING_TTL_SECONDS);
+        invites.insert(
+            pairing_id.clone(),
+            PendingInvite {
+                code_sha256: token_hash(&code),
+                label,
+                roles: request.roles.clone(),
+                created_at: created,
+                expires_at,
+            },
+        );
+        drop(invites);
+        tracing::info!(pairing = %pairing_id, "a pairing invite was issued");
+        Ok(CreatePairingResponse {
+            pairing_id,
+            code,
+            roles: request.roles.clone(),
+            expires_at: expires_at.to_string(),
+        })
+    }
 
-/// A `Host` or `Origin` authority the operator named: the host must match, and
-/// the port too when the entry names one.
-fn configured(host: &ValidatedAuthority, allowed: &[ValidatedAuthority]) -> bool {
-    allowed.iter().any(|wanted| {
-        host.0.host().eq_ignore_ascii_case(wanted.0.host())
-            && wanted.0.port().is_none_or(|wanted| {
-                host.0
-                    .port()
-                    .is_some_and(|port| wanted.as_str() == port.as_str())
+    /// Redeems a one-time invite code for a bearer token bound to the
+    /// request's `client_id`.
+    ///
+    /// The invite is consumed under the write lock, before any await, so a
+    /// code redeems exactly once even when two devices race. The host's own
+    /// client id is refused, so a paired device can never take this device's
+    /// local authority.
+    pub async fn redeem_pairing(
+        &self,
+        request: &RedeemPairingRequest,
+    ) -> ApiResult<RedeemPairingResponse> {
+        let code = request.code.trim();
+        if code.is_empty() {
+            return Err(ApiError::invalid("code", "an invite code is required"));
+        }
+        ene_domain::id::validate_slug(request.client_id.as_str())
+            .map_err(|error| ApiError::invalid("client_id", error.to_string()))?;
+        if request.client_id.as_str() == super::LOCAL_CLIENT_ID {
+            return Err(ApiError::forbidden(
+                "the local client id is reserved for this host",
+            ));
+        }
+        let label = request.label.trim();
+        if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
+            return Err(ApiError::invalid(
+                "label",
+                format!("a label of 1 to {MAX_LABEL_CHARS} characters is required"),
+            ));
+        }
+        // The lock is released before the store write below: the invite is
+        // consumed here, in memory, exactly once.
+        let redeemed = {
+            let mut invites = self.invites.write();
+            let now = Timestamp::now();
+            invites.retain(|_, invite| invite.expires_at > now);
+            let offered = token_hash(code);
+            // Every waiting invite is compared in constant time, so the answer
+            // reveals neither which code matched nor how many invites wait.
+            let mut matched: Option<String> = None;
+            for (pairing_id, invite) in invites.iter() {
+                if bool::from(offered.as_bytes().ct_eq(invite.code_sha256.as_bytes())) {
+                    matched = Some(pairing_id.clone());
+                }
+            }
+            matched.and_then(|pairing_id| {
+                invites
+                    .remove(&pairing_id)
+                    .map(|invite| (pairing_id, invite))
             })
-    })
-}
+        };
+        let Some((pairing_id, invite)) = redeemed else {
+            return Err(ApiError::unauthorized(
+                "that invite code is not valid for this host",
+            ));
+        };
+        let issued = self
+            .store_client(&request.client_id, label, &invite.roles)
+            .await?;
+        tracing::info!(pairing = %pairing_id, client = %request.client_id, "an invite was redeemed");
+        Ok(RedeemPairingResponse {
+            client_id: issued.client_id,
+            roles: issued.roles,
+            token: issued.token,
+        })
+    }
 
-/// An HTTP authority that is a host and at most a port. It may also carry
-/// userinfo or a port that is no number, and ene trusts neither.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct ValidatedAuthority(Authority);
+    /// Every invite still waiting to be redeemed, oldest first. The one-time
+    /// codes are never echoed: only their hashes are kept.
+    pub fn list_pairings(&self) -> Vec<PairingSummary> {
+        let mut invites = self.invites.write();
+        let now = Timestamp::now();
+        invites.retain(|_, invite| invite.expires_at > now);
+        let mut waiting: Vec<(&String, &PendingInvite)> = invites.iter().collect();
+        waiting.sort_by(|(id_a, a), (id_b, b)| {
+            a.created_at.cmp(&b.created_at).then_with(|| id_a.cmp(id_b))
+        });
+        waiting
+            .into_iter()
+            .map(|(pairing_id, invite)| PairingSummary {
+                pairing_id: pairing_id.clone(),
+                label: invite.label.clone(),
+                roles: invite.roles.clone(),
+                created_at: invite.created_at.to_string(),
+                expires_at: invite.expires_at.to_string(),
+            })
+            .collect()
+    }
 
-impl ValidatedAuthority {
-    fn is_loopback(&self) -> bool {
-        url::Url::parse(&format!("http://{}", self.0))
-            .is_ok_and(|url| ene_core::net::is_loopback(&url))
+    /// Cancels an invite; cancelling one that is gone is not an error.
+    pub fn cancel_pairing(&self, pairing_id: &str) {
+        let mut invites = self.invites.write();
+        let now = Timestamp::now();
+        invites.retain(|_, invite| invite.expires_at > now);
+        if invites.remove(pairing_id).is_some() {
+            tracing::info!(pairing = %pairing_id, "a pairing invite was cancelled");
+        }
+    }
+
+    /// Every paired device, in id order.
+    pub async fn list_clients(&self) -> ApiResult<Vec<ClientSummary>> {
+        Ok(self
+            .store
+            .list_clients()
+            .await?
+            .into_iter()
+            .map(|client| ClientSummary {
+                client_id: client.client_id,
+                label: client.label,
+                roles: client.roles,
+                paired_at: client.paired_at,
+                revision: client.revision,
+            })
+            .collect())
+    }
+
+    /// Revokes a device's token. Revoking an unknown device is not an error.
+    pub async fn revoke_client(&self, client_id: &ClientId) -> ApiResult<()> {
+        self.store.delete_client(client_id).await?;
+        tracing::info!(client = %client_id, "a device was revoked");
+        Ok(())
+    }
+
+    /// Whether one node may take calls, and the revision it was last written
+    /// at. A node that was never paused is enabled.
+    pub async fn node_enabled(&self, client_id: &ClientId) -> ApiResult<(bool, u64)> {
+        Ok(self
+            .store
+            .get_client(client_id)
+            .await?
+            .map_or((true, 0), |client| {
+                (client.node_enabled, client.node_revision)
+            }))
+    }
+
+    /// Pauses or resumes one node.
+    pub async fn set_node_enabled(
+        &self,
+        client_id: &ClientId,
+        enabled: bool,
+        revision: u64,
+    ) -> ApiResult<u64> {
+        Ok(self
+            .store
+            .set_client_node_enabled(client_id, enabled, revision, &now())
+            .await?)
     }
 }
 
-fn authority(value: &str) -> Option<ValidatedAuthority> {
-    let parsed: Authority = value.parse().ok()?;
-    let port = parsed.port().map(|port| format!(":{}", port.as_str()));
-    let trusted = format!("{}{}", parsed.host(), port.unwrap_or_default());
-    (trusted == value).then_some(ValidatedAuthority(parsed))
+/// The SHA-256 of a token or invite code, as lowercase hex.
+fn token_hash(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
 }
 
-/// Whether an `Origin` header names a page of this host's own: an http(s) URL
-/// with no userinfo, path, query or fragment, whose authority is a loopback
-/// address or one the operator named.
-fn origin_allowed(value: &str, allowed: &[ValidatedAuthority]) -> bool {
-    let Ok(url) = url::Url::parse(value) else {
-        return false;
-    };
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !matches!(url.path(), "" | "/")
-    {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    // A URL normalises a default port away, so compare with the port the
-    // scheme implies: an entry naming :443 still matches an https origin.
-    let authority = match url.port_or_known_default() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_owned(),
-    };
-    self::authority(&authority).is_some_and(|host| own(&host, allowed))
+/// `count` cryptographically random bytes, as hex.
+fn random_hex(count: usize) -> ApiResult<String> {
+    let mut bytes = vec![0_u8; count];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| ApiError::internal(format!("no randomness is available: {error}")))?;
+    Ok(hex::encode(bytes))
+}
+
+/// Now, as an ISO 8601 instant.
+fn now() -> String {
+    Timestamp::now().to_string()
+}
+
+/// `from` moved `seconds` into the future.
+fn plus_seconds(from: Timestamp, seconds: i64) -> Timestamp {
+    Timestamp::from_second(from.as_second() + seconds).unwrap_or(from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
 
-    fn loopback_host(value: &str) -> bool {
-        authority(value).is_some_and(|host| host.is_loopback())
+    async fn store(state_dir: &std::path::Path) -> AuthStore {
+        AuthStore::new(
+            CoreStore::open_in_memory().await.expect("a store"),
+            &HostDirs::from_state(state_dir),
+        )
     }
 
-    fn hosts(values: &[&str]) -> http::HeaderMap {
-        let mut headers = http::HeaderMap::new();
-        for value in values {
-            headers.append(
-                http::header::HOST,
-                http::HeaderValue::from_str(value).unwrap(),
-            );
+    fn invite(roles: Vec<ClientRole>) -> CreatePairingRequest {
+        CreatePairingRequest { roles, label: None }
+    }
+
+    fn redeem(code: &str, client_id: &str) -> RedeemPairingRequest {
+        RedeemPairingRequest {
+            code: code.to_owned(),
+            client_id: ClientId::from(client_id),
+            label: format!("{client_id} device"),
         }
-        headers
     }
 
-    fn uri(value: &str) -> Authority {
-        value.parse().unwrap()
-    }
+    #[tokio::test]
+    async fn an_invite_code_redeems_exactly_once() -> ApiResult<()> {
+        let runtime = tempfile::tempdir().expect("a runtime folder");
+        let auth = store(runtime.path()).await;
+        let created = auth.create_pairing(&invite(vec![ClientRole::Presence]))?;
+        let issued = auth.redeem_pairing(&redeem(&created.code, "phone")).await?;
+        assert_eq!(issued.client_id.as_str(), "phone");
+        assert_eq!(issued.roles, vec![ClientRole::Presence]);
+        let principal = auth
+            .authenticate_bearer(&issued.token)
+            .await
+            .expect("the redeemed token authenticates");
+        assert_eq!(principal.client_id.as_str(), "phone");
 
-    /// Whether a request naming `host` in its Host headers and `authority` in
-    /// its request line is let in.
-    fn let_in(host: &[&str], authority: Option<&str>, allowed: &[ValidatedAuthority]) -> bool {
-        let authority = authority.map(uri);
-        host_allowed(&hosts(host), authority.as_ref(), allowed)
-    }
-
-    #[test]
-    fn a_request_names_its_destination_in_host_or_authority() {
-        let rows: &[(&[&str], Option<&str>, bool)] = &[
-            // HTTP/1.1 carries the destination in `Host`.
-            (&["127.0.0.1:1234"], None, true),
-            (&["[::1]"], None, true),
-            (&[], None, false),
-            (&["example.com"], None, false),
-            (&["localhost", "localhost"], None, false),
-            // HTTP/2 and HTTP/3 carry it in the protocol's authority.
-            (&[], Some("127.0.0.1:1234"), true),
-            (&["localhost:1234"], Some("localhost:1234"), true),
-            (&[], Some("example.com"), false),
-            // Both spellings must agree when both are present.
-            (&["localhost:1"], Some("localhost:2"), false),
-            (&["localhost:1234"], Some("example.com:1234"), false),
-            // A userinfo-bearing spelling is refused.
-            (&["user@127.0.0.1"], None, false),
-            (&[], Some("user@127.0.0.1"), false),
-        ];
-        for &(host, authority, expected) in rows {
-            assert_eq!(
-                let_in(host, authority, &[]),
-                expected,
-                "hosts {host:?}, authority {authority:?}"
-            );
-        }
-        // An unreadable spelling is refused; its bytes cannot come from a &str.
-        let mut unreadable = http::HeaderMap::new();
-        unreadable.insert(
-            http::header::HOST,
-            http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        let second = auth.redeem_pairing(&redeem(&created.code, "phone")).await;
+        assert!(
+            matches!(second, Err(ref error) if error.status == StatusCode::UNAUTHORIZED),
+            "a redeemed code is never accepted twice: {second:?}"
         );
-        assert!(!host_allowed(&unreadable, Some(&uri("127.0.0.1")), &[]));
+        Ok(())
     }
 
-    #[test]
-    fn a_configured_authority_is_trusted_besides_loopback() {
-        let allowed = authority_list(" ene.example.com , Desk.TS.NET:443 ");
-        assert_eq!(
-            allowed
-                .iter()
-                .map(|host| host.0.as_str())
-                .collect::<Vec<_>>(),
-            ["ene.example.com", "desk.ts.net:443"]
+    #[tokio::test]
+    async fn an_expired_invite_cannot_be_redeemed() -> ApiResult<()> {
+        let runtime = tempfile::tempdir().expect("a runtime folder");
+        let auth = store(runtime.path()).await;
+        let created = auth.create_pairing(&invite(vec![ClientRole::Presence]))?;
+        {
+            let mut invites = auth.invites.write();
+            let waiting = invites
+                .get_mut(&created.pairing_id)
+                .expect("the invite waits");
+            waiting.expires_at = plus_seconds(Timestamp::now(), -1);
+        }
+        let redeemed = auth.redeem_pairing(&redeem(&created.code, "phone")).await;
+        assert!(
+            matches!(redeemed, Err(ref error) if error.status == StatusCode::UNAUTHORIZED),
+            "an expired invite hands out nothing: {redeemed:?}"
         );
-        let rows: &[(&[&str], Option<&str>, bool)] = &[
-            // The tunnel forwards its public name; the operator named it.
-            (&["ene.example.com"], None, true),
-            (&["ene.example.com:8443"], None, true),
-            (&["desk.ts.net:443"], None, true),
-            // A named port is exact, and an unnamed host is not a wildcard.
-            (&["desk.ts.net:8443"], None, false),
-            (&["evil.example.com"], None, false),
-            (&["127.0.0.1.evil.com"], None, false),
-            // The same list gates the authority HTTP/2 carries.
-            (&[], Some("ene.example.com:443"), true),
-            // An entry that names a port does not match another one.
-            (&[], Some("desk.ts.net:8443"), false),
-            // Disagreeing spellings are refused even when both are named.
-            (&["ene.example.com"], Some("desk.ts.net:443"), false),
-        ];
-        for &(host, authority, expected) in rows {
-            assert_eq!(
-                let_in(host, authority, &allowed),
-                expected,
-                "hosts {host:?}, authority {authority:?}"
-            );
-        }
-        // Origins use the same list and keep the same shape rules.
-        let origins: &[(&str, bool)] = &[
-            // An entry with no port still matches a default-port origin.
-            ("https://ene.example.com", true),
-            ("https://desk.ts.net:443", true),
-            ("https://evil.example.com", false),
-            ("https://ene.example.com/path", false),
-            ("https://ene.example.com?x=1", false),
-        ];
-        for &(origin, expected) in origins {
-            assert_eq!(origin_allowed(origin, &allowed), expected, "{origin}");
-        }
-        // Nothing is trusted when the list is empty, whatever the listener.
-        assert!(!let_in(&["ene.example.com"], None, &[]));
-        assert!(!let_in(&[], Some("ene.example.com"), &[]));
-        assert!(!origin_allowed("https://ene.example.com", &[]));
-    }
-
-    #[test]
-    fn a_repeated_origin_is_refused() {
-        let mut headers = http::HeaderMap::new();
-        headers.append(
-            http::header::ORIGIN,
-            http::HeaderValue::from_static("http://127.0.0.1:1234"),
+        assert!(
+            auth.list_pairings().is_empty(),
+            "the expired invite is pruned from the list"
         );
-        assert!(single_origin(&headers, &[]));
-        headers.append(
-            http::header::ORIGIN,
-            http::HeaderValue::from_static("http://127.0.0.1:1234"),
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_invite_cannot_be_redeemed() -> ApiResult<()> {
+        let runtime = tempfile::tempdir().expect("a runtime folder");
+        let auth = store(runtime.path()).await;
+        let created = auth.create_pairing(&invite(vec![ClientRole::Presence]))?;
+        auth.cancel_pairing(&created.pairing_id);
+        assert!(
+            auth.list_pairings().is_empty(),
+            "a cancelled invite is not listed"
         );
-        assert!(!single_origin(&headers, &[]));
-        assert!(single_origin(&hosts(&["127.0.0.1"]), &[]));
+        let redeemed = auth.redeem_pairing(&redeem(&created.code, "phone")).await;
+        assert!(
+            matches!(redeemed, Err(ref error) if error.status == StatusCode::UNAUTHORIZED),
+            "a cancelled invite hands out nothing: {redeemed:?}"
+        );
+        // Cancelling an unknown id is a no-op.
+        auth.cancel_pairing("pair_gone");
+        Ok(())
     }
 
-    #[test]
-    fn an_authority_list_drops_entries_that_are_not_authorities() {
-        for nothing in ["", " , ", "bad host,host@evil,/path"] {
-            assert_eq!(authority_list(nothing), []);
-        }
-        assert_eq!(authority_list("Example.COM")[0].0.as_str(), "example.com");
-    }
-
-    #[test]
-    fn an_authority_is_compared_as_it_is_written() {
-        let allowed = authority_list("Example.COM:0443,[2001:db8::1]:443");
-        assert!(let_in(&["EXAMPLE.com:0443"], None, &allowed));
-        assert!(!let_in(&["example.com:443"], None, &allowed));
-        assert!(!origin_allowed("https://example.com:0443", &allowed));
-        assert!(origin_allowed("https://[2001:db8::1]", &allowed));
-        for value in [
-            "localhost:",
-            "example.com:",
-            "example.com:65536",
-            "example.com:no",
-            "user@example.com:0443",
-            "[::1]evil",
-        ] {
-            assert!(authority(value).is_none(), "{value}");
-            assert!(!let_in(&[value], None, &allowed), "{value}");
-        }
-        for host in ["127.0.0.2", "[0:0:0:0:0:0:0:1]", "LOCALHOST"] {
-            assert!(let_in(&[host], None, &[]), "{host}");
-            assert!(origin_allowed(&format!("http://{host}"), &[]), "{host}");
-        }
-    }
-
-    #[test]
-    fn only_loopback_authorities_and_origins_are_trusted() {
-        for host in [
-            "127.0.0.1",
-            "127.0.0.1:1234",
-            "localhost",
-            "localhost:1234",
-            "[::1]",
-            "[::1]:1234",
-        ] {
-            assert!(loopback_host(host), "{host}");
-        }
-        for host in [
-            "example.com",
-            "example.com:80",
-            "0.0.0.0:80",
-            "[2001:db8::1]",
-            "localhost@evil.com",
-            "127.0.0.1@evil.com",
-            "localhost:notaport",
-            "localhost:",
-            "localhost:65536",
-            "[::1]:",
-            "[::1]:notaport",
-            "[::1]evil:80",
-            "[::1]evil",
-            "user@localhost",
-            "localhost?query",
-            "localhost#fragment",
-            "localhost/evil",
-            "127.0.0.1.evil.com",
-        ] {
-            assert!(!loopback_host(host), "{host}");
-        }
-        for origin in [
-            "http://127.0.0.1:1234",
-            "http://localhost:1234",
-            "https://[::1]:1234",
-        ] {
-            assert!(origin_allowed(origin, &[]), "{origin}");
-        }
-        for origin in [
-            "https://example.com",
-            "null",
-            "http://0.0.0.0:80",
-            "http://localhost@evil.com",
-            "http://localhost:@evil.com",
-            "http://127.0.0.1.evil.com",
-            "http://127.0.0.1/path",
-            "http://127.0.0.1?x=1",
-            "http://user:pass@127.0.0.1",
-            "ftp://127.0.0.1",
-        ] {
-            assert!(!origin_allowed(origin, &[]), "{origin}");
-        }
+    #[tokio::test]
+    async fn the_local_client_id_is_never_issued() -> ApiResult<()> {
+        let runtime = tempfile::tempdir().expect("a runtime folder");
+        let auth = store(runtime.path()).await;
+        let created = auth.create_pairing(&invite(vec![ClientRole::Presence]))?;
+        let redeemed = auth
+            .redeem_pairing(&redeem(&created.code, crate::server::LOCAL_CLIENT_ID))
+            .await;
+        assert!(
+            matches!(redeemed, Err(ref error) if error.status == StatusCode::FORBIDDEN),
+            "the local client id is reserved: {redeemed:?}"
+        );
+        let issued = auth
+            .issue_client(
+                &ClientId::from(crate::server::LOCAL_CLIENT_ID),
+                "Impostor",
+                &[ClientRole::Presence],
+            )
+            .await;
+        assert!(
+            matches!(issued, Err(ref error) if error.status == StatusCode::FORBIDDEN),
+            "direct issuance refuses the local client id too: {issued:?}"
+        );
+        Ok(())
     }
 }

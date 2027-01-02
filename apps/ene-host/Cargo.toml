@@ -2,76 +2,48 @@
 name = "ene-host"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-agent-client-protocol.workspace = true
 anyhow.workspace = true
-async-stream.workspace = true
-axum = { workspace = true, features = ["http2"] }
-base64.workspace = true
-bytes.workspace = true
+axum = { workspace = true, features = ["ws", "http2"] }
 clap.workspace = true
-connectrpc = { workspace = true, features = ["axum"] }
-croner.workspace = true
 directories.workspace = true
-dunce.workspace = true
-ene-core.workspace = true
-ene-rpc.workspace = true
-ene-sidecar.workspace = true
-ene-workspace.workspace = true
-futures-util.workspace = true
+ene-domain.workspace = true
+ene-host-kernel.workspace = true
+ene-plugin-abi.workspace = true
+ene-plugin-approval.workspace = true
+ene-plugin-host-tools.workspace = true
+ene-plugin-memory.workspace = true
+ene-plugin-perception.workspace = true
+ene-plugin-providers.workspace = true
+ene-protocol.workspace = true
+ene-store.workspace = true
+figment.workspace = true
 getrandom.workspace = true
+headers.workspace = true
 hex.workspace = true
-http.workspace = true
-http-body-util.workspace = true
-image = { workspace = true, features = ["jpeg"] }
-io-lifetimes.workspace = true
 jiff.workspace = true
-jsonschema.workspace = true
-keyring-core.workspace = true
 parking_lot.workspace = true
 private-fs.workspace = true
-reqwest.workspace = true
-reqwest-websocket.workspace = true
-rig-core.workspace = true
-rig-reqwest.workspace = true
-rmcp.workspace = true
-schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sqlx = { workspace = true, features = ["sqlite", "runtime-tokio", "derive", "migrate", "json", "macros"] }
 subtle.workspace = true
-sysinfo = { workspace = true, features = ["system", "disk", "gpu"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "io-util", "process", "fs"] }
-tokio-util = { workspace = true, features = ["codec", "compat"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "fs", "sync", "time", "macros"] }
+tokio-util.workspace = true
+tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 url.workspace = true
+utoipa = { workspace = true, features = ["axum_extras", "openapi_extensions"] }
+utoipa-axum.workspace = true
 uuid.workspace = true
-walkdir.workspace = true
-zip = { workspace = true, features = ["deflate"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-zbus-secret-service-keyring-store = { workspace = true, features = ["crypto-rust"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-apple-native-keyring-store = { workspace = true, features = ["keychain"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-native-keyring-store.workspace = true
 
 [dev-dependencies]
-agent-client-protocol = { workspace = true, features = ["stdio"] }
-axum = { workspace = true, features = ["ws"] }
-ene-rpc = { workspace = true, features = ["client"] }
-ignore.workspace = true
-regex.workspace = true
-rmcp = { workspace = true, features = ["macros", "server", "transport-io"] }
+ene-client-sdk.workspace = true
+reqwest.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

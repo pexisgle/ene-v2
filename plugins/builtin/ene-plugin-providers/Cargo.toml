@@ -1,0 +1,25 @@
+[package]
+name = "ene-plugin-providers"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ene-domain.workspace = true
+ene-plugin-abi.workspace = true
+futures-util.workspace = true
+hound.workspace = true
+http.workspace = true
+reqwest.workspace = true
+rig-core.workspace = true
+rig-reqwest.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
+
+[lints]
+workspace = true

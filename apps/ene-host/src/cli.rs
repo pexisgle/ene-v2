@@ -1,282 +1,263 @@
-//! How a host is started. The arguments and the variables beside them are read
-//! here once; what the host does with them starts from a [`Setup`].
+//! The command line: optional overrides merged on top of `config.json` and
+//! `ENE_*` environment variables via `figment` into `AppConfig`, plus the
+//! headless management a host without a presence still needs.
+//!
+//! [`HostArgs`] is pure `clap` argument parsing; [`HostArgs::to_overrides`]
+//! converts the flags into the typed [`CliOverrides`] the config loader
+//! merges, so omitted flags never shadow `config.json` or `ENE_*`.
 
-use crate::{
-    actor::Setup,
-    companion::bundled,
-    device::grants::Defaults,
-    keyring::Keychain,
-    local::{Local, catalog::Engine},
-    workspace::Workspace,
-};
-use anyhow::{Context, Result, ensure};
-use clap::{
-    Parser, ValueEnum,
-    builder::{StringValueParser, TypedValueParser as _},
-};
-use directories::ProjectDirs;
-use ene_core::id::{ClientId, InvalidId};
-use std::{
-    collections::BTreeMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::{Component, Path, PathBuf},
-};
+use anyhow::Context as _;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use ene_domain::id::ClientId;
+use ene_domain::types::ClientRole;
+use ene_host::AuthStore;
+use ene_host::config::{CliOverrides, ServerOverrides};
+use ene_host::paths::HostDirs;
+use ene_store::CoreStore;
+use ene_store::settings::CredentialsMode;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Parser)]
-#[command(version, about = "Serve the authenticated ene API")]
-pub struct HostArgs {
-    #[arg(long, help = "Clear learned history while the host is stopped")]
-    pub(crate) reset_history: bool,
-    #[arg(long, env = "ENE_HOST_STATE_DIR")]
-    state_dir: Option<PathBuf>,
-    #[arg(long, env = "ENE_HOST_RUNTIME_DIR")]
-    runtime_dir: Option<PathBuf>,
-    #[arg(long, env = "ENE_DEV_HOST_DIR", hide = true)]
-    dev_host_dir: Option<PathBuf>,
-    /// Folder whose `characters/*/character.toml` seed an empty state.
-    #[arg(long, env = "ENE_HOST_ASSETS")]
-    assets_dir: Option<PathBuf>,
-    /// Folder the host's own file tools work in. They are not offered without
-    /// one.
-    #[arg(long, env = "ENE_WORKSPACE")]
-    workspace: Option<PathBuf>,
-    /// Folder of the local engines and models, such as one on a larger disk,
-    /// instead of `local` in the state folder.
-    #[arg(long, env = "ENE_HOST_LOCAL_DIR", value_parser = absolute)]
-    local_dir: Option<PathBuf>,
-    /// Where the host keeps its secrets.
-    #[arg(long, env = "ENE_HOST_CREDENTIALS", value_enum, default_value_t)]
-    credentials: SecretStore,
-    /// What every device may do before the person changes anything, by grant
-    /// name.
-    #[arg(
-        long,
-        env = "ENE_HOST_DEVICE_CAPABILITIES",
-        value_delimiter = ',',
-        value_parser = StringValueParser::new().map(|name| name.trim().to_owned()),
-    )]
-    device_capabilities: Vec<String>,
-    /// Socket address to listen on. A non-loopback address is accepted because
-    /// the Owner Bearer and the Host/Origin checks stay mandatory either way.
-    #[arg(long, env = "ENE_HOST_BIND", default_value = "127.0.0.1:0")]
-    pub(crate) bind: SocketAddr,
-    #[arg(long, env = "ENE_HOST_ALLOWED_HOSTS", default_value = "")]
-    pub(crate) allowed_hosts: String,
-    /// Stop when stdin reaches its end, as it does when the program that started
-    /// this host is gone, unless that program wrote `detach` before.
-    #[arg(long)]
-    pub(crate) exit_on_stdin_eof: bool,
-    /// The device of the desktop that starts this host as its own, which may
-    /// use what it declares.
-    #[arg(long, hide = true, value_parser = device)]
-    pub(crate) desktop: Option<ClientId>,
-}
-
-/// Where a host may keep its secrets.
-#[derive(Clone, Copy, Debug, Default, ValueEnum)]
-enum SecretStore {
-    /// The signed-in person's system keychain.
-    #[default]
-    Keychain,
-    /// A private file in the state folder, for a machine without a desktop
-    /// session.
-    File,
-    /// Nowhere: they are forgotten when the host stops.
-    Memory,
-}
-
-fn device(id: &str) -> Result<ClientId, InvalidId> {
-    id.to_owned().try_into()
-}
-
-/// A path that names one place whatever folder the host is started in.
-fn absolute(path: &str) -> Result<PathBuf> {
-    let path = PathBuf::from(path);
-    let climbs = path.components().any(|part| part == Component::ParentDir);
-    ensure!(
-        path.is_absolute() && !climbs,
-        "an absolute path is required"
-    );
-    Ok(path)
-}
-
-/// The servers the operator runs instead of the ones the host installs, each
-/// named by the variable of its engine.
-fn own_servers() -> Result<BTreeMap<Engine, PathBuf>> {
-    let mut servers = BTreeMap::new();
-    for engine in Engine::ALL {
-        let variable = engine.profile().override_var;
-        let Some(path) = std::env::var_os(variable) else {
-            continue;
-        };
-        let path = path
-            .to_str()
-            .and_then(|path| absolute(path).ok())
-            .filter(|path| path.is_file())
-            .with_context(|| format!("{variable} must be the absolute path of a server"))?;
-        servers.insert(engine, path);
-    }
-    Ok(servers)
-}
-
-/// This repository's development host folder, which `cargo` also points
-/// `ENE_DEV_HOST_DIR` at.
-///
-/// It is built from the crate folder's ancestors rather than with `..`, which
-/// the host's private folder check refuses.
-fn repo_dev_host() -> PathBuf {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    manifest
-        .ancestors()
-        .nth(2)
-        .unwrap_or(manifest)
-        .join("target")
-        .join("run")
-        .join("host")
-}
-
-/// The development host folder this process uses, unless it keeps the user's
-/// regular state.
-///
-/// An explicit `--dev-host-dir` or `ENE_DEV_HOST_DIR` always wins. A debug build
-/// started straight from `target/debug`, without cargo to set the variable,
-/// falls back to this repository's `target/run/host`, so a development host
-/// never writes over the installed one's state.
-fn resolved_dev_host_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
-    explicit.or_else(|| cfg!(debug_assertions).then(repo_dev_host))
+/// The host binary's arguments.
+#[derive(Clone, Debug, Parser)]
+#[command(
+    name = "ene-host",
+    about = "The ene host: HTTP / Control WS server for one person",
+    version
+)]
+pub(crate) struct HostArgs {
+    /// Path to `config.json`; defaults to `<state_dir>/config.json` [env: ENE_CONFIG].
+    #[arg(long, global = true)]
+    pub(crate) config: Option<PathBuf>,
+    /// Server-level CLI overrides merged into `AppConfig.server`.
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+    /// Manage devices or history without a running presence.
+    #[command(subcommand)]
+    pub(crate) command: Option<Command>,
 }
 
 impl HostArgs {
-    /// What the host starts from, with its state in `state`.
-    pub(crate) fn setup(&self, state: &Path) -> Result<Setup> {
-        let assets = bundled::assets_dir(self.assets_dir.as_deref());
-        let local = self
-            .local_dir
-            .clone()
-            .unwrap_or_else(|| state.join("local"));
-        Ok(Setup {
-            state: state.to_owned(),
-            characters: assets.map_or_else(Vec::new, |assets| bundled::load(&assets)),
-            keychain: match self.credentials {
-                SecretStore::Keychain => Keychain::System,
-                SecretStore::File => Keychain::file(state.join("credentials.json")),
-                SecretStore::Memory => Keychain::Memory(std::sync::Arc::default()),
+    /// The flags as typed [`CliOverrides`] merged on top of `config.json`
+    /// and `ENE_*` env; omitted flags stay `None` and shadow nothing.
+    pub(crate) fn to_overrides(&self) -> CliOverrides {
+        CliOverrides {
+            server: ServerOverrides {
+                bind: self.server.bind,
+                state_dir: self.server.state_dir.clone(),
+                runtime_dir: self.server.runtime_dir.clone(),
+                credentials: self.server.credentials.map(|mode| match mode {
+                    CliCredentialsMode::Keychain => CredentialsMode::Keychain,
+                    CliCredentialsMode::File => CredentialsMode::File,
+                    CliCredentialsMode::Memory => CredentialsMode::Memory,
+                }),
+                assets_dir: self.server.assets_dir.clone(),
+                allowed_hosts: self.server.allowed_hosts.clone(),
+                allowed_origins: self.server.allowed_origins.clone(),
             },
-            local: Local::new(local, own_servers()?)?,
-            workspace: self.workspace.as_deref().map(Workspace::open).transpose()?,
-            grants: Defaults {
-                names: self.device_capabilities.clone(),
-                desktop: self.desktop.clone(),
-            },
-        })
-    }
-
-    pub(crate) fn paths(&self) -> Result<(PathBuf, PathBuf)> {
-        let defaults = ProjectDirs::from("", "", "ene-host");
-        let dev_host_dir = resolved_dev_host_dir(self.dev_host_dir.clone());
-        let state = self
-            .state_dir
-            .clone()
-            .or_else(|| dev_host_dir.as_ref().map(|dir| dir.join("state")))
-            .or_else(|| {
-                defaults
-                    .as_ref()
-                    .map(|dirs| dirs.state_dir().unwrap_or(dirs.data_local_dir()).to_owned())
-            })
-            .context("set ENE_HOST_STATE_DIR to a writable path")?;
-        let runtime = self
-            .runtime_dir
-            .clone()
-            .or_else(|| dev_host_dir.as_ref().map(|dir| dir.join("runtime")))
-            .or_else(|| {
-                defaults.as_ref().map(|dirs| {
-                    dirs.runtime_dir()
-                        .map_or_else(|| dirs.cache_dir().join("runtime"), Path::to_owned)
-                })
-            })
-            .context("set ENE_HOST_RUNTIME_DIR to a writable path")?;
-        Ok((state, runtime))
+        }
     }
 }
 
-/// The address a client is told to dial.
-///
-/// A wildcard bind is advertised as loopback: `connection.json` carries the
-/// owner token, so it never names an interface the operator did not choose to
-/// hand out.
-pub(crate) fn advertise(address: SocketAddr) -> SocketAddr {
-    match address.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => {
-            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), address.port())
+/// Optional CLI overrides matching `AppConfig.server`.
+#[derive(Clone, Debug, Default, Args)]
+pub(crate) struct ServerArgs {
+    /// The address to listen on; defaults to `127.0.0.1:0` [env: ENE_BIND].
+    #[arg(long)]
+    pub(crate) bind: Option<SocketAddr>,
+    /// The state folder; defaults to this platform's data folder [env: ENE_STATE_DIR].
+    #[arg(long, global = true)]
+    pub(crate) state_dir: Option<PathBuf>,
+    /// The private runtime folder; defaults to `<state_dir>/runtime` [env: ENE_RUNTIME_DIR].
+    #[arg(long, global = true)]
+    pub(crate) runtime_dir: Option<PathBuf>,
+    /// Where API keys live; defaults to `keychain` [env: ENE_CREDENTIALS].
+    #[arg(long)]
+    pub(crate) credentials: Option<CliCredentialsMode>,
+    /// The folder holding `assets/characters/*/character.toml` [env: ENE_ASSETS_DIR].
+    #[arg(long)]
+    pub(crate) assets_dir: Option<PathBuf>,
+    /// Comma-separated `Host` authorities trusted besides loopback [env: ENE_ALLOWED_HOSTS].
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) allowed_hosts: Option<Vec<String>>,
+    /// Comma-separated browser origins allowed strict CORS [env: ENE_ALLOWED_ORIGINS].
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) allowed_origins: Option<Vec<String>>,
+}
+
+/// Where the host keeps API keys (CLI `ValueEnum` matching `CredentialsMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliCredentialsMode {
+    /// The signed-in person's system keychain.
+    Keychain,
+    /// One owner-only JSON file inside the state folder.
+    File,
+    /// This process's memory only.
+    Memory,
+}
+
+/// The headless management commands.
+#[derive(Clone, Debug, Subcommand)]
+pub(crate) enum Command {
+    /// Paired devices.
+    #[command(subcommand)]
+    Clients(ClientAction),
+    /// Conversation history.
+    #[command(subcommand)]
+    History(HistoryAction),
+    /// Print the OpenAPI 3.1 document of the `/v1/*` surface.
+    Openapi {
+        /// Write it here instead of standard output; parent folders are made.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Print the AsyncAPI 3.0 document of the Control WS.
+    Asyncapi {
+        /// Write it here instead of standard output; parent folders are made.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+}
+
+impl Command {
+    /// Prints or writes the document this command names.
+    ///
+    /// `None` when this is not one of the two document commands, so the caller
+    /// goes on to open the state folder; the documents are a property of the
+    /// build, so they are answered with no state folder, database or host.
+    pub(crate) fn write_document(&self) -> Option<anyhow::Result<()>> {
+        let (document, output) = match self {
+            Self::Openapi { output } => (ene_host::server::openapi::openapi_json(), output),
+            Self::Asyncapi { output } => (ene_host::server::openapi::asyncapi_json(), output),
+            Self::Clients(_) | Self::History(_) => return None,
+        };
+        Some(document.and_then(|document| write_document(&document, output.as_deref())))
+    }
+
+    /// Runs one headless management command.
+    pub(crate) async fn run(&self, dirs: &HostDirs) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&dirs.state)?;
+        let store = CoreStore::open(&dirs.state).await?;
+        let auth = AuthStore::new(store.clone(), dirs);
+        match self {
+            Self::Clients(action) => action.run(&auth).await,
+            Self::History(action) => action.run(&store).await,
+            // Neither reaches a store: [`Self::write_document`] answered them.
+            Self::Openapi { .. } | Self::Asyncapi { .. } => Ok(()),
         }
-        IpAddr::V6(ip) if ip.is_unspecified() => {
-            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), address.port())
-        }
-        _ => address,
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_explicit_development_host_dir_wins_and_a_debug_build_falls_back_to_the_repository() {
-        let explicit = PathBuf::from("/tmp/ene-dev-host");
-        assert_eq!(
-            resolved_dev_host_dir(Some(explicit.clone())),
-            Some(explicit)
-        );
-        assert_eq!(
-            resolved_dev_host_dir(None),
-            cfg!(debug_assertions).then(repo_dev_host)
-        );
+/// Writes one document to `output`, making its parent folders, or prints it.
+fn write_document(document: &str, output: Option<&Path>) -> anyhow::Result<()> {
+    let Some(path) = output else {
+        print!("{document}");
+        return Ok(());
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
+    std::fs::write(path, document).with_context(|| format!("writing {}", path.display()))
+}
 
-    /// A setting that names no place is refused at the start, not when the first
-    /// model needs it.
-    #[test]
-    fn a_folder_that_depends_on_where_the_host_starts_is_refused() {
-        let parse = |dir: &str| HostArgs::try_parse_from(["ene-host", "--local-dir", dir]);
-        assert!(parse("models").is_err());
-        let here = std::env::temp_dir();
-        assert!(parse(&here.join("..").to_string_lossy()).is_err());
-        let args = parse(&here.to_string_lossy()).expect("an absolute folder parses");
-        assert_eq!(args.local_dir, Some(here));
-    }
+/// A device role as the CLI names it (CLI `ValueEnum` matching `ClientRole`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliClientRole {
+    /// The companion conversation surface.
+    Presence,
+    /// A node that takes tool calls.
+    Node,
+}
 
-    #[test]
-    fn the_names_of_a_list_may_be_spaced() {
-        let list = [
-            "ene-host",
-            "--device-capabilities",
-            "work.read, body.motion",
-        ];
-        let args = HostArgs::try_parse_from(list).expect("a list parses");
-        assert_eq!(args.device_capabilities, ["work.read", "body.motion"]);
-    }
-
-    #[test]
-    fn a_non_loopback_bind_address_parses() {
-        let args = HostArgs::try_parse_from(["ene-host", "--bind", "0.0.0.0:8080"])
-            .expect("a non-loopback bind parses");
-        assert_eq!(args.bind.to_string(), "0.0.0.0:8080");
-        assert!(!args.bind.ip().is_loopback());
-        let v6 = HostArgs::try_parse_from(["ene-host", "--bind", "[::]:8080"])
-            .expect("a non-loopback bind parses");
-        assert_eq!(v6.bind.to_string(), "[::]:8080");
-    }
-
-    #[test]
-    fn the_published_endpoint_is_loopback_even_for_a_wildcard_bind() {
-        for (bound, published) in [
-            ("0.0.0.0:8080", "127.0.0.1:8080"),
-            ("[::]:8080", "[::1]:8080"),
-            ("127.0.0.1:8080", "127.0.0.1:8080"),
-            ("192.168.1.5:8080", "192.168.1.5:8080"),
-        ] {
-            let bound: SocketAddr = bound.parse().expect("a socket address");
-            assert_eq!(advertise(bound).to_string(), published, "{bound}");
+impl From<CliClientRole> for ClientRole {
+    fn from(role: CliClientRole) -> Self {
+        match role {
+            CliClientRole::Presence => ClientRole::Presence,
+            CliClientRole::Node => ClientRole::Node,
         }
+    }
+}
+
+/// What to do with a paired device.
+#[derive(Clone, Debug, Subcommand)]
+pub(crate) enum ClientAction {
+    /// Show every paired device.
+    List,
+    /// Issue a device token directly, without an invite code: the operator
+    /// running this command is the authorization.
+    Issue {
+        /// The device's `client_id`.
+        client_id: String,
+        /// The display name; defaults to the `client_id`.
+        #[arg(long)]
+        label: Option<String>,
+        /// The roles the token grants.
+        #[arg(long = "role", value_enum, default_values_t = [CliClientRole::Presence])]
+        roles: Vec<CliClientRole>,
+    },
+    /// Revoke one device's token.
+    Revoke {
+        /// The device's `client_id`.
+        client_id: String,
+    },
+}
+
+impl ClientAction {
+    /// Lists, issues or revokes paired devices.
+    async fn run(&self, auth: &AuthStore) -> anyhow::Result<()> {
+        match self {
+            Self::List => {
+                for client in auth.list_clients().await? {
+                    println!(
+                        "{}\t{}\t{:?}\tpaired {}",
+                        client.client_id, client.label, client.roles, client.paired_at
+                    );
+                }
+            }
+            Self::Issue {
+                client_id,
+                label,
+                roles,
+            } => {
+                let label = label.clone().unwrap_or_else(|| client_id.clone());
+                let client_id = ClientId::from(client_id.trim());
+                let roles: Vec<ClientRole> = roles.iter().map(|role| (*role).into()).collect();
+                let issued = auth.issue_client(&client_id, &label, &roles).await?;
+                // The token is shown once, here, so a headless operator can
+                // copy it into the device being set up.
+                println!("issued {client_id}\t{label}\t{:?}", issued.roles);
+                println!("token: {}", issued.token);
+            }
+            Self::Revoke { client_id } => {
+                let client_id = ClientId::from(client_id.trim());
+                auth.revoke_client(&client_id).await?;
+                println!("revoked {client_id}");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What to do with conversation history.
+#[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum HistoryAction {
+    /// Physically erase every conversation while keeping settings and usage.
+    Erase,
+}
+
+impl HistoryAction {
+    /// Physically erases every conversation and reports what is left.
+    async fn run(&self, store: &CoreStore) -> anyhow::Result<()> {
+        match self {
+            Self::Erase => {
+                store.erase_conversation_history(None).await?;
+                tracing::info!("every conversation is erased; settings and usage are kept");
+            }
+        }
+        Ok(())
     }
 }

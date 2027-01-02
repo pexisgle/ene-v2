@@ -3,31 +3,21 @@ set windows-shell := ["cmd.exe", "/c"]
 default:
     @just --list
 
-fmt:
-    cargo fmt --all
-
 verify:
-    buf lint
     cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+    cargo --config "build.warnings='deny'" clippy --all-targets --all-features --locked
 
 test:
-    cargo nextest run --workspace --locked
+    cargo nextest run --locked
 
-build:
-    cargo build --workspace --locked
+run *args:
+    cargo run --locked -p ene-host -- {{args}}
 
-[windows]
-installer-windows:
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-windows-installer.ps1
+# Regenerate schemas/openapi.json and schemas/asyncapi.json from the host's routes.
+schemas:
+    cargo run --locked -p ene-host -- openapi --output schemas/openapi.json
+    cargo run --locked -p ene-host -- asyncapi --output schemas/asyncapi.json
 
-run:
-    cargo build --locked -p ene-host -p ene-web-search
-    cargo run --locked -p ene-client
-
-run-host:
-    cargo build --locked -p ene-web-search
-    cargo run --locked -p ene-host
-
-run-client:
-    cargo run --locked -p ene-client -- --connect-only
+# Regenerate crates/ene-client-sdk/src/http/generated.rs from schemas/openapi.json.
+codegen:
+    cargo run --locked -p ene-codegen -- --openapi schemas/openapi.json --out crates/ene-client-sdk/src/http/generated.rs
